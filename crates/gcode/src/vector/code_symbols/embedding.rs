@@ -127,13 +127,47 @@ impl EmbeddingBackend {
                 embed_text_batch(client, config, texts)
             }
             EmbeddingSource::Daemon(context) => {
+                #[cfg(feature = "ai")]
+                if !texts.is_empty() {
+                    let ranges = super::embedding_budget::batch_ranges(context, texts).map_err(
+                        |bytes| {
+                            VectorLifecycleError::EmbeddingInput(format!(
+                                "embedding request for a single input is {bytes} bytes and exceeds the daemon limit"
+                            ))
+                        },
+                    )?;
+                    let mut vectors = Vec::with_capacity(texts.len());
+                    for range in ranges {
+                        vectors.extend(embed_via_daemon_or_err(
+                            context,
+                            &texts[range],
+                            INDEXING_EMBED_QUERY_MODE,
+                        )?);
+                    }
+                    return Ok(vectors);
+                }
                 embed_via_daemon_or_err(context, texts, INDEXING_EMBED_QUERY_MODE)
             }
         }
     }
+
+    pub(super) fn uses_daemon_byte_budget(&self) -> bool {
+        cfg!(feature = "ai") && matches!(&self.source, EmbeddingSource::Daemon(_))
+    }
+
+    pub(super) fn oversize_body_len(&self, text: &String) -> Option<usize> {
+        #[cfg(feature = "ai")]
+        if let EmbeddingSource::Daemon(context) = &self.source {
+            let bytes = super::embedding_budget::singleton_body_len(context, text);
+            return (bytes > gobby_core::ai::EMBEDDINGS_MAX_BODY_BYTES).then_some(bytes);
+        }
+        #[cfg(not(feature = "ai"))]
+        let _ = text;
+        None
+    }
 }
 
-const INDEXING_EMBED_QUERY_MODE: bool = false;
+pub(super) const INDEXING_EMBED_QUERY_MODE: bool = false;
 
 fn embed_via_daemon_or_err(
     context: &AiContext,

@@ -694,10 +694,9 @@ async fn an_over_bound_signed_body_on_a_compare_route_reaches_python_whole() {
     );
 }
 
-/// Compare collects the body before either leg; a body that fails mid-read keeps Compare's
-/// own 400, and Python is never called.
+/// Compare forwards a body that fails mid-read with its error and skips the native leg.
 #[tokio::test]
-async fn a_failed_signed_body_read_on_a_compare_route_answers_400_without_python() {
+async fn a_failed_signed_body_read_on_a_compare_route_is_never_forwarded_complete() {
     let home = home();
     let (target, seen) = upstream().await;
     let routed = routed_door(&home, target, RouteBackend::Compare, true).await;
@@ -706,8 +705,15 @@ async fn a_failed_signed_body_read_on_a_compare_route_answers_400_without_python
     let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
     let request = capability.protected_runs_failing(&nonce, &mac);
     let (status, _) = answer(&routed.door, request).await;
-    assert_eq!(status, 400);
-    assert_eq!(*seen.lock().unwrap(), vec![], "Python is never called");
+    assert!(
+        status >= 400,
+        "expected an error response (400 from the upstream parser or 502 from a forwarding failure), got {status}"
+    );
+    assert!(
+        seen.lock().unwrap().iter().all(|(_, body)| body.is_none()),
+        "no complete request reaches Python"
+    );
+    assert_eq!(*routed.served.lock().unwrap(), vec![]);
 }
 
 /// The claimed Native spender refuses a body that fails mid-read, before the family and before

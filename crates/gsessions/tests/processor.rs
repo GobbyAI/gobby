@@ -1,0 +1,3281 @@
+//! Dormant processor parity using local, synthetic transcripts and an in-memory owner.
+
+#[path = "support/handoff_python.rs"]
+mod python;
+mod support;
+#[path = "support/usage.rs"]
+mod usage;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Debug;
+use std::fs::{self, OpenOptions};
+use std::future::{Future, poll_fn};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, SubsecRound, TimeDelta, Utc};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_sessions::handoff_stage::{
+    HandoffStageHost, HandoffTerminal, WebChatHandoff, set_handoff,
+};
+use gobby_sessions::processor::{
+    LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
+    SessionFlushResult,
+};
+use gobby_sessions::tail_cursor::{
+    CursorError, TailCursor, TranscriptTurnInterrupt, TurnObservation, TurnObserver,
+    lifecycle_interrupt_from_lines,
+};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_processing::ModelWindows;
+use gobby_sessions::transcripts::index::get_or_build_index;
+use gobby_sessions::transcripts::parser::CliFormat;
+use gobby_sessions::turn_interrupt::TurnInterruptObserver;
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+const PROCESSOR: &str =
+    include_str!("../../../tests/contracts/sessions_transcripts/cases/processor.json");
+const CURSOR: &str =
+    include_str!("../../../tests/contracts/sessions_transcripts/cases/cursor.json");
+const COMPACT: &str =
+    include_str!("../../../tests/contracts/sessions_transcripts/cases/compact_boundary.json");
+const CLAUDE_GOLDEN: &str =
+    include_str!("../../../tests/contracts/sessions_transcripts/fixtures/claude-golden-path.jsonl");
+const LOCAL: Uuid = Uuid::from_u128(1);
+const SESSION: Uuid = Uuid::from_u128(20);
+
+#[derive(Default)]
+struct FakeHost {
+    rows: Mutex<HashMap<Uuid, ProcessorSession>>,
+    lookups: Mutex<VecDeque<oneshot::Receiver<()>>>,
+    events: Mutex<Vec<ProcessorEvent>>,
+    touch_failure: Mutex<Option<String>>,
+    /// A rename to perform during the next touch, between a pass's read and its save.
+    rename_on_touch: Mutex<Option<(PathBuf, PathBuf)>>,
+    elapsed: Mutex<Duration>,
+    sleeps: Mutex<Vec<Duration>>,
+    omit_session_events: bool,
+    ticks: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    /// The serving machine when it is not `LOCAL`.
+    local: Option<Uuid>,
+    /// The transcript folders when they are not the system's temporary folder.
+    roots: Option<Vec<PathBuf>>,
+    ledger: Option<(Arc<Pool>, Windows)>,
+    /// A separate pool for the first ledger request and a count of all requests.
+    first_ledger: Option<(Pool, AtomicUsize)>,
+    clock: Option<DateTime<Utc>>,
+    /// Usage and quota in the order they arrive, in the recorded cases' form.
+    effects: Mutex<Vec<Value>>,
+    /// The source key and record offsets of each quota observation.
+    quota: Mutex<Vec<(String, Vec<u64>)>>,
+    /// The quota call to refuse once: `generation` or `observe`.
+    quota_failure: Mutex<Option<&'static str>>,
+    mirror: Option<FakeMirror>,
+    mirror_trace: Option<Arc<Mutex<Vec<Value>>>>,
+    fail_speech: bool,
+}
+
+/// Context windows keyed `provider/model`.
+#[derive(Clone, Default)]
+struct Windows(BTreeMap<String, i32>);
+
+impl ModelWindows for Windows {
+    fn context_window<'a>(&'a self, provider: &'a str, model: &'a str) -> BoxFut<'a, Option<i32>> {
+        Box::pin(async move { self.0.get(&format!("{provider}/{model}")).copied() })
+    }
+}
+
+impl FakeHost {
+    fn refuse_quota(&self, call: &str) -> Result<(), DomainError> {
+        let refused = self.quota_failure.lock().unwrap().take_if(|at| *at == call);
+        refused.map_or(Ok(()), |at| {
+            Err(DomainError::new(DomainErrorClass::Internal, at))
+        })
+    }
+
+    fn own(&self, id: Uuid, path: Option<PathBuf>, source: &str) {
+        self.rows.lock().unwrap().insert(
+            id,
+            ProcessorSession {
+                machine_id: LOCAL,
+                source: source.to_owned(),
+                transcript_path: path,
+            },
+        );
+    }
+
+    fn suspend_lookup(&self) -> oneshot::Sender<()> {
+        let (release, wait) = oneshot::channel();
+        self.lookups.lock().unwrap().push_back(wait);
+        release
+    }
+
+    fn take_events(&self) -> Vec<ProcessorEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl ProcessorHost for FakeHost {
+    fn local_machine(&self) -> Uuid {
+        self.local.unwrap_or(LOCAL)
+    }
+
+    fn transcript_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .clone()
+            .unwrap_or_else(|| vec![std::env::temp_dir()])
+    }
+
+    fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {
+        Box::pin(async move {
+            let gate = self.lookups.lock().unwrap().pop_front();
+            if let Some(gate) = gate {
+                gate.await.expect("the test releases each held lookup");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|row| ProcessorSession {
+                    machine_id: row.machine_id,
+                    source: row.source.clone(),
+                    transcript_path: row.transcript_path.clone(),
+                }))
+        })
+    }
+
+    fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>> {
+        Box::pin(async move {
+            let touch = matches!(event, ProcessorEvent::Touch(_));
+            if let Some(trace) = &self.mirror_trace
+                && let Some(effect) = mirror_observation(&event)
+            {
+                trace.lock().unwrap().push(effect);
+            }
+            if self.fail_speech && matches!(event, ProcessorEvent::Speech { .. }) {
+                return Err(DomainError::new(
+                    DomainErrorClass::Internal,
+                    "synthetic speech failure",
+                ));
+            }
+            if self.omit_session_events {
+                return Ok(());
+            }
+            if let ProcessorEvent::Usage(frame) = &event
+                && frame["type"] == "token_event"
+            {
+                self.effects
+                    .lock()
+                    .unwrap()
+                    .push(json!({"effect": "usage", "batch": [{
+                        "input_tokens": frame["input_tokens"],
+                        "output_tokens": frame["output_tokens"],
+                        "cache_creation_tokens": frame["cache_creation_tokens"],
+                        "cache_read_tokens": frame["cache_read_tokens"],
+                    }]}));
+            }
+            self.events.lock().unwrap().push(event);
+            if touch && let Some((from, to)) = self.rename_on_touch.lock().unwrap().take() {
+                fs::rename(from, to).unwrap();
+            }
+            if touch && let Some(error) = self.touch_failure.lock().unwrap().take() {
+                return Err(DomainError::new(DomainErrorClass::Internal, error));
+            }
+            Ok(())
+        })
+    }
+
+    fn transcript_mirror(&self) -> Option<&dyn TranscriptMirror> {
+        self.mirror
+            .as_ref()
+            .map(|mirror| mirror as &dyn TranscriptMirror)
+    }
+
+    fn ledger(&self) -> Option<LiveLedger<'_>> {
+        let (pool, windows) = self.ledger.as_ref()?;
+        let pool: &Pool = match &self.first_ledger {
+            Some((first, requests)) if requests.fetch_add(1, Ordering::Relaxed) == 0 => first,
+            _ => pool,
+        };
+        Some(LiveLedger { pool, windows })
+    }
+
+    fn wall_clock(&self) -> DateTime<Utc> {
+        self.clock.unwrap_or_else(Utc::now)
+    }
+
+    fn reads_quota(&self, provider: &str, signal: &QuotaSignal) -> bool {
+        provider == "codex"
+            && signal
+                .record
+                .get("payload")
+                .is_some_and(|payload| payload["rate_limits"].is_object())
+    }
+
+    fn turn_generation(&self, _: Uuid) -> BoxFut<'_, Result<i64, DomainError>> {
+        Box::pin(async { self.refuse_quota("generation").map(|()| 3) })
+    }
+
+    fn observe_quota<'a>(
+        &'a self,
+        provider: &'a str,
+        source_key: String,
+        signals: Vec<QuotaSignal>,
+    ) -> BoxFut<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.refuse_quota("observe")?;
+            let newest = signals.last().expect("an observation has a reading");
+            let used = &newest.record["payload"]["rate_limits"]["primary"]["used_percent"];
+            self.effects
+                .lock()
+                .unwrap()
+                .push(json!({"effect": "quota", "provider": provider, "used": [used]}));
+            let cursors = signals.iter().map(|signal| signal.cursor).collect();
+            self.quota.lock().unwrap().push((source_key, cursors));
+            Ok(())
+        })
+    }
+
+    fn now(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+
+    fn sleep(&self, delay: Duration) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            if delay == Duration::from_secs(5)
+                && let Some(ticks) = &self.ticks
+            {
+                let (release, wait) = oneshot::channel();
+                if ticks.send(release).is_ok() && wait.await.is_ok() {
+                    *self.elapsed.lock().unwrap() += delay;
+                }
+                return;
+            }
+            self.sleeps.lock().unwrap().push(delay);
+            *self.elapsed.lock().unwrap() += delay;
+        })
+    }
+}
+
+fn observed<T: Debug>(result: Result<T, DomainError>, action: &str) -> T {
+    assert!(
+        result.is_ok(),
+        "{action} expected a successful call, got {result:?}"
+    );
+    result.unwrap()
+}
+
+fn flush_result(flushed: bool, error: Option<&str>) -> SessionFlushResult {
+    SessionFlushResult {
+        flushed,
+        error: error.map(str::to_owned),
+    }
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+#[tokio::test]
+async fn unregister_cancels_suspended_registration() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pending.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(path.clone()), "claude");
+    let release = host.suspend_lookup();
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+
+    let mut registration = std::pin::pin!(processor.register(SESSION, &path, "claude"));
+    let pending = poll_once(registration.as_mut()).await;
+    assert!(
+        pending.is_pending(),
+        "register must await ownership: {pending:?}"
+    );
+    assert!(
+        host.lookups.lock().unwrap().is_empty(),
+        "the registration must reach the lookup"
+    );
+    processor.unregister(SESSION);
+    release.send(()).unwrap();
+    let _ = registration.await;
+    assert!(processor.state(SESSION).is_none(), "unregister must win");
+    assert_eq!(
+        observed(processor.flush(SESSION).await, "flush after unregister"),
+        flush_result(false, Some("session is not registered"))
+    );
+    assert!(host.take_events().is_empty());
+}
+
+#[tokio::test]
+async fn later_registration_wins_in_either_lookup_order() {
+    for later_finishes_first in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let earlier_path = dir.path().join("earlier.jsonl");
+        let later_path = dir.path().join("later.jsonl");
+        let host = Arc::new(FakeHost::default());
+        host.own(SESSION, Some(earlier_path.clone()), "claude");
+        let first_release = host.suspend_lookup();
+        let second_release = host.suspend_lookup();
+        let processor = Processor::new(host.clone(), dir.path().join("cache"));
+        let mut earlier = std::pin::pin!(processor.register(SESSION, &earlier_path, "claude"));
+        let pending = poll_once(earlier.as_mut()).await;
+        assert!(
+            pending.is_pending(),
+            "first register must await ownership: {pending:?}"
+        );
+        let mut later = std::pin::pin!(processor.register(SESSION, &later_path, "codex"));
+        let pending = poll_once(later.as_mut()).await;
+        assert!(
+            pending.is_pending(),
+            "second register must await ownership: {pending:?}"
+        );
+        assert!(
+            host.lookups.lock().unwrap().is_empty(),
+            "both lookups must be in flight"
+        );
+
+        if later_finishes_first {
+            second_release.send(()).unwrap();
+            observed(later.await, "later registration");
+            first_release.send(()).unwrap();
+            let _ = earlier.await;
+        } else {
+            first_release.send(()).unwrap();
+            let _ = earlier.await;
+            second_release.send(()).unwrap();
+            observed(later.await, "later registration");
+        }
+        let state = processor
+            .state(SESSION)
+            .expect("later path remains registered");
+        assert_eq!(
+            state.transcript_path, later_path,
+            "lookup order {later_finishes_first}"
+        );
+        assert_eq!(state.source, "codex");
+    }
+}
+
+#[tokio::test]
+async fn processor_lifecycle_matches_python() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("late.jsonl");
+    let (tick_started, mut ticks) = mpsc::unbounded_channel();
+    let host = Arc::new(FakeHost {
+        ticks: Some(tick_started),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(path.clone()), "claude");
+    let processor = Processor::new(host, dir.path().join("cache"));
+    processor.start().await;
+    assert!(processor.is_running(), "start must make the processor live");
+    processor.start().await;
+    assert!(
+        processor.is_running(),
+        "repeated start must preserve the live processor"
+    );
+
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register missing transcript",
+    );
+    assert_eq!(processor.state(SESSION).unwrap().mirror_start_offset, 0);
+    let tick = next_tick(&mut ticks).await;
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "repeat same registration",
+    );
+    assert_eq!(processor.state(SESSION).unwrap().mirror_start_offset, 0);
+    tick.send(()).expect("the live processor accepts a tick");
+    let stopped_tick = next_tick(&mut ticks).await;
+    assert_eq!(
+        processor.state(SESSION).unwrap().byte_offset,
+        Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap()),
+        "one poll tick must consume the transcript without an explicit flush"
+    );
+    processor.stop().await;
+    assert!(!processor.is_running(), "stop must drain the processor");
+    let stopped_state = processor.state(SESSION);
+    change_file(dir.path(), Some(&path), &json!({"append": CLAUDE_GOLDEN}));
+    assert!(
+        stopped_tick.send(()).is_err(),
+        "stop must cancel the waiting poll tick"
+    );
+    assert_eq!(
+        processor.state(SESSION),
+        stopped_state,
+        "a stopped poll must not advance"
+    );
+    assert!(
+        ticks.try_recv().is_err(),
+        "stop must leave no scheduled ticks"
+    );
+    processor.unregister(SESSION);
+    assert!(processor.state(SESSION).is_none());
+    assert_eq!(
+        observed(processor.flush(SESSION).await, "flush after stop"),
+        flush_result(false, Some("processor is stopped"))
+    );
+}
+
+async fn next_tick(
+    ticks: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+) -> oneshot::Sender<()> {
+    tokio::time::timeout(Duration::from_secs(3), ticks.recv())
+        .await
+        .expect("the processor must schedule a five-second poll")
+        .expect("the fake clock must stay connected")
+}
+
+/// A FIFO that records whether a reader opened it. It does not see a stat of the path.
+/// Its watcher never blocks, and it frees any reader waiting in an open.
+#[cfg(unix)]
+struct OpenProbe {
+    path: PathBuf,
+    done: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<bool>>,
+}
+
+#[cfg(unix)]
+impl OpenProbe {
+    fn new(path: PathBuf) -> Self {
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo: {made}");
+        let done = Arc::new(AtomicBool::new(false));
+        let (fifo, finished) = (path.clone(), Arc::clone(&done));
+        let watcher = std::thread::spawn(move || {
+            let mut opened = false;
+            loop {
+                // Read first, so the last attempt frees every reader that was already waiting.
+                let last = finished.load(Ordering::SeqCst);
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    Ok(_) => opened = true,
+                    // No reader has the FIFO open.
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => panic!("watch {}: {error}", fifo.display()),
+                }
+                if last {
+                    return opened;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            path,
+            done,
+            watcher: Some(watcher),
+        }
+    }
+
+    fn opened(mut self) -> bool {
+        self.done.store(true, Ordering::SeqCst);
+        self.watcher.take().unwrap().join().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenProbe {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+/// Only a session whose owner is exactly this machine has its transcript opened.
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_refuses_unowned_session_without_opening_transcript() {
+    let remote = Uuid::from_u128(2);
+    for (case, local, owner, class) in [
+        (
+            "remote owner",
+            LOCAL,
+            Some(remote),
+            DomainErrorClass::Forbidden,
+        ),
+        ("unknown session", LOCAL, None, DomainErrorClass::Missing),
+        (
+            "no machine identity",
+            Uuid::nil(),
+            Some(Uuid::nil()),
+            DomainErrorClass::Forbidden,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let probe = OpenProbe::new(dir.path().join("rollout.jsonl"));
+        let path = probe.path.clone();
+        let (tick_started, mut ticks) = mpsc::unbounded_channel();
+        let host = Arc::new(FakeHost {
+            ticks: Some(tick_started),
+            local: Some(local),
+            ..FakeHost::default()
+        });
+        if let Some(machine_id) = owner {
+            host.rows.lock().unwrap().insert(
+                SESSION,
+                ProcessorSession {
+                    machine_id,
+                    source: "codex".to_owned(),
+                    transcript_path: Some(path.clone()),
+                },
+            );
+        }
+        let processor = Processor::new(host.clone(), dir.path().join("cache"));
+
+        let refusal = processor
+            .register(SESSION, &path, "codex")
+            .await
+            .expect_err(case);
+        assert_eq!(refusal.class(), class, "{case}: {refusal:?}");
+        if case == "remote owner" {
+            assert_eq!(
+                refusal.message(),
+                format!(
+                    "Session {SESSION} belongs to remote machine {remote}; local machine is {LOCAL}"
+                )
+            );
+        }
+        assert!(processor.state(SESSION).is_none(), "{case}: registered");
+
+        let reconciled = processor.reconcile_codex_transcript(SESSION).await;
+        if owner.is_some() {
+            assert_eq!(
+                reconciled.expect_err(case).class(),
+                class,
+                "{case}: reconcile"
+            );
+        } else {
+            assert_eq!(
+                observed(reconciled, case),
+                flush_result(false, Some("session is not registered as Codex"))
+            );
+        }
+        assert_eq!(
+            observed(processor.flush(SESSION).await, case),
+            flush_result(false, Some("session is not registered"))
+        );
+        processor.start().await;
+        next_tick(&mut ticks).await.send(()).unwrap();
+        drop(next_tick(&mut ticks).await);
+        processor.stop().await;
+        assert!(host.take_events().is_empty(), "{case}: effects");
+        assert!(!probe.opened(), "{case}: the transcript was opened");
+    }
+}
+
+/// One session's unreadable transcript or failed pass leaves the others progressing.
+#[tokio::test]
+async fn processor_local_failure_does_not_stop_second_session() {
+    let dir = TempDir::new().unwrap();
+    let unreadable = dir.path().join("unreadable.jsonl");
+    fs::create_dir(&unreadable).unwrap();
+    let (tick_started, mut ticks) = mpsc::unbounded_channel();
+    let host = Arc::new(FakeHost {
+        ticks: Some(tick_started),
+        touch_failure: Mutex::new(Some("synthetic touch failure".to_owned())),
+        ..FakeHost::default()
+    });
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    let broken = Uuid::from_u128(30);
+    host.own(broken, Some(unreadable.clone()), "claude");
+    observed(
+        processor.register(broken, &unreadable, "claude").await,
+        "register unreadable transcript",
+    );
+    let readable = [31, 32].map(Uuid::from_u128);
+    for id in readable {
+        let path = dir.path().join(format!("{id}.jsonl"));
+        fs::write(&path, CLAUDE_GOLDEN).unwrap();
+        host.own(id, Some(path.clone()), "claude");
+        observed(
+            processor.register(id, &path, "claude").await,
+            "register readable transcript",
+        );
+    }
+    let caught_up = || {
+        let end = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+        readable
+            .iter()
+            .filter(|id| processor.state(**id).unwrap().byte_offset == end)
+            .count()
+    };
+
+    processor.start().await;
+    let tick = next_tick(&mut ticks).await;
+    assert_eq!(caught_up(), 1, "the failed touch holds back one session");
+    tick.send(()).unwrap();
+    drop(next_tick(&mut ticks).await);
+    assert_eq!(caught_up(), 2, "the next poll retries the failed session");
+    assert_eq!(processor.state(broken).unwrap().byte_offset, None);
+    processor.stop().await;
+}
+
+/// Every saved index below `dir`, wherever its writer keeps it.
+fn index_sidecars(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(index_sidecars(&path));
+        } else if path.to_string_lossy().ends_with(".gobby-index.json") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn sidecar_restart_recovers_offset_and_render_state() {
+    for sidecar_case in ["missing", "corrupt"] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("claude.jsonl");
+        let cache = dir.path().join("cache");
+        fs::write(&path, CLAUDE_GOLDEN).unwrap();
+        let host = Arc::new(FakeHost::default());
+        host.own(SESSION, Some(path.clone()), "claude");
+        if sidecar_case == "corrupt" {
+            let earlier = Processor::new(host.clone(), cache.clone());
+            observed(
+                earlier.register(SESSION, &path, "claude").await,
+                sidecar_case,
+            );
+            assert!(observed(
+                earlier.process(SESSION, false).await,
+                sidecar_case
+            ));
+            let sidecars = index_sidecars(&cache);
+            assert!(!sidecars.is_empty(), "the processor saved no index");
+            for sidecar in sidecars {
+                fs::write(sidecar, b"{invalid sidecar").unwrap();
+            }
+        }
+
+        let processor = Processor::new(host.clone(), cache.clone());
+        observed(
+            processor.register(SESSION, &path, "claude").await,
+            sidecar_case,
+        );
+        assert!(!processor.state(SESSION).unwrap().restored_render);
+        assert_eq!(
+            observed(processor.flush(SESSION).await, sidecar_case),
+            flush_result(true, None)
+        );
+        let before = processor.state(SESSION).unwrap();
+        assert_eq!(
+            before.byte_offset,
+            Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap())
+        );
+        assert!(
+            before.current_group.is_some(),
+            "{sidecar_case} must have render state"
+        );
+        drop(processor);
+
+        let restarted = Processor::new(host.clone(), cache);
+        observed(
+            restarted.register(SESSION, &path, "claude").await,
+            "register after restart",
+        );
+        let after = restarted.state(SESSION).unwrap();
+        assert!(after.restored_render);
+        assert_eq!(after.byte_offset, before.byte_offset);
+        assert_eq!(after.message_index, before.message_index);
+        assert_eq!(after.current_group, before.current_group);
+        host.take_events();
+        assert!(observed(
+            restarted.process(SESSION, false).await,
+            "unchanged tail"
+        ));
+        assert!(
+            host.take_events().is_empty(),
+            "unchanged tail must not replay effects"
+        );
+    }
+}
+
+/// A host whose session `path` belongs to, reading transcripts from `root` alone.
+fn host_reading(root: &Path, path: &Path) -> Arc<FakeHost> {
+    let host = Arc::new(FakeHost {
+        roots: Some(vec![root.to_path_buf()]),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(path.to_path_buf()), "claude");
+    host
+}
+
+#[tokio::test]
+async fn processor_reads_only_from_its_transcript_folders() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let path = dir.path().join("claude.jsonl");
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    let golden = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+    // The first host admits the transcript and leaves a saved index for the second.
+    for (folder, expected) in [(dir.path(), golden), (root.as_path(), None)] {
+        let host = host_reading(folder, &path);
+        let processor = Processor::new(host.clone(), dir.path().join("cache"));
+        observed(
+            processor.register(SESSION, &path, "claude").await,
+            "register",
+        );
+        observed(processor.process(SESSION, false).await, "process");
+        let state = processor.state(SESSION).unwrap();
+        assert_eq!(
+            (state.byte_offset, host.take_events().is_empty()),
+            (expected, expected.is_none()),
+            "transcripts in {}",
+            folder.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn processor_reads_a_folder_created_after_registration() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("later/claude.jsonl");
+    let host = host_reading(dir.path(), &path);
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "no folder yet");
+    assert_eq!(processor.state(SESSION).unwrap().byte_offset, None);
+
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    observed(processor.process(SESSION, false).await, "process");
+    assert_eq!(
+        processor.state(SESSION).unwrap().byte_offset,
+        Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_checks_the_transcript_folder_on_every_pass() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    let folder = root.join("day");
+    let other = dir.path().join("other");
+    let path = folder.join("claude.jsonl");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    fs::write(other.join("claude.jsonl"), CLAUDE_GOLDEN.repeat(2)).unwrap();
+    let golden = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+    let host = host_reading(&root, &path);
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "first pass");
+    assert_eq!(processor.state(SESSION).unwrap().byte_offset, golden);
+    assert!(!host.take_events().is_empty(), "control");
+
+    fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    observed(processor.process(SESSION, false).await, "second pass");
+    let state = processor.state(SESSION).unwrap();
+    assert_eq!(
+        (state.byte_offset, host.take_events()),
+        (golden, Vec::new())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_saves_the_index_of_the_folder_its_pass_opened() {
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().join("day");
+    let path = folder.join("claude.jsonl");
+    let cache = dir.path().join("cache");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    let host = host_reading(dir.path(), &path);
+    *host.rename_on_touch.lock().unwrap() = Some((folder, dir.path().join("moved")));
+    let processor = Processor::new(host, cache.clone());
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "process");
+    assert!(!path.exists(), "the folder moved during the pass");
+    assert_eq!(index_sidecars(&cache).len(), 1);
+}
+
+#[tokio::test]
+async fn sidecar_never_covers_a_replacement_the_pass_did_not_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("claude.jsonl");
+    let staged = dir.path().join("replacement.jsonl");
+    let cache = dir.path().join("cache");
+    let replacement = CLAUDE_GOLDEN.replace("widget", "gadget");
+    assert_ne!(replacement, CLAUDE_GOLDEN);
+    assert_eq!(replacement.len(), CLAUDE_GOLDEN.len());
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    fs::write(&staged, &replacement).unwrap();
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(path.clone()), "claude");
+    *host.rename_on_touch.lock().unwrap() = Some((staged, path.clone()));
+
+    let processor = Processor::new(host.clone(), cache.clone());
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    assert!(observed(
+        processor.process(SESSION, false).await,
+        "process the original"
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+    drop(processor);
+    host.take_events();
+
+    let restarted = Processor::new(host.clone(), cache);
+    observed(
+        restarted.register(SESSION, &path, "claude").await,
+        "register after restart",
+    );
+    let resumed = restarted.state(SESSION).unwrap();
+    assert!(!resumed.restored_render);
+    assert_eq!(resumed.byte_offset, None);
+    assert!(observed(
+        restarted.process(SESSION, false).await,
+        "process the replacement"
+    ));
+    assert!(
+        host.take_events()
+            .iter()
+            .any(|event| matches!(event, ProcessorEvent::Touch(SESSION))),
+        "the replacement's records must take effect after a restart"
+    );
+    assert_eq!(
+        restarted.state(SESSION).unwrap().byte_offset,
+        Some(u64::try_from(replacement.len()).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn restart_applies_records_only_a_reader_has_indexed() {
+    let appended = concat!(
+        r#"{"type":"user","message":{"role":"user","content":"Run the widget job."}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#,
+        "\n",
+    );
+    for processed_before in [true, false] {
+        let label = format!("processed before: {processed_before}");
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("claude.jsonl");
+        let cache = dir.path().join("cache");
+        fs::write(&path, CLAUDE_GOLDEN).unwrap();
+        let host = Arc::new(FakeHost::default());
+        host.own(SESSION, Some(path.clone()), "claude");
+        if processed_before {
+            let processor = Processor::new(host.clone(), cache.clone());
+            observed(processor.register(SESSION, &path, "claude").await, &label);
+            assert!(observed(processor.process(SESSION, false).await, &label));
+        }
+        fs::write(&path, format!("{CLAUDE_GOLDEN}{appended}")).unwrap();
+        get_or_build_index(&path, &cache, CliFormat::Claude, &SESSION.to_string()).unwrap();
+        host.take_events();
+
+        let restarted = Processor::new(host.clone(), cache);
+        observed(restarted.register(SESSION, &path, "claude").await, &label);
+        assert_eq!(
+            restarted.state(SESSION).unwrap().byte_offset,
+            processed_before.then(|| u64::try_from(CLAUDE_GOLDEN.len()).unwrap()),
+            "{label}: a reader's index must not move the processor"
+        );
+        assert!(observed(restarted.process(SESSION, false).await, &label));
+        assert_eq!(
+            host.take_events()
+                .into_iter()
+                .filter(|event| !matches!(
+                    event,
+                    ProcessorEvent::Speech { .. } | ProcessorEvent::SessionMessage { .. }
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ProcessorEvent::Revive(SESSION),
+                ProcessorEvent::Touch(SESSION)
+            ],
+            "{label}: the unprocessed records must take effect"
+        );
+
+        let uninterrupted = Processor::new(host.clone(), dir.path().join("separate-cache"));
+        observed(
+            uninterrupted.register(SESSION, &path, "claude").await,
+            &label,
+        );
+        assert!(observed(
+            uninterrupted.process(SESSION, false).await,
+            &label
+        ));
+        let (actual, expected) = (
+            restarted.state(SESSION).unwrap(),
+            uninterrupted.state(SESSION).unwrap(),
+        );
+        assert_eq!(actual.byte_offset, expected.byte_offset, "{label}");
+        assert_eq!(actual.message_index, expected.message_index, "{label}");
+        assert_eq!(actual.current_group, expected.current_group, "{label}");
+    }
+}
+
+/// The cursors of the interrupted turns reported since the last call.
+fn reported_interrupts(host: &FakeHost, source: &str) -> Vec<u64> {
+    let expected_source = format!("{source}.transcript");
+    host.take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProcessorEvent::EndInterruptedTurn { source, cursor, .. } => {
+                assert_eq!(source, expected_source);
+                Some(cursor)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
+    const CHUNK: usize = 8 * 1024 * 1024;
+    const PARTIAL: &str = r#"{"type":"#;
+    let claude = |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}});
+    let codex = |text: &str| {
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+    };
+    let codex_event = |kind: &str| json!({"type": "event_msg", "payload": {"type": kind}});
+    let sources = [
+        (
+            "claude",
+            claude(""),
+            claude("[Request interrupted by user]"),
+            claude("Carry on."),
+            json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Late reply."}]}}),
+        ),
+        (
+            "codex",
+            codex(""),
+            codex_event("turn_aborted"),
+            codex_event("task_started"),
+            codex("Late note."),
+        ),
+    ];
+    for (source, empty, interrupt, resumed, unmarked) in sources {
+        // The filler ends one byte short of the limit, so the interrupt is the chunk's last line.
+        let fill = "x".repeat(CHUNK - 2 - empty.to_string().len());
+        let filler = if source == "claude" {
+            claude(&fill)
+        } else {
+            codex(&fill)
+        };
+        let chunk = format!("{filler}\n{interrupt}\n");
+        assert_eq!(filler.to_string().len() + 1, CHUNK - 1);
+        for (tail, interrupted) in [
+            (format!("{resumed}\n{unmarked}\n"), false),
+            (format!("{unmarked}\n"), true),
+            (PARTIAL.to_owned(), true),
+        ] {
+            let label = format!("{source}, tail {tail}");
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("transcript.jsonl");
+            let cache = dir.path().join("cache");
+            fs::write(&path, format!("{chunk}{tail}")).unwrap();
+            let host = Arc::new(FakeHost::default());
+            host.own(SESSION, Some(path.clone()), source);
+            let processor = Processor::new(host.clone(), cache.clone());
+            observed(processor.register(SESSION, &path, source).await, &label);
+
+            assert!(
+                !observed(processor.process(SESSION, false).await, &label),
+                "{label}: the first pass must stop at the chunk limit"
+            );
+            assert_eq!(
+                processor.state(SESSION).unwrap().byte_offset,
+                Some(u64::try_from(chunk.len()).unwrap()),
+                "{label}"
+            );
+            assert!(
+                reported_interrupts(&host, source).is_empty(),
+                "{label}: an unfinished chunk must not end the turn"
+            );
+
+            assert!(observed(processor.process(SESSION, false).await, &label));
+            let read = chunk.len() + if tail == PARTIAL { 0 } else { tail.len() };
+            let read = u64::try_from(read).unwrap();
+            assert_eq!(
+                reported_interrupts(&host, source),
+                if interrupted { vec![read] } else { Vec::new() },
+                "{label}"
+            );
+            assert!(observed(processor.process(SESSION, false).await, &label));
+            assert!(
+                host.take_events().is_empty(),
+                "{label}: an unchanged transcript must repeat nothing"
+            );
+            if tail == PARTIAL {
+                // A transcript that ends inside a record has no saved index to resume from.
+                continue;
+            }
+            drop(processor);
+
+            let restarted = Processor::new(host.clone(), cache);
+            observed(restarted.register(SESSION, &path, source).await, &label);
+            assert_eq!(
+                restarted.state(SESSION).unwrap().byte_offset,
+                Some(read),
+                "{label}"
+            );
+            assert!(observed(restarted.process(SESSION, false).await, &label));
+            assert!(
+                host.take_events().is_empty(),
+                "{label}: a restart after the replay must repeat nothing"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupt_and_turn_settlement_match_python() {
+    replay_processor(PROCESSOR, "processor_interrupt_reduction").await;
+    replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await;
+}
+
+fn fixture_case(document: &str, id: &str) -> Value {
+    let document: Value = serde_json::from_str(document).unwrap();
+    array(&document["cases"])
+        .iter()
+        .find(|case| case["id"] == id)
+        .unwrap_or_else(|| panic!("missing fixture case {id}"))
+        .clone()
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn string(value: &Value) -> &str {
+    value.as_str().expect("fixture field must be a string")
+}
+
+fn fixture_path(root: &Path, name: &str) -> PathBuf {
+    if name == "<fixture>" {
+        root.join("claude-golden-path.jsonl")
+    } else {
+        let relative = Path::new(name);
+        assert!(
+            relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "fixture path must stay beneath the scratch directory: {name}"
+        );
+        root.join(relative)
+    }
+}
+
+fn prepare_files(root: &Path, files: &Value) {
+    for file in array(files) {
+        let path = fixture_path(root, string(&file["path"]));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, string(&file["text"])).unwrap();
+    }
+}
+
+fn change_file(root: &Path, default_path: Option<&Path>, step: &Value) -> bool {
+    let path = step["path"].as_str().map(|name| fixture_path(root, name));
+    let path = path.as_deref().or(default_path);
+    if let Some(text) = step["append"].as_str() {
+        let mut file = OpenOptions::new().append(true).open(path.unwrap()).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    } else if let Some(text) = step["replace"].as_str() {
+        let path = path.unwrap();
+        let replacement = path.with_extension("replacement");
+        fs::write(&replacement, text).unwrap();
+        fs::rename(replacement, path).unwrap();
+    } else if let Some(length) = step["truncate"].as_u64() {
+        OpenOptions::new()
+            .write(true)
+            .open(path.unwrap())
+            .unwrap()
+            .set_len(length)
+            .unwrap();
+    } else if step["remove"] == true {
+        fs::remove_file(path.unwrap()).unwrap();
+    } else {
+        return false;
+    }
+    true
+}
+
+fn fixture_session(name: Option<&str>) -> Uuid {
+    let suffix = match name.unwrap_or("synthetic-session") {
+        "synthetic-session" => 0,
+        "synthetic-missing" => 1,
+        "synthetic-claude" => 2,
+        "synthetic-unavailable" => 3,
+        "synthetic-unknown" => 4,
+        other => panic!("unknown fixture session {other}"),
+    };
+    Uuid::from_u128(SESSION.as_u128() + suffix)
+}
+
+fn processor_host(root: &Path, case: &Value, session_manager: bool) -> Arc<FakeHost> {
+    let host = Arc::new(FakeHost {
+        omit_session_events: !session_manager,
+        ..FakeHost::default()
+    });
+    if session_manager && let Some(rows) = case["sessions"].as_object() {
+        for (name, row) in rows {
+            host.own(
+                fixture_session(Some(name)),
+                row["transcript"]
+                    .as_str()
+                    .map(|path| fixture_path(root, path)),
+                string(&row["source"]),
+            );
+        }
+    }
+    host
+}
+
+fn check_progress(
+    processor: &Processor,
+    root: &Path,
+    session_id: Uuid,
+    expected: &Value,
+    label: &str,
+) {
+    let actual = processor.state(session_id);
+    let Some(path) = expected["registered_path"].as_str() else {
+        assert!(
+            actual.is_none(),
+            "{label}: must be unregistered, got {actual:?}"
+        );
+        return;
+    };
+    let actual = actual.unwrap_or_else(|| panic!("{label}: expected registered state"));
+    let relative = path
+        .strip_prefix("<home>/")
+        .or_else(|| path.strip_prefix("<fixtures>/"))
+        .unwrap_or(path);
+    assert_eq!(
+        actual.transcript_path,
+        fixture_path(root, relative),
+        "{label}: path"
+    );
+    assert_eq!(json!(actual.source), expected["source"], "{label}: source");
+    assert_eq!(
+        json!(actual.byte_offset),
+        expected["byte_offset"],
+        "{label}: byte offset"
+    );
+    assert_eq!(
+        json!(actual.message_index),
+        expected["message_index"],
+        "{label}: record index"
+    );
+    assert_eq!(
+        json!(actual.mirror_start_offset),
+        expected["mirror_start_offset"],
+        "{label}: mirror floor"
+    );
+    assert_eq!(
+        json!(actual.restored_render),
+        expected["restored_render"],
+        "{label}: hydrated"
+    );
+    assert_eq!(
+        json!(actual.pending_turn_completion),
+        expected["pending_turn_completion"],
+        "{label}: completion pending"
+    );
+    assert_eq!(json!(actual.stats), expected["stats"], "{label}: stats");
+    assert_eq!(
+        json!(actual.caught_up),
+        expected["quota_caught_up"],
+        "{label}: caught up"
+    );
+    let group = expected["current_group"]
+        .as_str()
+        .map(|group| group.replace("synthetic-session", &session_id.to_string()));
+    assert_eq!(actual.current_group, group, "{label}: render group");
+}
+
+fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
+    let events = host.take_events();
+    let observed: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            Some(match event {
+                ProcessorEvent::Revive(id) => ("revive_expired_terminal_session", *id, None),
+                ProcessorEvent::Touch(id) => ("touch", *id, None),
+                ProcessorEvent::EndInterruptedTurn {
+                    session_id,
+                    source,
+                    cursor,
+                } => ("end_turn", *session_id, Some((source.as_str(), *cursor))),
+                ProcessorEvent::Usage(frame) => {
+                    panic!("{label}: a frame without a ledger: {frame}")
+                }
+                ProcessorEvent::Speech { .. } | ProcessorEvent::SessionMessage { .. } => {
+                    return None;
+                }
+            })
+        })
+        .collect();
+    let expected: Vec<_> = array(expected)
+        .iter()
+        .filter_map(|call| {
+            let method = string(&call["method"]);
+            match method {
+                "revive_expired_terminal_session" | "touch" => {
+                    Some((method, fixture_session(call["args"][0].as_str()), None))
+                }
+                "end_turn" => {
+                    assert_eq!(call["args"][1], "user_interrupted", "{label}");
+                    let evidence = &call["args"][2];
+                    Some((
+                        method,
+                        fixture_session(call["args"][0].as_str()),
+                        Some((
+                            string(&evidence["source"]),
+                            evidence["cursor"].as_u64().unwrap(),
+                        )),
+                    ))
+                }
+                "get" | "broadcast" | "update_stats" => None,
+                other => panic!("{label}: unsupported lifecycle call {other}"),
+            }
+        })
+        .collect();
+    assert_eq!(observed, expected, "{label}: lifecycle event trace");
+}
+
+async fn replay_processor(document: &str, id: &str) {
+    let case = fixture_case(document, id);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    prepare_files(root, &case["files"]);
+    if case["fixture"] == "claude-golden-path" {
+        fs::write(fixture_path(root, "<fixture>"), CLAUDE_GOLDEN).unwrap();
+    }
+    let cache = root.join("cache");
+    let mut host = processor_host(root, &case, true);
+    let mut processor = Processor::new(host.clone(), cache.clone());
+    let steps = array(&case["steps"]);
+    let expectations = array(&case["expect"]["steps"]);
+    assert_eq!(steps.len(), expectations.len(), "{id}");
+    for (index, (step, expected)) in steps.iter().zip(expectations).enumerate() {
+        let label = format!("{id}, step {}", index + 1);
+        assert_eq!(step, &expected["step"], "{label}: fixture input");
+        let session_id = fixture_session(step["session_id"].as_str());
+        let answer = if change_file(root, None, step) {
+            Value::Null
+        } else if let Some(path) = step["register"].as_str() {
+            let path = fixture_path(root, path);
+            let source = step["source"].as_str().unwrap_or("claude");
+            host.own(session_id, Some(path.clone()), source);
+            observed(processor.register(session_id, &path, source).await, &label);
+            Value::Null
+        } else if step["new_processor"].is_object() {
+            host = processor_host(
+                root,
+                &case,
+                step["new_processor"]["session_manager"] != false,
+            );
+            processor = Processor::new(host.clone(), cache.clone());
+            Value::Null
+        } else if step["process"].is_object() {
+            json!(observed(
+                processor
+                    .process(session_id, step["process"]["at_eof"] == true)
+                    .await,
+                &label
+            ))
+        } else if step["flush"] == true {
+            json!(observed(processor.flush(session_id).await, &label))
+        } else if step["complete_turn"].is_object() {
+            let text = step["complete_turn"]["expected_final_text"].as_str();
+            json!(observed(
+                processor.complete_turn(session_id, text).await,
+                &label
+            ))
+        } else if step["reconcile"] == true {
+            json!(observed(
+                processor.reconcile_codex_transcript(session_id).await,
+                &label
+            ))
+        } else if step["unregister"] == true {
+            processor.unregister(session_id);
+            Value::Null
+        } else if step["stop"] == true {
+            processor.stop().await;
+            Value::Null
+        } else if step["fail"].is_array() {
+            assert_eq!(step["fail"][1], "touch", "{label}: failure target");
+            *host.touch_failure.lock().unwrap() = Some(string(&step["fail"][2]).to_owned());
+            Value::Null
+        } else {
+            panic!("{label}: unsupported processor fixture step {step}");
+        };
+        assert_eq!(answer, expected["answer"], "{label}: result");
+        let sleeps = std::mem::take(&mut *host.sleeps.lock().unwrap());
+        let expected_sleeps = &expected["sleeps"];
+        if expected_sleeps.is_null() {
+            assert!(sleeps.is_empty(), "{label}: unexpected sleeps {sleeps:?}");
+        } else {
+            assert_eq!(
+                json!(sleeps.len()),
+                expected_sleeps["count"],
+                "{label}: sleep count"
+            );
+            assert_eq!(
+                sleeps.iter().copied().sum::<Duration>(),
+                Duration::from_secs_f64(expected_sleeps["seconds"].as_f64().unwrap()),
+                "{label}: total sleep"
+            );
+            assert!(
+                sleeps
+                    .iter()
+                    .all(|delay| *delay == Duration::from_millis(50)),
+                "{label}: settlement poll interval"
+            );
+        }
+        if expected["state"].is_object() {
+            check_progress(&processor, root, session_id, &expected["state"], &label);
+        }
+        check_lifecycle_events(&host, &expected["calls"], &label);
+    }
+}
+
+macro_rules! processor_cases {
+    ($($case:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $case() {
+            replay_processor(PROCESSOR, stringify!($case)).await;
+        }
+    )+};
+}
+
+processor_cases!(
+    processor_register_session_offsets,
+    processor_register_hydrates_from_sidecar,
+    processor_live_pass_claude_golden_path,
+    processor_truncated_final_line,
+    processor_reset_on_rewrite,
+    processor_flush_outcomes,
+    processor_unregister_and_reset,
+);
+
+#[tokio::test]
+async fn compact_boundary_reconcile() {
+    replay_processor(COMPACT, "compact_boundary_reconcile").await;
+}
+
+enum CursorSubject {
+    Cursor(TailCursor),
+    Observer(TurnObserver),
+}
+
+impl CursorSubject {
+    fn open(scenario: &Value, path: Option<&Path>) -> Result<Option<Self>, CursorError> {
+        if let Some(observer) = scenario["observer"].as_str() {
+            let observation = match observer {
+                "interrupt" => TurnObservation::Interrupt,
+                "turn_settled" => TurnObservation::Settled,
+                other => panic!("unknown observer {other}"),
+            };
+            TurnObserver::open(string(&scenario["source"]), path, observation)
+                .map(|observer| observer.map(Self::Observer))
+        } else {
+            TailCursor::at_eof(path).map(|cursor| Some(Self::Cursor(cursor)))
+        }
+    }
+
+    fn kind(&self) -> &str {
+        match self {
+            Self::Cursor(_) => "cursor",
+            Self::Observer(_) => "observer",
+        }
+    }
+
+    fn offset(&self) -> Option<u64> {
+        match self {
+            Self::Cursor(cursor) => Some(cursor.offset()),
+            Self::Observer(observer) => observer.offset(),
+        }
+    }
+
+    fn call(&mut self, source: &str, step: &Value) -> Result<Value, CursorError> {
+        let call = string(&step["call"]);
+        match self {
+            Self::Cursor(cursor) => match call {
+                "tail_records" => {
+                    let max = step["max_bytes"]
+                        .as_u64()
+                        .map(|max| usize::try_from(max).unwrap());
+                    cursor
+                        .tail_records(max, step["required_key"].as_str())
+                        .map(Value::Array)
+                }
+                "fresh_records" => cursor.fresh_records().map(Value::Array),
+                "latest_queued_prompt" => cursor.latest_queued_prompt().map(|prompt| {
+                    json!(
+                        prompt
+                            .map(|(id, at)| (id, at.to_rfc3339_opts(SecondsFormat::AutoSi, false)))
+                    )
+                }),
+                "latest_local_command_at" => cursor
+                    .latest_local_command_at()
+                    .map(|at| json!(at.map(|at| at.to_rfc3339_opts(SecondsFormat::AutoSi, false)))),
+                "saw_fresh_compacted" => cursor.saw_fresh_compacted(source).map(Value::Bool),
+                other => panic!("unknown cursor call {other}"),
+            },
+            Self::Observer(observer) => Ok(match call {
+                "observe" => json!(observer.observe()),
+                "delivery_turn_recorded" => json!(observer.delivery_turn_recorded()),
+                other => panic!("unknown observer call {other}"),
+            }),
+        }
+    }
+}
+
+fn check_cursor_error(error: &CursorError, expected: &Value, label: &str) {
+    assert_eq!(expected["error"], "TranscriptObservationError", "{label}");
+    let message = string(&expected["message"]);
+    let prefix = match error {
+        CursorError::Unavailable => "Transcript cursor not available",
+        CursorError::NoPath => "session has no transcript path",
+        CursorError::Open(_) => "transcript is unavailable",
+        CursorError::Read(_) => "transcript became unavailable",
+        CursorError::Replaced => "transcript was replaced",
+        CursorError::Truncated => "transcript was truncated",
+    };
+    assert!(
+        message.starts_with(prefix),
+        "{label}: expected {message}, got {error}"
+    );
+    if message.contains("No such file or directory") {
+        assert!(
+            matches!(error, CursorError::Open(io) | CursorError::Read(io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{label}: expected a missing file, got {error}"
+        );
+    }
+}
+
+fn replay_cursor(document: &str, id: &str) {
+    let case = fixture_case(document, id);
+    let source = case["cli_format"].as_str().unwrap_or("claude");
+    let scenarios = array(&case["scenarios"]);
+    let expected_scenarios = array(&case["expect"]["scenarios"]);
+    assert_eq!(scenarios.len(), expected_scenarios.len(), "{id}");
+    for (scenario, expected) in scenarios.iter().zip(expected_scenarios) {
+        let label = format!("{id}/{}", string(&scenario["name"]));
+        assert_eq!(scenario["name"], expected["name"], "{label}");
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        prepare_files(root, &scenario["files"]);
+        let path = scenario["transcript"]
+            .as_str()
+            .map(|name| fixture_path(root, name));
+        let mut subject = match CursorSubject::open(scenario, path.as_deref()) {
+            Ok(Some(subject)) => {
+                assert_eq!(
+                    json!(subject.kind()),
+                    expected["opened"],
+                    "{label}: open outcome"
+                );
+                subject
+            }
+            Ok(None) => {
+                assert!(
+                    expected["opened"].is_null(),
+                    "{label}: expected {}",
+                    expected["opened"]
+                );
+                continue;
+            }
+            Err(error) => {
+                assert!(
+                    expected["opened"].is_object(),
+                    "{label}: expected {}, got {error}",
+                    expected["opened"]
+                );
+                check_cursor_error(&error, &expected["opened"], &label);
+                continue;
+            }
+        };
+        let steps = array(&scenario["steps"]);
+        let answers = array(&expected["steps"]);
+        assert_eq!(steps.len(), answers.len(), "{label}");
+        for (step, expected) in steps.iter().zip(answers) {
+            assert_eq!(step, &expected["step"], "{label}: fixture input");
+            if change_file(root, path.as_deref(), step) {
+                continue;
+            }
+            match subject.call(source, step) {
+                Ok(answer) => assert_eq!(answer, expected["answer"], "{label}: {}", step["call"]),
+                Err(error) => {
+                    assert!(
+                        expected["answer"].is_object(),
+                        "{label}: expected {}, got {error}",
+                        expected["answer"]
+                    );
+                    check_cursor_error(&error, &expected["answer"], &label);
+                }
+            }
+            assert_eq!(
+                json!(subject.offset()),
+                expected["offset"],
+                "{label}: cursor offset"
+            );
+        }
+    }
+}
+
+macro_rules! cursor_cases {
+    ($document:ident: $($case:ident),+ $(,)?) => {$(
+        #[test]
+        fn $case() {
+            replay_cursor($document, stringify!($case));
+        }
+    )+};
+}
+
+cursor_cases!(CURSOR:
+    cursor_tail_records_window,
+    cursor_fresh_records_after_append,
+    cursor_claude_queued_prompt,
+    cursor_interrupt_observer_per_provider,
+    cursor_turn_settled_observer_per_provider,
+);
+
+cursor_cases!(COMPACT:
+    compact_boundary_codex_fresh_compacted,
+    compact_boundary_droid_fresh_compacted,
+);
+
+#[test]
+fn cursor_lifecycle_interrupt_from_lines() {
+    let id = "cursor_lifecycle_interrupt_from_lines";
+    let case = fixture_case(CURSOR, id);
+    let queries = array(&case["queries"]);
+    let answers = array(&case["expect"]["answers"]);
+    assert_eq!(queries.len(), answers.len(), "{id}");
+    for (index, (query, expected)) in queries.iter().zip(answers).enumerate() {
+        assert_eq!(query, &expected["query"], "{id} query {}", index + 1);
+        let lines: Vec<_> = array(&query["lines"])
+            .iter()
+            .map(|line| string(line).to_owned())
+            .collect();
+        let actual = lifecycle_interrupt_from_lines(query["source"].as_str(), &lines);
+        assert_eq!(
+            json!(actual),
+            expected["interrupted"],
+            "{id} query {}",
+            index + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn cursor_turn_interrupt_initiated() {
+    let id = "cursor_turn_interrupt_initiated";
+    let case = fixture_case(CURSOR, id);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    prepare_files(root, &case["files"]);
+    let queries = array(&case["queries"]);
+    let answers = array(&case["expect"]["answers"]);
+    assert_eq!(queries.len(), answers.len(), "{id}");
+    for (index, (query, expected)) in queries.iter().zip(answers).enumerate() {
+        assert_eq!(query, &expected["query"], "{id} query {}", index + 1);
+        let path = query["transcript"]
+            .as_str()
+            .map(|name| fixture_path(root, name));
+        let actual = TranscriptTurnInterrupt
+            .turn_interrupt_initiated(query["source"].as_str(), path.as_deref())
+            .await;
+        assert_eq!(
+            actual,
+            Ok(expected["initiated"].as_bool().unwrap()),
+            "{id} query {}",
+            index + 1
+        );
+    }
+}
+
+struct HandoffHost(String);
+
+impl HandoffStageHost for HandoffHost {
+    fn terminal_target(&self, id: Uuid) -> BoxFut<'_, Result<HandoffTerminal, String>> {
+        assert_eq!(id, support::SESSION);
+        Box::pin(async {
+            Ok(HandoffTerminal {
+                backend: "native".into(),
+                target: "fixture-pane".into(),
+                live: true,
+            })
+        })
+    }
+
+    fn interrupt_observer_error(&self, id: Uuid, source: &str) -> Option<String> {
+        assert_eq!(id, support::SESSION);
+        assert_eq!(source, "codex");
+        Some(self.0.clone())
+    }
+
+    fn revive_expired(&self, _id: Uuid) -> BoxFut<'_, Result<(), Value>> {
+        unreachable!("active fixture cannot require revival")
+    }
+
+    fn staging_closed(&self, _machine: Uuid) -> bool {
+        unreachable!("an observation refusal must precede staging")
+    }
+
+    fn web_chat_target(&self, _id: Uuid) -> Option<WebChatHandoff> {
+        unreachable!("fixture is a terminal session")
+    }
+
+    fn dispatch_web_chat<'a>(
+        &'a self,
+        _target: Uuid,
+        _session: Uuid,
+        _attempt: &'a str,
+        _handoff: Uuid,
+    ) -> BoxFut<'a, Result<Value, String>> {
+        unreachable!("fixture is a terminal session")
+    }
+}
+
+#[test]
+fn interrupt_observation_refusal_reaches_handoff() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("not-present.jsonl");
+    let opened = TurnObserver::open("codex", Some(&path), TurnObservation::Interrupt);
+    let refusal = match opened {
+        Err(CursorError::Open(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            CursorError::Open(error).to_string()
+        }
+        Err(error) => panic!("expected the missing transcript refusal, got {error}"),
+        Ok(_) => panic!("opened observer for a missing transcript"),
+    };
+    support::with_session("active", async |pool| {
+        let answer = set_handoff(
+            &pool,
+            Some(support::SESSION),
+            json!({"current_state": "Synthetic progress", "next_steps": ["Continue"]}),
+            &HandoffHost(refusal.clone()),
+        )
+        .await?;
+        assert_eq!(answer["error_code"], "interrupt_observation_unavailable");
+        assert_eq!(answer["reason"], refusal);
+        assert_eq!(answer["compacted"], false);
+        assert_eq!(answer["continuation_pending"], false);
+        Ok(())
+    })
+}
+
+/// Python's processor over the same steps. It leaves one entry per step: the usage frames it
+/// sent and the stored rows.
+const PYTHON_LIVE: &str = r#"
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+home = tempfile.TemporaryDirectory()
+os.environ["GOBBY_HOME"] = str(Path(home.name).resolve())
+os.environ["GOBBY_LOGGING_DIR"] = os.environ["GOBBY_HOME"]
+
+from gobby.llm import context_windows
+from gobby.providers.capabilities.resolve import ContextResolution, ContextSource
+from gobby.sessions.processor import SessionMessageProcessor
+from gobby.sessions.transcript_index_sidecar import discard_index_sidecar
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.sessions import SessionManager
+
+job = json.loads(sys.argv[1])
+session = os.environ["SES2_FIXTURE_SESSION"]
+path = Path(job["path"])
+
+
+class Windows:
+    def resolve_context(self, provider, model, *, caller_override=None, route_override=None):
+        if route_override:
+            return ContextResolution(route_override, ContextSource.ROUTE_OVERRIDE)
+        window = job["windows"].get(f"{provider}/{model}")
+        source = ContextSource.UNKNOWN if window is None else ContextSource.PROVIDER_MATRIX
+        return ContextResolution(window, source)
+
+
+class Socket:
+    def __init__(self):
+        self.frames = []
+
+    async def broadcast_token_event(self, payload):
+        self.frames.append(json.loads(json.dumps(payload, default=lambda v: v.isoformat())))
+
+    broadcast_session_usage_updated = broadcast_token_event
+
+    async def broadcast(self, *args, **kwargs):
+        pass
+
+
+context_windows._get_capability_resolver = lambda db=None: Windows()
+db = PostgresHubDatabase(os.environ["DATABASE_URL"])
+
+
+def start(socket):
+    return SessionMessageProcessor(
+        db, websocket_server=socket, session_manager=SessionManager(db)
+    )
+
+
+def read(query):
+    with db.transaction() as conn:
+        row = conn.execute(query.replace("$1", f"'{session}'")).fetchone()
+        # The database layer hands a JSON column back as text.
+        return json.loads(next(iter(row.values())))
+
+
+async def main():
+    socket = Socket()
+    processor = start(socket)
+    trace = []
+    for step, *values in job["steps"]:
+        if step == "register":
+            processor.register_session(session, str(path), source=job["source"])
+        elif step == "pass":
+            await processor._process_session(session, str(path))
+        elif step == "restart":
+            processor = start(socket)
+        elif step == "forget":
+            discard_index_sidecar(str(path))
+        elif step == "append":
+            with (path.parent / values[0]).open("a") as transcript:
+                transcript.write(values[1])
+        elif step == "write":
+            (path.parent / values[0]).write_text(values[1])
+        else:
+            with db.transaction() as conn:
+                conn.execute(values[0])
+        stored = {**read(job["state"]), **read(job["extra"])}
+        trace.append({"frames": socket.frames, "stored": stored})
+        socket.frames = []
+    return trace
+
+
+try:
+    db.open()
+    print(json.dumps(asyncio.run(main())))
+finally:
+    db.close()
+"#;
+
+/// The columns only a live pass changes.
+const LIVE_STATE: &str = "SELECT jsonb_build_object('effort', reasoning_effort,
+    'status_line', status_line) FROM sessions WHERE id = $1";
+
+const OPUS: &str = "claude-opus-4-8";
+
+/// One session, its files and the steps both processors take. The first file is the transcript.
+struct Live {
+    source: &'static str,
+    model: Option<&'static str>,
+    context_window: Option<i32>,
+    windows: BTreeMap<String, i32>,
+    files: Vec<(&'static str, String)>,
+    steps: Vec<Value>,
+}
+
+impl Live {
+    fn claude(records: &[Value], steps: Vec<Value>) -> Self {
+        Self {
+            source: "claude",
+            model: Some(OPUS),
+            context_window: Some(200_000),
+            windows: BTreeMap::new(),
+            files: vec![("live.jsonl", usage::lines(records))],
+            steps,
+        }
+    }
+
+    fn write(&self, folder: &Path) -> anyhow::Result<PathBuf> {
+        for (name, content) in &self.files {
+            let path = folder.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, content)?;
+        }
+        Ok(folder.join(self.files[0].0))
+    }
+
+    /// Starts the stored session over, without events, runs or totals.
+    async fn store(&self, pool: &Pool) -> anyhow::Result<()> {
+        let client = pool.get().await?;
+        client
+            .execute("DELETE FROM sessions WHERE id = $1", &[&support::SESSION])
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                     status, model, context_window, last_activity)
+                 VALUES ($1, 'fixture-session', $2, $3, $4, 9, 'active', $5, $6, '2020-01-01Z')",
+                &[
+                    &support::SESSION,
+                    &support::MACHINE,
+                    &self.source,
+                    &support::PROJECT,
+                    &self.model,
+                    &self.context_window,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn host(&self, pool: &Arc<Pool>, path: &Path) -> Arc<FakeHost> {
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![path.parent().unwrap().to_path_buf()]),
+            ledger: Some((pool.clone(), Windows(self.windows.clone()))),
+            ..FakeHost::default()
+        });
+        host.own(support::SESSION, Some(path.to_path_buf()), self.source);
+        host
+    }
+
+    async fn run(
+        &self,
+        pool: &Arc<Pool>,
+        url: &str,
+        path: &Path,
+        steps: &[Value],
+    ) -> anyhow::Result<Vec<Value>> {
+        let cache = TempDir::new()?;
+        let host = self.host(pool, path);
+        let mut processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let mut trace = Vec::new();
+        for step in steps {
+            let file = || path.with_file_name(string(&step[1]));
+            match string(&step[0]) {
+                "register" => {
+                    let registered = processor.register(support::SESSION, path, self.source);
+                    observed(registered.await, "register");
+                }
+                "pass" => {
+                    observed(processor.process(support::SESSION, false).await, "pass");
+                }
+                "restart" => {
+                    processor = Processor::new(host.clone(), cache.path().to_path_buf());
+                }
+                "forget" => {
+                    for sidecar in index_sidecars(cache.path()) {
+                        fs::remove_file(sidecar)?;
+                    }
+                }
+                "append" => {
+                    let mut file = OpenOptions::new().append(true).open(file())?;
+                    file.write_all(string(&step[2]).as_bytes())?;
+                }
+                "write" => fs::write(file(), string(&step[2]))?,
+                _ => as_owner(url, string(&step[1])).await?,
+            }
+            trace.push(json!({"frames": frames(&host), "stored": stored(pool).await?}));
+        }
+        Ok(trace)
+    }
+
+    /// Both traces, Python's first. In between, a first start of our processor reads the
+    /// transcript again over the rows that Python left.
+    fn traces(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        support::with_fixture("active", async |pool, url| {
+            let pool = Arc::new(pool);
+            let folder = TempDir::new()?;
+            let path = self.write(&folder.path().canonicalize()?)?;
+            self.store(&pool).await?;
+            let python = python::run(
+                url,
+                PYTHON_LIVE,
+                &json!({"path": path, "source": self.source, "windows": self.windows,
+                    "steps": self.steps, "state": usage::STATE, "extra": LIVE_STATE}),
+            )?;
+            let python = array(&python).iter().cloned().map(undated).collect();
+
+            let ledger = |state: &Value| {
+                let totals = state["session"]["usage"].clone();
+                [totals, state["events"].clone(), state["runs"].clone()]
+            };
+            let left = ledger(&stored(&pool).await?);
+            // Two passes reach the end of every transcript here.
+            let start = [json!(["register"]), json!(["pass"]), json!(["pass"])];
+            let replay = self.run(&pool, url, &path, &start).await?;
+            let announced = replay.iter().flat_map(frame_kinds);
+            assert_eq!(
+                announced.filter(|kind| *kind == "token_event").count(),
+                0,
+                "a first start announces no stored event again"
+            );
+            assert_eq!(
+                ledger(&stored(&pool).await?),
+                left,
+                "a first start over Python's rows"
+            );
+
+            self.write(path.parent().unwrap())?;
+            self.store(&pool).await?;
+            let ours = self.run(&pool, url, &path, &self.steps).await?;
+            Ok((python, ours.into_iter().map(undated).collect()))
+        })
+    }
+}
+
+/// A frame without an event of its own carries the time it was sent, which no two runs share.
+fn undated(mut entry: Value) -> Value {
+    let recent = Utc::now() - TimeDelta::hours(1);
+    for frame in entry["frames"].as_array_mut().into_iter().flatten() {
+        let sent = frame["updated_at"].as_str().map(str::to_owned);
+        if sent.is_some_and(|sent| sent.parse::<DateTime<Utc>>().unwrap() > recent) {
+            frame["updated_at"] = json!("when sent");
+        }
+    }
+    entry
+}
+
+async fn stored(pool: &Pool) -> anyhow::Result<Value> {
+    let mut state = usage::state(pool).await?;
+    let client = pool.get().await?;
+    let extra: Value = client
+        .query_one(LIVE_STATE, &[&support::SESSION])
+        .await?
+        .get(0);
+    for key in ["effort", "status_line"] {
+        state[key] = extra[key].clone();
+    }
+    Ok(state)
+}
+
+fn frames(host: &FakeHost) -> Vec<Value> {
+    host.take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProcessorEvent::Usage(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
+fn frame_kinds(entry: &Value) -> Vec<&str> {
+    let frames = array(&entry["frames"]).iter();
+    frames.map(|frame| string(&frame["type"])).collect()
+}
+
+fn event_ids(stored: &Value) -> Vec<&str> {
+    let events = array(&stored["events"]).iter();
+    events.map(|event| string(&event["message_id"])).collect()
+}
+
+/// The stored occupancy after each step.
+fn occupancies(trace: &[Value]) -> Vec<Option<i64>> {
+    let used = |entry: &Value| entry["stored"]["session"]["context"][0].as_i64();
+    trace.iter().map(used).collect()
+}
+
+fn yesterday() -> DateTime<Utc> {
+    (Utc::now() - TimeDelta::days(1)).trunc_subsecs(0)
+}
+
+fn user(id: &str, text: &str) -> Value {
+    json!({"type": "user", "uuid": id, "timestamp": usage::stamp(yesterday()),
+        "message": {"role": "user", "content": text}})
+}
+
+fn call(id: &str, input: i64, cached: i64) -> Value {
+    let tokens = json!({"input_tokens": input, "output_tokens": 2,
+        "cache_read_input_tokens": cached, "cache_creation_input_tokens": 3});
+    usage::claude_call(id, yesterday(), OPUS, &format!("Text of {id}."), tokens)
+}
+
+fn append(record: &Value) -> Value {
+    json!(["append", "live.jsonl", format!("{record}\n")])
+}
+
+/// The pool's role may change no schema, so a trigger needs the owner's connection.
+async fn as_owner(url: &str, sql: &str) -> anyhow::Result<()> {
+    let (url, sql) = (url.to_owned(), sql.to_owned());
+    tokio::task::spawn_blocking(move || {
+        Ok(connect_readwrite_without_grant(&url)?.batch_execute(&sql)?)
+    })
+    .await?
+}
+
+/// Makes the database refuse a write until [`allow`].
+fn refuse(write: &str, when: &str) -> String {
+    format!(
+        "CREATE OR REPLACE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+         CREATE TRIGGER refuse_write BEFORE {write} FOR EACH ROW WHEN ({when})
+             EXECUTE FUNCTION refuse_write();"
+    )
+}
+
+fn allow(table: &str) -> String {
+    format!("DROP TRIGGER refuse_write ON {table};")
+}
+
+#[test]
+fn live_claude_usage_matches_python() -> anyhow::Result<()> {
+    let mut first = call("msg-1", 10, 5);
+    first["effort"] = json!("high");
+    let compacted = json!({"type": "system", "subtype": "compact_boundary", "uuid": "compact-1",
+        "timestamp": usage::stamp(yesterday()), "content": "Conversation compacted",
+        "compactMetadata": {"trigger": "auto", "postTokens": 50}});
+    // The second record of msg-1 is stored no second time, yet it shows the newer occupancy.
+    let live = Live::claude(
+        &[user("user-1", "hi"), first, call("msg-1", 10, 40)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            append(&call("msg-2", 20, 60)),
+            json!(["pass"]),
+            append(&compacted),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[5]["stored"]), ["msg-1", "msg-2"]);
+    assert_eq!(python[1]["stored"]["effort"], "high");
+    assert_eq!(
+        occupancies(&python),
+        [None, Some(53), Some(53), Some(83), Some(83), Some(50)]
+    );
+    assert_eq!(
+        frame_kinds(&python[1]),
+        ["token_event", "session_usage_updated"]
+    );
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn live_codex_usage_matches_python() -> anyhow::Result<()> {
+    let at = usage::stamp(yesterday());
+    let call = |total: i64, input: i64| {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": {
+            "model_context_window": 258_400,
+            "total_token_usage": {"input_tokens": total, "output_tokens": 10},
+            "last_token_usage": {"input_tokens": input, "cached_input_tokens": 400,
+                "output_tokens": 10}}}})
+    };
+    let turn = json!({"timestamp": at, "type": "turn_context",
+        "payload": {"model": "gpt-5.5", "effort": "medium"}});
+    let live = Live {
+        source: "codex",
+        model: None,
+        context_window: None,
+        ..Live::claude(
+            &[turn, call(1_000, 1_000)],
+            vec![
+                json!(["register"]),
+                json!(["pass"]),
+                append(&call(2_500, 1_500)),
+                json!(["pass"]),
+            ],
+        )
+    };
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[3]["stored"]["session"]["context_window"], 258_400);
+    assert_eq!(event_ids(&python[3]["stored"]).len(), 2);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn grok_occupancy_keeps_the_peak_of_its_epoch() -> anyhow::Result<()> {
+    let at = yesterday();
+    let update = |id: &str, occupancy: i64, update: Value| {
+        json!({"timestamp": at.timestamp(), "method": "_x.ai/session/update", "params": {
+            "sessionId": "grok-session",
+            "_meta": {"eventId": id, "modelId": "grok-4",
+                "agentTimestampMs": at.timestamp_millis(), "totalTokens": occupancy},
+            "update": update}})
+    };
+    let turn = |id: &str, occupancy| {
+        let turn = json!({"sessionUpdate": "turn_completed", "prompt_id": id,
+            "usage": {"inputTokens": 100, "outputTokens": 20, "modelCalls": 3}});
+        update(id, occupancy, turn)
+    };
+    let compaction = json!({"sessionUpdate": "auto_compact_completed", "tokens_after": 100});
+    let pass = || json!(["pass"]);
+    let live = Live {
+        source: "grok",
+        model: Some("grok-4"),
+        context_window: None,
+        windows: BTreeMap::from([("grok/grok-4".to_owned(), 256_000)]),
+        // The usage of a whole turn says nothing about the current occupancy.
+        ..Live::claude(
+            &[turn("turn-1", 0)],
+            vec![
+                json!(["register"]),
+                pass(),
+                append(&turn("turn-2", 900)),
+                pass(),
+                append(&turn("turn-3", 500)),
+                pass(),
+                append(&update("compact-1", 100, compaction)),
+                pass(),
+                append(&turn("turn-4", 300)),
+                pass(),
+            ],
+        )
+    };
+    let (python, ours) = live.traces()?;
+    let passes: Vec<_> = occupancies(&python)
+        .into_iter()
+        .skip(1)
+        .step_by(2)
+        .collect();
+    assert_eq!(passes, [None, Some(900), Some(900), Some(100), Some(300)]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn droid_occupancy_is_only_what_droid_reports() -> anyhow::Result<()> {
+    let message = |id: &str| {
+        json!({"type": "message", "id": id, "timestamp": usage::stamp(yesterday()),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}})
+    };
+    let settings = |input: i64, last_call: Value| {
+        json!({"tokenUsage": {"inputTokens": input, "outputTokens": 7},
+            "lastCallTokenUsage": last_call})
+        .to_string()
+    };
+    let last_call = json!({"inputTokens": 30, "cacheReadTokens": 3});
+    let mut live = Live {
+        source: "droid",
+        model: Some("claude-sonnet-5-5"),
+        ..Live::claude(
+            &[
+                json!({"type": "session_start", "id": "droid-session"}),
+                message("droid-1"),
+            ],
+            vec![
+                json!(["register"]),
+                json!(["pass"]),
+                json!(["write", "live.settings.json", settings(95, last_call)]),
+                append(&message("droid-2")),
+                json!(["pass"]),
+                json!(["write", "live.settings.json", settings(95, Value::Null)]),
+                append(&message("droid-3")),
+                json!(["pass"]),
+            ],
+        )
+    };
+    let first = ("live.settings.json", settings(70, Value::Null));
+    live.files.push(first);
+    let (python, ours) = live.traces()?;
+    let used = occupancies(&python);
+    // Nothing was stored before the first pass, so it records the whole total, once.
+    let first = &python[1]["stored"];
+    assert_eq!(event_ids(first), ["droid-1"]);
+    assert_eq!(first["session"]["usage"], json!([70, 7, 0, 0]));
+    // The last record carries no reading, so the known one stands.
+    assert_eq!([used[1], used[4], used[7]], [None, Some(33), Some(33)]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_live_agy_pass_stores_counts_but_no_window() -> anyhow::Result<()> {
+    let reply = json!({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+        "status": "DONE", "created_at": usage::stamp(yesterday()), "content": "Done."});
+    // The window is known, yet an AGY reply names no usage, model or window, so a live pass
+    // leaves it to the read at the session's end.
+    let live = Live {
+        source: "agy",
+        model: Some("claude-opus-4-6 (Thinking)"),
+        context_window: None,
+        windows: BTreeMap::from([("claude/claude-opus-4-6".to_owned(), 200_000)]),
+        ..Live::claude(&[reply], vec![json!(["register"]), json!(["pass"])])
+    };
+    let (python, ours) = live.traces()?;
+    let session = &python[1]["stored"]["session"];
+    assert_eq!(session["context_window"], Value::Null);
+    assert_eq!(session["counts"][0], 1);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_batch_with_only_a_model_stores_only_the_model() -> anyhow::Result<()> {
+    let mut reply = call("msg-1", 0, 0);
+    reply["message"]["usage"] = Value::Null;
+    let live = Live {
+        model: None,
+        ..Live::claude(&[reply], vec![json!(["register"]), json!(["pass"])])
+    };
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[1]["stored"]["session"]["model"], OPUS);
+    assert_eq!(frame_kinds(&python[1]), [""; 0]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_second_read_announces_no_token_event() -> anyhow::Result<()> {
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!(["forget"]),
+            json!(["restart"]),
+            json!(["register"]),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[5]["stored"]), ["msg-1"]);
+    assert_eq!(frame_kinds(&python[5]), ["session_usage_updated"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_catch_up_shows_the_occupancy_at_the_tail() -> anyhow::Result<()> {
+    let (mut first, mut last) = (call("msg-1", 10, 5), call("msg-2", 20, 60));
+    first["effort"] = json!("low");
+    last["effort"] = json!("high");
+    let mut records = vec![first];
+    records.extend((0..9).map(|n| user(&format!("filler-{n}"), &"x".repeat(1 << 20))));
+    records.push(last);
+    // One line longer than the first tail window, so the window has to widen.
+    records.push(user("filler-9", &"x".repeat(700 << 10)));
+    let live = Live::claude(
+        &records,
+        vec![json!(["register"]), json!(["pass"]), json!(["pass"])],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[1]["stored"]), ["msg-1"]);
+    assert_eq!(python[1]["stored"]["effort"], "high");
+    assert_eq!(occupancies(&python), [None, Some(83), Some(83)]);
+    assert_eq!(event_ids(&python[2]["stored"]), ["msg-1", "msg-2"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn only_live_text_clears_a_status_line() -> anyhow::Result<()> {
+    let status = format!(
+        "UPDATE sessions SET status_line = 'Synthetic status' WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["sql", status]),
+            json!(["register"]),
+            json!(["pass"]),
+            append(&call("msg-2", 20, 60)),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[2]["stored"]["status_line"], "Synthetic status");
+    assert_eq!(python[4]["stored"]["status_line"], Value::Null);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_restart_and_a_replacement_rewrite_the_stored_counts() -> anyhow::Result<()> {
+    let lost = format!(
+        "UPDATE sessions SET message_count = 0, turn_count = 0 WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[user("user-1", "hi"), call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!(["sql", lost]),
+            json!(["restart"]),
+            json!(["register"]),
+            json!(["write", "live.jsonl", ""]),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    let counts = |step: usize| &python[step]["stored"]["session"]["counts"];
+    assert_eq!(counts(4), &json!([2, 1, 0]));
+    assert_eq!(counts(6), &json!([0, 0, 0]));
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+async fn poll_until_ledger<F: Future>(
+    mut registration: Pin<&mut F>,
+    requests: &AtomicUsize,
+) -> Poll<F::Output> {
+    let before = requests.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        let result = registration.as_mut().poll(cx);
+        if result.is_ready() || requests.load(Ordering::Relaxed) != before {
+            Poll::Ready(result)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+#[test]
+fn replaced_registration_never_overwrites_newer_counts() -> anyhow::Result<()> {
+    let counts = support::with_fixture("active", async |pool, url| {
+        let dir = TempDir::new()?;
+        let cache = dir.path().join("cache");
+        let first_path = dir.path().join("first.jsonl");
+        let second_path = dir.path().join("second.jsonl");
+        let mut tool_call = call("second-tool", 10, 0);
+        tool_call["message"]["content"] = json!([
+            {"type": "tool_use", "id": "read-example", "name": "Read",
+                "input": {"file_path": "example.txt"}}
+        ]);
+        fs::write(
+            &first_path,
+            usage::lines(&[user("first-user", "First transcript")]),
+        )?;
+        fs::write(
+            &second_path,
+            usage::lines(&[
+                user("second-user", "Second transcript"),
+                tool_call,
+                call("second-answer", 10, 0),
+            ]),
+        )?;
+
+        let index_host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ..FakeHost::default()
+        });
+        for path in [&first_path, &second_path] {
+            index_host.own(support::SESSION, Some(path.clone()), "claude");
+            let indexer = Processor::new(index_host.clone(), cache.clone());
+            indexer.register(support::SESSION, path, "claude").await?;
+            indexer.process(support::SESSION, false).await?;
+        }
+
+        let timeout = Duration::from_secs(10);
+        let first_pool = Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-sessions-replaced-registration-fixture".into(),
+                acquire_timeout: timeout,
+            },
+        )?;
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ledger: Some((Arc::new(pool), Windows::default())),
+            first_ledger: Some((first_pool, AtomicUsize::new(0))),
+            ..FakeHost::default()
+        });
+        let (first_pool, requests) = host.first_ledger.as_ref().expect("first ledger");
+        let held = [first_pool.get().await?, first_pool.get().await?];
+        host.own(support::SESSION, Some(first_path.clone()), "claude");
+        let processor = Processor::new(host.clone(), cache);
+        let mut first = std::pin::pin!(processor.register(support::SESSION, &first_path, "claude"));
+        let first_result =
+            tokio::time::timeout(timeout, poll_until_ledger(first.as_mut(), requests)).await?;
+
+        host.own(support::SESSION, Some(second_path.clone()), "claude");
+        let mut second =
+            std::pin::pin!(processor.register(support::SESSION, &second_path, "claude"));
+        let second_result =
+            tokio::time::timeout(timeout, poll_until_ledger(second.as_mut(), requests)).await?;
+        // Allow an independent second writer to finish once it has reached the ledger.
+        let second_result = match second_result {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => tokio::time::timeout(Duration::from_secs(1), second.as_mut())
+                .await
+                .map_or(Poll::Pending, Poll::Ready),
+        };
+        drop(held);
+
+        match first_result {
+            Poll::Ready(result) => result?,
+            Poll::Pending => tokio::time::timeout(timeout, first.as_mut()).await??,
+        }
+        match second_result {
+            Poll::Ready(result) => result?,
+            Poll::Pending => tokio::time::timeout(timeout, second.as_mut()).await??,
+        }
+        let (pool, _) = host.ledger.as_ref().expect("normal ledger");
+        Ok(usage::state(pool).await?["session"]["counts"].clone())
+    })?;
+    assert_eq!(counts, json!([3, 1, 1]));
+    Ok(())
+}
+
+#[test]
+fn reregistered_transcript_keeps_current_counts() -> anyhow::Result<()> {
+    let counts = support::with_fixture("active", async |pool, url| {
+        let dir = TempDir::new()?;
+        let cache = dir.path().join("cache");
+        let path = dir.path().join("live.jsonl");
+        fs::write(&path, usage::lines(&[user("user-1", "Read the example")]))?;
+
+        let timeout = Duration::from_secs(10);
+        let first_pool = Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-sessions-replaced-registration-fixture".into(),
+                acquire_timeout: timeout,
+            },
+        )?;
+        let pool = Arc::new(pool);
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ledger: Some((pool.clone(), Windows::default())),
+            first_ledger: Some((first_pool, AtomicUsize::new(0))),
+            ..FakeHost::default()
+        });
+        host.own(support::SESSION, Some(path.clone()), "claude");
+        let processor = Processor::new(host.clone(), cache.clone());
+        processor
+            .register(support::SESSION, &path, "claude")
+            .await?;
+        anyhow::ensure!(processor.process(support::SESSION, false).await?);
+        anyhow::ensure!(
+            !index_sidecars(&cache).is_empty(),
+            "initial index was saved"
+        );
+        anyhow::ensure!(
+            usage::state(&pool).await?["session"]["counts"] == json!([1, 0, 0]),
+            "initial pass stored one message"
+        );
+
+        let mut tool_call = call("read-tool", 10, 0);
+        tool_call["message"]["content"] = json!([
+            {"type": "tool_use", "id": "read-example", "name": "Read",
+                "input": {"file_path": "example.txt"}}
+        ]);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(usage::lines(&[tool_call, call("read-answer", 10, 0)]).as_bytes())?;
+
+        let (first_pool, requests) = host.first_ledger.as_ref().expect("first ledger");
+        let held = [first_pool.get().await?, first_pool.get().await?];
+        requests.store(0, Ordering::Relaxed);
+        let mut pass = std::pin::pin!(processor.process(support::SESSION, false));
+        anyhow::ensure!(
+            tokio::time::timeout(timeout, poll_until_ledger(pass.as_mut(), requests))
+                .await?
+                .is_pending(),
+            "appended pass waits for its ledger"
+        );
+
+        processor.unregister(support::SESSION);
+        let mut register = std::pin::pin!(processor.register(support::SESSION, &path, "claude"));
+        anyhow::ensure!(
+            tokio::time::timeout(timeout, poll_until_ledger(register.as_mut(), requests))
+                .await?
+                .is_pending(),
+            "registration waits for the pass to finish"
+        );
+        drop(held);
+        anyhow::ensure!(tokio::time::timeout(timeout, pass.as_mut()).await??);
+        anyhow::ensure!(
+            usage::state(&pool).await?["session"]["counts"] == json!([3, 1, 1]),
+            "appended pass stored current counts before registration finished"
+        );
+        tokio::time::timeout(timeout, register.as_mut()).await??;
+        Ok(usage::state(&pool).await?["session"]["counts"].clone())
+    })?;
+    assert_eq!(counts, json!([3, 1, 1]));
+    Ok(())
+}
+
+#[test]
+fn subagent_usage_waits_for_a_pass_that_can_store_it() -> anyhow::Result<()> {
+    const SUBAGENT: &str = "live/subagents/agent-a1.jsonl";
+    let line = |id: &str| format!("{}\n", call(id, 100, 0));
+    let mut live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!([
+                "sql",
+                refuse(
+                    "INSERT ON token_events",
+                    "NEW.metadata ->> 'agent_id' IS NOT NULL"
+                )
+            ]),
+            json!(["append", SUBAGENT, line("sub-2")]),
+            json!(["pass"]),
+            json!(["sql", allow("token_events")]),
+            json!(["pass"]),
+        ],
+    );
+    live.files.push((SUBAGENT, line("sub-1")));
+    let (python, ours) = live.traces()?;
+    let stored = |step: usize| {
+        let mut ids = event_ids(&python[step]["stored"]);
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(stored(1), ["msg-1", "sub-1"]);
+    // The refused pass leaves sub-2 for the next one, although the parent is idle.
+    assert_eq!(stored(4), ["msg-1", "sub-1"]);
+    assert_eq!(stored(6), ["msg-1", "sub-1", "sub-2"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+/// Runs one pass that fails and one that succeeds over the same lines. The first leaves no
+/// progress, and the second leaves each event once. The database refuses a write between the
+/// two statements, or without them the host refuses the touch.
+fn retried(records: &[Value], refusal: Option<[String; 2]>) -> anyhow::Result<[Value; 2]> {
+    let live = Live::claude(records, Vec::new());
+    support::with_fixture("active", async |pool, url| {
+        let pool = Arc::new(pool);
+        let (folder, cache) = (TempDir::new()?, TempDir::new()?);
+        let path = live.write(&folder.path().canonicalize()?)?;
+        live.store(&pool).await?;
+        let host = live.host(&pool, &path);
+        let processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let registered = processor.register(support::SESSION, &path, "claude").await;
+        observed(registered, "register");
+        if let Some([refuse, _]) = &refusal {
+            as_owner(url, refuse).await?;
+        } else {
+            *host.touch_failure.lock().unwrap() = Some("synthetic touch failure".to_owned());
+        }
+        let refused = processor.process(support::SESSION, false).await;
+        assert!(refused.is_err(), "the failed write fails the pass");
+        let state = processor.state(support::SESSION).unwrap();
+        assert_eq!(
+            (state.byte_offset, state.stats, state.caught_up),
+            (None, None, false)
+        );
+        let first = stored(&pool).await?;
+        if let Some([_, allow]) = &refusal {
+            as_owner(url, allow).await?;
+        }
+        observed(processor.process(support::SESSION, false).await, "retry");
+        let state = processor.state(support::SESSION).unwrap();
+        assert_eq!(state.byte_offset, Some(fs::metadata(&path)?.len()));
+        Ok([first, stored(&pool).await?])
+    })
+}
+
+#[test]
+fn a_failed_usage_write_is_retried_without_repeats() -> anyhow::Result<()> {
+    // The totals are written after the events, so the events are rolled back.
+    let refusal = refuse("UPDATE ON sessions", "NEW.usage_input_tokens > 0");
+    let [first, second] = retried(
+        &[call("msg-1", 10, 5), call("msg-2", 20, 60)],
+        Some([refusal, allow("sessions")]),
+    )?;
+    assert_eq!(event_ids(&first), [""; 0]);
+    assert_eq!(event_ids(&second), ["msg-1", "msg-2"]);
+    assert_eq!(second["session"]["usage"], json!([30, 4, 6, 65]));
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_write_fails_the_pass() -> anyhow::Result<()> {
+    let cost = json!({"type": "cost-state", "startTime": yesterday().timestamp_millis(),
+        "totalCostUSD": 0.25, "totalDuration": 1_000, "totalAPIDuration": 40,
+        "modelUsage": {OPUS: {"n": 1}}});
+    let refusal = refuse("INSERT ON session_reported_usage", "true");
+    let [first, second] = retried(
+        &[call("msg-1", 10, 5), cost],
+        Some([refusal, allow("session_reported_usage")]),
+    )?;
+    assert_eq!(array(&first["runs"]).len(), 0);
+    assert_eq!(second["runs"][0]["cost"], "0.25");
+    assert_eq!(event_ids(&second), ["msg-1"]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_touch_is_retried_without_repeats() -> anyhow::Result<()> {
+    let [_, second] = retried(&[call("msg-1", 10, 5)], None)?;
+    assert_eq!(event_ids(&second), ["msg-1"]);
+    assert_eq!(second["session"]["counts"], json!([1, 1, 0]));
+    Ok(())
+}
+
+#[test]
+fn processor_usage_and_quota_match_python() -> anyhow::Result<()> {
+    let document = include_str!("../../../tests/contracts/sessions_3b/cases/processor.json");
+    let document: Value = serde_json::from_str(document)?;
+    let case = &document["processor.usage_and_quota_once_caught_up"];
+    let (history, live) = (
+        string(&case["request"]["history"]),
+        string(&case["request"]["append_after_catch_up"]),
+    );
+    let session = Live {
+        source: "codex",
+        model: None,
+        context_window: None,
+        files: vec![("live.jsonl", history.to_owned())],
+        ..Live::claude(&[], Vec::new())
+    };
+    support::with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let (folder, cache) = (TempDir::new()?, TempDir::new()?);
+        let path = session.write(&folder.path().canonicalize()?)?;
+        session.store(&pool).await?;
+        let mut host = session.host(&pool, &path);
+        Arc::get_mut(&mut host).unwrap().clock = Some("2026-08-27T12:00:03Z".parse()?);
+        let processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let registered = processor.register(support::SESSION, &path, "codex").await;
+        observed(registered, "register");
+        let flush = async || {
+            observed(processor.flush(support::SESSION).await, "flush");
+            processor.state(support::SESSION).unwrap().caught_up
+        };
+        let caught_up = flush().await;
+        let history_pass = json!({"effect": "history_pass", "caught_up": caught_up});
+        host.effects.lock().unwrap().push(history_pass);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(live.as_bytes())?;
+        flush().await;
+        let caught_up = flush().await;
+        assert_eq!(*host.effects.lock().unwrap(), array(&case["effects"]));
+        assert_eq!(json!({"caught_up": caught_up}), case["response"]["body"]);
+        Ok(())
+    })
+}
+
+/// A registered, caught-up Codex transcript that is still empty.
+async fn idle_codex(dir: &Path, now: DateTime<Utc>) -> (Arc<FakeHost>, Processor, PathBuf) {
+    let path = dir.join("rollout.jsonl");
+    fs::write(&path, "").unwrap();
+    let host = Arc::new(FakeHost {
+        clock: Some(now),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(path.clone()), "codex");
+    let processor = Processor::new(host.clone(), dir.join("cache"));
+    observed(
+        processor.register(SESSION, &path, "codex").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "empty pass");
+    (host, processor, path)
+}
+
+fn quota_line(timestamp: &Value) -> String {
+    let limits = json!({"primary": {"used_percent": 65.0}});
+    let payload = json!({"type": "token_count", "rate_limits": limits});
+    let record = json!({"timestamp": timestamp, "type": "event_msg", "payload": payload});
+    format!("{record}\n")
+}
+
+#[tokio::test]
+async fn quota_is_read_only_from_fresh_dated_records() {
+    let (dir, now) = (TempDir::new().unwrap(), yesterday());
+    let (host, processor, path) = idle_codex(dir.path(), now).await;
+    let at = |seconds| json!(usage::stamp(now + TimeDelta::seconds(seconds)));
+    let records = [
+        quota_line(&at(-901)),
+        quota_line(&at(-900)),
+        quota_line(&json!(now.format("%Y-%m-%dT%H:%M:%S").to_string())),
+        quota_line(&Value::Null),
+        quota_line(&at(900)),
+        quota_line(&at(901)),
+        format!(
+            "{}\n",
+            json!({"timestamp": at(0), "type": "event_msg", "payload": {"type": "task_started"}})
+        ),
+    ];
+    let offset = |index: usize| records[..index].concat().len() as u64;
+    fs::write(&path, records.concat()).unwrap();
+    observed(processor.process(SESSION, false).await, "quota pass");
+    assert_eq!(
+        *host.quota.lock().unwrap(),
+        [(format!("{SESSION}:3"), vec![offset(1), offset(4)])]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_quota_call_changes_nothing_else() {
+    for call in ["generation", "observe"] {
+        let (dir, now) = (TempDir::new().unwrap(), yesterday());
+        let (host, processor, path) = idle_codex(dir.path(), now).await;
+        *host.quota_failure.lock().unwrap() = Some(call);
+        let line = quota_line(&json!(usage::stamp(now)));
+        fs::write(&path, &line).unwrap();
+        observed(processor.process(SESSION, false).await, call);
+        assert_eq!(*host.quota_failure.lock().unwrap(), None, "{call} was made");
+        assert_eq!(*host.quota.lock().unwrap(), [], "{call}");
+        let state = processor.state(SESSION).unwrap();
+        assert_eq!(state.byte_offset, Some(line.len() as u64), "{call}");
+        assert!(
+            host.take_events().contains(&ProcessorEvent::Touch(SESSION)),
+            "{call}: the rest of the pass runs"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_transcript_is_history_until_it_is_read_again() {
+    let (dir, now) = (TempDir::new().unwrap(), yesterday());
+    let (host, processor, path) = idle_codex(dir.path(), now).await;
+    let line = quota_line(&json!(usage::stamp(now)));
+    fs::write(&path, line.repeat(3)).unwrap();
+    observed(processor.process(SESSION, false).await, "live pass");
+    fs::write(&path, &line).unwrap();
+    observed(processor.process(SESSION, false).await, "replacement");
+    fs::write(&path, line.repeat(2)).unwrap();
+    observed(processor.process(SESSION, false).await, "live again");
+    let length = line.len() as u64;
+    let key = format!("{SESSION}:3");
+    assert_eq!(
+        *host.quota.lock().unwrap(),
+        [
+            (key.clone(), vec![0, length, 2 * length]),
+            (key, vec![length])
+        ]
+    );
+}
+
+#[derive(Default)]
+struct FakeMirror {
+    trace: Arc<Mutex<Vec<Value>>>,
+    floor: u64,
+    delivery: HashMap<String, Result<bool, MirrorError>>,
+    fail_mirror: Option<String>,
+    fail_hold: Option<String>,
+}
+
+impl FakeMirror {
+    fn record(&self, call: Value) {
+        self.trace.lock().unwrap().push(call);
+    }
+}
+
+impl TranscriptMirror for FakeMirror {
+    fn mirror_session_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
+    ) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["mirror", session_id, message_id, content, metadata]));
+            mirror_result(&self.fail_mirror, message_id)
+        })
+    }
+
+    fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["retry", session_id]));
+            Ok(())
+        })
+    }
+
+    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+        Box::pin(async move {
+            self.record(json!(["floor", session_id]));
+            Ok(self.floor)
+        })
+    }
+
+    fn hold_transcript_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: &'a Map<String, Value>,
+    ) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["hold", session_id, message_id, content, metadata]));
+            mirror_result(&self.fail_hold, message_id)
+        })
+    }
+
+    fn get_transcript_delivery<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+    ) -> Effect<'a, bool> {
+        Box::pin(async move {
+            self.record(json!(["lookup", session_id, message_id]));
+            self.delivery.get(message_id).cloned().unwrap_or(Ok(false))
+        })
+    }
+}
+
+fn mirror_result(failure: &Option<String>, key: &str) -> Result<(), MirrorError> {
+    if failure.as_deref() == Some(key) {
+        return Err(MirrorError::Failed("synthetic delivery failure".into()));
+    }
+    Ok(())
+}
+
+fn mirror_observation(event: &ProcessorEvent) -> Option<Value> {
+    let (label, session_id, message, complete) = match event {
+        ProcessorEvent::Touch(session_id) => return Some(json!(["touch", session_id])),
+        ProcessorEvent::Speech {
+            session_id,
+            message,
+            complete,
+        } => ("speech", session_id, message, complete),
+        ProcessorEvent::SessionMessage {
+            session_id,
+            message,
+            complete,
+        } => ("broadcast", session_id, message, complete),
+        _ => return None,
+    };
+    // Only assistant groups take part in the transcript mirror.
+    (message["role"] == "assistant").then(|| json!([label, session_id, message["id"], complete]))
+}
+
+struct MirrorFixture {
+    dir: TempDir,
+    path: PathBuf,
+    host: Arc<FakeHost>,
+}
+
+impl MirrorFixture {
+    fn new(history: &str, mirror: Option<FakeMirror>, fail_speech: bool) -> Self {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("claude.jsonl");
+        fs::write(&path, history).unwrap();
+        let host = Arc::new(FakeHost {
+            mirror_trace: Some(
+                mirror
+                    .as_ref()
+                    .map(|mirror| mirror.trace.clone())
+                    .unwrap_or_default(),
+            ),
+            mirror,
+            fail_speech,
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ..FakeHost::default()
+        });
+        host.own(SESSION, Some(path.clone()), "claude");
+        Self { dir, path, host }
+    }
+
+    async fn register(&self) -> Processor {
+        let processor = Processor::new(self.host.clone(), self.dir.path().join("cache"));
+        observed(
+            processor.register(SESSION, &self.path, "claude").await,
+            "register mirror fixture",
+        );
+        processor
+    }
+
+    fn append(&self, text: &str) {
+        OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    fn take_trace(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.host.mirror_trace.as_ref().unwrap().lock().unwrap())
+    }
+}
+
+fn mirror_record(role: &str, id: &str, texts: &[&str]) -> String {
+    let mut content = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        if role == "assistant" && index != 0 {
+            // Consecutive text merges unless a tool chain separates it.
+            content.push(json!({
+                "type": "tool_use",
+                "id": format!("{id}-read-{index}"),
+                "name": "Read",
+                "input": {"file_path": "notes.txt"},
+            }));
+        }
+        content.push(json!({"type":"text","text":text}));
+    }
+    format!(
+        "{}\n",
+        json!({
+            "type": role,
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"id":id,"role":role,"content":content},
+        })
+    )
+}
+
+fn assistant_id(native_id: &str) -> String {
+    format!("{SESSION}-assistant-{native_id}")
+}
+
+fn block_call(op: &str, id: &str, key: &str, index: usize, text: &str) -> Value {
+    json!([op, SESSION, key, text, {"transcript_turn_id":id,"transcript_block_index":index}])
+}
+
+fn mirror_block_calls(trace: &[Value]) -> Vec<&Value> {
+    trace
+        .iter()
+        .filter(|call| matches!(call[0].as_str(), Some("mirror" | "hold")))
+        .collect()
+}
+
+#[tokio::test]
+async fn processor_mirror_retries_ordered_blocks() {
+    let id = assistant_id("three");
+    let first = format!("{id}#0");
+    let second = format!("{id}#1");
+    let retry = json!(["retry", SESSION]);
+    for fail_second in [false, true] {
+        let fixture = MirrorFixture::new(
+            "",
+            Some(FakeMirror {
+                fail_mirror: fail_second.then(|| second.clone()),
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&mirror_record(
+            "assistant",
+            "three",
+            &["first", " \t", "second", "third"],
+        ));
+        fixture.append(&mirror_record("user", "close", &["Next question"]));
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "process three blocks"
+        ));
+        let trace = fixture.take_trace();
+        let tail_op = if fail_second { "hold" } else { "mirror" };
+        let mut expected = vec![
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("mirror", &id, &second, 1, "second"),
+        ];
+        if fail_second {
+            expected.push(block_call("hold", &id, &second, 1, "second"));
+        }
+        expected.push(block_call(tail_op, &id, &id, 2, "third"));
+        assert_eq!(
+            mirror_block_calls(&trace),
+            expected.iter().collect::<Vec<_>>()
+        );
+        assert!(
+            trace
+                .iter()
+                .take_while(|call| **call != json!(["touch", SESSION]))
+                .any(|call| *call == retry),
+            "retry precedes transcript activity and stats"
+        );
+        assert_eq!(
+            trace.iter().filter(|call| **call == retry).count(),
+            1,
+            "retry once per pass"
+        );
+        assert!(
+            trace.contains(&json!(["touch", SESSION])),
+            "live records reached stats processing"
+        );
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "idle delivery retry"
+        ));
+        assert_eq!(fixture.take_trace(), std::slice::from_ref(&retry));
+    }
+
+    let older = mirror_record("assistant", "history", &["Before registration"])
+        + &mirror_record("user", "historical-question", &["Question"]);
+    let between = mirror_record("assistant", "between", &["Between floors"])
+        + &mirror_record("user", "next-question", &["Next"]);
+    // Exercise both sides of max(registration floor, attachment floor).
+    for attachment_floor in [0, u64::try_from(older.len() + between.len()).unwrap()] {
+        let fixture = MirrorFixture::new(
+            &older,
+            Some(FakeMirror {
+                floor: attachment_floor,
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&between);
+        fixture.append(&mirror_record("assistant", "new", &["After both floors"]));
+        fixture.append(&mirror_record("user", "close-new", &["Continue"]));
+        fixture.take_trace();
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "process across floors"
+        ));
+        let id = assistant_id("new");
+        let mut expected = Vec::new();
+        if attachment_floor == 0 {
+            let id = assistant_id("between");
+            expected.push(block_call("mirror", &id, &id, 0, "Between floors"));
+        }
+        expected.push(block_call("mirror", &id, &id, 0, "After both floors"));
+        assert_eq!(
+            mirror_block_calls(&fixture.take_trace()),
+            expected.iter().collect::<Vec<_>>()
+        );
+    }
+
+    let fixture = MirrorFixture::new(
+        "",
+        Some(FakeMirror {
+            floor: u64::MAX,
+            ..FakeMirror::default()
+        }),
+        false,
+    );
+    let processor = fixture.register().await;
+    fixture.append(&mirror_record(
+        "assistant",
+        "confirmed",
+        &["Whole turn", "Final line"],
+    ));
+    assert_eq!(
+        observed(
+            processor.complete_turn(SESSION, Some("Final line")).await,
+            "confirm whole turn"
+        ),
+        flush_result(true, None)
+    );
+    let id = assistant_id("confirmed");
+    assert_eq!(
+        mirror_block_calls(&fixture.take_trace()),
+        [
+            &block_call("mirror", &id, &format!("{id}#0"), 0, "Whole turn"),
+            &block_call("mirror", &id, &id, 1, "Final line"),
+        ]
+    );
+
+    let restored = assistant_id("restored");
+    for lookup in [
+        Ok(true),
+        Ok(false),
+        Err(MirrorError::Failed("synthetic lookup failure".into())),
+    ] {
+        let delivered = lookup == Ok(true);
+        let fixture = MirrorFixture::new(
+            "",
+            Some(FakeMirror {
+                delivery: HashMap::from([(restored.clone(), lookup)]),
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let earlier = fixture.register().await;
+        fixture.append(&mirror_record(
+            "assistant",
+            "restored",
+            &["Unfinished on shutdown"],
+        ));
+        assert!(observed(
+            earlier.process(SESSION, false).await,
+            "persist open group"
+        ));
+        drop(earlier);
+        let restarted = fixture.register().await;
+        let state = restarted.state(SESSION).unwrap();
+        assert!(state.restored_render);
+        assert_eq!(state.current_group.as_deref(), Some(restored.as_str()));
+        fixture.take_trace();
+        fixture.append(&mirror_record(
+            "user",
+            "close-restored",
+            &["Continue after restart"],
+        ));
+        assert!(observed(
+            restarted.process(SESSION, false).await,
+            "close restored group"
+        ));
+        let trace = fixture.take_trace();
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|call| call[0] == "lookup")
+                .collect::<Vec<_>>(),
+            [&json!(["lookup", SESSION, restored])]
+        );
+        assert!(mirror_block_calls(&trace).is_empty());
+        let frames: Vec<_> = trace
+            .into_iter()
+            .filter(|call| matches!(call[0].as_str(), Some("speech" | "broadcast")))
+            .collect();
+        let expected = if delivered {
+            vec![]
+        } else {
+            vec![
+                json!(["speech", SESSION, restored, true]),
+                json!(["broadcast", SESSION, restored, true]),
+            ]
+        };
+        assert_eq!(
+            frames, expected,
+            "delivery lookup decides whether the restored group survives"
+        );
+    }
+}
+
+#[tokio::test]
+async fn processor_speech_precedes_broadcast() {
+    let closed = assistant_id("closed");
+    let open = assistant_id("open");
+    for (mirror, fail_speech, fail_mirror) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let fixture = MirrorFixture::new(
+            "",
+            mirror.then(|| FakeMirror {
+                fail_mirror: fail_mirror.then(|| closed.clone()),
+                ..FakeMirror::default()
+            }),
+            fail_speech,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&mirror_record("assistant", "closed", &["Answer"]));
+        fixture.append(&mirror_record("user", "question", &["Question"]));
+        fixture.append(&mirror_record("assistant", "open", &["Next answer"]));
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "publish closed and open groups"
+        ));
+        let trace = fixture.take_trace();
+        if !mirror {
+            assert!(
+                !trace
+                    .iter()
+                    .any(|call| matches!(call[0].as_str(), Some("retry" | "floor" | "lookup")))
+            );
+        }
+        let mut expected = Vec::new();
+        if mirror {
+            expected.push(block_call("mirror", &closed, &closed, 0, "Answer"));
+        }
+        if fail_mirror {
+            expected.push(block_call("hold", &closed, &closed, 0, "Answer"));
+        }
+        expected.extend([
+            json!(["speech", SESSION, closed, true]),
+            json!(["broadcast", SESSION, closed, true]),
+            json!(["speech", SESSION, open, false]),
+            json!(["broadcast", SESSION, open, false]),
+        ]);
+        let ordered: Vec<_> = trace
+            .into_iter()
+            .filter(|call| {
+                matches!(
+                    call[0].as_str(),
+                    Some("mirror" | "hold" | "speech" | "broadcast")
+                )
+            })
+            .collect();
+        assert_eq!(ordered, expected, "mirror, speech and broadcast ordering");
+        if fail_mirror {
+            fixture.append(&mirror_record("user", "close-open", &["Later question"]));
+            assert!(observed(
+                processor.process(SESSION, false).await,
+                "mirror a later message"
+            ));
+            assert_eq!(
+                mirror_block_calls(&fixture.take_trace()),
+                [&block_call("mirror", &open, &open, 0, "Next answer")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn processor_mirror_hold_failure_stops_later_holds() {
+    let id = assistant_id("held");
+    let first = format!("{id}#0");
+    let second = format!("{id}#1");
+    let fixture = MirrorFixture::new(
+        "",
+        Some(FakeMirror {
+            fail_mirror: Some(first.clone()),
+            fail_hold: Some(second.clone()),
+            ..FakeMirror::default()
+        }),
+        false,
+    );
+    let processor = fixture.register().await;
+    fixture.append(&mirror_record(
+        "assistant",
+        "held",
+        &["first", "second", "third"],
+    ));
+    fixture.append(&mirror_record("user", "close-held", &["Continue"]));
+    assert!(observed(
+        processor.process(SESSION, false).await,
+        "hold failure leaves pass successful"
+    ));
+    let ordered: Vec<_> = fixture
+        .take_trace()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call[0].as_str(),
+                Some("mirror" | "hold" | "speech" | "broadcast")
+            )
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("hold", &id, &first, 0, "first"),
+            block_call("hold", &id, &second, 1, "second"),
+            json!(["speech", SESSION, id, true]),
+            json!(["broadcast", SESSION, id, true]),
+        ]
+    );
+}

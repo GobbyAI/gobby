@@ -160,7 +160,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                         async move { Ok(service.capture_output(args).await) }
                     },
                 )
-                .read_only(true),
+                .read_only(true)
+                .terminal_control(true),
                 ToolDefinition::new(
                     "send_keys",
                     "Send keystrokes to a session's terminal. This is for terminal control; use \
@@ -177,7 +178,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                         let service = Arc::clone(&keys);
                         async move { Ok(service.send_keys(&ctx, args, false).await) }
                     },
-                ),
+                )
+                .terminal_control(true),
                 ToolDefinition::new(
                     "send_wake",
                     "Wake a session whose agent is stuck at its prompt by typing one fixed line into \
@@ -267,41 +269,60 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         session: &Session,
         use_context: bool,
     ) -> anyhow::Result<Option<Terminal>> {
-        self.pool
-            .transaction(None, async |tx| {
-                let bound = tx
-                    .query_opt(
-                        "SELECT id FROM terminals WHERE session_id = $1::text::uuid
-                     AND state IN ('live', 'pending') ORDER BY updated_at DESC LIMIT 1",
-                        &[&session.id],
-                    )
-                    .await?;
-                if let Some(row) = bound {
-                    return Ok(repository::get(tx, row.try_get(0)?).await?);
-                }
-                if !use_context || session.session_type != "terminal" {
-                    return Ok(None);
-                }
-                let Some(id) = session
-                    .terminal_context
-                    .as_ref()
-                    .and_then(|context| context.get("gobby_terminal_id"))
-                    .and_then(Value::as_str)
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                else {
-                    return Ok(None);
-                };
-                let session_id = Uuid::parse_str(&session.id)?;
-                Ok(repository::get(tx, id).await?.filter(|terminal| {
-                    matches!(terminal.state, State::Live | State::Pending)
-                        && Some(terminal.project_id) == session.project_id
-                        && terminal.agent_run_id.is_none()
-                        && terminal.session_id.is_none_or(|bound| bound == session_id)
-                }))
-            })
-            .await
+        terminal_for_session(
+            &self.pool,
+            &session.id,
+            session.project_id,
+            &session.session_type,
+            session.terminal_context.as_ref(),
+            use_context,
+        )
+        .await
     }
+}
 
+/// Resolve a terminal for a session that the caller has already admitted.
+pub(crate) async fn terminal_for_session(
+    pool: &Pool,
+    session_id: &str,
+    project_id: Option<Uuid>,
+    session_type: &str,
+    terminal_context: Option<&Value>,
+    use_context: bool,
+) -> anyhow::Result<Option<Terminal>> {
+    pool.transaction(None, async |tx| {
+        let bound = tx
+            .query_opt(
+                "SELECT id FROM terminals WHERE session_id = $1::text::uuid
+                 AND state IN ('live', 'pending') ORDER BY updated_at DESC LIMIT 1",
+                &[&session_id],
+            )
+            .await?;
+        if let Some(row) = bound {
+            return Ok(repository::get(tx, row.try_get(0)?).await?);
+        }
+        if !use_context || session_type != "terminal" {
+            return Ok(None);
+        }
+        let Some(id) = terminal_context
+            .and_then(|context| context.get("gobby_terminal_id"))
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return Ok(None);
+        };
+        let session_id = Uuid::parse_str(session_id)?;
+        Ok(repository::get(tx, id).await?.filter(|terminal| {
+            matches!(terminal.state, State::Live | State::Pending)
+                && Some(terminal.project_id) == project_id
+                && terminal.agent_run_id.is_none()
+                && terminal.session_id.is_none_or(|bound| bound == session_id)
+        }))
+    })
+    .await
+}
+
+impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     async fn capture_output(&self, args: CaptureArgs) -> Value {
         let session = match Uuid::parse_str(&args.session_id) {
             Ok(id) => {
@@ -479,10 +500,10 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             // An unbound daemon-owned call reads no machines row (compat.py:488).
             ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::Unbound { .. },
             } => return true,
             ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id },
+                launcher: LauncherScope::Bound { user_id, .. },
             } => user_id.as_deref(),
         };
         let Some(user) = user else {

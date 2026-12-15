@@ -90,6 +90,10 @@ pub(crate) fn shell_execution(
         let minus = arg.starts_with('-');
         let short = !arg.starts_with("--") && !arg.starts_with("++");
         let dashed = minus && !arg.starts_with("--");
+        if arg == "--login" || (dashed && arg.contains('l')) {
+            // Login startup may enable lastpipe before the command body runs.
+            pipeline_subshell = false;
+        }
         if short && arg[1..].contains('k') {
             keyword_mode = Some(minus);
         }

@@ -13,8 +13,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::descriptors::*;
+use super::evidence::evidence_task;
 use super::listing::{self, compact_page, compact_rows, discovery_payload};
-use super::{Arguments, raised, read_tool, recorded, scope};
+use super::{Arguments, pool_failure, raised, read_tool, recorded, scope};
 use crate::detail;
 use crate::diff::{self, DiffRequest};
 use crate::git::CheckoutScope;
@@ -34,6 +35,7 @@ recorded!(ListReadyTasks, LIST_READY_TASKS_SCHEMA);
 recorded!(ListBlockedTasks, LIST_BLOCKED_TASKS_SCHEMA);
 recorded!(SuggestNextTask, SUGGEST_NEXT_TASK_SCHEMA);
 recorded!(GetTaskDiff, GET_TASK_DIFF_SCHEMA);
+recorded!(ListAttestations, LIST_ATTESTATIONS_SCHEMA);
 
 pub(super) fn crud(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     vec![
@@ -140,6 +142,43 @@ pub(super) fn commits(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     )]
 }
 
+pub(super) fn attestations(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![read_tool::<ListAttestations, _, _>(
+        pool,
+        "list_attestations",
+        LIST_ATTESTATIONS_DESCRIPTION,
+        LIST_ATTESTATIONS_BRIEF,
+        list_attestations,
+    )]
+}
+
+async fn list_attestations(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<ListAttestations>,
+) -> Result<Value, ToolError> {
+    let client = pool.get().await.map_err(pool_failure)?;
+    let reference = arguments.str("task_id").unwrap_or_default();
+    let task_id = match evidence_task(&client, &context, reference).await? {
+        Ok(task_id) => task_id,
+        Err(error) => return Ok(json!({"error": error})),
+    };
+    let mut attestations = detail::attestations(&client, &task_id)
+        .await
+        .map_err(raised)?;
+    for record in &mut attestations {
+        // Python's JSON serialization spells the UTC offset of a timestamp as `Z`.
+        if let Some(timestamp) = record.get_mut("created_at")
+            && let Some(utc) = timestamp
+                .as_str()
+                .and_then(|text| text.strip_suffix("+00:00"))
+        {
+            *timestamp = Value::String(format!("{utc}Z"));
+        }
+    }
+    Ok(json!({"attestations": attestations}))
+}
+
 /// The refusal of a listing: Python's `{"error", "tasks": [], "count": 0}`.
 pub(super) fn refused(error: impl Into<String>) -> Value {
     json!({"error": error.into(), "tasks": [], "count": 0})
@@ -150,7 +189,7 @@ async fn get_task(
     context: ToolContext,
     arguments: Arguments<GetTask>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     let project = scope::context_project(&context).unwrap_or_default();
     let brief = arguments.bool("brief").unwrap_or(true);
@@ -164,7 +203,7 @@ async fn get_session_tasks(
     context: ToolContext,
     arguments: Arguments<GetSessionTasks>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let explicit = arguments.str("session_id").filter(|id| !id.is_empty());
     let current = context.session_id.as_deref().filter(|id| !id.is_empty());
     let session = match explicit.or(current) {
@@ -186,7 +225,7 @@ async fn get_task_sessions(
     context: ToolContext,
     arguments: Arguments<GetTaskSessions>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     match scope::task_id(&client, &context, reference, None).await? {
         Ok(id) => detail::get_task_sessions(&client, &id)
@@ -205,7 +244,7 @@ async fn search_tasks(
     if query.is_empty() {
         return Ok(refused("Query is required"));
     }
-    let mut client = pool.get().await.map_err(raised)?;
+    let mut client = pool.get().await.map_err(pool_failure)?;
     let project = match scope::project_filter(&client, &context, &arguments).await? {
         Ok(project) => project,
         Err(error) => return Ok(refused(error)),
@@ -286,7 +325,7 @@ async fn get_dependency_tree(
     context: ToolContext,
     arguments: Arguments<GetDependencyTree>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     let id = match scope::task_id(&client, &context, reference, None).await? {
         Ok(id) => id,
@@ -315,7 +354,7 @@ async fn check_dependency_cycles(
     _context: ToolContext,
     _arguments: Arguments<CheckDependencyCycles>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let cycles = dependency_cycles(&client).await.map_err(raised)?;
     Ok(if cycles.is_empty() {
         json!({"has_cycles": false})
@@ -329,7 +368,7 @@ async fn list_ready_tasks(
     context: ToolContext,
     arguments: Arguments<ListReadyTasks>,
 ) -> Result<Value, ToolError> {
-    let mut client = pool.get().await.map_err(raised)?;
+    let mut client = pool.get().await.map_err(pool_failure)?;
     let project = match scope::project_filter(&client, &context, &arguments).await? {
         Ok(project) => project,
         Err(error) => return Ok(refused(error)),
@@ -362,7 +401,7 @@ async fn list_blocked_tasks(
         Ok(paging) => paging,
         Err(error) => return Ok(error),
     };
-    let mut client = pool.get().await.map_err(raised)?;
+    let mut client = pool.get().await.map_err(pool_failure)?;
     let project = match scope::project_filter(&client, &context, &arguments).await? {
         Ok(project) => project,
         Err(error) => return Ok(refused(error)),
@@ -403,7 +442,7 @@ async fn suggest_next_task(
             "suggest_next_task with a session_id is not served natively",
         ));
     }
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let count = arguments.int("count").unwrap_or(1);
     let project = match scope::project_filter(&client, &context, &arguments).await? {
         Ok(project) => project,
@@ -426,7 +465,7 @@ async fn get_task_diff(
     context: ToolContext,
     arguments: Arguments<GetTaskDiff>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     let id = match scope::task_id(&client, &context, reference, None).await? {
         Ok(id) => id,

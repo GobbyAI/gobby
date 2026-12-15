@@ -474,15 +474,13 @@ fn each_verified_credential_yields_its_authority_with_its_exact_fields() {
 #[test]
 fn the_daemon_owned_authority_writes_each_launcher_scope_on_its_wire() {
     let scopes = [
-        (LauncherScope::Unbound, false, Json::Null),
+        (LauncherScope::unbound(), false, Json::Null),
         (
-            LauncherScope::Bound {
-                user_id: Some("synthetic-user".into()),
-            },
+            LauncherScope::bound(Some("synthetic-user".into())),
             true,
             json!("synthetic-user"),
         ),
-        (LauncherScope::Bound { user_id: None }, true, Json::Null),
+        (LauncherScope::bound(None), true, Json::Null),
     ];
     let mut actual = Vec::new();
     let mut wanted = Vec::new();

@@ -1,24 +1,44 @@
 //! The native steps bound before admission at each lease's start.
 
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use gobby_core::write_fence::WriteFence;
+use chrono::{TimeDelta, Utc};
+use gobby_chat::sweep::StaleUploads;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
+pub use gobby_core::periodic::NativeContext;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::NativeStep;
+use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::registry::{
+    AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, ReadyReceipt,
+};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
+use crate::sessions_jobs;
 
-/// What a lease gives each native step's constructor.
-pub struct NativeContext<'a> {
-    /// The daemon's own database URL.
-    pub database_url: &'a str,
-    /// The daemon's home.
-    pub home: &'a Path,
-    /// The lease lifetime's write fence, which the step's writes run under.
-    pub fence: Option<&'a WriteFence>,
+/// Builds a native step from the lease's context.
+pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
+
+/// Determines whether the owner's named cut is active in the trusted startup context.
+pub type CutPredicate = fn(&str, &NativeContext<'_>) -> bool;
+
+/// The stable cut identity and its owner's activation predicate.
+pub struct StepCut {
+    pub id: &'static str,
+    pub active: CutPredicate,
+}
+
+/// The steps staged together before a native binding is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohortPolicy {
+    /// The explicit complete set of ordered (group, step) keys.
+    Members(&'static [(&'static str, &'static str)]),
+    /// Every step in the existing worker row.
+    AtomicRow,
 }
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
@@ -30,8 +50,109 @@ pub struct NativeEntry {
     /// Binds only when the lease is a hub; on a node the step stays unbound, so the worker
     /// keeps it and applies its own hub-only rule.
     pub hub_only: bool,
+    /// The group a native owner declares, for a generation-native entry. `None` for an entry
+    /// that overlays a step of the existing inventory.
+    pub spec: Option<fn() -> GroupSpec>,
     /// Builds the step from the lease's context.
-    pub construct: fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>,
+    pub construct: Construct,
+    /// Resolves the group's interval and failure retry from each attempt's captured epoch.
+    /// `None` keeps the group's fixed or worker-selected cadence.
+    pub cadence: Option<CapturedCadence>,
+    /// Whether the owner has a ready receipt for the admitted generation. `None` starts the
+    /// group for every admitted generation whose slots succeeded.
+    pub ready: Option<ReadyReceipt>,
+    /// `None` leaves this step an independent binding.
+    pub cohort: Option<CohortPolicy>,
+    /// The owner's explicit cut, independent of its family backend selection.
+    pub cut: Option<StepCut>,
+}
+
+impl NativeEntry {
+    /// Overlays `step` of the existing row `group`: the row keeps its worker-selected first
+    /// due, and the step keeps its ordinal and error rule.
+    pub const fn existing(
+        group: &'static str,
+        step: &'static str,
+        family: Option<&'static str>,
+        hub_only: bool,
+        construct: Construct,
+    ) -> Self {
+        Self {
+            step,
+            group,
+            family,
+            hub_only,
+            spec: None,
+            construct,
+            cadence: None,
+            ready: None,
+            cohort: None,
+            cut: None,
+        }
+    }
+
+    /// Registers `step` of a group the native owner declares through `spec`.
+    pub const fn generation(
+        group: &'static str,
+        step: &'static str,
+        family: Option<&'static str>,
+        hub_only: bool,
+        spec: fn() -> GroupSpec,
+        construct: Construct,
+    ) -> Self {
+        Self {
+            step,
+            group,
+            family,
+            hub_only,
+            spec: Some(spec),
+            construct,
+            cadence: None,
+            ready: None,
+            cohort: None,
+            cut: None,
+        }
+    }
+
+    /// Times the group from each attempt's captured epoch through `resolve`.
+    pub const fn cadence(self, resolve: CapturedCadence) -> Self {
+        Self {
+            cadence: Some(resolve),
+            ..self
+        }
+    }
+
+    /// Requires the owner's ready receipt for the admitted generation.
+    pub const fn ready(self, predicate: ReadyReceipt) -> Self {
+        Self {
+            ready: Some(predicate),
+            ..self
+        }
+    }
+
+    /// Stage the explicitly named members together.
+    pub const fn cohort(self, members: &'static [(&'static str, &'static str)]) -> Self {
+        Self {
+            cohort: Some(CohortPolicy::Members(members)),
+            ..self
+        }
+    }
+
+    /// Stage the entire existing worker row together.
+    pub const fn atomic_row(self) -> Self {
+        Self {
+            cohort: Some(CohortPolicy::AtomicRow),
+            ..self
+        }
+    }
+
+    /// Declares the stable cut and its owner's activation predicate.
+    pub const fn cut(self, id: &'static str, active: CutPredicate) -> Self {
+        Self {
+            cut: Some(StepCut { id, active }),
+            ..self
+        }
+    }
 }
 
 fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
@@ -41,20 +162,326 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     )?)))
 }
 
+pub const LOOP_PROGRESS_CLEANUP: &str = "loop-progress-cleanup";
+
+/// The cut the loop list gives the cleanup step and the owned session expiry steps.
+const SESSIONS_CUT: &str = "CP-WAVE2-CUT";
+
+struct LoopProgressCleanup(Arc<Pool>);
+
+impl NativeStep for LoopProgressCleanup {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            let cutoff = Utc::now() - TimeDelta::days(7);
+            match gobby_sessions::progress::prune_older_than(&pool, cutoff).await {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        tracing::info!(deleted, "pruned old loop progress events");
+                    }
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                        next_delay: None,
+                        count: None,
+                    }
+                }
+                Err(error) => NativeOutcome {
+                    ok: false,
+                    error: Some(error.to_string()),
+                    next_delay: None,
+                    count: None,
+                },
+            }
+        })
+    }
+}
+
+fn progress_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = context
+        .family
+        .and_then(|family| family.serve_pool())
+        .ok_or_else(|| io::Error::other("Sessions serve pool is unavailable"))?;
+    Ok(Arc::new(LoopProgressCleanup(pool)))
+}
+
+/// Accepts only [`SESSIONS_CUT`]. It adds no second switch: the sessions family's Native
+/// backend activates the cut.
+fn sessions_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == SESSIONS_CUT
+}
+
+pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
+
+/// The cut the loop list gives the purge step.
+const DEFINITION_PURGE_CUT: &str = "CP-WAVE1-CUT";
+
+/// Accepts only [`DEFINITION_PURGE_CUT`]. It adds no second switch: the templates family's
+/// Native backend activates the cut.
+fn definition_purge_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == DEFINITION_PURGE_CUT
+}
+
+fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    if context.fence.is_none() {
+        return Err(io::Error::other(
+            "Templates retention requires a lease fence",
+        ));
+    }
+    let pool = context
+        .family
+        .and_then(|family| family.serve_pool())
+        .ok_or_else(|| io::Error::other("Templates retention requires the shared serve pool"))?;
+    let capture = pool.capture_fence();
+    Ok(Arc::new(DefinitionPurge { pool, capture }))
+}
+
+struct DefinitionPurge {
+    pool: Arc<Pool>,
+    capture: FenceCapture,
+}
+
+impl NativeStep for DefinitionPurge {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.pool);
+        let capture = self.capture.clone();
+        Box::pin(async move {
+            capture
+                .scope(gobby_templates::retention::purge_expired(&pool, |kind, error| {
+                    let error = anyhow::Error::from(error);
+                    tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+                }))
+                .await;
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+                count: None,
+            }
+        })
+    }
+}
+
+const CHAT_ATTACHMENT_GROUP: &str = "chat-attachment-cleanup";
+const CHAT_ATTACHMENT_SWEEP: &str = "chat-attachment-sweep";
+
+/// The cut the loop list gives the sweep step.
+const CHAT_ATTACHMENT_CUT: &str = "CP-WAVE3-CUT";
+
+/// Accepts only [`CHAT_ATTACHMENT_CUT`]. It adds no second switch: the chat family's Native
+/// backend activates the cut.
+fn chat_attachment_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == CHAT_ATTACHMENT_CUT
+}
+
+/// The configured interval of each attempt's epoch, for the captured-cadence metadata; a
+/// failed pass waits the same interval.
+fn chat_attachment_cadence(epoch: &ConfigEpoch) -> (Duration, Option<Duration>) {
+    (gobby_chat::sweep::interval(epoch), None)
+}
+
+fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let family = context
+        .family
+        .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(ChatAttachmentSweep {
+        sweep: Arc::new(StaleUploads::new(Arc::new(pool), family)),
+        family: family.clone(),
+        clock: context.clock.unwrap_or(SystemTime::now),
+    }))
+}
+
+struct ChatAttachmentSweep {
+    sweep: Arc<StaleUploads>,
+    family: FamilyContext,
+    clock: fn() -> SystemTime,
+}
+
+impl NativeStep for ChatAttachmentSweep {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.run_attempt(stop, None)
+    }
+
+    /// Retention, the age anchor and the next delay come from the attempt's capture; without
+    /// one, from the family's epoch and the lease's clock at the pass's entry. The pass
+    /// reports that epoch's interval after success and failure alike, so the configured delay
+    /// holds whether or not the lease captures attempts.
+    fn run_attempt(&self, stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
+        let (epoch, anchor) = context.map_or_else(
+            || (self.family.config_epoch(), (self.clock)()),
+            |context| (context.epoch.clone(), context.utc_anchor),
+        );
+        let sweep = Arc::clone(&self.sweep);
+        Box::pin(async move {
+            let next_delay = Some(gobby_chat::sweep::interval(&epoch));
+            let cutoff = gobby_chat::sweep::cutoff(&epoch, anchor);
+            match sweep.sweep(cutoff, &stop).await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "removed stale unbound chat attachments");
+                    }
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                        next_delay,
+                        count: None,
+                    }
+                }
+                Err(error) => NativeOutcome {
+                    ok: false,
+                    error: Some(error.to_string()),
+                    next_delay,
+                    count: None,
+                },
+            }
+        })
+    }
+}
+
+/// One owned session expiry step: hub-only, on the sessions cut, in the expiry cohort.
+const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
+    NativeEntry::existing("session-expire", step, Some("sessions"), true, construct)
+        .cut(SESSIONS_CUT, sessions_cut_active)
+        .cohort(sessions_jobs::EXPIRY_COHORT)
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
-    NativeEntry {
-        step: SWEEP_STEP,
-        group: SWEEP_GROUP,
-        family: None,
-        hub_only: false,
-        construct: sweep_step,
-    },
-    NativeEntry {
-        step: ROTATION_STEP,
-        group: agent_monitor::GROUP,
-        family: Some("runtime"),
-        hub_only: false,
-        construct: runtime_rotation::step,
-    },
+    NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        ROTATION_STEP,
+        Some("runtime"),
+        false,
+        runtime_rotation::step,
+    )
+    .cut(runtime_rotation::ROTATION_CUT, runtime_rotation::cut_active),
+    NativeEntry::existing(
+        CLAIM_SWEEP_GROUP,
+        CLAIM_SWEEP_STEP,
+        Some("tasks"),
+        true,
+        claim_sweep::step,
+    )
+    .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
+    NativeEntry::existing(
+        LOOP_PROGRESS_CLEANUP,
+        LOOP_PROGRESS_CLEANUP,
+        Some("sessions"),
+        true,
+        progress_cleanup,
+    )
+    .cut(SESSIONS_CUT, sessions_cut_active),
+    expiry(sessions_jobs::idle_inactive, "idle-inactive-sessions"),
+    expiry(sessions_jobs::orphaned_handoffs, "expire-orphaned-handoffs"),
+    expiry(sessions_jobs::stale_sessions, "expire-stale-sessions"),
+    expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
+    expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
+    NativeEntry::existing(
+        "session-expire",
+        DEFINITION_PURGE,
+        Some(gobby_templates::ROUTE_FAMILY),
+        true,
+        definition_purge,
+    )
+    .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
+    NativeEntry::existing(
+        CHAT_ATTACHMENT_GROUP,
+        CHAT_ATTACHMENT_SWEEP,
+        Some("chat"),
+        true,
+        chat_attachment_sweep,
+    )
+    .cadence(chat_attachment_cadence)
+    .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
 ];
+
+#[cfg(test)]
+mod chat_attachment_cleanup_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gobby_core::family::ConfigEpoch;
+    use serde_json::json;
+
+    use super::{NATIVE_STEPS, NativeEntry};
+    use crate::periodic::registry::{GroupOrigin, SegmentSpec};
+    use crate::periodic::steps::groups;
+
+    const GROUP: &str = "chat-attachment-cleanup";
+    const STEP: &str = "chat-attachment-sweep";
+
+    fn registrations() -> impl Iterator<Item = &'static NativeEntry> {
+        NATIVE_STEPS.iter().filter(|entry| entry.step == STEP)
+    }
+
+    #[test]
+    fn registers_the_chat_sweep_once_for_its_cut() {
+        let entries: Vec<_> = registrations()
+            .map(|entry| {
+                let cut = entry.cut.as_ref().map(|cut| cut.id);
+                (entry.group, entry.family, cut)
+            })
+            .collect();
+
+        assert_eq!(entries, [(GROUP, Some("chat"), Some("CP-WAVE3-CUT"))]);
+    }
+
+    #[test]
+    fn reads_the_sweep_delay_from_each_captured_config_epoch() {
+        let cadence = registrations().find_map(|entry| entry.cadence);
+        let epoch = |revision, minutes| ConfigEpoch {
+            revision,
+            active_values: Arc::new(serde_json::Map::from_iter([(
+                "chat.attachment_gc_interval_minutes".into(),
+                json!(minutes),
+            )])),
+        };
+        let first = epoch(1, 7);
+        let later = epoch(2, 19);
+
+        assert_eq!(
+            cadence.map(|delay| (delay(&first), delay(&later), delay(&first))),
+            Some((
+                (Duration::from_secs(7 * 60), None),
+                (Duration::from_secs(19 * 60), None),
+                (Duration::from_secs(7 * 60), None),
+            ))
+        );
+        assert_eq!(
+            cadence.map(|delay| delay(&ConfigEpoch::unpublished())),
+            Some((Duration::from_secs(60 * 60), None))
+        );
+    }
+
+    #[test]
+    fn overlays_the_single_hub_worker_step() {
+        let rows: Vec<_> = groups()
+            .into_iter()
+            .filter(|row| row.group == GROUP)
+            .collect();
+        let [row] = rows.as_slice() else {
+            panic!("expected one worker row, got {}", rows.len());
+        };
+        assert_eq!(row.origin, GroupOrigin::WorkerRow);
+        assert!(row.hub_only);
+        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(
+            row.segments,
+            [SegmentSpec::Python {
+                steps: vec![STEP.to_owned()],
+            }]
+        );
+
+        let overlays: Vec<_> = registrations()
+            .map(|entry| (entry.hub_only, entry.spec.is_none()))
+            .collect();
+        assert_eq!(overlays, [(true, true)]);
+    }
+}

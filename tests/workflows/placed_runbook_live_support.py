@@ -659,7 +659,11 @@ def write_evidence(directory: Path, name: str, payload: Mapping[str, Any]) -> Pa
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Placed-runbook live acceptance runner")
+    """Run the barrier hooks in gdaemon's Python worker.
+
+    Pass this module's Python argv to gdaemon through GOBBY_BACKEND_COMMAND.
+    """
+    parser = argparse.ArgumentParser(description="Placed-runbook live acceptance worker")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()

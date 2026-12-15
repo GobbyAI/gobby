@@ -27,9 +27,28 @@ const SCRATCHPAD_PREFIXES: [&str; 4] = [
     "gobby-agent-scratchpad",
     "gobby-scratchpad",
 ];
-const EXTRA_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
-/// Each provider's `user_directory` (`providers/registry.py`).
-const AGENT_STATE_HOME_DIRS: [&str; 5] = [".claude", ".codex", ".factory", ".grok", ".gemini"];
+/// `_EXTRA_TEMP_ROOTS`: the temp roots `_temp_scratchpad_roots()` adds to
+/// `tempfile.gettempdir()`.
+pub const EXTRA_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
+/// Each provider's name and `user_directory`, in `provider_metadata()` order
+/// (`providers/registry.py`).
+pub const PROVIDER_USER_DIRECTORIES: [(&str, &str); 5] = [
+    ("claude", ".claude"),
+    ("codex", ".codex"),
+    ("droid", ".factory"),
+    ("grok", ".grok"),
+    ("agy", ".gemini"),
+];
+/// Each provider's `user_directory`, read from [`PROVIDER_USER_DIRECTORIES`].
+pub(crate) const AGENT_STATE_HOME_DIRS: [&str; PROVIDER_USER_DIRECTORIES.len()] = {
+    let mut directories = [""; PROVIDER_USER_DIRECTORIES.len()];
+    let mut index = 0;
+    while index < directories.len() {
+        directories[index] = PROVIDER_USER_DIRECTORIES[index].1;
+        index += 1;
+    }
+    directories
+};
 
 type Read<T> = Result<T, CheckoutReadError>;
 
@@ -169,7 +188,7 @@ fn all_managed<B: NodeCheckoutBackend>(
 }
 
 /// The directory relative tool paths are interpreted from (`current_tool_cwd`).
-pub(crate) fn current_tool_cwd<B: NodeCheckoutBackend>(
+pub fn current_tool_cwd<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     event: &Map<String, Value>,
 ) -> Read<Option<PathBuf>> {

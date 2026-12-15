@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gobby_core::grant::{encode_grant_header, parse_grant_json};
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest, read_json};
+use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
 use gobby_test_support::database::{create_database, database_exists};
 use gobby_test_support::full_daemon::{
     FullDaemon, FullDaemonError, SeedContext, TeardownStep, pid_alive, processes_in_run,
@@ -24,7 +24,7 @@ use gobby_test_support::http_sender::{
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url, operator_home};
 use serde_json::{Value, json};
 
-use super::common::{python_serve, rust_serve};
+use super::common::rust_serve;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -950,210 +950,6 @@ fn dormancy_v2_13_cases_replay_unchanged() {
     daemon.teardown().expect("teardown");
 }
 
-/// The v3 admin lifecycle recordings (tests/contracts/v3), read by name.
-const V3_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
-/// The admin refusals whose credential needs no recorder fixture, each row with each credential.
-const ADMIN_REFUSALS: [&str; 10] = [
-    "admin_admission_no_credential_lease",
-    "admin_admission_no_credential_restart",
-    "admin_admission_no_credential_shutdown",
-    "admin_admission_wrong_break_glass_lease",
-    "admin_admission_wrong_break_glass_restart",
-    "admin_admission_wrong_break_glass_shutdown",
-    "admin_admission_selector_with_key_lease",
-    "admin_admission_selector_with_key_restart",
-    "admin_admission_selector_with_key_shutdown",
-    "admin_shutdown_bad_bool",
-];
-/// The recorder's wrong break-glass value: well formed, not the run's
-/// (tests/contracts/recorder_admin.py, `WRONG_BREAK_GLASS`).
-const WRONG_BREAK_GLASS: &str = "corpus-wrong-break-glass-value-000000000000";
-/// The marker Python's admin routes write beside the active one and never consume
-/// (tests/contracts/recorder_admin.py, the `shutdown_marker` channel).
-const SOURCE_MARKER: &str = "home/shutdown_source.json";
-/// gdaemon's routed log under the test home; the worker's Python log lines land there too.
-const DAEMON_LOG: &str = "home/logs/daemon.log";
-/// Lines only gdaemon's native admin rows write: the stop driver's phases and the Rust-mode
-/// start proof's end.
-const NATIVE_LINES: [&str; 2] = ["stop phase ", "start proof finished"];
-
-/// Sends the recorded admin case `name` to `daemon` and checks its answer against the
-/// recording. The v3 recipes map onto the v2 sender's: `api_key` is the operator key, and
-/// `break_glass_wrong` sends the recorder's wrong value.
-fn replay_admin(daemon: &FullDaemon, name: &str) -> Value {
-    let mut case = read_json(&Path::new(V3_DIR).join(format!("{name}.json")));
-    match case["credential"].as_str() {
-        Some("api_key") => case["credential"] = json!("operator"),
-        Some("break_glass_wrong") => {
-            case["credential"] = json!("none");
-            case["request"]["headers"][gobby_core::break_glass::HEADER] = json!(WRONG_BREAK_GLASS);
-        }
-        _ => {}
-    }
-    let credentials = Credentials {
-        operator_key: Some(daemon.operator_key().to_owned()),
-        grant_headers: Vec::new(),
-    };
-    let captured = send_case(&agent(), &daemon.front_door(), &case, &credentials)
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-    classify_response(&case, captured).unwrap_or_else(|diff| panic!("{diff}"));
-    case
-}
-
-/// The source marker Python's route wrote for an accepted request: its recorded source and
-/// intent, sent by `worker`. A native row stamps gdaemon's own pid instead.
-fn assert_python_marker(daemon: &FullDaemon, case: &Value, worker: u32) {
-    let marker = read_json(&daemon.home().join(SOURCE_MARKER));
-    let recorded = &case["side_effects"][0]["recorded"][0];
-    let name = &case["name"];
-    assert_eq!(marker["source"], recorded["source"], "{name}: {marker}");
-    assert_eq!(marker["intent"], recorded["intent"], "{name}: {marker}");
-    assert_eq!(
-        marker["sender_pid"],
-        json!(worker),
-        "{name}: Python's worker wrote {marker}"
-    );
-    assert_ne!(marker["sender_pid"], json!(daemon.daemon_pid()), "{name}");
-}
-
-/// No line of gdaemon's log came from a native admin row.
-fn assert_no_native_lines(daemon: &FullDaemon) {
-    let log = fs::read_to_string(daemon.home().join(DAEMON_LOG)).expect("the daemon log");
-    for line in log.lines() {
-        assert!(
-            !NATIVE_LINES.iter().any(|native| line.contains(native)),
-            "a native admin row ran in Python mode: {line}"
-        );
-    }
-}
-
-/// Waits up to `ceiling` for gdaemon's worker to be replaced by a new one.
-fn replaced_worker(daemon: &FullDaemon, old: u32, ceiling: Duration) -> Option<u32> {
-    let deadline = Instant::now() + ceiling;
-    while Instant::now() < deadline {
-        match daemon.current_worker_pid() {
-            Some(pid) if pid != old => return Some(pid),
-            _ => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    None
-}
-
-/// Starts the full daemon with a Python-mode serve and no route override.
-fn start_python_mode() -> FullDaemon {
-    FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-        .serve_binary(&python_serve())
-        .seed(python_seed)
-        .start()
-        .expect("the Python-mode daemon starts")
-}
-
-/// R6 dormancy (plan 5.5 as gobby#22918 ruled it): in Python mode the shutdown and lease
-/// handoff rows reach Python. The refusals match their recordings and write no marker; the
-/// accepted shutdown and handoff answer as recorded, with the source marker Python's own
-/// route wrote. Each accepted request stops its daemon, so each has a daemon of its own.
-#[test]
-fn dormancy_admin_lifecycle_rows_reach_python() {
-    let Some(_url) = test_hub() else { return };
-    let mut daemon = start_python_mode();
-    for name in ADMIN_REFUSALS {
-        replay_admin(&daemon, name);
-        assert!(
-            !daemon.home().join(SOURCE_MARKER).exists(),
-            "{name} wrote no marker"
-        );
-    }
-    let worker = daemon.worker_pid().expect("readiness recorded the worker");
-    let case = replay_admin(&daemon, "admin_shutdown_ok");
-    assert_python_marker(&daemon, &case, worker);
-    daemon
-        .wait_exit(Duration::from_secs(60))
-        .expect("wait for gdaemon")
-        .expect("Python's shutdown stops gdaemon");
-    assert_no_native_lines(&daemon);
-    daemon.teardown().expect("teardown");
-
-    let mut daemon = start_python_mode();
-    let worker = daemon.worker_pid().expect("readiness recorded the worker");
-    let case = replay_admin(&daemon, "admin_lease_handoff_accepted");
-    assert_python_marker(&daemon, &case, worker);
-    daemon
-        .wait_exit(Duration::from_secs(60))
-        .expect("wait for gdaemon")
-        .expect("Python's handoff stops gdaemon");
-    assert_no_native_lines(&daemon);
-    daemon.teardown().expect("teardown");
-}
-
-/// R6 dormancy for the restart row: in Python mode Python's route answers the restart as
-/// recorded, logs its own request line and writes its marker, and gdaemon respawns the worker.
-/// The restart's start proof checks the installed set and runs the sandbox preflight, so the
-/// daemon runs from the drain tests' stamped native bin directory rather than the unstamped
-/// build directory, with the host's Node.js on its PATH.
-#[test]
-fn dormancy_admin_restart_reaches_python() {
-    let Some(_url) = test_hub() else { return };
-    let bin = crate::service_drain::NativeBin::create().expect("the stamped native bin");
-    let node = crate::service_drain::node_dir().expect("the host's Node.js");
-    let daemon = FullDaemon::builder(&bin.gdaemon(), Path::new(REPO_ROOT))
-        .path_prefix(&node)
-        .serve_binary(&python_serve())
-        .seed(python_seed)
-        .start()
-        .expect("the Python-mode daemon starts");
-    let worker = daemon.worker_pid().expect("readiness recorded the worker");
-    let case = replay_admin(&daemon, "admin_restart_ok");
-    assert_python_marker(&daemon, &case, worker);
-    assert!(
-        replaced_worker(&daemon, worker, Duration::from_secs(120)).is_some(),
-        "gdaemon respawned the worker"
-    );
-    let log = fs::read_to_string(daemon.home().join(DAEMON_LOG)).expect("the daemon log");
-    assert!(
-        log.contains("Backend restart requested via HTTP endpoint"),
-        "Python's restart route logged the request"
-    );
-    assert_no_native_lines(&daemon);
-    daemon.teardown().expect("teardown");
-}
-
-/// R6 dormancy for the drain (DR6-11): in Python mode gdaemon's stop keeps that mode's whole 17 s
-/// drain sleep, then kills a worker that ignores SIGTERM. SIGHUP's default disposition is
-/// `service_drain::sighup::python_mode_does_not_register_sighup`.
-#[test]
-fn python_mode_drain_unchanged() {
-    let Some(_url) = test_hub() else { return };
-    let mut daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-        .backend_script("tests/e2e/term_ignoring_bootstrap.py")
-        .serve_binary(&python_serve())
-        .seed(python_seed)
-        .start()
-        .expect("the Python-mode daemon starts with a SIGTERM-ignoring worker");
-    let worker = daemon.worker_pid().expect("readiness recorded the worker");
-    let asked = Instant::now();
-    daemon.request_stop().expect("SIGTERM to gdaemon");
-    daemon
-        .wait_exit(Duration::from_secs(60))
-        .expect("wait for gdaemon")
-        .expect("gdaemon exits after its drain");
-    let elapsed = asked.elapsed();
-    assert!(
-        elapsed >= Duration::from_secs(17),
-        "the drain kept its whole 17 s sleep: {elapsed:?}"
-    );
-    assert!(!pid_alive(worker), "the worker is gone");
-    let log = fs::read_to_string(daemon.home().join(DAEMON_LOG)).expect("the daemon log");
-    let pid = format!("pid={worker} ");
-    let drained = log
-        .lines()
-        .find(|line| line.contains("stop drain: worker drained") && line.contains(&pid))
-        .unwrap_or_else(|| panic!("gdaemon logged the drain of worker {worker}"));
-    assert!(drained.contains("signal=Some(9)"), "{drained}");
-    assert!(drained.contains("leader_killed=true"), "{drained}");
-    assert_no_native_lines(&daemon);
-    daemon.teardown().expect("teardown");
-}
-
 #[cfg(unix)]
 mod rust_runner_periodic {
     use super::*;
@@ -1192,14 +988,13 @@ main()
     }
 
     fn start_periodic(
-        rust: bool,
         seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
     ) -> (FullDaemon, tempfile::TempDir) {
         let hub = isolated_hub();
         let script_dir = tempfile::tempdir().expect("observer directory");
         let script = script_dir.path().join("periodic_observer.py");
         fs::write(&script, OBSERVER).expect("write the periodic observer");
-        let serve = if rust { rust_serve() } else { python_serve() };
+        let serve = rust_serve();
         let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
             .environment(move |key| {
                 if key == "DATABASE_URL" {
@@ -1288,7 +1083,7 @@ main()
 
     #[test]
     fn rust_runner_periodic_admits_and_finishes_the_monitor_pass() {
-        let (daemon, _observer) = start_periodic(true, |_| Ok(()));
+        let (daemon, _observer) = start_periodic(|_| Ok(()));
         assert!(
             wait_for(|| admission_open(&daemon)),
             "the Rust generation opened"
@@ -1318,8 +1113,7 @@ main()
             .unwrap();
         let fresh = format!("gobby_test_{}_1_fresh_38be174d", epoch.as_secs());
         let seed_name = fresh.clone();
-        let (daemon, _observer) =
-            start_periodic(true, move |context| sweep_seed(context, &seed_name));
+        let (daemon, _observer) = start_periodic(move |context| sweep_seed(context, &seed_name));
         assert!(
             wait_for(|| admission_open(&daemon)),
             "the generation opened for the sweep"
@@ -1381,7 +1175,7 @@ main()
 
     #[test]
     fn rust_runner_periodic_cron_links_a_spawn_and_opens_manual_admission() {
-        let (daemon, _observer) = start_periodic(true, |context| {
+        let (daemon, _observer) = start_periodic(|context| {
             let directives = json!({"hold": {"step": CRON_STEP}});
             fs::write(
                 context.home.join("service-lifecycle.json"),
@@ -1437,29 +1231,6 @@ main()
             "startup linked the verified spawn"
         );
         drop(db);
-        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
-    }
-
-    #[test]
-    fn rust_runner_periodic_python_mode_never_dispatches_a_segment() {
-        // test-quality: allow SLEEP_IN_TEST -- an absence over the monitor's first-run window
-        // has no event to wait on, so the test checks it for that wall-clock window
-        let (daemon, _observer) = start_periodic(false, |_| Ok(()));
-        let auth_status = format!("{}/api/auth/status", daemon.front_door());
-        assert!(
-            wait_for(|| get_status(&auth_status).ok() == Some(200)),
-            "the Python-mode serve answers requests"
-        );
-        // The monitor starts five seconds after admission when the Rust driver is present.
-        let results = worker_home(&daemon).join("periodic-results.jsonl");
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            assert!(
-                !results.exists(),
-                "the Python-mode serve dispatched a periodic segment"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
         assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
     }
 }

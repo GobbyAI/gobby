@@ -39,7 +39,10 @@ pub(super) async fn project_filter<R>(
 
 /// `LocalProjectManager.resolve_ref` (`storage/projects.py:614-619`): an active project by
 /// id, then by name.
-async fn project_by_ref(client: &Client, reference: &str) -> Result<Option<String>, ToolError> {
+pub(super) async fn project_by_ref(
+    client: &Client,
+    reference: &str,
+) -> Result<Option<String>, ToolError> {
     let id = Uuid::parse_str(reference).ok();
     let row = client
         .query_opt(

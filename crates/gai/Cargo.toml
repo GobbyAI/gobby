@@ -13,24 +13,70 @@ autotests = false
 name = "gobby_ai"
 path = "src/lib.rs"
 
+[features]
+test-seams = []
+
 [lints]
 workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+base64 = "0.22"
 bytes = "1"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+chrono = "0.4"
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync"] }
+sha2 = "0.11"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1.44"
+url = "2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["fake-child"] }
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["macros"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "test-util"] }
+tower-service = "0.3"
 
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "local_context"
+path = "tests/local_context.rs"
+
+[[test]]
+name = "local_context_keyed"
+path = "tests/local_context_keyed.rs"
+
+[[test]]
+name = "cli_adapters"
+path = "tests/cli_adapters.rs"
+
+[[test]]
+name = "codex_images"
+path = "tests/codex_images.rs"
+
+[[test]]
+name = "cli_reasoning"
+path = "tests/cli_reasoning.rs"
+
+[[test]]
+name = "claude_initialize"
+path = "tests/claude_initialize.rs"
+
+[[test]]
+name = "cli_isolation"
+path = "tests/cli_isolation.rs"
+
+[[test]]
+name = "generation_json"
+path = "tests/generation_json.rs"

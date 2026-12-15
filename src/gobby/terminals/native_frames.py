@@ -54,7 +54,13 @@ class NativeFrameStreamMixin:
             reader, writer = await asyncio.open_unix_connection(str(frames_socket_path(directory)))
         except (OSError, ConnectionError) as exc:
             raise HostCommandError("attach_failed") from exc
-        client = FrameClient(reader, writer)
+        manager = getattr(self._client, "_manager", None)
+        config = getattr(manager, "config", None)
+        client = FrameClient(
+            reader,
+            writer,
+            attach_ack_timeout_seconds=getattr(config, "frame_attach_ack_timeout_seconds", None),
+        )
         try:
             await client.handshake(
                 AttachLocator(

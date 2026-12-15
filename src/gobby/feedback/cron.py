@@ -56,7 +56,12 @@ def register_feedback_review_cron(
     if not config.enabled:
         existing = cron_storage.get_job_by_name(FEEDBACK_REVIEW_CRON_JOB_NAME)
         if existing and existing.enabled:
-            updated = cron_storage.update_job(existing.id, enabled=False, next_run_at=None)
+            if existing.is_system:
+                updated = cron_storage.reconcile_system_job_identity(
+                    existing.id, enabled=False, next_run_at=None
+                )
+            else:
+                updated = cron_storage.update_job(existing.id, enabled=False, next_run_at=None)
             if updated is None:
                 logger.warning(
                     "System cron job already disappeared during disable: %s",

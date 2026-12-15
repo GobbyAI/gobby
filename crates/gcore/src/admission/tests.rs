@@ -101,7 +101,7 @@ fn every_caller() -> Vec<(Caller, CallerClass)> {
         (
             Caller::DaemonOwned {
                 pipeline_execution_id: Some("pe-1".into()),
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             },
             CallerClass::DaemonOwned,
         ),
@@ -297,16 +297,14 @@ fn launched(launcher: Option<&Caller>, owner: Option<&str>) -> Caller {
 fn bound(user_id: Option<&str>) -> Caller {
     Caller::DaemonOwned {
         pipeline_execution_id: Some("pe-1".into()),
-        launcher: LauncherScope::Bound {
-            user_id: user_id.map(str::to_owned),
-        },
+        launcher: LauncherScope::bound(user_id.map(str::to_owned)),
     }
 }
 
 fn unbound() -> Caller {
     Caller::DaemonOwned {
         pipeline_execution_id: Some("pe-1".into()),
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     }
 }
 
@@ -322,13 +320,11 @@ fn daemon_owned_work_inherits_the_launching_callers_scope() {
     let agent = Caller::Agent(agent_claims());
     let nested_bound = Caller::DaemonOwned {
         pipeline_execution_id: Some("pe-0".into()),
-        launcher: LauncherScope::Bound {
-            user_id: Some("user-3".into()),
-        },
+        launcher: LauncherScope::bound(Some("user-3".into())),
     };
     let nested_unbound = Caller::DaemonOwned {
         pipeline_execution_id: Some("pe-0".into()),
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     };
     let confined = Caller::BrowserConfined(Confinement {
         user_id: "user-4".into(),

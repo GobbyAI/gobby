@@ -21,10 +21,13 @@ pub mod grant;
 mod json_body;
 mod node;
 mod peer;
+mod run_fact;
 mod selectors;
 
 pub use dispatch::{DispatchAuthority, InProcessDispatch, InProcessDispatchError};
-pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
+pub use json_body::{
+    DecodeError, RepeatedJson, is_py_space, json_decode_error, json_media_type, json_text, py_strip,
+};
 pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
@@ -34,6 +37,7 @@ pub use peer::{
     PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,
     VerifiedSocketPeer, verified_credential_issuer, verified_socket_peer,
 };
+pub use run_fact::{RUN_LINEAGE_DEPTH_LIMIT, RunFactError, verify_run_fact};
 pub use selectors::{query_pairs, selectors_match};
 
 pub use crate::mcp::LauncherScope;
@@ -519,27 +523,23 @@ impl Caller {
         pipeline_execution_id: Option<String>,
     ) -> Self {
         let launcher = match launcher {
-            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::Unbound,
+            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::unbound(),
             Some(Self::ApiKey { user_id, .. } | Self::Browser { user_id }) => {
-                LauncherScope::Bound {
-                    user_id: Some(user_id.clone()),
-                }
+                LauncherScope::bound(Some(user_id.clone()))
             }
-            Some(Self::BrowserConfined(confinement)) => LauncherScope::Bound {
-                user_id: Some(confinement.user_id.clone()),
-            },
-            Some(Self::Agent(_) | Self::AgentRenewal(_)) => LauncherScope::Bound {
-                user_id: machine_owner_user_id,
-            },
+            Some(Self::BrowserConfined(confinement)) => {
+                LauncherScope::bound(Some(confinement.user_id.clone()))
+            }
+            Some(Self::Agent(_) | Self::AgentRenewal(_)) => {
+                LauncherScope::bound(machine_owner_user_id)
+            }
             // A runtime-grant caller launches as the credential that presented its grant.
             Some(Self::RuntimeGrant(caller)) => match &caller.bearer {
-                grant::GrantBearer::Operator { user_id, .. } => LauncherScope::Bound {
-                    user_id: user_id.clone(),
-                },
-                grant::GrantBearer::BreakGlass => LauncherScope::Unbound,
-                grant::GrantBearer::Agent(_) => LauncherScope::Bound {
-                    user_id: machine_owner_user_id,
-                },
+                grant::GrantBearer::Operator { user_id, .. } => {
+                    LauncherScope::bound(user_id.clone())
+                }
+                grant::GrantBearer::BreakGlass => LauncherScope::unbound(),
+                grant::GrantBearer::Agent(_) => LauncherScope::bound(machine_owner_user_id),
             },
             Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),
         };

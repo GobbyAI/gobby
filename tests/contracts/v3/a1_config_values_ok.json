@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
+    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -285,6 +285,10 @@
             "profile": "feature_low"
           }
         },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
+        },
         "communications": {
           "auto_create_sessions": true,
           "enabled": false,
@@ -299,7 +303,7 @@
           }
         },
         "context_handoff": {
-          "block_tokens": 256000,
+          "block_tokens": 225000,
           "extended_block_tokens": 300000,
           "extended_warn_tokens": 250000,
           "extended_window_tokens": 500000,
@@ -634,6 +638,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -881,7 +886,12 @@
         },
         "session_lifecycle": {
           "active_session_pause_minutes": 30,
+          "agy_transcript_dir": null,
+          "claude_transcript_dir": null,
+          "codex_transcript_dir": null,
+          "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
+          "grok_transcript_dir": null,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
@@ -948,6 +958,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 86400.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,
@@ -1075,6 +1086,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -1144,6 +1157,7 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
         "hook_extensions": {
@@ -1433,6 +1447,10 @@
             "profile": "feature_low"
           }
         },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
+        },
         "communications": {
           "auto_create_sessions": true,
           "enabled": false,
@@ -1447,7 +1465,7 @@
           }
         },
         "context_handoff": {
-          "block_tokens": 256000,
+          "block_tokens": 225000,
           "extended_block_tokens": 300000,
           "extended_warn_tokens": 250000,
           "extended_window_tokens": 500000,
@@ -1782,6 +1800,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -2029,7 +2048,12 @@
         },
         "session_lifecycle": {
           "active_session_pause_minutes": 30,
+          "agy_transcript_dir": null,
+          "claude_transcript_dir": null,
+          "codex_transcript_dir": null,
+          "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
+          "grok_transcript_dir": null,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
@@ -2096,6 +2120,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 86400.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,
@@ -2223,6 +2248,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -2292,6 +2319,7 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
         "hook_extensions": {

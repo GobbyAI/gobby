@@ -547,7 +547,7 @@ pub fn navigation_full_file_scope(input: &Value) -> Value {
 pub fn navigation_recovery_scope(input: &Value) -> Value {
     replay(input, default_local, |reads, query, _| {
         let mut data = query["event"].as_object().cloned().unwrap_or_default();
-        annotate_navigation_outcome(&mut data);
+        annotate_navigation_outcome(reads, &mut data);
         let field = |key: &str| data.get(key).cloned().unwrap_or_else(|| json!([]));
         let (attempts, verified, recovery) = (
             field("canonical_code_index_attempts"),
@@ -564,7 +564,8 @@ pub fn navigation_recovery_scope(input: &Value) -> Value {
                 let mut read = Map::new();
                 read.insert("canonical_code_navigation_action".into(), json!("read"));
                 read.insert("canonical_file_paths".into(), json!([path]));
-                navigation_requires_index(reads, &read, &variables, Some("read"), false)
+                navigation_requires_index(reads, &read, &variables, Some(&json!("read")), false)
+                    .expect("canonical navigation probe input")
             })
             .collect();
         json!({"attempts":attempts, "verified":verified, "recovery":recovery,

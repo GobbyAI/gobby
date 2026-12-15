@@ -1,0 +1,395 @@
+//! Dormant handler binding for Grok pending context.
+
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::mutate_in;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_workflows::definitions::PermissionDecision;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::paging::{PreparedFlush, page_origin, prepare_flush};
+use super::state::{
+    BRIEFING_VARIABLE, DELIVERY_VARIABLE, PendingState, QueueCodecError, TURN_CONTEXT_VARIABLE,
+};
+use super::{PendingComponent, PendingQueue};
+use crate::adapters::context_delivery::{
+    ADDITIONAL_CONTEXT_LIMIT, render_staged_context, split_context_piece,
+};
+use crate::envelope::python_strip;
+use crate::seams::{GrokPendingContext, PendingContextError};
+
+const BRIEFING_TURN: &str = "_grok_briefing_turn";
+const JUST_MATERIALIZED: &str = "_session_just_materialized";
+const STAGED_EFFECTS: &str = "_gobby_staged_effects";
+const PLAN_MODE: &str = "plan_mode";
+const PLAN_DELIVERED: &str = "plan_skill_directive_delivered";
+const RESPONSE_KEYS: &[&str] = &[
+    BRIEFING_VARIABLE,
+    TURN_CONTEXT_VARIABLE,
+    DELIVERY_VARIABLE,
+    PLAN_MODE,
+    PLAN_DELIVERED,
+];
+
+/// Persists handler-side queue changes using the daemon's existing pool.
+pub struct GrokPendingOwner<'a> {
+    pool: &'a Pool,
+}
+
+impl<'a> GrokPendingOwner<'a> {
+    pub fn new(pool: &'a Pool) -> Self {
+        Self { pool }
+    }
+
+    async fn respond(
+        &self,
+        event: &HookEvent,
+        response: &mut HookResponse,
+        stash: bool,
+    ) -> Result<(), PendingContextError> {
+        let Some(session) = bound_grok(event)? else {
+            return Ok(());
+        };
+        let mut next_response = response.clone();
+        self.pool
+            .transaction(None, async |tx| {
+                mutate_in(
+                    tx,
+                    session,
+                    RESPONSE_KEYS,
+                    false,
+                    |variables| match prepare_response(
+                        variables,
+                        event,
+                        &mut next_response,
+                        session,
+                        stash,
+                    ) {
+                        Ok(changed) => (Ok(()), changed),
+                        Err(error) => (Err(error), false),
+                    },
+                )
+                .await
+            })
+            .await
+            .map_err(|_| storage_error("pending context transaction failed"))??;
+        *response = next_response;
+        Ok(())
+    }
+}
+
+impl GrokPendingContext for GrokPendingOwner<'_> {
+    fn mark_briefing_turn<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(async move {
+            if event.event_type != HookEventType::BeforeAgent {
+                return Ok(());
+            }
+            let Some(session) = bound_grok(event)? else {
+                return Ok(());
+            };
+            let rows = self
+                .pool
+                .read_snapshot(async |tx| {
+                    session_rows(tx, SessionSelector::SessionIds(&[session]), RowLock::None).await
+                })
+                .await
+                .map_err(|_| storage_error("session activity lookup failed"))?;
+            if rows.first().is_some_and(|row| {
+                row.message_count.unwrap_or_default() <= 0
+                    && row.turn_count.unwrap_or_default() <= 0
+            }) {
+                event
+                    .metadata
+                    .insert(BRIEFING_TURN.into(), Value::Bool(true));
+            }
+            Ok(())
+        })
+    }
+
+    fn process_response<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(async move {
+            let result = self.respond(event, response, true).await;
+            if event.source == SessionSource::Grok {
+                event.metadata.remove(BRIEFING_TURN);
+                event.metadata.remove(JUST_MATERIALIZED);
+            }
+            result
+        })
+    }
+
+    fn flush_response<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(self.respond(event, response, false))
+    }
+}
+
+fn storage_error(message: &str) -> PendingContextError {
+    PendingContextError::Storage {
+        message: message.into(),
+    }
+}
+
+fn codec_error(_: QueueCodecError) -> PendingContextError {
+    storage_error("invalid pending context state")
+}
+
+fn bound_grok(event: &HookEvent) -> Result<Option<Uuid>, PendingContextError> {
+    if event.source != SessionSource::Grok {
+        return Ok(None);
+    }
+    // Ingress binds this metadata after resolving the admitted machine's session.
+    event
+        .metadata
+        .get("_platform_session_id")
+        .and_then(Value::as_str)
+        .map(|id| Uuid::parse_str(id).map_err(|_| PendingContextError::QueueUnavailable))
+        .transpose()
+}
+
+fn prepare_response(
+    variables: &mut Map<String, Value>,
+    event: &HookEvent,
+    response: &mut HookResponse,
+    session: Uuid,
+    stash: bool,
+) -> Result<bool, PendingContextError> {
+    let mut state = PendingState::from_variables(variables).map_err(codec_error)?;
+    let mut changed = stash && stash_response(&mut state, event, response, session);
+    if state.delivery.is_none() {
+        let needs_plan = variables.get(PLAN_MODE).and_then(Value::as_bool) == Some(true)
+            && variables.get(PLAN_DELIVERED).and_then(Value::as_bool) != Some(true);
+        changed |= filter_plan_directives(&mut state.briefing, needs_plan);
+    }
+    let denied = matches!(response.decision, HookDecision::Block | HookDecision::Deny);
+    let before_tool = event.event_type == HookEventType::BeforeTool;
+    let stop = matches!(
+        event.event_type,
+        HookEventType::Stop | HookEventType::SubagentStop
+    );
+    if before_tool {
+        response.context = None;
+        response.context_parts.clear();
+    }
+    if stop && !denied && state.briefing.pending().is_empty() && state.delivery.is_none() {
+        changed |= !state.turn_context.pending().is_empty();
+        state.finish_allowing_stop();
+    }
+    let can_deliver =
+        (before_tool && !denied && response.permission_decision != Some(PermissionDecision::Deny))
+            || (stop && (denied || !state.briefing.pending().is_empty()));
+    if can_deliver && delivery_id(event).is_some() {
+        let prepared = prepare_flush(
+            &mut state,
+            ADDITIONAL_CONTEXT_LIMIT,
+            split_context_piece,
+            |pieces, queued_after, limit| {
+                let delivery = render_staged_context(pieces, queued_after, limit)?;
+                Ok((delivery.text, delivery.shipped_ids))
+            },
+        )
+        .map_err(|_| PendingContextError::QueueUnavailable)?;
+        if let Some(prepared) = prepared {
+            apply_prepared(response, prepared, session)?;
+            changed = true;
+        }
+    }
+    if changed {
+        state.write_variables(variables).map_err(codec_error)?;
+    }
+    Ok(changed)
+}
+
+fn filter_plan_directives(briefing: &mut PendingQueue, needs_plan: bool) -> bool {
+    let mut keep_origin = None;
+    let mut kept_contributor = false;
+    let mut changed = false;
+    briefing.components.retain_mut(|component| {
+        let Some(directive) = component
+            .plan_directive
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        else {
+            return true;
+        };
+        let origin = page_origin(&component.id).unwrap_or(&component.id);
+        if needs_plan && keep_origin.is_none() {
+            keep_origin = Some(origin.to_owned());
+        }
+        let keep = keep_origin.as_deref() == Some(origin);
+        let previous_parts = component.parts.len();
+        component.parts.retain(|(label, text)| {
+            if !PendingComponent::is_plan_contributor(label, text, directive) {
+                return true;
+            }
+            if keep && !kept_contributor {
+                kept_contributor = true;
+                return true;
+            }
+            false
+        });
+        if previous_parts != component.parts.len() {
+            component.text = component
+                .parts
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            changed = true;
+        }
+        if keep {
+            return true;
+        }
+        component.plan_directive = None;
+        if let Some(updates) = component
+            .staged_effects
+            .get_mut("session_variables")
+            .and_then(Value::as_object_mut)
+        {
+            updates.remove(PLAN_DELIVERED);
+            if updates.is_empty() {
+                component.staged_effects.remove("session_variables");
+            }
+        }
+        changed = true;
+        !component.text.is_empty()
+            || !component.message_ids.is_empty()
+            || component
+                .staged_effects
+                .keys()
+                .any(|key| key != "session_id")
+    });
+    changed
+}
+
+fn delivery_id(event: &HookEvent) -> Option<&str> {
+    event
+        .data
+        .get("source_event_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn stash_response(
+    state: &mut PendingState,
+    event: &HookEvent,
+    response: &mut HookResponse,
+    session: Uuid,
+) -> bool {
+    let mut parts = response.context_contributors();
+    if let Some(message) = &response.system_message {
+        parts.push(("system_message".into(), message.clone()));
+    }
+    for (_, text) in &mut parts {
+        *text = python_strip(text).into();
+    }
+    parts.retain(|(_, text)| !text.is_empty());
+    if parts.is_empty() {
+        return false;
+    }
+    let text = parts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let staged_effects = response
+        .metadata
+        .remove(STAGED_EFFECTS)
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let envelope = delivery_id(event).unwrap_or("direct");
+    let (queue, id) = if event.metadata.get(JUST_MATERIALIZED) == Some(&Value::Bool(true)) {
+        (&mut state.briefing, format!("startup:{session}"))
+    } else if event.event_type == HookEventType::SessionStart {
+        (&mut state.briefing, format!("session_start:{envelope}"))
+    } else if event.metadata.get(BRIEFING_TURN) == Some(&Value::Bool(true))
+        || !staged_effects.is_empty()
+    {
+        (&mut state.briefing, format!("turn:{envelope}"))
+    } else {
+        let id = next_turn_id(&state.turn_context, envelope);
+        (&mut state.turn_context, id)
+    };
+    let previous = queue.pending().len();
+    queue.enqueue(PendingComponent {
+        id,
+        text,
+        message_ids: Vec::new(),
+        parts,
+        staged_effects,
+        plan_directive: None,
+    });
+    response.context = None;
+    response.context_parts.clear();
+    response.system_message = None;
+    queue.pending().len() != previous
+}
+
+fn next_turn_id(queue: &PendingQueue, envelope: &str) -> String {
+    let prefix = format!("ctx:{envelope}:");
+    let last = queue
+        .pending()
+        .iter()
+        .filter_map(|component| {
+            let original = super::paging::page_origin(&component.id).unwrap_or(&component.id);
+            original.strip_prefix(&prefix)?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or_default();
+    format!("{prefix}{}", last.saturating_add(1))
+}
+
+fn apply_prepared(
+    response: &mut HookResponse,
+    prepared: PreparedFlush,
+    session: Uuid,
+) -> Result<(), PendingContextError> {
+    if !prepared.text.is_empty() {
+        response.context = Some(prepared.text);
+        response.context_parts.clear();
+    }
+    if prepared.represented.is_empty() {
+        return Ok(());
+    }
+    let decode = |raw: Value| {
+        serde_json::from_value::<StagedEffects>(raw)
+            .map_err(|_| storage_error("invalid pending context receipt effects"))
+    };
+    let mut effects = match response.metadata.remove(STAGED_EFFECTS) {
+        Some(raw) => decode(raw)?,
+        None => StagedEffects::default(),
+    };
+    let mut ids = Vec::new();
+    for component in prepared.represented {
+        ids.push(component.id);
+        effects = effects.merge(&decode(Value::Object(component.staged_effects))?);
+        if !component.message_ids.is_empty() {
+            effects = effects.merge(&StagedEffects {
+                pending_message_ids: Some(json!(component.message_ids)),
+                pending_message_session_id: Some(json!(session)),
+                ..StagedEffects::default()
+            });
+        }
+    }
+    effects.grok_context_ids = Some(json!(ids));
+    effects.session_id = Some(json!(session));
+    let effects = serde_json::to_value(effects)
+        .map_err(|_| storage_error("could not encode pending context receipt"))?;
+    response.metadata.insert(STAGED_EFFECTS.into(), effects);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

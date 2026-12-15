@@ -818,8 +818,34 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
     pre-delete with final, and node with post-clean. Each checkpoint retains its review,
     evidence and approval.
+47. Engine code carries no runbook-specific concept, and teams are removed from the port
+    (Josh, 2026-12-14, through his helper gobby#23326, relayed by the coordinator gobby#23332
+    at 1:32 PM Central). Josh: "The agents still appear to be hardcoding runbook specific
+    concepts in code. Runbooks are custom and specific to user workflows. we provide rhe engine
+    and examples, but concepts like teams and team admission (not Microsoft Teams) need to be
+    further audited and removed. all we care about is whether the engine works and the yaml
+    validates. we have had so many commits addressing this issue and we still have agents
+    doing it. talk to 23332, get it fixed". On timing, earlier the same day at 12:29 PM
+    Central: "1. Rework, but after the rust runner cutover."
+    - Teams, team admission, team managers, plan-review or reviewer slots, seat hierarchy and
+      task-closure policy tied to a roster are example content. None of them belongs in `.rs`
+      or `.py` code, tests or comments, whatever it is named. Ruling 39 named the definitions;
+      this ruling extends it to the concepts they carry.
+    - What stays is generally useful engine operations (cancellation, task links, workspace
+      safety, authorization, lifecycle APIs) and generic validation of every example: syntax,
+      resolved tool and data references, and an engine dry run. Behavior tests use synthetic
+      definitions only.
+    - Every freeze note, static read and port handoff asks: "Would the behavior still make
+      sense if all example workflows, names and roles were absent?" A reader who answers no
+      returns HOLD. A name scan does not answer it.
+    - D10 and AG-5 are superseded (map-v2, "Changed on 2026-12-14"). Rust does not port
+      admit_team, check_runbook_seats, get_team or team_progress. The example pipelines,
+      agents, rules, skill text and fixtures that depend on those tools migrate first. The
+      providers are removed after that.
+    - The removal starts after the Rust runner cutover. Until then, nothing team-specific is
+      added to 0.9.0.
 
-47. Speech output engines (Josh, 2026-12-05, over Telegram to the port coordinator
+48. Speech output engines (Josh, 2026-12-05, over Telegram to the port coordinator
     gobby#23088). Item 8, about 11:06 AM Central (888ce482): "It needs to work as part of the
     port". About 11:25 AM (4df3d119): "I was thinking we build our own version of Crane into
     gobby-voice". At 12:10 PM (c16a6e55) he answered "Agreed." to the recommendation that

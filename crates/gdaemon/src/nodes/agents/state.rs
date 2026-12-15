@@ -1,11 +1,10 @@
 //! Snapshot stored at node/agents.json.
+use super::state_store::{FileRunStateStore, RunStateStore};
 use crate::node_commands::{ExitReason, ReportExit, ReportMode, ReportWorkspace, WorkspaceMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -92,44 +91,7 @@ impl AgentState {
     /// Persists the state without waking the report loop, so a report's own bookkeeping never
     /// starts another report. Call under NodeAgents::state's mutex, held through the durable rename.
     pub fn persist(&self, home: &Path) -> Result<()> {
-        let directory = home.join("node");
-        let path = directory.join("agents.json");
-        let temporary = directory.join("agents.json.tmp");
-        let bytes = serde_json::to_vec(self).context("serialize node agent state")?;
-        let result = (|| -> Result<()> {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                builder.mode(0o700);
-                builder.create(&directory)?;
-                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-            }
-            #[cfg(not(unix))]
-            builder.create(&directory)?;
-            // A singleton owns this snapshot. Discard only an interrupted temp
-            // write, never the last committed state, and never follow a temp link.
-            match fs::remove_file(&temporary) {
-                Ok(()) => (),
-                Err(error) if error.kind() == ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
-            }
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)?;
-            File::open(&directory)?.sync_all()?;
-            Ok(())
-        })();
-        result.with_context(|| format!("commit node agent state {}", path.display()))
+        FileRunStateStore::new(home).save(self)
     }
 
     /// Takes the next report revision and persists it before the report is built.

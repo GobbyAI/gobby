@@ -3,9 +3,11 @@ use crate::lifecycle::{worker_handshake::RunnerMode, worker_ops::WorkerOps};
 use crate::serve::run_form_with_runner;
 use crate::startup::{StartForm, readiness::ProductionProbes};
 use gobby_core::family::{FamilyContext, lifecycle::HookError};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::{
-    database::start_run_database,
+    database::start_migrated_run_database,
     hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
     ports::daemon_ports,
 };
@@ -51,7 +53,7 @@ impl RouteFamily<FrontDoorState> for WorkerOpsProbe {
 fn native_family_sees_worker_ops_before_bind() -> anyhow::Result<()> {
     if std::env::var_os(CHILD).is_some() {
         let error =
-            run_form_with_runner(StartForm::Worker, RunnerMode::Python, ProductionProbes::new)
+            run_form_with_runner(StartForm::Worker, RunnerMode::Rust, ProductionProbes::new)
                 .expect_err("the start hook stops startup before binding");
         assert_eq!(
             error.to_string(),
@@ -67,7 +69,23 @@ fn native_family_sees_worker_ops_before_bind() -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-    let database = start_run_database(&guard)?;
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    // Readiness must read the migrated store. This fixture needs no external services.
+    connect_readwrite_without_grant(database.url())?.execute(
+        "INSERT INTO config_store (key, value) VALUES ($1, $2) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[&"test_mode", &"true"],
+    )?;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let ports = daemon_ports(20)?.expect("free daemon ports");

@@ -1,4 +1,4 @@
-//! The Tasks family's MCP read surface: its three public servers, the ordered fragments it
+//! The Tasks family's MCP surface: its three public servers, the ordered fragments it
 //! contributes to them, and the compact task page.
 //!
 //! A server's tools list in Python's merger order. Each fragment names the slot it fills,
@@ -10,25 +10,31 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod descriptors;
+mod evidence;
 mod isoformat;
 mod listing;
+mod observed_files;
 mod ops;
 mod scope;
 mod tools;
+mod write;
 
 use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::write::WriteError;
+
 pub use listing::compact_page;
-pub(crate) use listing::{sort, task_type_filter_values};
+pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
 pub const TASKS_SERVER: &str = "gobby-tasks";
@@ -61,6 +67,10 @@ pub enum Slot {
     OpsAffectedFiles,
     OpsArtifacts,
     OpsReindex,
+    OpsDoctor,
+    OpsStats,
+    OpsValidationHistory,
+    OpsRestore,
     OpsLanding,
     HubIdentity,
     HubProjects,
@@ -154,7 +164,93 @@ pub fn read_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     ]
 }
 
-/// One server contribution whose tools read through `pool`.
+/// B0-WRITE's write fragments over the shared pool.
+pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::TasksCrud, write::crud),
+        fragment(Slot::TasksLifecycle, write::lifecycle),
+        fragment(Slot::TasksDependency, write::dependency),
+    ]
+}
+
+/// The dormant backup candidate, separate from the production registry until activation.
+pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksBackup,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::backup,
+        }),
+    }
+}
+
+/// The dormant claim candidate, separate from the production registry until activation.
+pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::TasksLifecycle,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::claim_candidate,
+        }),
+    }]
+}
+
+/// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
+/// production listing composes them; each admits only the operator.
+pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::OpsDoctor, write::doctor),
+        fragment(Slot::OpsStats, write::stats),
+        fragment(Slot::OpsValidationHistory, write::validation_history),
+        fragment(Slot::OpsRestore, write::restore),
+    ]
+}
+
+/// The observed-files candidate, separate from the production registry until activation.
+pub fn observed_files_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// Dormant task evidence reads for explicit composition.
+pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksAttestations,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: tools::attestations,
+        }),
+    }
+}
+
+/// One server contribution whose tools run over `pool`.
 struct Reads {
     server: &'static str,
     description: &'static str,
@@ -191,6 +287,17 @@ pub(crate) fn raised(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed {
         code: "EXECUTION_ERROR".into(),
         message: error.to_string(),
+    }
+}
+
+fn pool_failure(_error: PoolError) -> ToolError {
+    raised("Task storage is temporarily unavailable.")
+}
+
+fn write_failure(error: WriteError) -> ToolError {
+    match error {
+        WriteError::Transaction(TransactionError::Pool(error)) => pool_failure(error),
+        other => raised(other),
     }
 }
 
@@ -271,11 +378,68 @@ where
     F: Fn(Arc<Pool>, ToolContext, Arguments<R>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
 {
+    tool(pool, name, description, brief, handler).read_only(true)
+}
+
+/// A tool built as [`read_tool`] builds one, without the read-only mark.
+pub(crate) fn tool<R, F, Fut>(
+    pool: &Arc<Pool>,
+    name: &'static str,
+    description: &'static str,
+    brief: &'static str,
+    handler: F,
+) -> ToolDefinition
+where
+    R: Recorded,
+    F: Fn(Arc<Pool>, ToolContext, Arguments<R>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+{
     let pool = Arc::clone(pool);
     ToolDefinition::new::<Arguments<R>, _, _>(name, description, move |context, arguments| {
         let call = handler(Arc::clone(&pool), context, arguments);
         async move { call.await.map(bare) }
     })
     .brief(brief)
-    .read_only(true)
+}
+
+#[cfg(test)]
+mod error_tests {
+    use deadpool_postgres::HookError;
+    use gobby_core::postgres_pool::TransactionError;
+
+    use super::{PoolError, ToolError, WriteError, pool_failure, write_failure};
+
+    const STORAGE_UNAVAILABLE: &str = "Task storage is temporarily unavailable.";
+
+    fn assert_execution_error(error: ToolError, expected_message: &str) {
+        let ToolError::Failed { code, message } = error else {
+            panic!("expected a structured execution failure");
+        };
+        assert_eq!(code, "EXECUTION_ERROR");
+        assert_eq!(message, expected_message);
+    }
+
+    fn synthetic_pool_error() -> PoolError {
+        PoolError::RuntimeRoleUnavailable {
+            endpoint: "test-hub.invalid".into(),
+            source: HookError::message("synthetic role refusal"),
+        }
+    }
+
+    #[test]
+    fn direct_pool_failure_has_fixed_public_message() {
+        assert_execution_error(pool_failure(synthetic_pool_error()), STORAGE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn wrapped_pool_failure_has_fixed_public_message() {
+        let error = WriteError::Transaction(TransactionError::Pool(synthetic_pool_error()));
+        assert_execution_error(write_failure(error), STORAGE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn write_domain_failure_preserves_its_message() {
+        let error = WriteError::SelfDependency;
+        assert_execution_error(write_failure(error), "Task cannot depend on itself");
+    }
 }

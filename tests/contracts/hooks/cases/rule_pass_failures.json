@@ -1,0 +1,39 @@
+{
+  "kind": "rule_pass_failures",
+  "rows": {
+    "tool_state": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "systemMessage": "\nGobby Session ID: synthetic-app#1 (<session>)",
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "Workflow evaluation failed; blocking tool call for safety: RuntimeError: synthetic tool state failure"
+        }
+      }
+    },
+    "deadline": {
+      "status": 503,
+      "body": {"status": "retry", "retry_kind": "adapter_timeout"}
+    },
+    "load": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "decision": "block",
+        "reason": "Could not load session state. Try again.",
+        "_gobby_delivery_receipt": "<receipt>"
+      }
+    },
+    "stop_state": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "decision": "block",
+        "reason": "Could not reconcile claimed tasks. Try again.",
+        "_gobby_delivery_receipt": "<receipt>"
+      }
+    }
+  }
+}

@@ -62,7 +62,7 @@ pub enum AdapterStyle {
 }
 
 impl AdapterStyle {
-    fn value(self) -> &'static str {
+    pub(crate) fn value(self) -> &'static str {
         match self {
             Self::Acp => "acp",
             Self::Cli => "cli",
@@ -261,7 +261,7 @@ fn binding_model<'a>(provider: &str, model: &'a str) -> &'a str {
     native
 }
 
-fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
+pub(crate) fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
     let Some((config, model, api_base, dim)) = config.and_then(|config| {
         let (model, api_base, dim) = config.embedding_status_fields()?;
         Some((config, model, api_base, dim))
@@ -418,7 +418,7 @@ fn tool_chat_reason(name: &str, endpoint: &GenerationEndpoint) -> Option<String>
     None
 }
 
-fn display_api_base(url: &str) -> String {
+pub(crate) fn display_api_base(url: &str) -> String {
     const INVALID: &str = "[invalid]";
     let input = url.split_once('#').map_or(url, |(input, _)| input);
     let Ok(uri) = input.parse::<Uri>() else {
@@ -455,22 +455,13 @@ fn display_api_base(url: &str) -> String {
     base
 }
 
-// Python's provider registry order and the strict bundled AGY model catalog.
-const CLI_PROVIDERS: [(&str, &str); 5] = [
+// Python's provider registry order; AGY's model list is not bundled.
+pub(crate) const CLI_PROVIDERS: [(&str, &str); 5] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("droid", "Droid"),
     ("grok", "Grok"),
     ("agy", "Antigravity"),
-];
-const AGY_MODELS: [&str; 7] = [
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.1-pro",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-    "gpt-oss-120b",
 ];
 
 fn add_cli_bindings(
@@ -493,18 +484,14 @@ fn add_cli_bindings(
             _ => AdapterStyle::Cli,
         };
         if provider == "agy" {
-            let mut text_metadata = metadata;
-            text_metadata["model_catalog_source"] = json!("bundled");
-            let mut text = binding(
+            bindings.push(binding(
                 Capability::TextGenerate,
                 provider,
                 text_style,
                 reason,
-                AGY_MODELS.map(str::to_owned).into(),
-                text_metadata,
-            );
-            text.strict_models = true;
-            bindings.push(text);
+                Vec::new(),
+                metadata,
+            ));
             continue;
         }
         bindings.push(binding(

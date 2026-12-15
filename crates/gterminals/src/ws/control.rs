@@ -32,7 +32,7 @@ pub(super) fn owned<'a>(
 }
 
 fn control_result(request: &Request<'_>, control: Option<&Control>) -> Value {
-    json!({
+    let mut result = json!({
         "type": "terminal_control_result",
         "attachment_id": request.data["attachment_id"].as_str().unwrap_or_default(),
         "granted": control.is_some_and(|control| control.granted),
@@ -42,8 +42,11 @@ fn control_result(request: &Request<'_>, control: Option<&Control>) -> Value {
             // connection learns nothing.
             None => Some("stale_attachment"),
         },
-        "lease_generation": control.map(|control| control.generation),
-    })
+    });
+    if let Some(control) = control {
+        result["lease_generation"] = json!(control.generation);
+    }
+    result
 }
 
 pub(super) async fn take(request: Request<'_>) -> Result<(), WsHandlerError> {

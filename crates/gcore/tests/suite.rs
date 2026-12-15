@@ -26,11 +26,18 @@ mod domain_error_internal;
 #[path = "domain_error_python.rs"]
 mod domain_error_python;
 
+#[path = "json_depth.rs"]
+mod json_depth;
+
 #[path = "json_dumps.rs"]
 mod json_dumps;
 
 #[path = "mcp_contract.rs"]
 mod mcp_contract;
+
+#[cfg(feature = "postgres-pool")]
+#[path = "project_fence.rs"]
+mod project_fence;
 
 #[cfg(unix)]
 #[path = "project_metadata.rs"]
@@ -46,6 +53,9 @@ mod route_claims;
 #[cfg(feature = "postgres-pool")]
 #[path = "session_variables.rs"]
 mod session_variables;
+
+#[path = "terminal_output.rs"]
+mod terminal_output;
 
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;

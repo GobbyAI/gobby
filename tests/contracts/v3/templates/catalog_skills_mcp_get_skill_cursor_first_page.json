@@ -48,7 +48,8 @@
       "order": "set"
     }
   ],
-  "mask": [
+  "b64json_answers": [
     "/response/result/page/next_cursor"
-  ]
+  ],
+  "mask": []
 }

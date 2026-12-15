@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -1925,6 +1925,26 @@
           "default": 300.0,
           "description": "Timeout for each per-file graph/vector projection sync command"
         },
+        "codex_hook_observations.pending_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum complete rollout size for pending shell workdir evidence"
+        },
+        "codex_hook_observations.tail_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum rollout tail size for completed commands and reasoning effort"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",
@@ -2013,7 +2033,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 256000,
+          "default": 225000,
           "description": "Tool-block threshold for standard and unknown context windows"
         },
         "context_handoff.extended_block_tokens": {
@@ -3032,6 +3052,16 @@
           "default": [],
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
+        },
+        "hooks.claude_saved_result_bytes": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
         "hooks.provider_timeout": {
           "type": "integer",
@@ -4444,6 +4474,58 @@
           "default": 30,
           "description": "Minutes of inactivity before active sessions are marked idle"
         },
+        "session_lifecycle.agy_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain"
+        },
+        "session_lifecycle.claude_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Claude Code transcripts; unset uses ~/.claude/projects"
+        },
+        "session_lifecycle.codex_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Codex transcripts; unset uses ~/.codex/sessions"
+        },
+        "session_lifecycle.droid_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Droid transcripts; unset uses ~/.factory/sessions"
+        },
         "session_lifecycle.expire_check_interval_minutes": {
           "type": "integer",
           "namespace": "session_lifecycle",
@@ -4453,6 +4535,19 @@
           "machineExport": false,
           "default": 60,
           "description": "How often to check for stale sessions (minutes)"
+        },
+        "session_lifecycle.grok_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions"
         },
         "session_lifecycle.stale_session_timeout_hours": {
           "type": "integer",
@@ -4977,6 +5072,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable gterm host supervision for native terminals."
+        },
+        "terminal_host.frame_attach_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Maximum wait for the host to acknowledge a frame attachment."
         },
         "terminal_host.health_interval_seconds": {
           "type": "number",
@@ -6063,6 +6168,26 @@
           "default": 180,
           "description": "Maximum text characters per TTS synthesis chunk before splitting on clause boundaries or whitespace."
         },
+        "voice.tts_crane_reference_max_bytes": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine."
+        },
+        "voice.tts_crane_reply_queue_capacity": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1,
+          "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine."
+        },
         "voice.tts_crane_url": {
           "type": "string",
           "namespace": "voice",
@@ -6398,6 +6523,19 @@
           "machineExport": false,
           "default": true,
           "description": "Enable workflow engine"
+        },
+        "workflow.tdd_skill": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": "test-driven-development",
+          "description": "Skill loaded for claimed tasks that require test-driven development"
         },
         "workflow.timeout": {
           "type": "number",

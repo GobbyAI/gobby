@@ -1,6 +1,9 @@
 //! Path- and operation-scoped filesystem fallback for indexed navigation
 //! (`code_navigation_recovery.py:96-152,155-624`).
 
+mod outcome;
+pub(crate) use outcome::annotate_navigation_outcome;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -10,7 +13,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_core::git_child::GitExit;
-use gobby_core::tool_outcomes::tool_outcome_from_data;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -19,7 +21,6 @@ use crate::normalize::path_scope::{
     code_navigation_may_touch_project, current_project_root, current_tool_cwd,
     shares_git_repository,
 };
-use crate::normalize::pyre::{py_splitlines, py_strip};
 use crate::normalize::segments::truthy;
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend, PathKind};
 
@@ -41,14 +42,6 @@ const INDEX_EXCLUDED_DIRS: [&str; 16] = [
     ".nuxt",
     "coverage",
     ".cache",
-];
-const OUTPUT_TEXT_FIELDS: [&str; 6] = [
-    "output",
-    "stdout",
-    "stderr",
-    "output_for_prompt",
-    "error",
-    "message",
 ];
 /// The bytes of a whole-file read that may be scanned to prove it short.
 pub(crate) const LINE_COUNT_SCAN_LIMIT: usize = 262_144;
@@ -405,109 +398,8 @@ fn newlines(data: &[u8]) -> u64 {
     data.iter().filter(|&&byte| byte == b'\n').count() as u64
 }
 
-/// Record gcode attempts, verified results, and the scopes that fail open.
-///
-/// An attempted scope stays open until verified gcode output arrives, and a reported
-/// failure opens its scope for the turn. Typed outages and a successful navigation that
-/// shows no covering symbol open scope only for output that only gcode printed, which
-/// needs `parse_shell_command`; until its port lands no output qualifies (coordinator
-/// ruling 81e0482e, recorded in `docs/port/record.md`).
-pub(crate) fn annotate_navigation_outcome(data: &mut Map<String, Value>) {
-    for field in [
-        "canonical_code_index_attempts",
-        "canonical_code_index_verified",
-        "canonical_code_index_recovery",
-    ] {
-        data.remove(field);
-    }
-    let attempts: Vec<Value> = match data.get("canonical_code_navigation_segments") {
-        Some(Value::Array(segments)) => segments
-            .iter()
-            .filter(|segment| {
-                segment
-                    .get("canonical_code_index_navigation")
-                    .is_some_and(truthy)
-                    && segment.get("canonical_file_paths").is_some_and(truthy)
-            })
-            .map(scope)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if attempts.is_empty() {
-        return;
-    }
-    let text = output_text(data);
-    let codes = gcode_error_codes(&text);
-    let failed = !codes.is_empty()
-        || tool_outcome_from_data(&Value::Object(data.clone())).succeeded() == Some(false);
-    let recovery = if failed { attempts.clone() } else { Vec::new() };
-    let verified = if failed || py_strip(&text).is_empty() {
-        Vec::new()
-    } else {
-        attempts.clone()
-    };
-    data.insert(
-        "canonical_code_index_attempts".into(),
-        Value::Array(attempts),
-    );
-    data.insert(
-        "canonical_code_index_verified".into(),
-        Value::Array(verified),
-    );
-    data.insert(
-        "canonical_code_index_recovery".into(),
-        Value::Array(recovery),
-    );
-}
-
-fn scope(segment: &Value) -> Value {
-    let action = if segment.get("canonical_code_index_command") == Some(&json!("gcode tree")) {
-        json!("enumerate")
-    } else {
-        segment
-            .get("canonical_code_navigation_action")
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    let paths = segment
-        .get("canonical_file_paths")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    json!({"action": action, "paths": paths})
-}
-
-/// Shell output from every provider carrier, joined into gcode's line contract.
-fn output_text(data: &Map<String, Value>) -> String {
-    let mut texts = Vec::new();
-    for field in ["tool_output", "error", "error_details"] {
-        match data.get(field) {
-            Some(Value::String(text)) => texts.push(text.clone()),
-            Some(value) if is_gcode_error(value) => texts.push(value.to_string()),
-            Some(Value::Object(fields)) => texts.extend(
-                OUTPUT_TEXT_FIELDS
-                    .iter()
-                    .filter_map(|name| fields.get(*name)?.as_str().map(str::to_owned)),
-            ),
-            _ => {}
-        }
-    }
-    texts.join("\n")
-}
-
-fn is_gcode_error(payload: &Value) -> bool {
-    payload.get("error").is_some_and(Value::is_string)
-        && payload.get("message").is_some_and(Value::is_string)
-}
-
-/// Error codes from gcode's one-line JSON failure contract.
-fn gcode_error_codes(text: &str) -> Vec<String> {
-    py_splitlines(text)
-        .into_iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(is_gcode_error)
-        .filter_map(|payload| payload["error"].as_str().map(str::to_owned))
-        .collect()
-}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NavigationConditionError;
 
 /// Whether some enforced navigation segment qualifies for neither an exemption nor a
 /// recovered scope.
@@ -515,9 +407,9 @@ pub(crate) fn navigation_requires_index<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     data: &Map<String, Value>,
     variables: &Map<String, Value>,
-    action: Option<&str>,
+    action: Option<&Value>,
     broad_only: bool,
-) -> bool {
+) -> Result<bool, NavigationConditionError> {
     let own = [Value::Object(data.clone())];
     let segments: &[Value] = match data.get("canonical_code_navigation_segments") {
         Some(Value::Array(segments)) if !segments.is_empty() => segments,
@@ -527,25 +419,30 @@ pub(crate) fn navigation_requires_index<B: NodeCheckoutBackend>(
     // exempts nothing it would not exempt without a cwd.
     let cwd = current_tool_cwd(reads, data).ok().flatten();
     let mut written = BTreeSet::new();
-    for path in list(variables, "turn_written_paths") {
-        let raw = path.as_str().unwrap_or_default();
-        let resolved = reads.resolve_tool_path(raw, cwd.as_deref()).ok().flatten();
-        written.insert(resolved.map_or_else(|| raw.to_owned(), |p| p.to_string_lossy().into()));
+    if let Some(paths) = variables.get("turn_written_paths") {
+        for path in paths.as_array().ok_or(NavigationConditionError)? {
+            let raw = path.as_str().ok_or(NavigationConditionError)?;
+            let resolved = reads.resolve_tool_path(raw, cwd.as_deref()).ok().flatten();
+            written.insert(resolved.map_or_else(|| raw.to_owned(), |p| p.to_string_lossy().into()));
+        }
     }
-    let opened = opened_scopes(variables);
-    let mut ignored: Option<BTreeSet<PathBuf>> = None;
+    let opened = opened_scopes(variables)?;
+    let mut ignored = None;
     for segment in segments {
+        let segment = segment.as_object().ok_or(NavigationConditionError)?;
         let flag = |key: &str| segment.get(key).is_some_and(truthy);
-        let Some(operation) = segment
-            .get("canonical_code_navigation_action")
-            .filter(|value| truthy(value))
-            .and_then(Value::as_str)
-        else {
+        let Some(operation) = segment.get("canonical_code_navigation_action") else {
             continue;
         };
-        if action.is_some_and(|action| action != operation)
-            || (broad_only && !flag("canonical_code_navigation_broad"))
-        {
+        // A text filter can exclude a nontext operation, and a text operation
+        // cannot match a nontext filter. Two nontext values still reach the error.
+        if action.is_some_and(|action| {
+            (action.is_string() || operation.is_string()) && action != operation
+        }) {
+            continue;
+        }
+        let operation = operation.as_str().ok_or(NavigationConditionError)?;
+        if operation.is_empty() || (broad_only && !flag("canonical_code_navigation_broad")) {
             continue;
         }
         if flag("canonical_code_index_navigation")
@@ -568,37 +465,56 @@ pub(crate) fn navigation_requires_index<B: NodeCheckoutBackend>(
         {
             continue;
         }
-        let paths: Vec<&str> = list(segment, "canonical_file_paths")
+        let paths = condition_items(segment.get("canonical_file_paths"))?
             .iter()
-            .map(|path| path.as_str().unwrap_or_default())
-            .collect();
+            .map(|path| path.as_str().ok_or(NavigationConditionError))
+            .collect::<Result<Vec<_>, _>>()?;
         if !paths.is_empty() && paths.iter().all(|path| written.contains(*path)) {
             continue;
         }
-        if !paths.is_empty()
-            && paths
-                .iter()
-                .all(|path| opened.iter().any(|record| opens(record, operation, path)))
-        {
-            continue;
+        if !paths.is_empty() {
+            let mut all_open = true;
+            for path in paths {
+                let mut opened_path = false;
+                for record in &opened {
+                    if opens(record, operation, path)? {
+                        opened_path = true;
+                        break;
+                    }
+                }
+                if !opened_path {
+                    all_open = false;
+                    break;
+                }
+            }
+            if all_open {
+                continue;
+            }
         }
         if let Some(Value::Array(candidates)) =
             segment.get("canonical_code_navigation_ignore_candidates")
         {
-            let ignored = ignored.get_or_insert_with(|| {
-                let every: BTreeSet<PathBuf> = segments
-                    .iter()
-                    .flat_map(|other| list(other, "canonical_code_navigation_ignore_candidates"))
-                    .filter_map(|path| path.as_str().map(PathBuf::from))
-                    .collect();
-                match current_project_root(reads, data) {
-                    Ok(root) => {
-                        let every: Vec<_> = every.into_iter().collect();
-                        ignored_targets(reads, root.as_deref(), &every)
+            let ignored = ignored
+                .get_or_insert_with(|| {
+                    let mut paths = BTreeSet::new();
+                    for other in segments {
+                        let other = other.as_object().ok_or(NavigationConditionError)?;
+                        for path in condition_items(
+                            other.get("canonical_code_navigation_ignore_candidates"),
+                        )? {
+                            paths.insert(PathBuf::from(
+                                path.as_str().ok_or(NavigationConditionError)?,
+                            ));
+                        }
                     }
-                    Err(_) => BTreeSet::new(),
-                }
-            });
+                    let paths: Vec<_> = paths.into_iter().collect();
+                    Ok::<_, NavigationConditionError>(match current_project_root(reads, data) {
+                        Ok(root) => ignored_targets(reads, root.as_deref(), &paths),
+                        Err(_) => BTreeSet::new(),
+                    })
+                })
+                .as_ref()
+                .map_err(|_| NavigationConditionError)?;
             if candidates.iter().all(|path| {
                 path.as_str()
                     .is_some_and(|path| ignored.contains(Path::new(path)))
@@ -606,66 +522,65 @@ pub(crate) fn navigation_requires_index<B: NodeCheckoutBackend>(
                 continue;
             }
         }
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
-fn list<'v>(value: &'v impl MapLike, key: &str) -> &'v [Value] {
-    match value.field(key) {
-        Some(Value::Array(items)) => items,
-        _ => &[],
-    }
-}
-
-/// Field access shared by event maps and segment values.
-trait MapLike {
-    fn field(&self, key: &str) -> Option<&Value>;
-}
-
-impl MapLike for Map<String, Value> {
-    fn field(&self, key: &str) -> Option<&Value> {
-        self.get(key)
-    }
-}
-
-impl MapLike for Value {
-    fn field(&self, key: &str) -> Option<&Value> {
-        self.get(key)
+fn condition_items(value: Option<&Value>) -> Result<&[Value], NavigationConditionError> {
+    match value {
+        Some(Value::Array(items)) => Ok(items),
+        Some(value) if truthy(value) => Err(NavigationConditionError),
+        _ => Ok(&[]),
     }
 }
 
 /// Recovered scopes plus gcode attempts that never produced verified output.
-fn opened_scopes(variables: &Map<String, Value>) -> Vec<&Map<String, Value>> {
-    let attempts = list(variables, "code_index_attempts");
-    let verified = list(variables, "code_index_verified");
+fn opened_scopes(
+    variables: &Map<String, Value>,
+) -> Result<Vec<&Map<String, Value>>, NavigationConditionError> {
+    let attempts = condition_items(variables.get("code_index_attempts"))?;
+    let verified = if attempts.is_empty() {
+        &[]
+    } else {
+        condition_items(variables.get("code_index_verified"))?
+    };
     let count = |records: &[Value], record: &Value| records.iter().filter(|r| *r == record).count();
     let unverified = attempts
         .iter()
         .filter(|record| count(attempts, record) > count(verified, record));
-    list(variables, "code_index_recoveries")
+    Ok(condition_items(variables.get("code_index_recoveries"))?
         .iter()
         .chain(unverified)
         .filter_map(Value::as_object)
-        .collect()
+        .collect())
 }
 
-fn opens(record: &Map<String, Value>, operation: &str, path: &str) -> bool {
-    let mut targets = list(record, "paths").iter().filter_map(Value::as_str);
-    // `PurePath.is_relative_to`: a relative target such as `.` never holds an absolute path,
-    // though `Path::starts_with` accepts its empty form.
-    let within = |target: &str| {
-        let (path, target) = (pure(Path::new(path)), pure(Path::new(target)));
-        path.has_root() == target.has_root() && path.starts_with(target)
-    };
+fn opens(
+    record: &Map<String, Value>,
+    operation: &str,
+    path: &str,
+) -> Result<bool, NavigationConditionError> {
     let action = record.get("action").and_then(Value::as_str);
-    if action == Some("outage") {
-        return targets.any(within);
+    let outage = action == Some("outage");
+    if !outage && action != Some(operation) {
+        return Ok(false);
     }
-    action == Some(operation)
-        && targets.any(|target| path == target || (operation != "read" && within(target)))
+    for target in condition_items(record.get("paths"))? {
+        if !outage && target.as_str() == Some(path) {
+            return Ok(true);
+        }
+        if outage || operation != "read" {
+            let target = target.as_str().ok_or(NavigationConditionError)?;
+            // A relative scope such as `.` never contains an absolute path.
+            let (path, target) = (pure(Path::new(path)), pure(Path::new(target)));
+            if path.has_root() == target.has_root() && path.starts_with(target) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
-
 /// Resolve each navigation segment's paths and scope before rules see the aggregate.
 pub(crate) fn annotate_navigation<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
@@ -705,7 +620,11 @@ pub(crate) fn annotate_navigation<B: NodeCheckoutBackend>(
             segment_paths.push(Vec::new());
             continue;
         };
-        let paths = list(segment, "canonical_file_paths").to_vec();
+        let paths = segment
+            .get("canonical_file_paths")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let mut base = cwd.clone();
         if segment
             .get("canonical_code_index_navigation")
@@ -875,10 +794,13 @@ mod tests {
         };
         for action in ["outage", "search"] {
             assert!(
-                !opens(&record(action), "search", "/repo/src/x.rs"),
+                !opens(&record(action), "search", "/repo/src/x.rs").expect("valid scope record"),
                 "{action}"
             );
-            assert!(opens(&record(action), "search", "src/x.rs"), "{action}");
+            assert!(
+                opens(&record(action), "search", "src/x.rs").expect("valid scope record"),
+                "{action}"
+            );
         }
     }
 }
