@@ -1,5 +1,5 @@
-//! Dormant binder from the Sessions model-window seam to the AI family's lookup.
-//! Nothing constructs it until the processor and the transcript persist are bound.
+//! Binder from the Sessions model-window seam to the AI family's lookup. The bound
+//! transcript-processing step constructs it for its transcript persist.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

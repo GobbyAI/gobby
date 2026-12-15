@@ -18,8 +18,11 @@ use gobby_core::files_home::held_folder::HeldFolder;
 use uuid::Uuid;
 
 use crate::transcripts::archive::decompress_archive;
-use crate::transcripts::gzip_seek::{DEFAULT_BLOCK_SIZE, write_blocked_gzip};
-use crate::transcripts::raw_read::{archive_file_name, held_error, open_regular_io, resolve_root};
+use crate::transcripts::gzip_seek::{DEFAULT_BLOCK_SIZE, StagedGzip, stage_blocked_gzip};
+use crate::transcripts::raw_read::{
+    ConfinedPrimary, TranscriptReferenceError, archive_file_name, held_error, open_regular_io,
+    resolve_root,
+};
 
 /// The two filesystem calls publication makes, so a test can inject a filesystem without
 /// a no-replace rename, a racing writer or a failing copy.
@@ -96,11 +99,80 @@ pub fn backup_transcript(
     transcript_path: &Path,
     archive_dir: &Path,
 ) -> Option<PathBuf> {
+    stage_backup(external_id, transcript_path, archive_dir, || {
+        open_regular_io(transcript_path)
+    })?
+    .publish()
+}
+
+/// As [`backup_transcript`], for a transcript that must lie inside `roots`: the source is
+/// opened through its held folder, so no component of its path can be swapped for a link
+/// between the check and the open. A transcript outside every root is not backed up.
+pub fn backup_confined_transcript(
+    external_id: &str,
+    transcript_path: &Path,
+    roots: &[PathBuf],
+    archive_dir: &Path,
+) -> Option<PathBuf> {
+    stage_confined_backup(external_id, transcript_path, roots, archive_dir)?.publish()
+}
+
+/// A backup archive written to a hidden file in the archive folder and not yet published.
+/// Dropped unpublished, as a cancelled caller drops it, it removes that file.
+pub struct StagedBackup {
+    archive: StagedGzip,
+    destination: PathBuf,
+}
+
+impl StagedBackup {
+    /// Renames the staged archive into place with its seek index and answers its path, or
+    /// None when publication fails.
+    pub fn publish(self) -> Option<PathBuf> {
+        if let Err(error) = self.archive.publish() {
+            tracing::warn!(%error, path = %self.destination.display(), "Could not publish transcript backup");
+            return None;
+        }
+        tracing::debug!(path = %self.destination.display(), "Published transcript backup");
+        Some(self.destination)
+    }
+}
+
+/// As [`backup_confined_transcript`], up to the publication: the archive is written but only
+/// [`StagedBackup::publish`] puts it in place.
+pub fn stage_confined_backup(
+    external_id: &str,
+    transcript_path: &Path,
+    roots: &[PathBuf],
+    archive_dir: &Path,
+) -> Option<StagedBackup> {
+    stage_backup(external_id, transcript_path, archive_dir, || {
+        ConfinedPrimary::new(transcript_path.to_path_buf(), roots)
+            .and_then(|primary| primary.open())
+            .map_err(|error| match error {
+                TranscriptReferenceError::Unreadable(error) => error,
+                TranscriptReferenceError::Missing | TranscriptReferenceError::NoTranscript => {
+                    io::ErrorKind::NotFound.into()
+                }
+                TranscriptReferenceError::OutsideRoots
+                | TranscriptReferenceError::ForeignMachine => io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "transcript is outside the transcript folders",
+                ),
+            })
+    })
+}
+
+fn stage_backup(
+    external_id: &str,
+    transcript_path: &Path,
+    archive_dir: &Path,
+    open: impl FnOnce() -> io::Result<File>,
+) -> Option<StagedBackup> {
     let Some(name) = archive_file_name(external_id) else {
         tracing::warn!("Transcript backup refused an invalid archive ID");
         return None;
     };
-    let source = match open_regular_io(transcript_path) {
+    let source = match open() {
         Ok(source) => source,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             tracing::debug!(path = %transcript_path.display(), "Transcript backup source is missing");
@@ -112,45 +184,19 @@ pub fn backup_transcript(
         }
     };
     let destination = archive_dir.join(name);
-    if let Err(error) = write_blocked_gzip(
+    match stage_blocked_gzip(
         &mut BufReader::new(source),
         &destination,
         DEFAULT_BLOCK_SIZE,
     ) {
-        tracing::warn!(%error, path = %destination.display(), "Could not publish transcript backup");
-        return None;
-    }
-    tracing::debug!(path = %destination.display(), "Published transcript backup");
-    Some(destination)
-}
-
-/// As [`backup_transcript`], for a transcript that must lie inside `roots`.
-pub fn backup_confined_transcript(
-    _external_id: &str,
-    _transcript_path: &Path,
-    _roots: &[PathBuf],
-    _archive_dir: &Path,
-) -> Option<PathBuf> {
-    None
-}
-
-/// A confined backup written but not yet published.
-pub struct StagedBackup(PathBuf);
-
-/// Writes `transcript_path`'s backup without publishing it.
-pub fn stage_confined_backup(
-    external_id: &str,
-    transcript_path: &Path,
-    roots: &[PathBuf],
-    archive_dir: &Path,
-) -> Option<StagedBackup> {
-    backup_confined_transcript(external_id, transcript_path, roots, archive_dir).map(StagedBackup)
-}
-
-impl StagedBackup {
-    /// Publishes the staged archive and answers where it is.
-    pub fn publish(self) -> Option<PathBuf> {
-        Some(self.0)
+        Ok(archive) => Some(StagedBackup {
+            archive,
+            destination,
+        }),
+        Err(error) => {
+            tracing::warn!(%error, path = %destination.display(), "Could not publish transcript backup");
+            None
+        }
     }
 }
 
