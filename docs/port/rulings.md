@@ -883,3 +883,31 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       items. CP-FINAL-CUT keeps `voice.tts_device`, which the local engine reads. Sources:
       session-23088/josh-decisions-dec5.md and session-22918/VOICE/amendment-dec5-own-binary.md,
       amendment-dec5-remove-chatterbox.md.
+
+49. Family checkpoint cuts (Josh, 2026-12-14, over Telegram to the port coordinator
+    gobby#23332): At 1:23 PM Central, asked whether the coordinator should run each family's
+    cutover once its proof was green and its backup was restore-tested, Josh answered
+    "1. You do it. As long as we have a valid pgdump and a push before we are good." At about
+    4:34 PM Central, he said "1. Yes. We should be doing this with strangler fig pattern. The more
+    code we port to rust the less problems we have with python. Everything runs faster." At about
+    4:35 PM Central, he said "Not just port, make live." At 4:41 PM Central, the coordinator asked
+    "1. Should each ready family be its own checkpoint, with me approving and running its cut
+    after a restore-tested dump and a push? Checkpoint cuts are yours today; until you answer, I
+    run only the runner cutover." and "2. Should the one Compare day before each native cut stay?
+    If you say drop it, families go live the day they are ready." At about 4:43 PM Central, Josh
+    answered "1. Yes" and "2. No."
+
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Each ready family is its own checkpoint. The port coordinator approves and runs its cut
+      once the dormant code has landed, its activation dependencies are met and its proof is
+      green. Before each cut, the coordinator takes and restore-tests a full PostgreSQL hub dump
+      per [backup.md](backup.md) and pushes `0.9.0` with verification enabled.
+    - Drop the required live Compare day before a family's native cut. The family goes live
+      when ready. The parity proof, corpus replay and forward rehearsal still apply.
+    - Non-family checkpoint cuts, daemon restarts outside a cut, guard toggles and restores into
+      the live hub remain under Josh's authority.
+    - For ready-family cuts, this supersedes ruling 14's separate go/no-go review pause with Josh
+      and the corresponding reference to ruling 14 in ruling 20. The family cut is still a
+      checkpoint cutover for binary promotion and schema steps. It supersedes D13's live Compare
+      day and the provision that retained it in ruling 36. Ruling 36 already superseded ruling
+      14's rollback provisions and continues to govern fix-forward, backups and recovery.
