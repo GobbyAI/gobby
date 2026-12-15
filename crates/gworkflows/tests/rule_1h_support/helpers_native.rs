@@ -30,7 +30,9 @@ use gobby_workflows::condition::rule_queries::{
     SessionRecord, SessionRole,
 };
 use gobby_workflows::condition::value::Value as Native;
-use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
+use gobby_workflows::condition::{
+    Args, Condition, HelperError, HelperFuture, ParseCause, Parser, Scope,
+};
 use gobby_workflows::normalize::python_source::{
     DepthLimit, ExpressionAst, PythonSourceError, parse_expression, parse_module,
 };
@@ -79,6 +81,7 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
         HelperCase::PosixCommand => return Some(posix_command(input)),
         HelperCase::DefinitionPins => return Some(definition_pins(input)),
         HelperCase::ReadDefinition => return Some(read_definition(input, seam)),
+        HelperCase::RemoteFetch => return Some(runtime.block_on(remote_fetch(input))),
         _ => {}
     }
     let bound = matches!(
@@ -97,6 +100,34 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
     let mut queries = Scripted { seam };
     let mut reads = Reads::new(&mut queries);
     Some(runtime.block_on(answer(case, input, &mut reads)))
+}
+
+struct RemoteFetchScope(Native);
+
+impl Scope for RemoteFetchScope {
+    fn variable(&self, name: &str) -> Option<Native> {
+        (name == "command").then(|| self.0.clone())
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == "remote_fetch_execution"
+    }
+
+    fn call<'a>(&'a mut self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+        Box::pin(ready(Err(HelperError::UnavailableReader)))
+    }
+}
+
+async fn remote_fetch(input: &Value) -> Outcome {
+    let vocabulary = |name: &str| name == "remote_fetch_execution";
+    let condition = Condition::prepare("remote_fetch_execution(command)", &vocabulary)
+        .expect("remote fetch condition is valid");
+    let command = Native::from_json(&input["command"]).expect("remote fetch input is shallow");
+    condition
+        .evaluate(&mut RemoteFetchScope(command))
+        .await
+        .map(|value| value.to_json())
+        .map_err(|_| Failure::Unavailable)
 }
 
 async fn answer(case: HelperCase, input: &Value, reads: &mut Reads<'_, Scripted<'_>>) -> Outcome {

@@ -1,8 +1,12 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+mod embedding_generation;
+pub(crate) use embedding_generation::ServingRegistration;
+pub use embedding_generation::{ServingConsumer, ServingSource};
+
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,7 +79,10 @@ use gobby_runtime::active_credentials::ActiveCredentials;
 #[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
-pub use doors::serve_doors;
+#[cfg(test)]
+use doors::bind_addr;
+use doors::bind_listeners;
+pub use doors::{companion_addr, plaintext_allowed, serve_doors};
 #[cfg(unix)]
 use doors::{shutdown_signal, signal_stop};
 pub use entry::run;
@@ -513,7 +520,8 @@ where
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
         // the family refuses a node's question as admission unavailable.
-        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
+        if let Err(error) = &machine_id {
             tracing::warn!(
                 target: TARGET,
                 "gdaemon serve: node admission is unavailable: {error}"
@@ -645,6 +653,21 @@ where
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
+            if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
+                let daemon_id = machine_id
+                    .as_deref()
+                    .ok()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok());
+                if let Some(daemon_id) = daemon_id {
+                    supervisor = supervisor.with_embedding_serving(ServingRegistration::new(
+                        Arc::clone(&pool),
+                        consumer,
+                        daemon_id,
+                    ));
+                } else {
+                    tracing::warn!(target: TARGET, "embedding serving requires a UUID machine ID");
+                }
+            }
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
@@ -825,67 +848,6 @@ pub async fn bind(
             ws_listener,
         })
         .collect())
-}
-
-async fn bind_listeners(host: &str, port: u16, tls_mode: TlsMode) -> Result<Vec<TcpListener>> {
-    let addr = bind_addr(host, port).await?;
-    // The bootstrap reader accepts a plaintext `localhost` by name; the resolver can answer it
-    // with any address.
-    if tls_mode == TlsMode::Off && !plaintext_allowed(addr.ip()) {
-        anyhow::bail!(
-            "refusing to bind {host}:{port} at {addr}: with front_door.tls.mode off, the front \
-             door binds only a loopback address"
-        );
-    }
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {host}:{port}"))?;
-    let bound = listener
-        .local_addr()
-        .context("bound listener has no address")?;
-    let mut listeners = vec![listener];
-    if let Some(companion) = companion_addr(bound) {
-        let listener = TcpListener::bind(companion)
-            .await
-            .with_context(|| format!("failed to bind the loopback companion {companion}"))?;
-        listeners.push(listener);
-    }
-    Ok(listeners)
-}
-
-/// The loopback address of the same family and port a concrete non-loopback
-/// bind adds. A wildcard or loopback bind already accepts loopback and gets none.
-pub fn companion_addr(bound: SocketAddr) -> Option<SocketAddr> {
-    let ip = bound.ip();
-    if ip.is_unspecified() || ip.is_loopback() {
-        return None;
-    }
-    let loopback = match ip {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-    };
-    Some(SocketAddr::new(loopback, bound.port()))
-}
-
-/// Whether a connection that did not open with a TLS handshake may be served
-/// in plaintext: only from loopback, counting IPv4-mapped IPv6 peers.
-pub fn plaintext_allowed(peer: IpAddr) -> bool {
-    peer.to_canonical().is_loopback()
-}
-
-/// The address `host` binds, chosen as the Python daemon's uvicorn chooses it: an
-/// IPv6 literal binds IPv6 and anything else binds IPv4, so `localhost` is
-/// `127.0.0.1` even where the resolver lists `::1` first.
-async fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    let ipv6 = host.contains(':');
-    tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("failed to resolve bind host {host}"))?
-        .find(|addr| addr.is_ipv6() == ipv6)
-        .with_context(|| {
-            let family = if ipv6 { "IPv6" } else { "IPv4" };
-            format!("bind host {host} has no {family} address")
-        })
 }
 
 /// Serve every listener until `shutdown` resolves. With `tls`, a connection

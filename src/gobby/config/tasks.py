@@ -525,6 +525,18 @@ class WorkflowConfig(BaseModel):
         default=True,
         description="Enable workflow engine",
     )
+    ownership_release_lock_timeout_ms: int = Field(
+        default=1000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL lock timeout in milliseconds for releasing task ownership",
+    )
+    ownership_release_statement_timeout_ms: int = Field(
+        default=5000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL statement timeout in milliseconds for releasing task ownership",
+    )
     tdd_skill: StrictStr | None = Field(
         default_factory=workflow_tdd_skill_default,
         description="Skill loaded for claimed tasks that require test-driven development",

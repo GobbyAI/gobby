@@ -18,7 +18,8 @@ use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_tasks::detail::{
-    get_session_tasks, get_task, get_task_sessions, read_task_durable_stop_wait, task_comments,
+    get_session_tasks, get_task, get_task_sessions, get_worked_on_task,
+    read_task_durable_stop_wait, task_comments,
 };
 use gobby_tasks::diff::{DiffRequest, get_task_diff, task_diff_page};
 use gobby_tasks::files::{find_file_overlaps, get_affected_files, get_artifacts};
@@ -486,6 +487,28 @@ fn get_session_tasks_matches_python() -> Result<()> {
             get_task_sessions(&client, "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c41").await?,
             recorded(touched.1)["result"],
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn get_worked_on_task_matches_python() -> Result<()> {
+    with_database(async |client| {
+        client
+            .batch_execute(include_str!("fixtures/worked_on.sql"))
+            .await?;
+        // SessionTaskManager.get_worked_on_task followed by Task.to_dict on the same seed.
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("fixtures/worked_on_python.json"))?;
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let session = case["session_id"].as_str().expect("case session ID");
+            let task_id = case["task_id"].as_str();
+            let actual = get_worked_on_task(&client, session, task_id)
+                .await?
+                .map_or(Value::Null, Value::Object);
+            assert_eq!(actual, case["result"], "{name}");
+        }
         Ok(())
     })
 }

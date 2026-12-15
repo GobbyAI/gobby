@@ -54,6 +54,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 [dev-dependencies]
 anyhow = "1"
 futures-util = "0.3"
+gobby-test-support = { path = "../gtest-support" }
 http-body-util = "0.1"
 log = "0.4"
 tempfile = "3"

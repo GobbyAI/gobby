@@ -150,6 +150,16 @@ name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "embedding_generation_binding"
+path = "tests/embedding_generation_binding.rs"
+required-features = ["postgres-pool"]
+
+[[test]]
+name = "embedding_generation_state"
+path = "tests/embedding_generation_state.rs"
+required-features = ["postgres-pool"]
+
+[[test]]
 name = "keyword_backend"
 path = "tests/keyword_backend.rs"
 required-features = ["search"]

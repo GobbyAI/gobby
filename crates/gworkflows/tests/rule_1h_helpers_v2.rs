@@ -432,54 +432,78 @@ fn helper_read_limits_match_python() -> Result<(), String> {
     Ok(())
 }
 
-// Keep the shell-helper pending cases executable and the pending inventory
-// explicit until their owning green binds them.
-type PendingCase = fn() -> Result<(), String>;
-
-const SHELL_HELPERS_PENDING: &[(&str, PendingCase)] =
-    &[("remote_fetch_read_limits", remote_fetch_read_limits)];
-
 #[test]
-fn shell_helpers_pending_inventory_is_exact() {
-    let names: Vec<_> = SHELL_HELPERS_PENDING
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    assert_eq!(names, ["remote_fetch_read_limits"]);
-}
-
-#[test]
-fn shell_helpers_pending_rows_remain_unbound() -> Result<(), String> {
-    // A newly bound pending helper must remove its entry and run the saved
-    // parity rows. Keep the owning stage's ratchet green until that point.
-    check(
-        HelperCase::RemoteFetch,
-        json!({"command": "echo synthetic", "depth": 0}),
-        [],
-        Err(Failure::Unavailable),
-    )?;
-    Ok(())
-}
-
 fn remote_fetch_read_limits() -> Result<(), String> {
     // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
     // max wrapper depth and command length before the conservative fetch check.
     let fetch = "curl https://example.invalid/data";
+    let nested = |depth| (0..depth).fold(fetch.to_owned(), |body, _| format!("echo $({body})"));
     let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
-    for (command, depth, expected) in [
-        (fetch.to_owned(), 8, false),
-        (fetch.to_owned(), 9, true),
-        (padded(65_536), 0, false),
-        (padded(65_537), 0, true),
-    ] {
+    // Python dirname permits a repeated internal slash, while these other
+    // spellings have a different parent and cannot establish a data consumer.
+    let standard_paths = [
+        ("/bin//cat", false),
+        ("/bin/cat/", true),
+        ("//bin/cat", true),
+    ]
+    .map(|(path, expected)| (format!("{fetch} | {path}"), expected));
+    for (command, expected) in [
+        (nested(8), false),
+        (nested(9), true),
+        (padded(65_536), false),
+        (padded(65_537), true),
+    ]
+    .into_iter()
+    .chain(standard_paths)
+    {
         check(
             HelperCase::RemoteFetch,
-            json!({"command": command, "depth": depth}),
+            json!({"command": command}),
             [],
             Ok(json!(expected)),
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn remote_fetch_work_limits() {
+    const INPUT_LIMIT: usize = 64 * 1024;
+    let benign = |len: usize| {
+        let mut command = String::from("echo synthetic");
+        command.push_str(&" ".repeat(len - command.len()));
+        command
+    };
+
+    // The collision adds one underscore to each marker prefix. The resulting
+    // 834 marker words and 88 padding bytes reach the 128 KiB rendered limit.
+    let rendered_boundary = |padding| {
+        format!(
+            "echo __gobby_fetch_capture_{} {}{}",
+            "_".repeat(128),
+            "$(:) ".repeat(834),
+            " ".repeat(padding),
+        )
+    };
+
+    let mut failures = Vec::new();
+    for (label, command, expected) in [
+        ("input at limit", benign(INPUT_LIMIT), false),
+        ("input above limit", benign(INPUT_LIMIT + 1), true),
+        ("render at limit", rendered_boundary(88), false),
+        ("render above limit", rendered_boundary(89), true),
+    ] {
+        let result = run(
+            HelperCase::RemoteFetch,
+            json!({"command": command}),
+            &mut |call| panic!("unexpected remote fetch seam call: {call:?}"),
+            &mut |_| panic!("unexpected remote fetch evaluator callback"),
+        );
+        if result != Ok(json!(expected)) {
+            failures.push((label, expected, result));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

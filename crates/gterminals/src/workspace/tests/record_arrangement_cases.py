@@ -18,12 +18,6 @@ COMMAND = (
 
 sys.path.insert(0, "src")
 
-from gobby.storage.workspace_layout import (  # noqa: E402
-    InvalidWorkspaceOpError,
-    balanced_layout,
-    tab_arrangement,
-)
-
 
 def git_blob(path: str) -> str:
     data = Path(path).read_bytes()
@@ -48,6 +42,12 @@ def chain(count: int) -> dict:
 
 
 def run(panes: int, columns: int, rows: int | None, arrangement: str) -> dict:
+    from gobby.storage.workspace_layout import (
+        InvalidWorkspaceOpError,
+        balanced_layout,
+        tab_arrangement,
+    )
+
     case: dict = {"panes": panes, "columns": columns, "rows": rows, "arrangement": arrangement}
     try:
         # The arrangement is an argument, so it is validated before the viewport.
