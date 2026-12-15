@@ -123,9 +123,8 @@ how the system behaves so you can work with it instead of being surprised by it.
     `message_sender_capabilities` requires any listed capability from the sender;
     the daemon and the operator's own unspawned terminal are exempt. Refused direct
     sends return `message_recipient_not_allowed`, and fanout withholds that recipient.
-    The bundled Orchestrator requires `message_restricted_seats`; other seats report
-    to Triage or their Dev Team Lead. Omitted `wake` follows the same direct-target
-    default for every definition.
+    Who reports to whom comes from the active definition or operator direction.
+    Omitted `wake` follows the same direct-target default for every definition.
 13. A denied call is about that call, never a standing policy. Approval prompts
     do not always name the tool being invoked, so a rejection can mean "not that,
     not now" or simply a misread. Adjust and continue. If you decide to stop
@@ -164,7 +163,9 @@ how the system behaves so you can work with it instead of being surprised by it.
     code or test pins one by name, text or tool list. Everything under
     `src/gobby/install/shared/` is example content of the kind a user writes; it
     changes often, users write their own, and Gobby carries no item-specific tests
-    or hardcoded behavior for any of it. The scans identify a bundled item by its file name or
+    or hardcoded behavior for any of it. Workflow-specific roles and admission
+    policies, renamed or not, stay in that example YAML too: no code, test or root
+    instruction names them or encodes them. The scans identify a bundled item by its file name or
     path (`tests/fixtures/bundled_references.py`), with no hand-kept word list.
 17. Version every bundled definition change. Any commit that changes a bundled rule,
     skill, skill reference, pipeline or agent definition under `src/gobby/install/shared/`
