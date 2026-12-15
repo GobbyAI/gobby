@@ -338,6 +338,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
     async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
+            supports_model_context: _,
             session_id,
             project,
             checkout_origin,

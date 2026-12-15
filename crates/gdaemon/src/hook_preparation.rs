@@ -1,6 +1,7 @@
 //! Dormant Sessions owner for hook preparation.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
@@ -12,21 +13,87 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcripts::paths::{
     TranscriptFolders, find_hook_transcript_replacement, usable_hook_transcript,
 };
 use gobby_tasks::detail::get_worked_on_task;
 use gobby_workflows::{
-    engine::{driver::PassProject, tool_class::ToolClassPolicy},
+    engine::{
+        driver::{DriverError, PassProject},
+        tool_class::ToolClassPolicy,
+    },
     event::{HookEvent, HookEventType, HookResponse},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::policy::SessionActivation;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
+
+/// Dormant activation binding for the SessionStart transcript recheck.
+pub struct SessionStartTranscriptActivation {
+    pool: Arc<Pool>,
+    status: StatusSink,
+    coordinator: Arc<SessionCoordinator>,
+    hub_machine: Uuid,
+}
+
+impl SessionStartTranscriptActivation {
+    pub fn new(
+        pool: Arc<Pool>,
+        status: StatusSink,
+        coordinator: Arc<SessionCoordinator>,
+        hub_machine: Uuid,
+    ) -> Self {
+        Self {
+            pool,
+            status,
+            coordinator,
+            hub_machine,
+        }
+    }
+}
+
+impl SessionActivation for SessionStartTranscriptActivation {
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+        hook_scope: Option<EpochScope>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let (HookEventType::SessionStart, Some(EpochScope::Local), Some(project_id)) =
+                (event.event_type, hook_scope, project)
+            else {
+                return Ok(());
+            };
+            let rows = HookRows::new(&self.pool, &self.status, None, self.hub_machine);
+            let owner = HookPreparationOwner::new(
+                &self.pool,
+                &rows,
+                &self.coordinator,
+                self.hub_machine,
+                PassProject::Project(project_id),
+            );
+            owner
+                .recheck_transcript(
+                    event,
+                    session_id,
+                    HookMutationScope {
+                        machine_id: self.hub_machine,
+                        project_id,
+                    },
+                )
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)
+        })
+    }
+}
 
 /// Binds the session-row preparation effects to the admitted project's Sessions owner.
 pub struct HookPreparationOwner<'a> {

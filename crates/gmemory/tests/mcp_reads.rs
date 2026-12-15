@@ -132,7 +132,7 @@ async fn case_pair(
     let actual = family
         .read_tool_fixture(
             invocation["tool"].as_str().unwrap(),
-            project,
+            Some(project),
             invocation["arguments"].clone(),
         )
         .await
@@ -214,6 +214,36 @@ async fn plain_stats_match_python() {
 }
 
 #[tokio::test]
+async fn stats_without_project_count_all_active_memories() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id,name) VALUES ('{STATS_PROJECT}','stats'), ('{LIST_PROJECT}','list');
+             INSERT INTO memories (id,project_id,memory_type,content,created_at,deleted_at) VALUES
+             (gen_random_uuid(),'{STATS_PROJECT}','fact','recent active',now(),NULL),
+             (gen_random_uuid(),'{LIST_PROJECT}','pattern','older active',now() - interval '2 days',NULL),
+             (gen_random_uuid(),'{LIST_PROJECT}','fact','archived',now(),now());"
+        ),
+    )
+    .await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+
+    let actual = family
+        .read_tool_fixture("memory_stats", None, json!({}))
+        .await;
+    assert_eq!(
+        actual,
+        Some(json!({"success":true,"stats":{
+            "total_count":2,"by_type":{"fact":1,"pattern":1},"recent_count":1,"project_id":null
+        }}))
+    );
+}
+
+#[tokio::test]
 async fn plain_read_faults_are_redacted() {
     let db = database(false).await;
     execute(&db, format!(
@@ -262,7 +292,7 @@ async fn tags_filter_before_limiting_plain_reads() {
         let result = family
             .read_tool_fixture(
                 tool,
-                LIST_PROJECT,
+                Some(LIST_PROJECT),
                 json!({
                     "tags_all":["alpha","beta"],"tags_any":["r","s"],"tags_none":["x"],"limit":1
                 }),

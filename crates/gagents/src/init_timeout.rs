@@ -24,7 +24,7 @@ use crate::capture::{
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, IntentOutcome, RunEnding, TerminationIntent, store_ending, store_intent,
+    Admitted, IntentOutcome, RunEnding, TerminationIntent, store_ending, store_intent, superseded,
 };
 
 /// How the caller can stop a run that never initialized.
@@ -239,9 +239,10 @@ pub async fn stop_uninitialized_run(
         return Ok(None);
     };
     let admitted = Admitted {
-        started_at: run.started_at,
-        child_session: run.child_session,
-        terminal_id,
+        terminal_id: Some(terminal_id),
+        started_at: Some(run.started_at),
+        child_session: Some(Some(run.child_session)),
+        requested_at: None,
     };
     let intent = TerminationIntent {
         run_id: run.id,
@@ -344,29 +345,6 @@ async fn release_intent(
             )
             .await?;
         Ok::<_, RunReadError>(released == 1)
-    })
-    .await
-}
-
-/// Whether the run is no longer the admitted instance: gone, or holding another start
-/// time, child session or terminal.
-async fn superseded(pool: &Pool, run_id: Uuid, admitted: &Admitted) -> Result<bool, RunReadError> {
-    pool.fenced_transaction(None, async |tx| {
-        let row = tx
-            .query_opt(
-                "SELECT started_at IS DISTINCT FROM $2
-                        OR child_session_id IS DISTINCT FROM $3
-                        OR terminal_id IS DISTINCT FROM $4
-                 FROM agent_runs WHERE id = $1",
-                &[
-                    &run_id,
-                    &admitted.started_at,
-                    &admitted.child_session,
-                    &admitted.terminal_id,
-                ],
-            )
-            .await?;
-        Ok::<_, RunReadError>(row.is_none_or(|row| row.get(0)))
     })
     .await
 }

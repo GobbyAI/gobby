@@ -12,26 +12,26 @@ use crate::{
 pub(crate) async fn invoke(
     store: &MemoryStore,
     tool: ReadTool,
-    project_id: &str,
+    project_id: Option<&str>,
     arguments: Value,
-) -> Value {
+) -> Option<Value> {
     let result = match tool {
-        ReadTool::List => list(store, project_id, arguments).await,
-        ReadTool::Search => search(store, project_id, arguments).await,
+        ReadTool::List => list(store, project_id?, arguments).await,
+        ReadTool::Search => search(store, project_id?, arguments).await,
         ReadTool::Stats => store
             .stats_for_mcp(project_id)
             .await
             .map(|stats| json!({"success":true,"stats":stats}))
             .map_err(ReadError::Store),
     };
-    match result {
+    Some(match result {
         Ok(body) => body,
         Err(ReadError::Invalid(message)) => json!({"success":false,"error":message}),
         Err(ReadError::Store(error)) => {
             log::warn!("Memory MCP read failed: {error}");
             json!({"success":false,"error":"Internal server error"})
         }
-    }
+    })
 }
 
 enum ReadError {

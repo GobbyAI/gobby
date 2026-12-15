@@ -320,6 +320,363 @@ async fn effective_config_matches_python_projection() -> Result<()> {
     .await
 }
 
+const CONFIG_EXPORT_YAML: &str =
+    "databases:\n  falkordb:\n    password: '********'\n    port: 16379\n";
+
+async fn seed_config_documents(db: &TestDb, home: &std::path::Path) -> Result<RuntimeFamily> {
+    let mut state = document(json!({"databases.falkordb.port": 6379}));
+    state["desired_overrides"] = json!({
+        "databases.falkordb.password": "$secret:fixture_reference",
+        "databases.falkordb.port": 16379,
+        "ui_settings.theme": "dark",
+    });
+    db.publish(&deployment_token(home), 7, &state).await?;
+    Ok(RuntimeFamily::new(pool(&db.url)?, home.to_owned()))
+}
+
+async fn assert_native_config_document(method: Method, path: &str) -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let family = seed_config_documents(db, home.path()).await?;
+        let request = request(method, path, Some(caller_of(CallerClass::ApiKey)));
+        let (parts, body) = request.into_parts();
+        assert!(claims(&family, &parts), "runtime must claim {path}");
+        let response = call(&family, Request::from_parts(parts, body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(
+            json_body(response).await,
+            json!({"revision": 7, "content": CONFIG_EXPORT_YAML})
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn config_document_template_serves_masked_desired_overrides() -> Result<()> {
+    assert_native_config_document(Method::GET, "/api/config/template").await
+}
+
+#[tokio::test]
+async fn config_document_export_serves_masked_desired_overrides() -> Result<()> {
+    assert_native_config_document(Method::POST, "/api/config/export").await
+}
+
+#[tokio::test]
+async fn config_document_export_verifies_current_revision_in_compare() -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let family = seed_config_documents(db, home.path()).await?;
+        let parts = parts(
+            Method::POST,
+            "/api/config/export",
+            Some(caller_of(CallerClass::ApiKey)),
+        );
+        let cases = [
+            (7, CONFIG_EXPORT_YAML, ProxiedCheck::Verified),
+            (7, "{}\n", ProxiedCheck::Mismatch("/content".into())),
+            (6, "{}\n", ProxiedCheck::Skipped),
+        ];
+        for (revision, content, expected) in cases {
+            let response = serde_json::to_vec(&json!({"revision": revision, "content": content}))?;
+            let actual = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family,
+                &parts,
+                b"",
+                StatusCode::OK,
+                &response,
+            )
+            .await;
+            assert_eq!(actual, expected, "export revision {revision}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+const REPLACEMENT_YAML: &str = "logging:\n  level: debug\n";
+
+async fn config_document_write_fixture(
+    db: &super::common::TestDb,
+    home: &std::path::Path,
+) -> Result<Arc<Pool>> {
+    let pool = super::common::pool(&db.url)?;
+    let client = pool.get().await?;
+    let revision = super::common::CONFIG_REVISION;
+    client
+        .execute("UPDATE config_state SET revision = $1", &[&revision])
+        .await?;
+    for (key, value) in [
+        ("logging.backup_count", "7"),
+        ("ui_settings.theme", r#""dark""#),
+    ] {
+        client.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ($1, $2, 'seed', $3)",
+            &[&key, &value, &revision],
+        ).await?;
+    }
+    let token = deployment_token(home);
+    db.seed_deployment(&token).await?;
+    db.publish(&token, &json!({"logging.backup_count": 7}))
+        .await?;
+    client.execute(
+        "UPDATE config_active_state SET state = state || $2::text::jsonb WHERE deployment_token = $1",
+        &[&token, &json!({
+            "desired_values": {"logging.backup_count": 7, "ui_settings.theme": "dark"},
+            "desired_overrides": {"logging.backup_count": 7, "ui_settings.theme": "dark"}
+        }).to_string()],
+    ).await?;
+    drop(client);
+    Ok(pool)
+}
+
+fn config_document_write_request(
+    method: Method,
+    path: &str,
+    expected_revision: i64,
+    content: &str,
+) -> Result<Request<Body>> {
+    Ok(Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .extension(super::common::api_key_admission())
+        .body(Body::from(serde_json::to_vec(&json!({
+            "expected_revision": expected_revision,
+            "content": content
+        }))?))?)
+}
+
+async fn document_store(pool: &Pool) -> Result<(i64, Vec<(String, String, i64)>)> {
+    let client = pool.get().await?;
+    let revision = client
+        .query_one("SELECT revision FROM config_state WHERE id = true", &[])
+        .await?
+        .try_get(0)?;
+    let rows = client
+        .query(
+            "SELECT key, value, revision FROM config_store ORDER BY key",
+            &[],
+        )
+        .await?;
+    Ok((
+        revision,
+        rows.iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+            .collect::<Result<_>>()?,
+    ))
+}
+
+async fn assert_native_document_replacement(method: Method, path: &str) -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let config_file = home.path().join("config.yaml");
+        let original_yaml = "# The database owns config writes\n";
+        std::fs::write(&config_file, original_yaml)?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let (revision, before) = document_store(&pool).await?;
+        let valid =
+            config_document_write_request(method.clone(), path, revision, REPLACEMENT_YAML)?;
+        let (parts, body) = valid.into_parts();
+        assert!(
+            claims(&family, &parts),
+            "runtime must claim {path} for document writes"
+        );
+
+        let malformed = config_document_write_request(method.clone(), path, revision, "- debug\n")?;
+        let response = call(&family, malformed).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            json_body(response).await["error"]["path"],
+            json!(["content"])
+        );
+        let stale = config_document_write_request(method, path, revision - 1, REPLACEMENT_YAML)?;
+        let response = call(&family, stale).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(response).await["error"]["actual_revision"],
+            revision
+        );
+        assert_eq!(document_store(&pool).await?, (revision, before));
+
+        let response = call(&family, Request::from_parts(parts, body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = json_body(response).await;
+        assert_eq!(answer["committed"], true);
+        assert_eq!(answer["revision"], revision + 1);
+        assert_eq!(
+            answer["changed_keys"],
+            json!(["logging.backup_count", "logging.level"])
+        );
+        assert_eq!(
+            document_store(&pool).await?,
+            (
+                revision + 1,
+                vec![
+                    ("logging.level".into(), r#""debug""#.into(), revision + 1),
+                    ("ui_settings.theme".into(), r#""dark""#.into(), revision),
+                ]
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&config_file)?, original_yaml);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn config_document_write_template_replaces_only_daemon_overrides() -> Result<()> {
+    assert_native_document_replacement(Method::PUT, "/api/config/template").await
+}
+
+#[tokio::test]
+async fn config_document_write_import_replaces_only_daemon_overrides() -> Result<()> {
+    assert_native_document_replacement(Method::POST, "/api/config/import").await
+}
+
+#[tokio::test]
+async fn config_document_write_fences_explicit_and_implicit_endpoint_changes() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let revision = super::common::CONFIG_REVISION;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO config_store (key, value, source, revision) \
+             VALUES ('ai.generation.endpoints.fixture.model', $1, 'seed', $2)",
+                &[&r#""original""#, &revision],
+            )
+            .await?;
+        let before = document_store(&pool).await?;
+        for content in [
+            REPLACEMENT_YAML,
+            "ai:\n  generation:\n    endpoints:\n      fixture:\n        model: changed\n",
+        ] {
+            let request = config_document_write_request(
+                Method::POST,
+                "/api/config/import",
+                revision,
+                content,
+            )?;
+            let response = call(&family, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(json_body(response).await["error"]["code"], "probe_required");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn config_document_write_compare_verifies_without_writing() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let client = pool.get().await?;
+        let revision = super::common::CONFIG_REVISION + 1;
+        client.execute("UPDATE config_state SET revision = $1", &[&revision]).await?;
+        client.execute("DELETE FROM config_store WHERE key = 'logging.backup_count'", &[]).await?;
+        client.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ('logging.level', $1, 'user', $2)",
+            &[&r#""debug""#, &revision],
+        ).await?;
+        drop(client);
+        let before = document_store(&pool).await?;
+        for (method, path) in [(Method::PUT, "/api/config/template"), (Method::POST, "/api/config/import")] {
+            let request = config_document_write_request(method, path, revision - 1, REPLACEMENT_YAML)?;
+            let (parts, body) = request.into_parts();
+            let request_bytes = body.collect().await?.to_bytes();
+            let response = |revision, changed_keys: &[&str]| serde_json::to_vec(&json!({
+                "committed": true,
+                "revision": revision,
+                "changed_keys": changed_keys,
+            }));
+            let matched = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response(revision, &["logging.level"])?,
+            ).await;
+            assert_eq!(matched, ProxiedCheck::Verified, "{path}");
+            let mixed = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK,
+                &response(revision, &["logging.backup_count", "logging.level"])?,
+            ).await;
+            assert_eq!(mixed, ProxiedCheck::Skipped, "{path}");
+            let moved = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response(revision - 1, &["logging.level"])?,
+            ).await;
+            assert_eq!(moved, ProxiedCheck::Skipped, "{path}");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+        for (expected, content, verdict) in [
+            (revision, "logging:\n  level: error\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision, "logging:\n  level: debug\n  backup_count: 7\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision, "{}\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision - 1, REPLACEMENT_YAML, ProxiedCheck::Mismatch("/revision".into())),
+            (revision, REPLACEMENT_YAML, ProxiedCheck::Verified),
+            (revision, "logging:\n  level: debug\n  backup_count: 5\n", ProxiedCheck::Verified),
+        ] {
+            let request = config_document_write_request(Method::PUT, "/api/config/template", expected, content)?;
+            let (parts, body) = request.into_parts();
+            let request_bytes = body.collect().await?.to_bytes();
+            let response = serde_json::to_vec(&json!({"committed": true, "revision": revision, "changed_keys": []}))?;
+            let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response,
+            ).await;
+            assert_eq!(checked, verdict, "{content}");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+
+        pool.get().await?.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ('voice.openai_compatible_audio', $1, 'user', $2)",
+            &[&r#"[{"provider":"fixture","url":"https://example.invalid","model":"fixture","api_key":"$secret:fixture"}]"#, &revision],
+        ).await?;
+        let before = document_store(&pool).await?;
+        for (url, verdict) in [
+            ("https://example.invalid", ProxiedCheck::Verified),
+            ("https://wrong.invalid", ProxiedCheck::Mismatch("/changed_keys".into())),
+        ] {
+            let content = format!(
+                "{REPLACEMENT_YAML}voice:\n  openai_compatible_audio:\n    - provider: fixture\n      url: {url}\n      model: fixture\n      api_key: '********'\n",
+            );
+            let request = config_document_write_request(Method::POST, "/api/config/import", revision, &content)?;
+            let (parts, body) = request.into_parts();
+            let request_bytes = body.collect().await?.to_bytes();
+            let response = serde_json::to_vec(&json!({"committed": true, "revision": revision, "changed_keys": []}))?;
+            let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response,
+            ).await;
+            assert_eq!(checked, verdict);
+            assert_eq!(document_store(&pool).await?, before);
+        }
+
+        let max_revision = (1_i64 << 53) - 1;
+        pool.get().await?.execute("UPDATE config_state SET revision = $1", &[&max_revision]).await?;
+        let before = document_store(&pool).await?;
+        let request = config_document_write_request(
+            Method::POST, "/api/config/import", max_revision, "logging:\n  level: error\n",
+        )?;
+        let (parts, body) = request.into_parts();
+        let request_bytes = body.collect().await?.to_bytes();
+        let response = serde_json::to_vec(&json!({"error": {
+            "code": "revision_exhausted",
+            "message": "Configuration revision cannot be advanced",
+            "path": ["expected_revision"],
+            "retryable": false,
+        }}))?;
+        let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+            &family, &parts, &request_bytes, StatusCode::UNPROCESSABLE_ENTITY, &response,
+        ).await;
+        assert_eq!(checked, ProxiedCheck::Skipped);
+        assert_eq!(document_store(&pool).await?, before);
+        Ok(())
+    }).await
+}
+
 #[tokio::test]
 async fn unresolved_values_are_omitted() -> Result<()> {
     database_case(async |db| {
@@ -571,9 +928,12 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 CallerClass::Agent,
                 CallerClass::AgentRenewal,
             ],
-            // The prompt, secret and preview rows serve the operator: an API key or an
+            // The document, prompt, secret and preview rows serve the operator: an API key or an
             // unconfined browser. Confined browsers and agents are refused.
-            "/api/config/prompts"
+            "/api/config/template"
+            | "/api/config/export"
+            | "/api/config/import"
+            | "/api/config/prompts"
             | "/api/config/prompts/{*path}"
             | "/api/config/secrets"
             | "/api/config/secrets/{name}"

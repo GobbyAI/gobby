@@ -1,6 +1,6 @@
 name: dev-team
 type: pipeline
-version: 10.0.0
+version: 10.0.1
 description: |
   Development runbook for a task or epic: launches the requested seats among a developer, an
   independent code reviewer and a dev-team-lead into one 'Dev Team - <task ref>' tab.
@@ -200,8 +200,10 @@ steps:
         Workspace: ${{ inputs.workspace }}; report_to: ${{ inputs.report_to }}.
         After review approval, take the claim from the developer with hand_off_task_claim,
         check attestations/security, land, validate the integrated SHA, close and clean up
-        after seats finish; hand the claim back to the developer for a fix. For epics, schedule persistent and parallel
-        leaf teams; name an integration leaf before developer implementation repairs.
+        after seats finish; hand the claim back to the developer for a fix. For epics, staff leaves one at a time through
+        the persistent pair; for parallel leaves ask report_to, which may run a per-leaf team
+        whose new tree is cut from the main checkout, not the epic branch. Name an integration
+        leaf before developer implementation repairs.
         Preserve developer/reviewer/lead provider, model and reasoning defaults from this launch.
 # Each seat this run launched learns the other seats this run launched; a seat absent from the run
 # is reached through report_to.

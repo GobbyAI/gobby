@@ -29,9 +29,9 @@ use crate::handshake::{
     GRANT_TTL_SECONDS, HandshakeRequest, ManagedIdentity, active_secrets, managed_identity,
 };
 use crate::managed::{CurrentBinding, current_binding};
-use crate::secret_routes;
 use crate::secrets::SecretStore;
 use crate::{HANDSHAKE_PATH, RuntimeState, claims_managed_challenge};
+use crate::{prompts, secret_routes};
 
 const GENERATION: &str = "/grant/capabilities/postgres/credential_generation";
 
@@ -68,6 +68,10 @@ pub(crate) async fn check(
         check_handshake(state, parts, request, status, response).await
     } else if secret_routes::is_deletion(parts) {
         Ok(secret_routes::check_deleted(state, &parts.uri, status).await)
+    } else if secret_routes::is_save(parts) {
+        Ok(secret_routes::check_saved(state, parts, request, status, response).await)
+    } else if prompts::is_write(parts) {
+        Ok(prompts::check_proxied(state, parts, request, status, response).await)
     } else {
         Ok(ProxiedCheck::Skipped)
     };

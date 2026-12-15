@@ -28,7 +28,7 @@ const STARLETTE: Style = Style {
 };
 
 /// `gobby.config.secret_mask.MASKED_SECRET`.
-const MASKED_SECRET: &str = "********";
+pub(crate) const MASKED_SECRET: &str = "********";
 
 const UI_SETTINGS_PREFIX: &str = "ui_settings.";
 /// `configuration_ui_settings.UI_SETTINGS_KEYS`, in Python's order.
@@ -54,10 +54,10 @@ const DEFAULT_GLOBAL_APPROVAL_RULES: [&str; 4] = ["tool:Read", "tool:Glob", "too
 const BUILT_IN_EXEMPTION_LABELS: [&str; 2] = ["mcp:gobby*:*", "tool:Bash (gcode only)"];
 
 /// The published state, or the answer the route gives when it cannot be read.
-async fn read(
+pub(crate) async fn read(
     state: &RuntimeState,
     missing: fn() -> Response<Body>,
-    failed_detail: &'static str,
+    failed: impl FnOnce() -> Response<Body>,
 ) -> Result<ActiveState, Box<Response<Body>>> {
     let read = match state.hub() {
         Ok(pool) => active_state(pool, &deployment_token(&state.home)).await,
@@ -86,16 +86,13 @@ async fn read(
                     "config active state read failed: {error}"
                 ),
             }
-            Err(Box::new(json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"detail": failed_detail}),
-            )))
+            Err(Box::new(failed()))
         }
     }
 }
 
 /// `ConfigValuesService._snapshot` before the runtime holds a snapshot.
-fn runtime_not_ready() -> Response<Body> {
+pub(crate) fn runtime_not_ready() -> Response<Body> {
     json_response(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
@@ -107,6 +104,10 @@ fn runtime_not_ready() -> Response<Body> {
             },
         }),
     )
+}
+
+fn read_failure(detail: &str) -> Response<Body> {
+    json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": detail}))
 }
 
 fn ok(body: &Json) -> Response<Body> {
@@ -128,7 +129,11 @@ fn object(entries: Vec<(&str, Json)>) -> Json {
 }
 
 pub(crate) async fn values(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
-    let active = match read(&state, runtime_not_ready, "Internal server error").await {
+    let active = match read(&state, runtime_not_ready, || {
+        read_failure("Internal server error")
+    })
+    .await
+    {
         Ok(active) => active,
         Err(answer) => return *answer,
     };
@@ -228,19 +233,25 @@ fn mask_structured_references(value: &Value, fields: &[String]) -> Json {
             *item = Json::Null;
             continue;
         };
-        for (name, field) in entries.iter_mut() {
-            let set = !matches!(field, Json::Null) && *field != Json::Str(String::new());
-            if set && fields.iter().any(|wanted| wanted == name) {
-                *field = Json::Str(MASKED_SECRET.to_owned());
-            }
-        }
+        mask_reference_fields(entries, fields);
     }
     Json::Array(items)
 }
 
+pub(crate) fn mask_reference_fields(entries: &mut [(String, Json)], fields: &[String]) {
+    for (name, field) in entries {
+        if fields.contains(name)
+            && !matches!(field, Json::Null)
+            && !matches!(field, Json::Str(text) if text.is_empty())
+        {
+            *field = Json::Str(MASKED_SECRET.to_owned());
+        }
+    }
+}
+
 /// `config_store.unflatten_config`: dotted keys nested in (depth, key) order; `None` when a
 /// key sits under another key's scalar.
-fn unflatten(mut flat: Vec<(String, Json)>) -> Option<Json> {
+pub(crate) fn unflatten(mut flat: Vec<(String, Json)>) -> Option<Json> {
     flat.sort_by(|(left, _), (right, _)| {
         (left.matches('.').count(), left).cmp(&(right.matches('.').count(), right))
     });
@@ -280,7 +291,11 @@ fn unflatten(mut flat: Vec<(String, Json)>) -> Option<Json> {
 }
 
 pub(crate) async fn ui_settings(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
-    let active = match read(&state, runtime_starting, "Internal server error").await {
+    let active = match read(&state, runtime_starting, || {
+        read_failure("Internal server error")
+    })
+    .await
+    {
         Ok(active) => active,
         Err(answer) => return *answer,
     };
@@ -296,7 +311,11 @@ pub(crate) async fn ui_settings(State(state): State<Arc<RuntimeState>>) -> Respo
 }
 
 pub(crate) async fn global_approvals(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
-    let active = match read(&state, runtime_starting, "Failed to load approval rules").await {
+    let active = match read(&state, runtime_starting, || {
+        read_failure("Failed to load approval rules")
+    })
+    .await
+    {
         Ok(active) => active,
         Err(answer) => return *answer,
     };
