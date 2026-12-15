@@ -1092,7 +1092,9 @@ async def test_native_worker_receives_the_continuation_after_set_handoff_compact
             terminal_runtime_registry=registry,
         )
     compact_writes = len(runtime.write_log)
-    assert ("text", "/compact\n") in runtime.write_log
+    (command,) = [text for kind, text in runtime.write_log if kind == "text"]
+    assert command.startswith("/compact Gobby saved a structured handoff.")
+    assert command.count("\n") == 1 and command.endswith("\n")
     assert HANDOFF_COMPACT_CONTINUE_VARIABLE in SessionVariableManager(hub_db).get_variables(
         SESSION_ID
     )
@@ -1115,10 +1117,9 @@ async def test_native_worker_receives_the_continuation_after_set_handoff_compact
     assert scheduled is True
     # FakeRuntime records submit=True as a trailing newline; RuntimePaneIO strips the
     # newline it was given, so this entry is the prompt written and submitted natively.
-    assert (
-        "text",
-        f"{build_handoff_continue_prompt()}\n",
-    ) in runtime.write_log[compact_writes:]
+    assert [text for kind, text in runtime.write_log[compact_writes:] if kind == "text"] == [
+        f"{build_handoff_continue_prompt()}\n"
+    ]
     assert HANDOFF_COMPACT_CONTINUE_VARIABLE not in SessionVariableManager(hub_db).get_variables(
         SESSION_ID
     )
