@@ -29,6 +29,8 @@ struct Pane<'a> {
     attempt: Option<i32>,
     /// Every host call, with the attempt it was bound to.
     calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
+    /// The SQLSTATE of each rival write refused because the row was held.
+    refused: Mutex<Vec<String>>,
 }
 
 impl<'a> Pane<'a> {
@@ -40,6 +42,7 @@ impl<'a> Pane<'a> {
             meanwhile: None,
             attempt: None,
             calls: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
         }
     }
 
@@ -85,12 +88,20 @@ impl<'a> Pane<'a> {
         };
         if *during == effect {
             let rival = pool.get().await.expect("rival connection");
-            rival.batch_execute(statement).await.expect("rival write");
+            if let Err(error) = rival.batch_execute(statement).await {
+                let code = error.code().map(|code| code.code().to_owned());
+                assert_eq!(code.as_deref(), Some("55P03"), "rival write: {error}");
+                self.refused.lock().expect("refusal recorder").extend(code);
+            }
         }
     }
 
     fn effects(&self) -> Vec<&'static str> {
         self.effects.lock().expect("effect recorder").clone()
+    }
+
+    fn refused(&self) -> Vec<String> {
+        self.refused.lock().expect("refusal recorder").clone()
     }
 }
 
@@ -191,6 +202,33 @@ fn killed() -> EndedRun {
         ended_here: true,
         effect: StopEffect::Killed,
     }
+}
+
+/// An initialization stop holds the run row through the host stop, as a retry's does.
+#[test]
+fn a_run_write_during_an_admitted_initialization_stop_finds_the_row_held() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::meanwhile(
+            "stop",
+            pool,
+            format!(
+                "UPDATE agent_runs SET updated_at = updated_at
+                 WHERE id IN (SELECT id FROM agent_runs WHERE id = '{}' FOR UPDATE NOWAIT)",
+                run_id(1)
+            ),
+        );
+
+        let ended = stop(pool, &pane, &run).await;
+
+        assert_eq!(pane.refused(), ["55P03"]);
+        assert!(
+            matches!(ended, Ok(Some(ended)) if ended == killed()),
+            "{ended:?}"
+        );
+        assert_eq!(status(pool, run_id(1)).await, "error");
+    });
 }
 
 #[test]
