@@ -549,6 +549,38 @@ fn retarget_publishes_only_a_valid_successor() {
 }
 
 #[test]
+fn shared_slot_serves_after_owner_recreation() {
+    with_state(async |_, state| {
+        let slot = Arc::new(EmbeddingServingSlot::default());
+        let node = Uuid::new_v4();
+        let initial = binding("first-owner", 8, 7);
+        let capture = slot.begin_retarget(&initial).unwrap();
+        let initial_lease =
+            Arc::new(state.prepare_serving_lease(node, &initial, LEASE_DURATION, 7));
+        initial_lease.activate().await.unwrap();
+        slot.publish_retarget(capture, initial, Arc::clone(&initial_lease))
+            .unwrap();
+        assert!(slot.current().is_some());
+
+        slot.dispose();
+        assert!(slot.current().is_none());
+        assert!(initial_lease.assert_serving().is_err());
+
+        let replacement = binding("next-owner", 9, 7);
+        let capture = slot
+            .begin_retarget(&replacement)
+            .expect("a successor can serve through the shared slot after normal retirement");
+        let lease = Arc::new(state.prepare_serving_lease(node, &replacement, LEASE_DURATION, 7));
+        lease.activate().await.unwrap();
+        slot.publish_retarget(capture, replacement, Arc::clone(&lease))
+            .unwrap();
+        let current = slot.current().expect("the successor is serving");
+        assert_eq!(current.binding.generation, "next-owner");
+        assert!(Arc::ptr_eq(&current.lease, &lease));
+    });
+}
+
+#[test]
 fn gc_waits_for_unexpired_incompatible_ack() {
     with_state(async |pool, state| {
         assert!(state.can_collect("new", 9).await.unwrap());
