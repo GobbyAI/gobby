@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from gobby.worker.mailbox import close_wake_jobs
+
 __all__ = [
     "arm_stop",
     "frame_abandoned",
@@ -32,6 +34,8 @@ SHUTDOWN_ENTRY: Final = "worker stop: shutdown entry"
 FRAME_WAIT_SECONDS: Final = 1.0
 # How often the stop checks the runner's shutdown flag, as run_daemon's wait loop does.
 REQUEST_POLL_SECONDS: Final = 0.5
+# The logged source when the channel ends with no stop requested.
+CHANNEL_EOF_SOURCE: Final = "worker_channel_eof"
 
 
 @dataclass
@@ -97,22 +101,40 @@ def arm_stop(runner: object, frame_lock: asyncio.Lock, close_channel: Callable[[
     )
 
 
-async def settle_stop(runner: object) -> None:
+async def settle_stop(runner: object, *, channel_ended: bool = False) -> None:
     """Settle the stop task when the serve loop ends.
 
-    A requested stop runs to its end; an unrequested one is cancelled, because the channel it
-    would close is already gone. A request is the event or the runner's shutdown flag, which an
-    HTTP stop sets before the stop's poll sees it.
+    A requested stop runs to its end. A request is the event or the runner's shutdown flag,
+    which an HTTP stop sets before the stop's poll sees it. ``channel_ended`` means the serve
+    loop ended on its own (end of stream, a broken frame or a lost peer), not by a cancel. An
+    unrequested end runs the same stop locally: it logs the source, calls ``request_shutdown``
+    and runs the shutdown sequence with its child reap and existing budget. It writes no shared
+    intent marker, because the end does not prove gdaemon died. An unrequested stop under a
+    cancel is cancelled.
     """
     state = _state(runner)
     task = state.task
-    if task is None or task.done():
-        return
-    if getattr(runner, "_shutdown_requested", False):
-        state.event.set()
-    if not state.event.is_set():
-        task.cancel()
-    await asyncio.wait({task})
+    try:
+        if task is None or task.done():
+            return
+        if getattr(runner, "_shutdown_requested", False):
+            state.event.set()
+        if not state.event.is_set() and channel_ended:
+            from gobby.shutdown_intent import ShutdownIntent
+
+            target: Any = runner
+            # A channel end does not prove gdaemon died, so the stop stays local: the shared
+            # intent marker belongs to the supervisor, whose crash handling decides what follows.
+            logger.warning(
+                "worker stop: %s with no stop requested; stopping locally", CHANNEL_EOF_SOURCE
+            )
+            target.request_shutdown(ShutdownIntent.STOP)
+            state.event.set()
+        if not state.event.is_set():
+            task.cancel()
+        await asyncio.wait({task})
+    finally:
+        await close_wake_jobs(runner)
 
 
 async def _stop_when_requested(
@@ -132,6 +154,7 @@ async def _stop_when_requested(
         runner.request_shutdown()
     logger.info(SHUTDOWN_ENTRY)
     try:
+        await close_wake_jobs(runner)
         await _shutdown_runner(runner)
     except Exception:
         logger.exception("worker stop: the shutdown sequence raised")

@@ -387,9 +387,9 @@ def _projected_listing_page(
 def task_read_snapshot(db: HubDatabase) -> Iterator[Transaction]:
     """Hold one read-only snapshot for a whole task read.
 
-    ``SET TRANSACTION ISOLATION LEVEL`` is only legal as a transaction's first
-    statement, so a read running inside a caller's transaction reads that
-    caller's view rather than redeclaring one. Nested ``db.fetchall`` calls
+    A transaction's isolation is fixed by its first query, so a read running
+    inside a caller's transaction reads that caller's view rather than
+    redeclaring one. Nested ``db.fetchall`` calls
     join whichever transaction is ambient, which is what keeps the hydration
     helpers on the snapshot without threading a connection through them.
 
@@ -400,8 +400,7 @@ def task_read_snapshot(db: HubDatabase) -> Iterator[Transaction]:
     if ambient is not None:
         yield ambient
         return
-    with db.transaction() as transaction:
-        transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    with db.read_only_snapshot() as transaction:
         yield transaction
 
 

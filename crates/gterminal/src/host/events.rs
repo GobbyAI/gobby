@@ -1,6 +1,6 @@
 //! Bounded, replayable control-plane lifecycle events.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -21,6 +21,66 @@ struct EventState {
     ring: VecDeque<(u64, usize, Value)>,
     ring_bytes: usize,
     subscribers: Vec<EventSubscriber>,
+    composers: ComposerChanges,
+}
+
+/// Last possible composer change per terminal, independent of viewer traffic
+/// evicting the event ring. Only cursors at or above `floor` have full coverage.
+#[derive(Default)]
+struct ComposerChanges {
+    floor: u64,
+    last: BTreeMap<String, u64>,
+}
+
+impl ComposerChanges {
+    fn observe(&mut self, seq: u64, event: &Value) {
+        match event["event"].as_str() {
+            Some("input_activity")
+                if event["effect"] == "control"
+                    && event["submit"].as_bool() == Some(false)
+                    && event.get("interrupt") == Some(&Value::Null) =>
+            {
+                return;
+            }
+            Some("input_activity" | "terminal_exited" | "control_write") => {}
+            _ => {
+                self.floor = seq;
+                return;
+            }
+        }
+        // Bound the retained keys and the subscription reply, including for
+        // clients that supply an unusually large terminal identifier.
+        let Some(id) = event["terminal_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            self.floor = seq;
+            return;
+        };
+        if let Some(last) = self.last.get_mut(id) {
+            *last = seq;
+            return;
+        }
+        self.last.insert(id.to_owned(), seq);
+        if self.last.len() > EVENT_QUEUE_ENTRIES {
+            let oldest = self.last.values().copied().min().unwrap_or(seq);
+            self.floor = self.floor.max(oldest);
+            self.last.retain(|_, last| *last > self.floor);
+        }
+    }
+
+    fn gap(&self, since: u64, through: u64) -> Option<Value> {
+        if since < self.floor || since > through {
+            return None;
+        }
+        let changed: Vec<_> = self
+            .last
+            .iter()
+            .filter(|(_, last)| **last > since)
+            .map(|(id, _)| id)
+            .collect();
+        Some(json!({"since": since, "through": through, "changed": changed}))
+    }
 }
 
 #[derive(Clone)]
@@ -71,6 +131,7 @@ impl HostEvents {
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 subscribers: Vec::new(),
+                composers: ComposerChanges::default(),
             })),
         }
     }
@@ -109,6 +170,11 @@ impl HostEvents {
                 ring: entries,
                 ring_bytes,
                 subscribers: Vec::new(),
+                // Handover carries the replay ring but no older change history.
+                composers: ComposerChanges {
+                    floor: cursor.saturating_add(1),
+                    ..ComposerChanges::default()
+                },
             })),
         })
     }
@@ -134,13 +200,20 @@ impl HostEvents {
             tx,
             queued_bytes: queued_bytes.clone(),
         });
-        let ack = json!({
+        let mut ack = json!({
             "ok": true,
             "subscribed": true,
             "epoch": self.epoch,
             "seq": state.seq,
             "gap": gap,
+            "composer_floor": state.composers.floor,
         });
+        if let Some(proof) = since
+            .filter(|_| gap)
+            .and_then(|cursor| state.composers.gap(cursor, state.seq))
+        {
+            ack["composer_gap"] = proof;
+        }
         drop(state);
         (ack, EventReceiver { rx, queued_bytes })
     }
@@ -168,6 +241,29 @@ impl HostEvents {
                 "submit": activity.submit,
                 "effect": activity.effect,
                 "edits": activity.edits,
+            }),
+        );
+        Ok(())
+    }
+
+    /// The host assigns the connection ID. Never take it or the terminal ID
+    /// from a write payload. Accept and publish under one lock, as for frame input.
+    pub async fn emit_control_write(
+        &self,
+        connection_id: String,
+        terminal_id: &str,
+        host_terminal_id: &str,
+        enqueue: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state.lock().await;
+        enqueue()?;
+        self.emit_locked(
+            &mut state,
+            json!({
+                "event": "control_write",
+                "terminal_id": terminal_id,
+                "host_terminal_id": host_terminal_id,
+                "connection_id": connection_id,
             }),
         );
         Ok(())
@@ -224,6 +320,7 @@ impl HostEvents {
     fn emit_locked(&self, state: &mut EventState, mut event: Value) {
         state.seq = state.seq.saturating_add(1);
         let seq = state.seq;
+        state.composers.observe(seq, &event);
         if let Some(object) = event.as_object_mut() {
             object.insert("epoch".into(), Value::String(self.epoch.clone()));
             object.insert("seq".into(), Value::from(seq));

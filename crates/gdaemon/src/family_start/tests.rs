@@ -146,6 +146,7 @@ fn fold_maps_refusal_to_fatal_and_degradation_to_degraded() {
             family: "database_pool",
             message: "pool_max_size exceeds the budget".into(),
             relaunch_could_clear: false,
+            public_reason: None,
         })
     );
 
@@ -198,11 +199,26 @@ fn disposition_refuses_when_relaunch_cannot_clear() {
         family: "fixture",
         message: "a stored value no relaunch clears".into(),
         relaunch_could_clear: false,
+        public_reason: None,
     };
-    assert!(
-        matches!(disposition(&sticky), Disposition::Refuse { .. }),
-        "a failure no relaunch clears refuses: {:?}",
-        disposition(&sticky)
+    assert_eq!(
+        disposition(&sticky),
+        Disposition::Refuse {
+            reason: "fixture".to_owned()
+        },
+        "a failure with no public reason refuses with the family's name"
+    );
+
+    let refused = StartFailure {
+        public_reason: Some(PublicRefusal("the public reason".to_owned())),
+        ..sticky.clone()
+    };
+    assert_eq!(
+        disposition(&refused),
+        Disposition::Refuse {
+            reason: "the public reason".to_owned()
+        },
+        "a public reason is the whole text of the refusal"
     );
 
     let transient = StartFailure {

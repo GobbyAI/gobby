@@ -7,8 +7,11 @@ use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use gobby_daemon::lifecycle::pid_file::{InheritedClaimError, InheritedClaimInput};
+use gobby_daemon::lifecycle::reexec::{ReexecTarget, reexec_self};
 use gobby_daemon::logging;
 use gobby_daemon::periodic::sweep::run_sweep_cli;
+use gobby_daemon::serve::ServeExit;
 use gobby_daemon::startup::hub::{
     DriverFailure, SchemaConnectUnavailable, resolve_database_url, transient_schema_failure,
     verify_database_identity,
@@ -28,7 +31,12 @@ enum Command {
         command: SchemaCommand,
     },
     /// Own the public HTTP and WS ports and proxy to the Python backend.
-    Serve,
+    Serve {
+        /// The process this one replaces, waited for before anything starts.
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        after_pid: Option<u32>,
+    },
     /// Summarize the front-door compare log; exits 1 on any diff, native_error or
     /// mismatch, and on an empty window.
     CompareReport {
@@ -63,11 +71,40 @@ enum SchemaCommand {
     },
 }
 
+/// The identity of the pane a daemon was started from, and that pane's agent token. They name one
+/// terminal, so no child of the daemon may inherit them. The worker removes the same pane names
+/// (`IDENTITY_ENV_VARS`, `src/gobby/agents/constants.py`).
+const INHERITED_IDENTITY: [&str; 8] = [
+    "GOBBY_TERMINAL_ID",
+    "GOBBY_NODE_ID",
+    "GOBBY_NODE_REF",
+    "GOBBY_WORKSPACE_ID",
+    "GOBBY_TAB_ID",
+    "GOBBY_PANE_ID",
+    "GOBBY_PANE_REF",
+    gobby_core::local_token::AGENT_API_TOKEN_ENV,
+];
+
 fn main() -> Result<()> {
+    if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        std::process::exit(code);
+    }
+    // SAFETY: only the watchdog dispatch, which starts no thread when it returns, runs before
+    // this, so no other thread reads the environment.
+    let inherited = unsafe { InheritedClaimInput::capture() };
+    for name in INHERITED_IDENTITY {
+        // SAFETY: still before any thread, logging, runtime or subprocess exists.
+        unsafe { std::env::remove_var(name) };
+    }
     // Before any thread exists: the local offset read is refused once others run.
     logging::install_pre_config();
     logging::capture_local_offset();
+    let target = ReexecTarget::capture();
     let cli = Cli::parse();
+    // Only `serve` may adopt a handed-over claim; any other command refuses it unread.
+    if inherited.is_some() && !matches!(cli.command, Command::Serve { .. }) {
+        return Err(InheritedClaimError::WrongCommand.into());
+    }
     let verifying = matches!(
         &cli.command,
         Command::Schema {
@@ -93,7 +130,16 @@ fn main() -> Result<()> {
         Command::Schema {
             command: SchemaCommand::SweepTestSchemas { age_hours },
         } => run_sweep_cli(age_hours),
-        Command::Serve => gobby_daemon::serve::run(),
+        Command::Serve {
+            #[cfg(windows)]
+            after_pid,
+        } => {
+            #[cfg(windows)]
+            if let Some(pid) = after_pid {
+                gobby_daemon::lifecycle::reexec::await_predecessor(pid)?;
+            }
+            serve(target, inherited)
+        }
         Command::CompareReport { since } => compare_report(since),
     };
     if let Err(error) = &result
@@ -104,6 +150,25 @@ fn main() -> Result<()> {
         std::process::exit(75);
     }
     result
+}
+
+/// Serves, then re-executes `target` when a restart asked for it. A re-exec that fails exits 1,
+/// and the service manager starts gdaemon again.
+fn serve(
+    target: std::io::Result<ReexecTarget>,
+    inherited: Option<InheritedClaimInput>,
+) -> Result<()> {
+    match gobby_daemon::serve::run(inherited)? {
+        ServeExit::Exit => Ok(()),
+        ServeExit::ReExec => {
+            let error = match target {
+                Ok(target) => reexec_self(&target),
+                Err(error) => anyhow::Error::new(error).context("no re-exec target at start"),
+            };
+            tracing::error!(target: "gobby.daemon", "restart failed: {error:#}");
+            Err(error)
+        }
+    }
 }
 
 fn compare_report(since: Option<i64>) -> Result<()> {

@@ -1,21 +1,28 @@
 //! Shared serving binding and projection state for a managed embedding generation.
 
+mod journal;
 mod lease;
 mod ledger;
 mod managed;
+mod naming;
 mod seam;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use lease::EmbeddingServingLease;
 pub use ledger::{EmbeddingGenerationState, ProjectionChange, ProjectionChangeKind};
 pub use managed::{managed_projection_targets, serving_binding};
-pub use seam::{CollectionRebuildSeam, EmbeddingServingSlot, RetargetCapture, ServingGeneration};
+pub use naming::CollectionNameResolver;
+pub use seam::{
+    CollectionRebuildSeam, EmbeddingServingOwner, EmbeddingServingSlot, RetargetCapture,
+    ServingGeneration,
+};
 
 use crate::{
-    config::EmbeddingConfig,
+    config::{CapturedConfigRow, EmbeddingConfig},
     postgres_pool::{Pool, TransactionError},
 };
 
@@ -24,6 +31,63 @@ use crate::{
 pub enum ProjectionSourceKind {
     Memory,
     Tool,
+}
+
+/// Phases persisted by the embedding switch journal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Staging,
+    Building,
+    Flipping,
+    Active,
+    Gc,
+    Aborted,
+}
+
+/// The durable switch-run row shared with the Python daemon.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchJournal {
+    pub run_id: String,
+    pub catalog_key: String,
+    pub target_dim: u32,
+    pub target_model: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_query_prefix: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_api_base: Option<String>,
+    pub provider: String,
+    pub phase: SwitchPhase,
+    pub started_at: String,
+    pub updated_at: String,
+    pub old_catalog_id: Option<String>,
+    pub old_dim: Option<u32>,
+    #[serde(default)]
+    pub old_physical_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub physical_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub caught_up_watermark: i64,
+    pub error: Option<String>,
+}
+
+/// Completion proof written with the structural embedding configuration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedSwitchRecord {
+    pub run_id: String,
+    pub committed_revision: i64,
+    pub physical_names: BTreeMap<String, String>,
+    pub old_physical_names: BTreeMap<String, String>,
+    pub caught_up_watermark: i64,
+    pub catalog_key: String,
+    pub target_dim: u32,
+    pub target_model: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_query_prefix: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_api_base: Option<String>,
 }
 
 /// One embedding config override or allowlisted lifecycle row from the hub.
@@ -37,10 +101,20 @@ pub struct EmbeddingConfigRow {
 pub struct EmbeddingGenerationSnapshot {
     pub revision: i64,
     pub rows: Vec<EmbeddingConfigRow>,
+    excluded_rows: Vec<CapturedConfigRow>,
 }
 
 impl EmbeddingGenerationSnapshot {
-    /// Read the selected non-secret rows and their global revision in one SQL snapshot.
+    /// Build a snapshot from a complete capture with no excluded rows.
+    pub fn from_rows(revision: i64, rows: Vec<EmbeddingConfigRow>) -> Self {
+        Self {
+            revision,
+            rows,
+            excluded_rows: Vec::new(),
+        }
+    }
+
+    /// Capture lifecycle records, visible settings and their global revision in one SQL snapshot.
     pub async fn read(pool: &Pool) -> Result<Self, EmbeddingGenerationError> {
         Self::read_keys(pool, managed::SNAPSHOT_KEYS).await
     }
@@ -49,11 +123,13 @@ impl EmbeddingGenerationSnapshot {
         pool.transaction(None, async |transaction| {
             let rows = transaction
                 .query(
-                    "SELECT s.revision, c.key, c.value::text, c.revision
+                    "SELECT s.revision, c.key,
+                            CASE WHEN NOT c.is_secret OR c.key = ANY($2::text[])
+                                 THEN c.value::text END,
+                            c.revision
                      FROM config_state AS s
                      LEFT JOIN config_store AS c
                          ON c.key = ANY($1::text[])
-                        AND (NOT c.is_secret OR c.key = ANY($2::text[]))
                      WHERE s.id IS TRUE",
                     &[&keys, &managed::LIFECYCLE_KEYS],
                 )
@@ -62,19 +138,26 @@ impl EmbeddingGenerationSnapshot {
                 .first()
                 .ok_or(EmbeddingGenerationError::InvalidSnapshot)?
                 .get(0);
-            let mut snapshot = Self {
-                revision,
-                rows: Vec::with_capacity(rows.len()),
-            };
+            let mut snapshot = Self::from_rows(revision, Vec::with_capacity(rows.len()));
             for row in rows {
                 if let Some(key) = row.get::<_, Option<String>>(1) {
-                    let value: String = row.get(2);
-                    snapshot.rows.push(EmbeddingConfigRow {
-                        key,
-                        value: serde_json::from_str(&value)
-                            .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)?,
-                        revision: row.get(3),
-                    });
+                    let revision = row.get(3);
+                    if let Some(value) = row.get::<_, Option<String>>(2) {
+                        snapshot.rows.push(EmbeddingConfigRow {
+                            key,
+                            value: serde_json::from_str(&value)
+                                .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)?,
+                            revision,
+                        });
+                    } else {
+                        // Keep the presence and revision, without reading the secret value.
+                        snapshot.excluded_rows.push(CapturedConfigRow {
+                            key,
+                            value: String::new(),
+                            is_secret: true,
+                            revision,
+                        });
+                    }
                 }
             }
             snapshot.validate()?;
@@ -139,6 +222,10 @@ pub enum EmbeddingGenerationError {
     LeaseRenewTransient(#[source] TransactionError),
     #[error("embedding serving retarget is no longer current")]
     StaleRetarget,
+    #[error("embedding switch journal is invalid")]
+    InvalidSwitchJournal,
+    #[error("embedding switch run ID is required")]
+    MissingSwitchRunId,
     #[error("embedding serving lease duration is invalid")]
     InvalidLeaseDuration,
     #[error("embedding projection source kind is unsupported")]

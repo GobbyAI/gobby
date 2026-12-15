@@ -1,9 +1,7 @@
 //! A whole Rust-mode serve runs the recovery order over its worker: the listeners answer while
-//! the order is parked, a whole start drains with the bind instant, and the default serve runs no
-//! recovery op at all.
+//! the order is parked, and a whole start drains with the bind instant.
 //!
-//! The serve is `examples/rust_runner_serve_fixture` (Rust mode) or the real gdaemon at its
-//! default, on the full-daemon harness, with the backend script set to the fixture worker
+//! The full-daemon harness uses `examples/rust_runner_serve_fixture` with the backend script set to
 //! `tests/fixtures/recovery_worker.py`. Tests print the skip line and return when `DATABASE_URL`
 //! is unset.
 
@@ -15,6 +13,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_s
 use gobby_test_support::http_sender::{agent, get_status};
 use serde_json::{Value, json};
 
+use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -25,8 +24,6 @@ const BOOTED: &str = "fixture-booted";
 const DRAIN: &str = "recovery.hook_inbox_drain";
 /// The harness's readiness ceiling: a red case whose order never runs waits all of it.
 const RECOVERY_WAIT: Duration = Duration::from_secs(300);
-/// How long the dormancy case lets the worker run before it reads the records.
-const SETTLE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 const ROUTE_OVERRIDE: &str = r#"
 import sys
@@ -46,19 +43,6 @@ fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
 }
 
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
-}
-
 fn now_ms() -> i64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -66,48 +50,39 @@ fn now_ms() -> i64 {
     i64::try_from(now.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The installed-user seed, then the fixture script, then, for the Rust leg, the native
-/// startup-progress row.
-fn seed(
-    script: Value,
-    native_row: bool,
-) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
+/// Seed the installed user and fixture script, then route startup progress to Rust.
+fn seed(script: Value) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
         let key = python_seed(context)?;
         std::fs::write(context.home.join("fixture.json"), script.to_string())
             .map_err(|error| format!("write the fixture script: {error}"))?;
-        if native_row {
-            let output = Command::new(context.python)
-                .arg("-c")
-                .arg(ROUTE_OVERRIDE)
-                .arg(context.home)
-                .current_dir(context.repo_root)
-                .env("GOBBY_HOME", context.home)
-                .env("GOBBY_TEST_PROTECT", "1")
-                .env("PYTHONPATH", context.repo_root.join("src"))
-                .output()
-                .map_err(|error| format!("run the route override: {error}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "the route override exited with {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
+        let output = Command::new(context.python)
+            .arg("-c")
+            .arg(ROUTE_OVERRIDE)
+            .arg(context.home)
+            .current_dir(context.repo_root)
+            .env("GOBBY_HOME", context.home)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("PYTHONPATH", context.repo_root.join("src"))
+            .output()
+            .map_err(|error| format!("run the route override: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "the route override exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
         Ok(key)
     }
 }
 
-fn start(serve: Option<&Path>, script: Value) -> FullDaemon {
-    let builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+fn start(script: Value) -> FullDaemon {
+    FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(FIXTURE_WORKER)
-        .ready_on_file(BOOTED);
-    let builder = match serve {
-        Some(binary) => builder.serve_binary(binary).seed(seed(script, true)),
-        None => builder.seed(seed(script, false)),
-    };
-    builder
+        .ready_on_file(BOOTED)
+        .serve_binary(&rust_serve())
+        .seed(seed(script))
         .start()
         .expect("the daemon starts with the fixture worker")
 }
@@ -178,8 +153,7 @@ fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
 #[test]
 fn listeners_answer_while_the_drain_is_parked() {
     let Some(_url) = test_hub() else { return };
-    let serve = rust_serve();
-    let daemon = start(Some(&serve), json!({(DRAIN): {"park": true}}));
+    let daemon = start(json!({(DRAIN): {"park": true}}));
     let home = home(&daemon);
     let answered = wait_until(RECOVERY_WAIT, || {
         startup_progress(&daemon).is_some_and(|(status, _)| status == 200)
@@ -210,9 +184,8 @@ fn listeners_answer_while_the_drain_is_parked() {
 #[test]
 fn a_whole_start_drains_with_the_bind_instant() {
     let Some(_url) = test_hub() else { return };
-    let serve = rust_serve();
     let launched_ms = now_ms();
-    let daemon = start(Some(&serve), json!({}));
+    let daemon = start(json!({}));
     let mut connected_ms = None;
     let answered = wait_until(RECOVERY_WAIT, || {
         let answered = front_door_answers(&daemon);
@@ -244,33 +217,6 @@ fn a_whole_start_drains_with_the_bind_instant() {
     assert!(
         horizon <= phase_end,
         "the horizon {horizon} comes before the phase-5 reply {phase_end}"
-    );
-    let report = daemon.teardown().expect("teardown");
-    assert!(!report.processes_alive_at_drop);
-}
-
-/// The real gdaemon at its default runs no recovery op: the fixture starts unmarked and records
-/// no op.
-#[test]
-fn the_default_serve_runs_no_recovery_op() {
-    let Some(_url) = test_hub() else { return };
-    let daemon = start(None, json!({}));
-    let home = home(&daemon);
-    // Watch the settle window for any record or marked boot; none may come.
-    let marked = |boot: &Value| boot["marked"] == json!(true);
-    wait_until(SETTLE, || {
-        !records(&daemon).is_empty() || lines(&home.join("boots.jsonl")).iter().any(marked)
-    });
-    let boots = lines(&home.join("boots.jsonl"));
-    assert!(!boots.is_empty(), "the fixture worker booted");
-    assert!(
-        boots.iter().all(|boot| boot["marked"] == json!(false)),
-        "no worker was started with the marker: {boots:?}"
-    );
-    assert_eq!(
-        records(&daemon),
-        Vec::<Value>::new(),
-        "no phase or op was recorded"
     );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);

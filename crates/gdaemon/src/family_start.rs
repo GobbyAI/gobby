@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::database_concurrency::pool_budget::PoolBudget;
-use gobby_core::family::lifecycle::{ActivationEntry, StartFailure, start_families};
+use gobby_core::family::lifecycle::{ActivationEntry, PublicRefusal, StartFailure, start_families};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions,
     FamilyContext, FramePublisher, LeaseState, StartupRecorder, config_channel,
@@ -74,6 +74,7 @@ pub fn fold_outcome(outcome: Option<PoolOutcome>) -> Result<PoolState, StartFail
             family: DATABASE_POOL,
             message,
             relaunch_could_clear: false,
+            public_reason: None,
         }),
     }
 }
@@ -149,7 +150,7 @@ async fn prepare_from(
             ),
         );
     }
-    let ctx = FamilyContext::new(ContextParts {
+    let parts = ContextParts {
         publisher: inputs.publisher,
         backend: inputs.backend,
         lease: inputs.lease,
@@ -161,7 +162,12 @@ async fn prepare_from(
         config_publisher,
         startup: inputs.startup,
         extensions: inputs.extensions,
-    });
+    };
+    #[cfg(unix)]
+    let parts = crate::serve::install_mcp_runtime(parts).await;
+    let ctx = FamilyContext::new(parts);
+    #[cfg(not(unix))]
+    gobby_workflows::registry::bind_export_home(&ctx);
     let activation = activation_plan(&inputs.families, &inputs.routes);
     let report = start_families(&activation, &ctx, FAMILY_STOP_BUDGET).await?;
     for failure in report.ordinary {
@@ -225,13 +231,18 @@ pub struct ActiveConfigSource {
     pub token: String,
 }
 
+impl ActiveConfigSource {
+    pub(crate) async fn load(&self) -> anyhow::Result<Option<gobby_runtime::config::ActiveState>> {
+        gobby_runtime::config::active_state(&self.pool, &self.token)
+            .await
+            .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))
+    }
+}
+
 impl ConfigEpochSource for ActiveConfigSource {
     fn read(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<ConfigEpoch>> + Send + '_>> {
         Box::pin(async move {
-            let state = gobby_runtime::config::active_state(&self.pool, &self.token)
-                .await
-                .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))?;
-            Ok(match state {
+            Ok(match self.load().await? {
                 None => ConfigEpoch::unpublished(),
                 Some(state) => ConfigEpoch {
                     revision: state.revision,
@@ -302,16 +313,17 @@ pub enum Disposition {
     Exit,
 }
 
-/// The disposition of a start failure: one no relaunch clears refuses, with the failing
-/// family's name as the reason, and any other exits.
+/// The disposition of a start failure: one no relaunch clears refuses, with its public reason
+/// or else the failing family's name, and any other exits.
 pub fn disposition(failure: &StartFailure) -> Disposition {
     if failure.relaunch_could_clear {
-        Disposition::Exit
-    } else {
-        Disposition::Refuse {
-            reason: failure.family.to_owned(),
-        }
+        return Disposition::Exit;
     }
+    let reason = match &failure.public_reason {
+        Some(PublicRefusal(reason)) => reason.clone(),
+        None => failure.family.to_owned(),
+    };
+    Disposition::Refuse { reason }
 }
 
 #[cfg(test)]

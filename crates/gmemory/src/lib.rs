@@ -1,10 +1,13 @@
 //! Native memory route family.
 
+mod backup;
 mod config;
 pub mod graph;
 mod http;
+pub mod mcp;
 mod model;
 pub mod search;
+pub mod session_reads;
 mod store;
 mod write;
 
@@ -48,6 +51,18 @@ pub enum RestoreFixtureError {
     Failed,
 }
 
+/// Failure from an isolated JSONL backup or restore fixture.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BackupFixtureError {
+    /// The fixture is unavailable.
+    #[error("memory backup fixture unavailable")]
+    Unavailable,
+    /// The file operation or restore transaction failed.
+    #[error("memory backup operation failed")]
+    Failed,
+}
+
 impl MemoryFamily {
     /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
@@ -56,6 +71,53 @@ impl MemoryFamily {
             state: OnceLock::new(),
             records_bound: true,
         }
+    }
+
+    /// Resolve a default target from explicit test-owned daemon paths.
+    #[doc(hidden)]
+    pub fn default_backup_path_fixture(
+        daemon_home: &std::path::Path,
+        daemon_working_directory: &std::path::Path,
+        project: Option<uuid::Uuid>,
+    ) -> Result<std::path::PathBuf, BackupFixtureError> {
+        Ok(backup::default_backup_path(
+            daemon_home,
+            daemon_working_directory,
+            project,
+        ))
+    }
+
+    /// Export to a private test file, with a test-owned page boundary.
+    #[doc(hidden)]
+    pub async fn backup_file_fixture(
+        &self,
+        path: &std::path::Path,
+        project: Option<&str>,
+        after_first_page: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<usize, BackupFixtureError> {
+        let store = self
+            .state()
+            .get()
+            .filter(|_| self.records_bound)
+            .ok_or(BackupFixtureError::Unavailable)?;
+        backup::export(store, path, project, after_first_page)
+            .await
+            .map_err(|_| BackupFixtureError::Failed)
+    }
+
+    /// Restore a private test file through the isolated fixture.
+    #[doc(hidden)]
+    pub async fn restore_file_fixture(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<usize, BackupFixtureError> {
+        let state = self.state();
+        if !self.records_bound || state.get().is_none() {
+            return Err(BackupFixtureError::Unavailable);
+        }
+        backup::restore(Arc::clone(state), path)
+            .await
+            .map_err(|_| BackupFixtureError::Failed)
     }
 
     /// Invoke the shared restore transaction using validated backup records.
@@ -73,6 +135,101 @@ impl MemoryFamily {
             log::error!("Memory restore failed: {error}");
             RestoreFixtureError::Failed
         })
+    }
+
+    /// Invoke an isolated plain read using a pre-resolved project.
+    #[doc(hidden)]
+    pub async fn read_tool_fixture(
+        &self,
+        tool: &str,
+        project_id: &str,
+        arguments: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        use mcp::read_requests::ReadTool;
+        let tool = match tool {
+            "list_memories" => ReadTool::List,
+            "search_memories" => ReadTool::Search,
+            "memory_stats" => ReadTool::Stats,
+            _ => return None,
+        };
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        Some(mcp::reads::invoke(store, tool, project_id, arguments).await)
+    }
+
+    /// Invoke an isolated write tool for a verified caller context.
+    #[doc(hidden)]
+    pub async fn write_tool_fixture(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        use mcp::write_tools::WriteTool;
+        let tool = match tool {
+            "create_memory" => WriteTool::Create,
+            "update_memory" => WriteTool::Update,
+            "delete_memory" => WriteTool::Delete,
+            "restore_memory" => WriteTool::Restore,
+            "promote_memory_to_global" => WriteTool::Promote,
+            "demote_memory_from_global" => WriteTool::Demote,
+            "move_memory" => WriteTool::Move,
+            _ => return None,
+        };
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        Some(mcp::write_tools::invoke(store, tool, context, arguments).await)
+    }
+
+    /// Resolve a memory reference in an isolated record fixture.
+    #[doc(hidden)]
+    pub async fn resolve_memory_fixture(
+        &self,
+        reference: &str,
+        project: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        use mcp::id_resolution::{IdResolution, ambiguity_message, resolve};
+        use serde_json::json;
+
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        let result = resolve(store, reference, project).await;
+        Some(match result {
+            Ok(IdResolution::Found(id)) => json!({"success":true,"id":id.to_string()}),
+            Ok(IdResolution::Missing) => {
+                json!({"success":false,"error":format!("Memory {reference} not found")})
+            }
+            Ok(IdResolution::Ambiguous(ids)) => {
+                json!({"success":false,"error":ambiguity_message(reference, &ids)})
+            }
+            Err(_) => json!({"success":false,"error":"Internal server error"}),
+        })
+    }
+
+    /// Invoke the similarity probe in an isolated record fixture.
+    #[doc(hidden)]
+    pub async fn similarity_probe_fixture(
+        &self,
+        project: &str,
+        content: &str,
+        rationale: Option<&str>,
+    ) -> Option<Vec<serde_json::Value>> {
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        let embedding = write::policy::embedding_text(content, rationale);
+        search::search_candidates(
+            store,
+            &search::Search {
+                query: content,
+                embed_text: Some(&embedding),
+                project_id: Some(project),
+                include_global: true,
+                memory_type: None,
+                limit: 5,
+                min_score: 0.0,
+                tags_all: &[],
+                tags_any: &[],
+                tags_none: &[],
+            },
+        )
+        .await
+        .ok()
     }
 
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {

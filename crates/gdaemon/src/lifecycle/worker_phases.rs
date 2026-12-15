@@ -8,9 +8,11 @@
 //! `Initialize`. The worker's message and error type reach only the daemon log.
 
 use super::worker_handshake::{
-    ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession, perform_initialize,
+    ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession,
+    perform_initialize_with_cron_handlers,
 };
 use crate::startup::progress::StartupProgress;
+use crate::startup::sequence::NativeContentSteps;
 use gobby_core::family::lifecycle::StartFailure;
 
 /// Why a Rust-mode worker's start did not finish.
@@ -41,6 +43,10 @@ pub enum WorkerStartError {
 /// Why the recovery order ended a start.
 #[derive(Debug)]
 pub enum RecoveryFailure {
+    /// An in-progress worker start was interrupted by a stop or lost lease.
+    Interrupted,
+    /// The order could not start another exchange on its fenced attachment.
+    Aborted,
     /// A recovery call failed with a crash-class error.
     Call(WorkerCallError),
     /// A native step failed fatally.
@@ -51,6 +57,31 @@ pub enum RecoveryFailure {
     StartBeforeBind { entry: &'static str },
 }
 
+impl WorkerStartError {
+    pub(crate) fn from_fence(
+        step: &'static str,
+        fence: super::worker_handshake::StartFence,
+    ) -> Self {
+        use super::worker_handshake::StartFence;
+        let cause = match fence {
+            StartFence::ReservedStop => RecoveryFailure::Aborted,
+            StartFence::Interrupted => RecoveryFailure::Interrupted,
+        };
+        Self::Recovery { step, cause }
+    }
+
+    pub(crate) fn from_exchange(
+        step: &'static str,
+        error: WorkerCallError,
+        fallback: impl FnOnce(WorkerCallError) -> Self,
+    ) -> Self {
+        match error {
+            WorkerCallError::Fenced(fence) => Self::from_fence(step, fence),
+            error => fallback(error),
+        }
+    }
+}
+
 /// Sends `initialize` for each phase in declaration order and records the outcome in `progress`.
 /// The first phase's `install_dir` is kept on `progress`; a ready last phase finishes it.
 pub async fn initialize_phases<C: WorkerChannel>(
@@ -59,10 +90,40 @@ pub async fn initialize_phases<C: WorkerChannel>(
     steps: ContentSteps,
     progress: &StartupProgress,
 ) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_templates(channel, session, steps, progress, None).await
+}
+
+/// Initialize one worker generation and run its selected native publisher after refusal.
+pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_owners(channel, session, steps, progress, native_templates, &[])
+        .await
+}
+
+pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    mut steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+    cron_handlers: &[&str],
+) -> Result<(), WorkerStartError> {
+    if native_templates.is_some() {
+        steps.check_bundled_content = false;
+        steps.sync_bundled = false;
+    }
     for phase in INIT_PHASES {
-        let reply = perform_initialize(channel, session, phase, steps)
-            .await
-            .map_err(WorkerStartError::Initialize)?;
+        let reply =
+            perform_initialize_with_cron_handlers(channel, session, phase, steps, cron_handlers)
+                .await
+                .map_err(|error| {
+                    WorkerStartError::from_exchange(phase, error, WorkerStartError::Initialize)
+                })?;
         if let Some(dir) = reply.install_dir.as_deref() {
             progress.set_install_dir(dir);
         }
@@ -83,6 +144,19 @@ pub async fn initialize_phases<C: WorkerChannel>(
                     message,
                     error_type,
                 });
+            }
+        }
+        if phase == INIT_PHASES[1]
+            && let Some(native_templates) = native_templates
+        {
+            for publish in &native_templates.0 {
+                if let Err(error) = publish().await {
+                    tracing::warn!(
+                        target: "gobby.templates",
+                        error = %format_args!("{error:#}"),
+                        "Native startup publication failed"
+                    );
+                }
             }
         }
     }

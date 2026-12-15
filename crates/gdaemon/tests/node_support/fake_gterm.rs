@@ -140,6 +140,7 @@ impl FakeGterm {
             seq: 0,
             pane: String::new(),
             refuse_write: false,
+            refuse_snapshot: false,
         }));
         let task = tokio::spawn({
             let script = script.clone();
@@ -421,6 +422,10 @@ impl FakeGterm {
         self.script.lock().expect("fixture script").refuse_write = true;
     }
 
+    pub fn refuse_snapshots(&self) {
+        self.script.lock().expect("fixture script").refuse_snapshot = true;
+    }
+
     pub fn pause_next_write(&self) {
         self.writes.pause.store(true, Ordering::SeqCst);
     }
@@ -474,6 +479,7 @@ impl FakeGterm {
 struct HostScript {
     pane: String,
     refuse_write: bool,
+    refuse_snapshot: bool,
     inventory: Vec<Value>,
     pending: BTreeMap<String, Value>,
     seq: u64,
@@ -517,6 +523,7 @@ impl HostScript {
                     .retain(|_, item| item["host_terminal_id"] != request["host_terminal_id"]);
                 self.ack()
             }
+            "snapshot" if self.refuse_snapshot => json!({"ok":false,"error":"snapshot_refused"}),
             "snapshot" => json!({"ok":true,"mode":"text","text":self.pane,
                 "truncated":false,"dropped_bytes":0,"total_bytes":self.pane.len()}),
             "write" if self.refuse_write => json!({"ok":false,"error":"write_refused"}),

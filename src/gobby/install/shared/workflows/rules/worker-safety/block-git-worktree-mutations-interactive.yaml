@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [worker-safety, enforcement, default, gobby]
 
 rules:
@@ -11,5 +11,5 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+worktree\\s+(?:add|remove|move|prune|repair)(?=\\s|$|&&|;|\\|)"
+        command_pattern: "(?:^|[;&|(`\\n])[\\s\\x1c-\\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s\\x1c-\\x1f]*[\\s\\x1c-\\x1f]+)*(?:sudo[\\s\\x1c-\\x1f]+|command[\\s\\x1c-\\x1f]+|do[\\s\\x1c-\\x1f]+|then[\\s\\x1c-\\x1f]+|else[\\s\\x1c-\\x1f]+)*(?:[^\\s\\x1c-\\x1f;\\&|]*/)?git(?:[\\s\\x1c-\\x1f]+(?:-C[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|-c[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|--git-dir(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--work-tree(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--namespace(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--exec-path(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*[\\s\\x1c-\\x1f]+worktree[\\s\\x1c-\\x1f]+(?:add|remove|move|prune|repair)(?:[\\s\\x1c-\\x1f]|(?:\\n?$)|&&|;|\\|)"
         reason: "Use gobby-worktrees:create_worktree to create a managed worktree. Use gobby-worktrees:delete_worktree with worktree_path to remove or clean up an existing worktree. Ask the user for permission to disable this rule if you need to proceed."

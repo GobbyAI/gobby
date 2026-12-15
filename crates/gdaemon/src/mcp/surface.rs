@@ -28,14 +28,14 @@
 //! method on `/mcp` is the front door's own answer on the native mount.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::{Body, HttpBody as _};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, BrowserScope, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -45,7 +45,9 @@ use hyper::body::Frame;
 use serde_json::{Value, json};
 
 use super::cancel::{Registry, Scope};
+use super::confined_lists::GatewayScope;
 use super::intercept::{Interception, intercept};
+use super::rest;
 use super::runtime::NativeRuntime;
 use super::session::{
     DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, RequestGuard, SESSION_HEADER,
@@ -138,8 +140,20 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
     }
+    /// The `/mcp` and cancel rows, then the REST rows.
     fn route_claims(&self) -> &'static [RouteClaim] {
-        GATEWAY_CLAIMS
+        static CLAIMS: OnceLock<Vec<RouteClaim>> = OnceLock::new();
+        CLAIMS.get_or_init(|| {
+            GATEWAY_CLAIMS
+                .iter()
+                .chain(rest::REST_CLAIMS)
+                .cloned()
+                .collect()
+        })
+    }
+    /// A confined browser caller is served GET on the two tool lists and nothing else.
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&GatewayScope)
     }
     /// The WebSocket listener door serves upgrades only; the gateway claims nothing there.
     fn claim_enabled(&self, state: &FrontDoorState) -> bool {
@@ -172,13 +186,16 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
     if request_path::of(&request) == CANCEL_PATH {
         return cancel(state, request).await;
     }
+    if rest::claims(&request) {
+        return rest::serve(state, request).await;
+    }
     if request_path::of(&request) != MCP_PATH {
         return proxy::forward(state, request).await;
     }
     let request = if size_checked(request.extensions().get()) {
         match within_cap(request).await {
             Ok(request) => request,
-            Err(response) => return response,
+            Err(response) => return *response,
         }
     } else {
         request
@@ -442,9 +459,9 @@ fn size_checked(admission: Option<&Admission>) -> bool {
 /// A declared length above the cap is refused unread. A declared length within it passes
 /// untouched, since the transport holds the body to that length. A body of unknown length
 /// is read up to the cap and sent on as a stream, so its framing stays as it arrived.
-async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Response<Body>> {
+async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Box<Response<Body>>> {
     match declared_length(request.headers()) {
-        Some(Declared::Over) => return Err(too_large()),
+        Some(Declared::Over) => return Err(Box::new(too_large())),
         Some(Declared::Within) => return Ok(request),
         None => {}
     }
@@ -452,18 +469,18 @@ async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Response<Bo
     if let Some(len) = body.size_hint().exact() {
         // A body whose length the transport knows without a header, such as an empty one.
         if len > BODY_CAP as u64 {
-            return Err(too_large());
+            return Err(Box::new(too_large()));
         }
         return Ok(Request::from_parts(parts, body));
     }
     match read_capped(body).await {
         Read::Whole { bytes, trailers } => Ok(Request::from_parts(parts, resend(bytes, trailers))),
-        Read::TooLarge => Err(too_large()),
+        Read::TooLarge => Err(Box::new(too_large())),
         Read::Broken(body) => Ok(Request::from_parts(parts, body)),
     }
 }
 
-/// A body read up to [`BODY_CAP`].
+/// A body read up to a cap.
 pub(super) enum Read {
     /// The whole body and its trailers.
     Whole {
@@ -477,8 +494,14 @@ pub(super) enum Read {
     Broken(Body),
 }
 
+/// A body read up to [`BODY_CAP`].
 pub(super) async fn read_capped(body: Body) -> Read {
-    match Limited::new(body, BODY_CAP).collect().await {
+    read_capped_to(body, BODY_CAP).await
+}
+
+/// A body read up to `cap` bytes.
+pub(super) async fn read_capped_to(body: Body, cap: usize) -> Read {
+    match Limited::new(body, cap).collect().await {
         Ok(collected) => {
             let trailers = collected.trailers().cloned();
             Read::Whole {

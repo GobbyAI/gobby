@@ -1,0 +1,197 @@
+{
+  "direct_none": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "none",
+    "status": 401,
+    "body": "Unauthorized: Missing Authorization header\n"
+  },
+  "direct_wrong_scheme": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "wrong_scheme",
+    "status": 401,
+    "body": "Unauthorized: Expected Bearer token\n"
+  },
+  "direct_invalid_bearer": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "invalid_bearer",
+    "status": 403,
+    "body": "Forbidden: Invalid token\n"
+  },
+  "direct_api_key": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "api_key",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@api_key_user@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "direct_cookie": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "cookie",
+    "status": 401,
+    "body": "Unauthorized: Missing Authorization header\n"
+  },
+  "direct_expired_cookie": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "expired_cookie",
+    "status": 401,
+    "body": "Unauthorized: Missing Authorization header\n"
+  },
+  "direct_testing_cookie": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "testing_cookie",
+    "status": 403,
+    "body": ""
+  },
+  "direct_break_glass": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "break_glass",
+    "status": 401,
+    "body": "Unauthorized: Missing Authorization header\n"
+  },
+  "direct_agent_token": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "agent_token",
+    "status": 403,
+    "body": "Forbidden: Invalid token\n"
+  },
+  "direct_machine_key_selector": {
+    "entry": "direct",
+    "path": "/seam-oracle",
+    "credential": "machine_key_selector",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@api_key_user@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "browser_none": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "none",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_wrong_scheme": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "wrong_scheme",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_invalid_bearer": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "invalid_bearer",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_api_key": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "api_key",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@local_web_id@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "browser_cookie": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "cookie",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@local_web_id@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "browser_expired_cookie": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "expired_cookie",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_testing_cookie": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "testing_cookie",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@local_web_id@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "browser_break_glass": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "break_glass",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_agent_token": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "agent_token",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "browser_machine_key_selector": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "machine_key_selector",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@local_web_id@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "browser_subpath": {
+    "entry": "browser",
+    "path": "/ws/nested",
+    "credential": "api_key",
+    "status": 101,
+    "welcome": "{\"type\": \"connection_established\", \"client_id\": \"@client_id@\", \"user_id\": \"@local_web_id@\", \"latency\": 0.0, \"conversation_ids\": []}"
+  },
+  "testing_cookie_subpath": {
+    "entry": "browser",
+    "path": "/ws/nested",
+    "credential": "testing_cookie",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "testing_cookie_non_loopback_host": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "testing_cookie",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  },
+  "testing_cookie_non_loopback_peer": {
+    "entry": "browser",
+    "path": "/ws",
+    "credential": "testing_cookie",
+    "status": 101,
+    "close": {
+      "code": 4401,
+      "reason": "Authentication required"
+    }
+  }
+}

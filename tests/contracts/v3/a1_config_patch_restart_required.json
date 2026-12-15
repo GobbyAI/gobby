@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_restart_required",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "telemetry.service_name": "corpus-a1"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 2,
+      "changed_keys": [
+        "telemetry.service_name"
+      ],
+      "apply_status": "pending_restart",
+      "pending_restart_keys": [
+        "telemetry.service_name"
+      ],
+      "failed_live_keys": {}
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value",
+        "source",
+        "revision"
+      ],
+      "normalizers": {},
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "telemetry.service_name",
+            "value": "@denied@",
+            "source": "user",
+            "revision": 2
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

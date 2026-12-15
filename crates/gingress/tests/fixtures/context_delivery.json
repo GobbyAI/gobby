@@ -1,0 +1,6630 @@
+{
+  "aliases": {
+    "agy": "agy",
+    "claude": "claude",
+    "claude_code": "claude",
+    "codex": "codex",
+    "droid": "droid",
+    "grok": "grok",
+    "unknown": "unknown"
+  },
+  "base_helpers": [
+    {
+      "metadata": {
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": null,
+        "_platform_session_id": null
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "",
+        "_platform_session_id": ""
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": 42,
+        "_platform_session_id": 42
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "_platform_session_id": "synthetic-session",
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "synthetic-session",
+        "_platform_session_id": "synthetic-session"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "_platform_session_id": "  ",
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "  ",
+        "_platform_session_id": "  "
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "_platform_session_id": "bad timestamp",
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "bad timestamp",
+        "_platform_session_id": "bad timestamp"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "metadata": {
+        "_platform_session_id": "2026-12-02T04:32:05+03:30",
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "2026-12-02T04:32:05+03:30",
+        "_platform_session_id": "2026-12-02T04:32:05+03:30"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T04:32:05+03:30"
+    },
+    {
+      "metadata": {
+        "_platform_session_id": "2026-12-02T01:02:05",
+        "keep": true
+      },
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:05",
+        "_platform_session_id": "2026-12-02T01:02:05"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:05+00:00"
+    }
+  ],
+  "capabilities": {
+    "agy": {
+      "hook_aliases": {
+        "after_agent": "PostInvocation",
+        "before_agent": "PreInvocation",
+        "post_tool_use": "PostToolUse",
+        "pre_tool_use": "PreToolUse",
+        "session_start": "SessionStart",
+        "stop": "Stop"
+      },
+      "hook_events": {
+        "PostInvocation": {
+          "context_channel": "injectSteps",
+          "decision_style": "top_level_block",
+          "event_type": "after_agent",
+          "hook_name": "PostInvocation",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PostToolUse": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "after_tool",
+          "hook_name": "PostToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreInvocation": {
+          "context_channel": "injectSteps",
+          "decision_style": "top_level_block",
+          "event_type": "before_agent",
+          "hook_name": "PreInvocation",
+          "reason_format": "passthrough",
+          "starts_session": true,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreToolUse": {
+          "context_channel": "none",
+          "decision_style": "pre_tool_use",
+          "event_type": "before_tool",
+          "hook_name": "PreToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SessionStart": {
+          "context_channel": "injectSteps",
+          "decision_style": "top_level_block",
+          "event_type": "session_start",
+          "hook_name": "SessionStart",
+          "reason_format": "passthrough",
+          "starts_session": true,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "Stop": {
+          "context_channel": "none",
+          "decision_style": "hard_stop",
+          "event_type": "stop",
+          "hook_name": "Stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        }
+      },
+      "source": "agy",
+      "supports_elicitation": false,
+      "supports_permission_neutral_rewrite": false,
+      "supports_permissions": true,
+      "transport_capabilities": {}
+    },
+    "claude": {
+      "hook_aliases": {
+        "ConfigChange": "config-change",
+        "CwdChanged": "cwd-changed",
+        "DirectoryAdded": "directory-added",
+        "Elicitation": "elicitation",
+        "ElicitationResult": "elicitation-result",
+        "FileChanged": "file-changed",
+        "InstructionsLoaded": "instructions-loaded",
+        "MessageDisplay": "message-display",
+        "Notification": "notification",
+        "PermissionDenied": "permission-denied",
+        "PermissionRequest": "permission-request",
+        "PostCompact": "post-compact",
+        "PostModelSwitch": "post-model-switch",
+        "PostToolBatch": "post-tool-batch",
+        "PostToolUse": "post-tool-use",
+        "PostToolUseFailure": "post-tool-use-failure",
+        "PreCompact": "pre-compact",
+        "PreModelSwitch": "pre-model-switch",
+        "PreToolUse": "pre-tool-use",
+        "SessionEnd": "session-end",
+        "SessionStart": "session-start",
+        "Setup": "setup",
+        "Stop": "stop",
+        "StopFailure": "stop-failure",
+        "SubagentStart": "subagent-start",
+        "SubagentStop": "subagent-stop",
+        "TaskCompleted": "task-completed",
+        "TaskCreated": "task-created",
+        "TeammateIdle": "teammate-idle",
+        "UserPromptExpansion": "user-prompt-expansion",
+        "UserPromptSubmit": "user-prompt-submit",
+        "WorktreeCreate": "worktree-create",
+        "WorktreeRemove": "worktree-remove"
+      },
+      "hook_events": {
+        "config-change": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "config_change",
+          "hook_name": "config-change",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "cwd-changed": {
+          "context_channel": "none",
+          "decision_style": "watch_paths",
+          "event_type": "cwd_changed",
+          "hook_name": "cwd-changed",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message",
+            "watch_paths"
+          ]
+        },
+        "directory-added": {
+          "context_channel": "none",
+          "decision_style": "ignore_block",
+          "event_type": "directory_added",
+          "hook_name": "directory-added",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "elicitation": {
+          "context_channel": "none",
+          "decision_style": "elicitation",
+          "event_type": "elicitation",
+          "hook_name": "elicitation",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "elicitation_action",
+            "elicitation_content",
+            "elicitation_error",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "elicitation-result": {
+          "context_channel": "none",
+          "decision_style": "elicitation_result",
+          "event_type": "elicitation_result",
+          "hook_name": "elicitation-result",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "elicitation_action",
+            "elicitation_content",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "file-changed": {
+          "context_channel": "none",
+          "decision_style": "watch_paths",
+          "event_type": "file_changed",
+          "hook_name": "file-changed",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message",
+            "watch_paths"
+          ]
+        },
+        "instructions-loaded": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "instructions_loaded",
+          "hook_name": "instructions-loaded",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "message-display": {
+          "context_channel": "none",
+          "decision_style": "display_content",
+          "event_type": "message_display",
+          "hook_name": "message-display",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "display_content",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "notification": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "notification",
+          "hook_name": "notification",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "permission-denied": {
+          "context_channel": "none",
+          "decision_style": "permission_denied",
+          "event_type": "permission_denied",
+          "hook_name": "permission-denied",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "retry",
+            "system_message"
+          ]
+        },
+        "permission-request": {
+          "context_channel": "none",
+          "decision_style": "permission_request",
+          "event_type": "permission_request",
+          "hook_name": "permission-request",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message",
+            "updated_permissions"
+          ]
+        },
+        "post-compact": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "post_compact",
+          "hook_name": "post-compact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post-model-switch": {
+          "context_channel": "additionalContext",
+          "decision_style": "ignore_block",
+          "event_type": "post_model_switch",
+          "hook_name": "post-model-switch",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post-tool-batch": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "post_tool_batch",
+          "hook_name": "post-tool-batch",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post-tool-use": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "after_tool",
+          "hook_name": "post-tool-use",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post-tool-use-failure": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "after_tool",
+          "hook_name": "post-tool-use-failure",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pre-compact": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "pre_compact",
+          "hook_name": "pre-compact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pre-model-switch": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "pre_model_switch",
+          "hook_name": "pre-model-switch",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pre-tool-use": {
+          "context_channel": "additionalContext",
+          "decision_style": "pre_tool_use",
+          "event_type": "before_tool",
+          "hook_name": "pre-tool-use",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "context",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "session-end": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "session_end",
+          "hook_name": "session-end",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "session-start": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "session_start",
+          "hook_name": "session-start",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "setup": {
+          "context_channel": "additionalContext",
+          "decision_style": "ignore_block",
+          "event_type": "setup",
+          "hook_name": "setup",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "stop": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "stop",
+          "hook_name": "stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "stop-failure": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "stop_failure",
+          "hook_name": "stop-failure",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "subagent-start": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "subagent_start",
+          "hook_name": "subagent-start",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "subagent-stop": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "subagent_stop",
+          "hook_name": "subagent-stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "task-completed": {
+          "context_channel": "none",
+          "decision_style": "hard_stop",
+          "event_type": "task_completed",
+          "hook_name": "task-completed",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "task-created": {
+          "context_channel": "none",
+          "decision_style": "hard_stop",
+          "event_type": "task_created",
+          "hook_name": "task-created",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "teammate-idle": {
+          "context_channel": "none",
+          "decision_style": "hard_stop",
+          "event_type": "teammate_idle",
+          "hook_name": "teammate-idle",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "user-prompt-expansion": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "user_prompt_expansion",
+          "hook_name": "user-prompt-expansion",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "user-prompt-submit": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "before_agent",
+          "hook_name": "user-prompt-submit",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "worktree-create": {
+          "context_channel": "none",
+          "decision_style": "worktree_create",
+          "event_type": "worktree_create",
+          "hook_name": "worktree-create",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message",
+            "worktree_path"
+          ]
+        },
+        "worktree-remove": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "worktree_remove",
+          "hook_name": "worktree-remove",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        }
+      },
+      "source": "claude",
+      "supports_elicitation": true,
+      "supports_permission_neutral_rewrite": true,
+      "supports_permissions": true,
+      "transport_capabilities": {}
+    },
+    "codex": {
+      "hook_aliases": {},
+      "hook_events": {
+        "Interrupt": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "interrupt",
+          "hook_name": "Interrupt",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PermissionRequest": {
+          "context_channel": "systemMessage",
+          "decision_style": "permission_request",
+          "event_type": "permission_request",
+          "hook_name": "PermissionRequest",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "context",
+            "decision",
+            "metadata",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PostCompact": {
+          "context_channel": "systemMessage",
+          "decision_style": "compact_stop",
+          "event_type": "post_compact",
+          "hook_name": "PostCompact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PostModelRequest": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "after_model",
+          "hook_name": "PostModelRequest",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PostToolUse": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "after_tool",
+          "hook_name": "PostToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreCompact": {
+          "context_channel": "systemMessage",
+          "decision_style": "compact_stop",
+          "event_type": "pre_compact",
+          "hook_name": "PreCompact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreModelRequest": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "before_model",
+          "hook_name": "PreModelRequest",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreToolUse": {
+          "context_channel": "systemMessage",
+          "decision_style": "pre_tool_use",
+          "event_type": "before_tool",
+          "hook_name": "PreToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "context",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SessionEnd": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "session_end",
+          "hook_name": "SessionEnd",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SessionStart": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "session_start",
+          "hook_name": "SessionStart",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "Stop": {
+          "context_channel": "systemMessage",
+          "decision_style": "hard_stop",
+          "event_type": "stop",
+          "hook_name": "Stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SubagentStart": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "subagent_start",
+          "hook_name": "SubagentStart",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SubagentStop": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "subagent_stop",
+          "hook_name": "SubagentStop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "UserPromptSubmit": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "before_agent",
+          "hook_name": "UserPromptSubmit",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        }
+      },
+      "source": "codex",
+      "supports_elicitation": false,
+      "supports_permission_neutral_rewrite": true,
+      "supports_permissions": true,
+      "transport_capabilities": {}
+    },
+    "droid": {
+      "hook_aliases": {},
+      "hook_events": {
+        "Notification": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "notification",
+          "hook_name": "Notification",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PostToolUse": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "after_tool",
+          "hook_name": "PostToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreCompact": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "pre_compact",
+          "hook_name": "PreCompact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "PreToolUse": {
+          "context_channel": "none",
+          "decision_style": "pre_tool_use",
+          "event_type": "before_tool",
+          "hook_name": "PreToolUse",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SessionEnd": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "session_end",
+          "hook_name": "SessionEnd",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SessionStart": {
+          "context_channel": "additionalContext",
+          "decision_style": "none",
+          "event_type": "session_start",
+          "hook_name": "SessionStart",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "Stop": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "stop",
+          "hook_name": "Stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "SubagentStop": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "subagent_stop",
+          "hook_name": "SubagentStop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "UserPromptSubmit": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "before_agent",
+          "hook_name": "UserPromptSubmit",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        }
+      },
+      "source": "droid",
+      "supports_elicitation": false,
+      "supports_permission_neutral_rewrite": true,
+      "supports_permissions": true,
+      "transport_capabilities": {}
+    },
+    "grok": {
+      "hook_aliases": {
+        "InteractionResolved": "interaction_resolved",
+        "Notification": "notification",
+        "PendingInteraction": "pending_interaction",
+        "PermissionDenied": "permission_denied",
+        "PostCompact": "post_compact",
+        "PostToolUse": "post_tool_use",
+        "PostToolUseFailure": "post_tool_use_failure",
+        "PreCompact": "pre_compact",
+        "PreToolUse": "pre_tool_use",
+        "SessionEnd": "session_end",
+        "SessionStart": "session_start",
+        "Stop": "stop",
+        "StopCancelled": "stop_cancelled",
+        "StopFailure": "stop_failure",
+        "SubagentEnd": "subagent_stop",
+        "SubagentStart": "subagent_start",
+        "SubagentStop": "subagent_stop",
+        "UserPromptSubmit": "user_prompt_submit",
+        "subagent_end": "subagent_stop"
+      },
+      "hook_events": {
+        "interaction_resolved": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "notification",
+          "hook_name": "interaction_resolved",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "notification": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "notification",
+          "hook_name": "notification",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pending_interaction": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "notification",
+          "hook_name": "pending_interaction",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "permission_denied": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "permission_denied",
+          "hook_name": "permission_denied",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post_compact": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "post_compact",
+          "hook_name": "post_compact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post_tool_use": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "after_tool",
+          "hook_name": "post_tool_use",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "post_tool_use_failure": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "after_tool",
+          "hook_name": "post_tool_use_failure",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pre_compact": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "pre_compact",
+          "hook_name": "pre_compact",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "pre_tool_use": {
+          "context_channel": "additionalContext",
+          "decision_style": "pre_tool_use",
+          "event_type": "before_tool",
+          "hook_name": "pre_tool_use",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "auto_approve",
+            "context",
+            "decision",
+            "metadata",
+            "modified_input",
+            "permission_decision",
+            "reason",
+            "system_message"
+          ]
+        },
+        "session_end": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "session_end",
+          "hook_name": "session_end",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "session_start": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "session_start",
+          "hook_name": "session_start",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "stop": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "stop",
+          "hook_name": "stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "stop_cancelled": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "stop",
+          "hook_name": "stop_cancelled",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "stop_failure": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "stop_failure",
+          "hook_name": "stop_failure",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "subagent_start": {
+          "context_channel": "none",
+          "decision_style": "none",
+          "event_type": "subagent_start",
+          "hook_name": "subagent_start",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "subagent_stop": {
+          "context_channel": "additionalContext",
+          "decision_style": "top_level_block",
+          "event_type": "subagent_stop",
+          "hook_name": "subagent_stop",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "context",
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        },
+        "user_prompt_submit": {
+          "context_channel": "none",
+          "decision_style": "top_level_block",
+          "event_type": "before_agent",
+          "hook_name": "user_prompt_submit",
+          "reason_format": "passthrough",
+          "starts_session": false,
+          "supported_response_fields": [
+            "decision",
+            "metadata",
+            "reason",
+            "system_message"
+          ]
+        }
+      },
+      "source": "grok",
+      "supports_elicitation": false,
+      "supports_permission_neutral_rewrite": true,
+      "supports_permissions": true,
+      "transport_capabilities": {
+        "availableCommands": [
+          "compact",
+          "context",
+          "session-info"
+        ],
+        "cancelRewind": true,
+        "loadSession": true,
+        "x.ai/fs_notify": true
+      }
+    },
+    "unknown": {
+      "hook_aliases": {},
+      "hook_events": {},
+      "source": "unknown",
+      "supports_elicitation": false,
+      "supports_permission_neutral_rewrite": false,
+      "supports_permissions": false,
+      "transport_capabilities": {}
+    }
+  },
+  "carried": [
+    {
+      "db": null,
+      "expect": null,
+      "id": "no-store",
+      "read": {
+        "value": null
+      }
+    },
+    {
+      "db": "db",
+      "expect": null,
+      "id": "read-error",
+      "read": {
+        "error": "synthetic read failure"
+      }
+    },
+    {
+      "db": "db",
+      "expect": [],
+      "id": "not-a-queue",
+      "read": {
+        "value": {
+          "unexpected": true
+        }
+      }
+    },
+    {
+      "db": "db",
+      "expect": [
+        [
+          "whole",
+          "one"
+        ],
+        [
+          "page",
+          "two",
+          1,
+          3
+        ]
+      ],
+      "id": "invalid-rows",
+      "read": {
+        "value": [
+          [
+            "whole",
+            "one"
+          ],
+          [
+            "page",
+            "two",
+            1,
+            3
+          ],
+          [
+            "empty",
+            ""
+          ],
+          [
+            "incomplete",
+            "three",
+            1
+          ],
+          [
+            "reversed",
+            "four",
+            3,
+            1
+          ],
+          [
+            1,
+            "five"
+          ]
+        ]
+      }
+    }
+  ],
+  "context": [
+    {
+      "effects": [
+        {
+          "report": "aggregate_len=612 limit=405 paged_parts=2"
+        },
+        {
+          "stage": [
+            [
+              "overview",
+              "Résumé fragment 06 🍂 with space.\n\nRésumé fragment 07 🍂 with space.\n\nRésumé fragment 08 🍂 with space.\n\nRésumé fragment 09 🍂 with space.\n\nRésumé fragment 10 🍂 with space.\n\nRésumé fragment 11 🍂 with space.\n\n",
+              2,
+              3
+            ],
+            [
+              "overview",
+              "Résumé fragment 12 🍂 with space.\n\nRésumé fragment 13 🍂 with space.\n\nRésumé fragment 14 🍂 with space.\n\nRésumé fragment 15 🍂 with space.\n\nRésumé fragment 16 🍂 with space.\n\nRésumé fragment 17 🍂 with space.\n\n",
+              3,
+              3
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "text": "[overview (page 1/3)]\nRésumé fragment 00 🍂 with space.\n\nRésumé fragment 01 🍂 with space.\n\nRésumé fragment 02 🍂 with space.\n\nRésumé fragment 03 🍂 with space.\n\nRésumé fragment 04 🍂 with space.\n\nRésumé fragment 05 🍂 with space.\n\n\n\ncontext continues on the next delivery: overview (page 2/3), overview (page 3/3)"
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "overview",
+          "Résumé fragment 00 🍂 with space.\n\nRésumé fragment 01 🍂 with space.\n\nRésumé fragment 02 🍂 with space.\n\nRésumé fragment 03 🍂 with space.\n\nRésumé fragment 04 🍂 with space.\n\nRésumé fragment 05 🍂 with space.\n\nRésumé fragment 06 🍂 with space.\n\nRésumé fragment 07 🍂 with space.\n\nRésumé fragment 08 🍂 with space.\n\nRésumé fragment 09 🍂 with space.\n\nRésumé fragment 10 🍂 with space.\n\nRésumé fragment 11 🍂 with space.\n\nRésumé fragment 12 🍂 with space.\n\nRésumé fragment 13 🍂 with space.\n\nRésumé fragment 14 🍂 with space.\n\nRésumé fragment 15 🍂 with space.\n\nRésumé fragment 16 🍂 with space.\n\nRésumé fragment 17 🍂 with space.\n\n"
+        ]
+      ],
+      "id": "unicode-overflow",
+      "limit": 405,
+      "pending": []
+    },
+    {
+      "effects": [
+        {
+          "stage": []
+        }
+      ],
+      "expect": {
+        "text": "same\n\ndifferent"
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "one",
+          "same"
+        ],
+        [
+          "two",
+          "different"
+        ]
+      ],
+      "id": "whole-deduplication",
+      "limit": 375,
+      "pending": [
+        [
+          "one",
+          "same",
+          0,
+          0
+        ]
+      ]
+    },
+    {
+      "effects": [],
+      "expect": {
+        "unavailable": [
+          "overview (page 1/3)",
+          "overview (page 2/3)",
+          "overview (page 3/3)"
+        ]
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "overview",
+          "Résumé fragment 00 🍂 with space.\n\nRésumé fragment 01 🍂 with space.\n\nRésumé fragment 02 🍂 with space.\n\nRésumé fragment 03 🍂 with space.\n\nRésumé fragment 04 🍂 with space.\n\nRésumé fragment 05 🍂 with space.\n\nRésumé fragment 06 🍂 with space.\n\nRésumé fragment 07 🍂 with space.\n\nRésumé fragment 08 🍂 with space.\n\nRésumé fragment 09 🍂 with space.\n\nRésumé fragment 10 🍂 with space.\n\nRésumé fragment 11 🍂 with space.\n\nRésumé fragment 12 🍂 with space.\n\nRésumé fragment 13 🍂 with space.\n\nRésumé fragment 14 🍂 with space.\n\nRésumé fragment 15 🍂 with space.\n\nRésumé fragment 16 🍂 with space.\n\nRésumé fragment 17 🍂 with space.\n\n"
+        ]
+      ],
+      "id": "queue-unavailable",
+      "limit": 405,
+      "pending": null
+    },
+    {
+      "effects": [
+        {
+          "report": "aggregate_len=397 limit=375 paged_parts=1"
+        },
+        {
+          "stage": [
+            [
+              "continued",
+              "x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x ",
+              2,
+              2
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "text": "[continued (page 1/2)]\nx x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x \n\ncontext continues on the next delivery: continued (page 2/2)"
+      },
+      "fail_stage": false,
+      "fresh": [],
+      "id": "numbered-aggregate",
+      "limit": 375,
+      "pending": [
+        [
+          "continued",
+          "x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x ",
+          1,
+          2
+        ]
+      ]
+    },
+    {
+      "effects": [
+        {
+          "report": "aggregate_len=402 limit=375 paged_parts=1"
+        },
+        {
+          "stage": [
+            [
+              "second",
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\ncontext continues on the next delivery: second"
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "first",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "second",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      ],
+      "id": "carry-whole",
+      "limit": 375,
+      "pending": []
+    },
+    {
+      "effects": [],
+      "expect": {
+        "unpageable": "376-character run has no paragraph, line or word boundary to page within a 225-character page budget"
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "unbroken",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        ]
+      ],
+      "id": "unpageable",
+      "limit": 375,
+      "pending": []
+    },
+    {
+      "effects": [],
+      "expect": {
+        "insufficient_room": "additionalContext limit 2 is too small to page too-small"
+      },
+      "fail_stage": false,
+      "fresh": [
+        [
+          "too-small",
+          "x y z"
+        ]
+      ],
+      "id": "insufficient-room",
+      "limit": 2,
+      "pending": []
+    },
+    {
+      "effects": [
+        {
+          "report": "aggregate_len=402 limit=375 paged_parts=1"
+        }
+      ],
+      "expect": {
+        "stage_error": "synthetic staging failure"
+      },
+      "fail_stage": true,
+      "fresh": [
+        [
+          "first",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "second",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      ],
+      "id": "stage-error",
+      "limit": 375,
+      "pending": []
+    }
+  ],
+  "enqueue_timestamps": [
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-03T00:00:00+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-03T00:00:00+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "9999-12-31T24:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "9999-W52-5T00:00:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "9999-12-31T00:00:00+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "9999-W52-6T00:00:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00:00.000001"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "known_bad": "D18: stray character before the UTC offset",
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03 +05:00"
+      },
+      "native_timestamp": "2026-12-02T01:02:03+00:00",
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+05:00"
+    },
+    {
+      "known_bad": "D18: stray character before the UTC offset",
+      "native": {
+        "_enqueued_at": "2026-12-02T05:06:07\tZ"
+      },
+      "native_timestamp": "2026-12-02T01:02:03+00:00",
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T05:06:07+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03  +05:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T0102.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03+0530.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03+05:30.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    }
+  ],
+  "limits": [
+    {
+      "expect": 395,
+      "global": 405,
+      "id": "provider",
+      "inline": 0,
+      "overrides": {
+        "claude": 395
+      },
+      "provider": "claude"
+    },
+    {
+      "expect": 405,
+      "global": 405,
+      "id": "global",
+      "inline": 0,
+      "overrides": {
+        "claude": 395
+      },
+      "provider": "codex"
+    },
+    {
+      "expect": 375,
+      "global": 405,
+      "id": "provider-at-floor",
+      "inline": 0,
+      "overrides": {
+        "claude": 375
+      },
+      "provider": "claude"
+    },
+    {
+      "expect": 405,
+      "global": 405,
+      "id": "provider-below-floor",
+      "inline": 0,
+      "overrides": {
+        "claude": 374
+      },
+      "provider": "claude"
+    },
+    {
+      "expect": 375,
+      "global": 375,
+      "id": "global-at-floor",
+      "inline": 0,
+      "overrides": {},
+      "provider": "claude"
+    },
+    {
+      "expect": 9950,
+      "global": 374,
+      "id": "global-below-floor",
+      "inline": 9500,
+      "overrides": {},
+      "provider": "claude"
+    },
+    {
+      "expect": 9950,
+      "global": "375",
+      "id": "non-integers",
+      "inline": 9500,
+      "overrides": {
+        "claude": true
+      },
+      "provider": "claude"
+    },
+    {
+      "expect": 395,
+      "global": 405,
+      "id": "trimmed-canonical",
+      "inline": 0,
+      "overrides": {
+        "claude": 395
+      },
+      "provider": " Claude "
+    },
+    {
+      "expect": 405,
+      "global": 405,
+      "id": "provider-alias",
+      "inline": 0,
+      "overrides": {
+        "claude": 395
+      },
+      "provider": " CLAUDE-CODE "
+    },
+    {
+      "expect": 395,
+      "global": 405,
+      "id": "unknown-casefold",
+      "inline": 0,
+      "overrides": {
+        "strasse": 395
+      },
+      "provider": " Straẞe "
+    },
+    {
+      "expect": 405,
+      "global": 405,
+      "id": "blank-provider",
+      "inline": 0,
+      "overrides": {
+        "": 395
+      },
+      "provider": "  "
+    }
+  ],
+  "metadata": {
+    "_first_hook_for_session": true,
+    "external_id": "eid",
+    "machine_id": "mid",
+    "parent_session_id": "pid",
+    "project_id": "proj",
+    "session_id": "sid",
+    "session_ref": "test#1",
+    "task_id": "test#2",
+    "terminal_parent_pid": 23,
+    "terminal_term_program": "terminal",
+    "terminal_tty": "/dev/test"
+  },
+  "metadata_lines": [
+    "Gobby Session ID: test#1 (sid)",
+    "CLI-Specific Session ID (external_id): eid",
+    "parent_session_id: pid",
+    "machine_id: mid",
+    "project_id: proj",
+    "Assigned Task: test#2 (use this for task operations, NOT the session ID above)",
+    "terminal: terminal",
+    "tty: /dev/test",
+    "parent_pid: 23"
+  ],
+  "minimum": 375,
+  "model_context": [
+    {
+      "event_type": "session_start",
+      "expect": true,
+      "metadata": {
+        "_native_hook_type": "SessionStart"
+      },
+      "source": "codex"
+    },
+    {
+      "event_type": "stop",
+      "expect": false,
+      "metadata": {
+        "_native_hook_type": "Stop"
+      },
+      "source": "codex"
+    },
+    {
+      "event_type": "session_start",
+      "expect": true,
+      "metadata": {
+        "_native_hook_type": "SessionStart"
+      },
+      "source": "claude"
+    },
+    {
+      "event_type": "stop",
+      "expect": false,
+      "metadata": {
+        "_native_hook_type": "SessionStart"
+      },
+      "source": "claude"
+    },
+    {
+      "event_type": "session_start",
+      "expect": false,
+      "metadata": {
+        "_native_hook_type": "sessionstart"
+      },
+      "source": "claude"
+    },
+    {
+      "event_type": "session_start",
+      "expect": false,
+      "metadata": {
+        "_native_hook_type": ""
+      },
+      "source": "claude"
+    },
+    {
+      "event_type": "session_start",
+      "expect": false,
+      "metadata": {
+        "_native_hook_type": true
+      },
+      "source": "claude"
+    },
+    {
+      "event_type": "session_start",
+      "expect": false,
+      "metadata": {},
+      "source": "claude"
+    }
+  ],
+  "models": [
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "trigger": "sample"
+      },
+      "hook_type": "setup",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample",
+        "trigger": "sample"
+      },
+      "hook_type": "setup",
+      "payload": {
+        "cwd": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  ",
+        "trigger": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "source": "startup",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null
+      },
+      "hook_type": "session-start",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "source": "startup",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample"
+      },
+      "hook_type": "session-start",
+      "payload": {
+        "cwd": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "source": "startup",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "reason": "other",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-end",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "reason": "clear",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-end",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "reason": "clear",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 3,
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "prompt_text": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": 3,
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "prompt_text": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "command_args": null,
+        "command_name": "sample",
+        "command_source": null,
+        "cwd": null,
+        "expansion_type": "sample",
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "prompt": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null
+      },
+      "hook_type": "user-prompt-expansion",
+      "payload": {
+        "command_name": "  sample  ",
+        "expansion_type": "  sample  ",
+        "external_id": "  sample  ",
+        "prompt": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "command_args": "sample",
+        "command_name": "sample",
+        "command_source": "sample",
+        "cwd": "sample",
+        "expansion_type": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "prompt": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample"
+      },
+      "hook_type": "user-prompt-expansion",
+      "payload": {
+        "command_args": "  sample  ",
+        "command_name": "  sample  ",
+        "command_source": "  sample  ",
+        "cwd": "  sample  ",
+        "expansion_type": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "prompt": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": null,
+        "agent_type": null,
+        "cwd": null,
+        "effort": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "prompt_id": null,
+        "scratchpad_dir": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {},
+        "tool_name": "sample",
+        "tool_use_id": null,
+        "transcript_path": null
+      },
+      "hook_type": "pre-tool-use",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": "sample",
+        "agent_type": "sample",
+        "cwd": "sample",
+        "effort": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "prompt_id": "sample",
+        "scratchpad_dir": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "sample",
+        "tool_use_id": "sample",
+        "transcript_path": "sample"
+      },
+      "hook_type": "pre-tool-use",
+      "payload": {
+        "agent_id": "  sample  ",
+        "agent_type": "  sample  ",
+        "cwd": "  sample  ",
+        "effort": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "prompt_id": "  sample  ",
+        "scratchpad_dir": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "  sample  ",
+        "tool_use_id": "  sample  ",
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": null,
+        "agent_type": null,
+        "cwd": null,
+        "effort": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "prompt_id": null,
+        "scratchpad_dir": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {},
+        "tool_name": "sample",
+        "tool_use_id": null,
+        "transcript_path": null
+      },
+      "hook_type": "post-tool-use",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": "sample",
+        "agent_type": "sample",
+        "cwd": "sample",
+        "effort": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "prompt_id": "sample",
+        "scratchpad_dir": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "sample",
+        "tool_use_id": "sample",
+        "transcript_path": "sample"
+      },
+      "hook_type": "post-tool-use",
+      "payload": {
+        "agent_id": "  sample  ",
+        "agent_type": "  sample  ",
+        "cwd": "  sample  ",
+        "effort": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "prompt_id": "  sample  ",
+        "scratchpad_dir": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "  sample  ",
+        "tool_use_id": "  sample  ",
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "error": "sample",
+        "external_id": "sample",
+        "is_interrupt": null,
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {},
+        "tool_name": "sample",
+        "tool_use_id": null
+      },
+      "hook_type": "post-tool-use-failure",
+      "payload": {
+        "error": "  sample  ",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "error": "sample",
+        "external_id": "sample",
+        "is_interrupt": true,
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "sample",
+        "tool_use_id": "sample"
+      },
+      "hook_type": "post-tool-use-failure",
+      "payload": {
+        "error": "  sample  ",
+        "external_id": "  sample  ",
+        "is_interrupt": true,
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "  sample  ",
+        "tool_use_id": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_calls": [],
+        "transcript_path": null
+      },
+      "hook_type": "post-tool-batch",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_calls": [
+          {
+            "tool_input": {
+              "synthetic": true
+            },
+            "tool_name": "  sample  ",
+            "tool_response": null,
+            "tool_use_id": "  sample  "
+          }
+        ],
+        "transcript_path": "sample"
+      },
+      "hook_type": "post-tool-batch",
+      "payload": {
+        "cwd": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_calls": [
+          {
+            "tool_input": {
+              "synthetic": true
+            },
+            "tool_name": "  sample  ",
+            "tool_response": null,
+            "tool_use_id": "  sample  "
+          }
+        ],
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "custom_instructions": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample",
+        "trigger": "auto"
+      },
+      "hook_type": "pre-compact",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "custom_instructions": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample",
+        "trigger": "auto"
+      },
+      "hook_type": "pre-compact",
+      "payload": {
+        "custom_instructions": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  ",
+        "trigger": "auto"
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "compact_summary": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger": "auto"
+      },
+      "hook_type": "post-compact",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "compact_summary": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger": "auto"
+      },
+      "hook_type": "post-compact",
+      "payload": {
+        "compact_summary": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger": "auto"
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "reason": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "reason": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "reason": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": null
+      },
+      "hook_type": "interrupt",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "permission_mode": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample",
+        "turn_id": "sample"
+      },
+      "hook_type": "interrupt",
+      "payload": {
+        "cwd": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "permission_mode": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  ",
+        "turn_id": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "error": "sample",
+        "error_details": null,
+        "external_id": "sample",
+        "last_assistant_message": null,
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop-failure",
+      "payload": {
+        "error": "  sample  ",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "error": "sample",
+        "error_details": "sample",
+        "external_id": "sample",
+        "last_assistant_message": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop-failure",
+      "payload": {
+        "error": "  sample  ",
+        "error_details": "  sample  ",
+        "external_id": "  sample  ",
+        "last_assistant_message": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": null,
+        "agent_transcript_path": null,
+        "agent_type": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "subagent_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-start",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": "sample",
+        "agent_transcript_path": "sample",
+        "agent_type": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "subagent_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-start",
+      "payload": {
+        "agent_id": "  sample  ",
+        "agent_transcript_path": "  sample  ",
+        "agent_type": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "subagent_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": null,
+        "agent_transcript_path": null,
+        "agent_type": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "reason": null,
+        "subagent_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-stop",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "agent_id": "sample",
+        "agent_transcript_path": "sample",
+        "agent_type": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "reason": "sample",
+        "subagent_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-stop",
+      "payload": {
+        "agent_id": "  sample  ",
+        "agent_transcript_path": "  sample  ",
+        "agent_type": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "reason": "  sample  ",
+        "subagent_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": null,
+        "task_id": "sample",
+        "task_subject": "sample",
+        "team_name": null,
+        "teammate_name": null
+      },
+      "hook_type": "task-created",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_id": "  sample  ",
+        "task_subject": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": "sample",
+        "task_id": "sample",
+        "task_subject": "sample",
+        "team_name": "sample",
+        "teammate_name": "sample"
+      },
+      "hook_type": "task-created",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": "  sample  ",
+        "task_id": "  sample  ",
+        "task_subject": "  sample  ",
+        "team_name": "  sample  ",
+        "teammate_name": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": null,
+        "task_id": "sample",
+        "task_subject": "sample",
+        "team_name": null,
+        "teammate_name": null
+      },
+      "hook_type": "task-completed",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_id": "  sample  ",
+        "task_subject": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": "sample",
+        "task_id": "sample",
+        "task_subject": "sample",
+        "team_name": "sample",
+        "teammate_name": "sample"
+      },
+      "hook_type": "task-completed",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "task_description": "  sample  ",
+        "task_id": "  sample  ",
+        "task_subject": "  sample  ",
+        "team_name": "  sample  ",
+        "teammate_name": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "team_name": "sample",
+        "teammate_name": "sample"
+      },
+      "hook_type": "teammate-idle",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "team_name": "  sample  ",
+        "teammate_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "team_name": "sample",
+        "teammate_name": "sample"
+      },
+      "hook_type": "teammate-idle",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "team_name": "  sample  ",
+        "teammate_name": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "message": "sample",
+        "metadata": {},
+        "notification_type": "sample",
+        "severity": "info",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "title": null
+      },
+      "hook_type": "notification",
+      "payload": {
+        "external_id": "  sample  ",
+        "message": "  sample  ",
+        "notification_type": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "message": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "notification_type": "sample",
+        "severity": "info",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "title": "sample"
+      },
+      "hook_type": "notification",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "message": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "notification_type": "  sample  ",
+        "severity": "info",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "title": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 3,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": 3,
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "delta": "sample",
+        "external_id": "sample",
+        "final": true,
+        "index": 3,
+        "machine_id": "sample",
+        "message_id": "sample",
+        "permission_mode": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample",
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "cwd": "  sample  ",
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": true,
+        "index": 3,
+        "machine_id": "  sample  ",
+        "message_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  ",
+        "turn_id": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "directory": "sample",
+        "external_id": "sample",
+        "machine_id": null,
+        "permission_mode": null,
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null
+      },
+      "hook_type": "directory-added",
+      "payload": {
+        "directory": "  sample  ",
+        "external_id": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": "sample",
+        "directory": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "permission_mode": "sample",
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "sample"
+      },
+      "hook_type": "directory-added",
+      "payload": {
+        "cwd": "  sample  ",
+        "directory": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "permission_mode": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "file_path": "sample",
+        "globs": [],
+        "load_reason": "sample",
+        "machine_id": null,
+        "memory_type": "sample",
+        "parent_file_path": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger_file_path": null
+      },
+      "hook_type": "instructions-loaded",
+      "payload": {
+        "external_id": "  sample  ",
+        "file_path": "  sample  ",
+        "load_reason": "  sample  ",
+        "memory_type": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "file_path": "sample",
+        "globs": [
+          "sample"
+        ],
+        "load_reason": "sample",
+        "machine_id": "sample",
+        "memory_type": "sample",
+        "parent_file_path": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger_file_path": "sample"
+      },
+      "hook_type": "instructions-loaded",
+      "payload": {
+        "external_id": "  sample  ",
+        "file_path": "  sample  ",
+        "globs": [
+          "  sample  "
+        ],
+        "load_reason": "  sample  ",
+        "machine_id": "  sample  ",
+        "memory_type": "  sample  ",
+        "parent_file_path": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "trigger_file_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "file_path": null,
+        "machine_id": null,
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "config-change",
+      "payload": {
+        "external_id": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "file_path": "sample",
+        "machine_id": "sample",
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "config-change",
+      "payload": {
+        "external_id": "  sample  ",
+        "file_path": "  sample  ",
+        "machine_id": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "new_cwd": "sample",
+        "old_cwd": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "cwd-changed",
+      "payload": {
+        "external_id": "  sample  ",
+        "new_cwd": "  sample  ",
+        "old_cwd": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "new_cwd": "sample",
+        "old_cwd": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "cwd-changed",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "new_cwd": "  sample  ",
+        "old_cwd": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "event": "sample",
+        "external_id": "sample",
+        "file_path": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "file-changed",
+      "payload": {
+        "event": "  sample  ",
+        "external_id": "  sample  ",
+        "file_path": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "event": "sample",
+        "external_id": "sample",
+        "file_path": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "file-changed",
+      "payload": {
+        "event": "  sample  ",
+        "external_id": "  sample  ",
+        "file_path": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "name": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "worktree-create",
+      "payload": {
+        "external_id": "  sample  ",
+        "name": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "name": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "worktree-create",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "name": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktree_path": "sample"
+      },
+      "hook_type": "worktree-remove",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktree_path": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktree_path": "sample"
+      },
+      "hook_type": "worktree-remove",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktree_path": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "elicitation_id": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "mcp_server_name": "sample",
+        "message": "sample",
+        "mode": null,
+        "requested_schema": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "url": null
+      },
+      "hook_type": "elicitation",
+      "payload": {
+        "external_id": "  sample  ",
+        "mcp_server_name": "  sample  ",
+        "message": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "elicitation_id": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "mcp_server_name": "sample",
+        "message": "sample",
+        "mode": "sample",
+        "requested_schema": {
+          "synthetic": true
+        },
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "url": "sample"
+      },
+      "hook_type": "elicitation",
+      "payload": {
+        "elicitation_id": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "mcp_server_name": "  sample  ",
+        "message": "  sample  ",
+        "mode": "  sample  ",
+        "requested_schema": {
+          "synthetic": true
+        },
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "url": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "action": "sample",
+        "content": null,
+        "elicitation_id": null,
+        "external_id": "sample",
+        "machine_id": null,
+        "mcp_server_name": "sample",
+        "mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation-result",
+      "payload": {
+        "action": "  sample  ",
+        "external_id": "  sample  ",
+        "mcp_server_name": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "action": "sample",
+        "content": {
+          "synthetic": true
+        },
+        "elicitation_id": "sample",
+        "external_id": "sample",
+        "machine_id": "sample",
+        "mcp_server_name": "sample",
+        "mode": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation-result",
+      "payload": {
+        "action": "  sample  ",
+        "content": {
+          "synthetic": true
+        },
+        "elicitation_id": "  sample  ",
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "mcp_server_name": "  sample  ",
+        "mode": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "model_name": null,
+        "prompt": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "before-model",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "model_name": "sample",
+        "prompt": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "before-model",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "model_name": "  sample  ",
+        "prompt": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "model_name": null,
+        "response": null,
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "after-model",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "model_name": "sample",
+        "response": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "after-model",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "model_name": "  sample  ",
+        "response": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "from_model": null,
+        "machine_id": null,
+        "requested_model": null,
+        "source": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "sample"
+      },
+      "hook_type": "pre-model-switch",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "from_model": "sample",
+        "machine_id": "sample",
+        "requested_model": "sample",
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "sample"
+      },
+      "hook_type": "pre-model-switch",
+      "payload": {
+        "external_id": "  sample  ",
+        "from_model": "  sample  ",
+        "machine_id": "  sample  ",
+        "requested_model": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "from_model": null,
+        "machine_id": null,
+        "requested_model": null,
+        "source": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "sample"
+      },
+      "hook_type": "post-model-switch",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "from_model": "sample",
+        "machine_id": "sample",
+        "requested_model": "sample",
+        "source": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "sample"
+      },
+      "hook_type": "post-model-switch",
+      "payload": {
+        "external_id": "  sample  ",
+        "from_model": "  sample  ",
+        "machine_id": "  sample  ",
+        "requested_model": "  sample  ",
+        "source": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "to_model": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "permission_suggestions": [],
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {},
+        "tool_name": "sample"
+      },
+      "hook_type": "permission-request",
+      "payload": {
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "metadata": {
+          "synthetic": true
+        },
+        "permission_suggestions": [
+          {
+            "synthetic": true
+          }
+        ],
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "sample"
+      },
+      "hook_type": "permission-request",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "metadata": {
+          "synthetic": true
+        },
+        "permission_suggestions": [
+          {
+            "synthetic": true
+          }
+        ],
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": null,
+        "reason": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {},
+        "tool_name": "sample",
+        "tool_use_id": null
+      },
+      "hook_type": "permission-denied",
+      "payload": {
+        "external_id": "  sample  ",
+        "reason": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_name": "  sample  "
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "external_id": "sample",
+        "machine_id": "sample",
+        "reason": "sample",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "sample",
+        "tool_use_id": "sample"
+      },
+      "hook_type": "permission-denied",
+      "payload": {
+        "external_id": "  sample  ",
+        "machine_id": "  sample  ",
+        "reason": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "tool_input": {
+          "synthetic": true
+        },
+        "tool_name": "  sample  ",
+        "tool_use_id": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "setup",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "setup",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "context": {},
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-start",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "context": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-start",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "context": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-end",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "session-end",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "allowed": true,
+        "block_message": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "allowed": false,
+        "block_message": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "allowed": false,
+        "block_message": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-expansion",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-expansion",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "items": [],
+        "message": null,
+        "permissionDecision": null,
+        "permissionDecisionReason": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "updatedInput": null
+      },
+      "hook_type": "pre-tool-use",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "items": [
+          {
+            "content": "  sample  ",
+            "metadata": {
+              "synthetic": true
+            },
+            "type": "  sample  "
+          }
+        ],
+        "message": "  sample  ",
+        "permissionDecision": "  sample  ",
+        "permissionDecisionReason": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "updatedInput": {
+          "synthetic": true
+        }
+      },
+      "hook_type": "pre-tool-use",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "items": [
+          {
+            "content": "  sample  ",
+            "metadata": {
+              "synthetic": true
+            },
+            "type": "  sample  "
+          }
+        ],
+        "message": "  sample  ",
+        "permissionDecision": "  sample  ",
+        "permissionDecisionReason": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "updatedInput": {
+          "synthetic": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-use",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-use",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-use-failure",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-use-failure",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-batch",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-tool-batch",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "summary": {},
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "pre-compact",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "summary": {
+          "synthetic": true
+        },
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "pre-compact",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "summary": {
+          "synthetic": true
+        },
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-compact",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-compact",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "systemMessage": null
+      },
+      "hook_type": "interrupt",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "systemMessage": "  sample  "
+      },
+      "hook_type": "interrupt",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "systemMessage": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop-failure",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "stop-failure",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-start",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-start",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-stop",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "subagent-stop",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "task-created",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "task-created",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "task-completed",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "task-completed",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "teammate-idle",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "teammate-idle",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "notification",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "notification",
+      "payload": {
+        "additionalContext": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "displayContent": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "displayContent": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "displayContent": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "directory-added",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "directory-added",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "instructions-loaded",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "instructions-loaded",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "config-change",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "config-change",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": null
+      },
+      "hook_type": "cwd-changed",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": [
+          "  sample  "
+        ]
+      },
+      "hook_type": "cwd-changed",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": [
+          "  sample  "
+        ]
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": null
+      },
+      "hook_type": "file-changed",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": [
+          "  sample  "
+        ]
+      },
+      "hook_type": "file-changed",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "watchPaths": [
+          "  sample  "
+        ]
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktreePath": null
+      },
+      "hook_type": "worktree-create",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktreePath": "  sample  "
+      },
+      "hook_type": "worktree-create",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "worktreePath": "  sample  "
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "worktree-remove",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "worktree-remove",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "action": null,
+        "content": null,
+        "errorMessage": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "action": "accept",
+        "content": {
+          "synthetic": true
+        },
+        "errorMessage": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation",
+      "payload": {
+        "action": "accept",
+        "content": {
+          "synthetic": true
+        },
+        "errorMessage": "  sample  ",
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "action": null,
+        "content": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation-result",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "action": "  sample  ",
+        "content": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "elicitation-result",
+      "payload": {
+        "action": "  sample  ",
+        "content": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "before-model",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "before-model",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "after-model",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "after-model",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "pre-model-switch",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "pre-model-switch",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-model-switch",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "post-model-switch",
+      "payload": {
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "decision": null,
+        "message": null,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "permission-request",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "decision": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "permission-request",
+      "payload": {
+        "decision": {
+          "synthetic": true
+        },
+        "message": "  sample  ",
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": null,
+        "retry": false,
+        "status": "success",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "permission-denied",
+      "payload": {
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "required"
+    },
+    {
+      "direction": "output",
+      "expect": {
+        "message": "  sample  ",
+        "retry": true,
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "permission-denied",
+      "payload": {
+        "message": "  sample  ",
+        "retry": true,
+        "status": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 9223372036854775807,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": 9223372036854775807,
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 9223372036854775808,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "known_bad": "D18: out-of-range hook integer",
+      "payload": {
+        "estimated_tokens": 9223372036854775808,
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 1000,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1_000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 1000,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "+1_000.00",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1__000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "_1000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1000_",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1_000.0_0",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 9223372036854775807,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": 9223372036854775807,
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 9223372036854775808,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "known_bad": "D18: out-of-range hook integer",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": 9223372036854775808,
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 1000,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1_000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 1000,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "+1_000.00",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1__000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "_1000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1000_",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1_000.0_0",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    }
+  ],
+  "persistence": [
+    {
+      "hook": {
+        "session_id": null,
+        "store": null
+      },
+      "manager": null,
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": null
+      }
+    },
+    {
+      "hook": {
+        "session_id": null,
+        "store": "private"
+      },
+      "manager": {
+        "_database": "private",
+        "db": "public",
+        "session_db": "sessions"
+      },
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": null
+      }
+    },
+    {
+      "hook": {
+        "session_id": null,
+        "store": "public"
+      },
+      "manager": {
+        "_database": null,
+        "db": "public",
+        "session_db": "sessions"
+      },
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": ""
+      }
+    },
+    {
+      "hook": {
+        "session_id": null,
+        "store": "sessions"
+      },
+      "manager": {
+        "db": null,
+        "session_db": "sessions"
+      },
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": 44
+      }
+    },
+    {
+      "hook": {
+        "session_id": "mapped",
+        "store": "public"
+      },
+      "manager": {
+        "db": "public"
+      },
+      "mapping": {
+        "session_id": "mapped",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": "mapped"
+      }
+    },
+    {
+      "hook": {
+        "session_id": "   ",
+        "store": null
+      },
+      "manager": {},
+      "mapping": {
+        "session_id": "   ",
+        "store": "mapping-store"
+      },
+      "metadata": {
+        "session_id": "   "
+      }
+    },
+    {
+      "hook": null,
+      "manager": null,
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": "not a mapping"
+    },
+    {
+      "hook": null,
+      "manager": null,
+      "mapping": {
+        "session_id": "fallback",
+        "store": "mapping-store"
+      },
+      "metadata": null
+    }
+  ],
+  "reasons": [
+    {
+      "decision": "block",
+      "expect": "Blocked by hook (ghook fallback — no reason forwarded; file a bug)",
+      "reason": " \n"
+    },
+    {
+      "decision": "deny",
+      "expect": "Blocked by hook (ghook fallback — no reason forwarded; file a bug)",
+      "reason": null
+    },
+    {
+      "decision": "allow",
+      "expect": "pass",
+      "reason": "  pass  "
+    },
+    {
+      "decision": "allow",
+      "expect": null,
+      "reason": null
+    }
+  ],
+  "response_presence": [
+    {
+      "expect": [
+        "decision"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": false,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": false,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": false,
+        "retry": false,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": false,
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": false,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": false,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": false,
+        "retry": false,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": false,
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "decision"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": "",
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": "",
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": "",
+        "retry": "",
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": "",
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": "",
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": "",
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": "",
+        "retry": "",
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": "",
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "decision"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": [],
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": [],
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": [],
+        "retry": [],
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": [],
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": [],
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": [],
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": [],
+        "retry": [],
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": [],
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "decision"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": {},
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": {},
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": {},
+        "retry": {},
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": {},
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": {},
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": {},
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": {},
+        "retry": {},
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": {},
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "decision"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": null,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": null,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": null,
+        "retry": null,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": null,
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": null,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": null,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": null,
+        "retry": null,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": null,
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "context",
+        "decision",
+        "modified_input",
+        "reason",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": 0,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": 0,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": 0,
+        "retry": 0,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": 0,
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [
+        "modified_input",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": 0,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": 0,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": 0,
+        "retry": 0,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": 0,
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "context",
+        "decision",
+        "modified_input",
+        "reason",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": true,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": true,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": true,
+        "retry": true,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": true,
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [
+        "modified_input",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": true,
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": true,
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": true,
+        "retry": true,
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": true,
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "context",
+        "decision",
+        "modified_input",
+        "reason",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": "message",
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": "message",
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": "message",
+        "retry": "message",
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": "message",
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [
+        "modified_input",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": "message",
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": "message",
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": "message",
+        "retry": "message",
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": "message",
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "context",
+        "decision",
+        "modified_input",
+        "reason",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": [
+          "path"
+        ],
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": [
+          "path"
+        ],
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": [
+          "path"
+        ],
+        "retry": [
+          "path"
+        ],
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": [
+          "path"
+        ],
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [
+        "modified_input",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": [
+          "path"
+        ],
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": [
+          "path"
+        ],
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": [
+          "path"
+        ],
+        "retry": [
+          "path"
+        ],
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": [
+          "path"
+        ],
+        "worktree_path": null
+      },
+      "source": "claude"
+    },
+    {
+      "expect": [
+        "context",
+        "decision",
+        "modified_input",
+        "reason",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": null,
+      "response": {
+        "auto_approve": false,
+        "context": {
+          "present": true
+        },
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": {
+          "present": true
+        },
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": {
+          "present": true
+        },
+        "retry": {
+          "present": true
+        },
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": {
+          "present": true
+        },
+        "worktree_path": null
+      },
+      "source": null
+    },
+    {
+      "expect": [
+        "modified_input",
+        "retry",
+        "watch_paths"
+      ],
+      "hook_type": "SessionStart",
+      "response": {
+        "auto_approve": false,
+        "context": {
+          "present": true
+        },
+        "decision": "allow",
+        "display_content": null,
+        "elicitation_action": null,
+        "elicitation_content": null,
+        "elicitation_error": null,
+        "metadata": {},
+        "modified_input": {
+          "present": true
+        },
+        "modify_args": null,
+        "permission_decision": null,
+        "reason": {
+          "present": true
+        },
+        "retry": {
+          "present": true
+        },
+        "system_message": null,
+        "trigger_action": null,
+        "updated_permissions": null,
+        "watch_paths": {
+          "present": true
+        },
+        "worktree_path": null
+      },
+      "source": "claude"
+    }
+  ],
+  "wire": [
+    {
+      "expect": {
+        "error": "unsupported_version"
+      },
+      "id": "missing-version",
+      "wire": {
+        "hook_type": "Stop",
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "error": "unsupported_version"
+      },
+      "id": "null-version",
+      "wire": {
+        "hook_type": "Stop",
+        "schema_version": null,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "true-version",
+      "wire": {
+        "hook_type": "Stop",
+        "schema_version": true,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "float-version",
+      "wire": {
+        "hook_type": "Stop",
+        "schema_version": 1.0,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "error": "missing_source"
+      },
+      "id": "missing-source",
+      "wire": {
+        "hook_type": "Stop",
+        "schema_version": 1
+      }
+    },
+    {
+      "expect": {
+        "error": "missing_source"
+      },
+      "id": "empty-source",
+      "wire": {
+        "hook_type": "Stop",
+        "schema_version": 1,
+        "source": ""
+      }
+    },
+    {
+      "expect": {
+        "error": "missing_hook_type"
+      },
+      "id": "empty-hook",
+      "wire": {
+        "hook_type": "",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "empty-array-input",
+      "wire": {
+        "hook_type": "Stop",
+        "input_data": [],
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "empty-string-input",
+      "wire": {
+        "hook_type": "Stop",
+        "input_data": "",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": "x"
+      },
+      "id": "nonempty-string-input",
+      "wire": {
+        "hook_type": "Stop",
+        "input_data": "x",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": [
+          1
+        ]
+      },
+      "id": "nonempty-array-input",
+      "wire": {
+        "hook_type": "Stop",
+        "input_data": [
+          1
+        ],
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": true,
+        "input_data": {}
+      },
+      "id": "truthy-critical",
+      "wire": {
+        "critical": "false",
+        "hook_type": "Stop",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "falsey-critical",
+      "wire": {
+        "critical": 0,
+        "hook_type": "Stop",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "numeric-hook-type",
+      "known_bad": "D18: non-string wire hook type",
+      "native_expect": {
+        "error": "missing_hook_type"
+      },
+      "wire": {
+        "hook_type": 5,
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "object-hook-type",
+      "known_bad": "D18: non-string wire hook type",
+      "native_expect": {
+        "error": "missing_hook_type"
+      },
+      "wire": {
+        "hook_type": {
+          "a": 1
+        },
+        "schema_version": 1,
+        "source": "codex"
+      }
+    }
+  ]
+}

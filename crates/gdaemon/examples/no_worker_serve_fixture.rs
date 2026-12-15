@@ -6,7 +6,20 @@ fn main() -> anyhow::Result<()> {
     // Before any thread exists, as gdaemon's own main does.
     logging::install_pre_config();
     logging::capture_local_offset();
-    serve::run_form(StartForm::NoWorker, |_pool| probes::FixtureProbes)
+    // A fixture never re-executes.
+    let probes = |_pool| probes::FixtureProbes;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--publish-embedded-templates")
+    {
+        serve::run_template_fixture(probes, || {
+            std::fs::write("embedded-publication-complete", [])?;
+            Ok(())
+        })
+        .map(|_| ())
+    } else {
+        serve::run_form(StartForm::NoWorker, probes).map(|_| ())
+    }
 }
 
 #[cfg(unix)]

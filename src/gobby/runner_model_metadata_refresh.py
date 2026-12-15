@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 from gobby.llm.model_registry import ModelInfo, fetch_models_async, normalize_model_id
 from gobby.storage.hub.async_ops import BoundedDBTimeoutError, run_bounded_db
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.write_fence import raw_route
 
 if TYPE_CHECKING:
     from gobby.providers.capabilities.coverage import CoverageAuditor
@@ -105,6 +106,7 @@ async def replace_model_metadata_async(
         conninfo=database.conninfo,
         deadline_seconds=MODEL_METADATA_WRITE_TIMEOUT_SECONDS,
         statement_timeout_remaining=True,
+        route=raw_route(database, "model-metadata"),
     )
 
 

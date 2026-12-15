@@ -6,7 +6,7 @@ use std::sync::Arc;
 use clap::Parser;
 use gobby_mcp::daemon::Dialer;
 use gobby_mcp::server::WrapperServer;
-use gobby_mcp::transport::CompleteResults;
+use gobby_mcp::transport::NotifyEnd;
 use rmcp::RoleServer;
 use rmcp::serve_server;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         tokio::spawn(gobby_mcp::daemon_start::run_startup(Arc::clone(&dialer)));
         let (read, write) = stdio();
         let ended = Arc::new(Notify::new());
-        let transport = CompleteResults::new(
+        let transport = NotifyEnd::new(
             AsyncRwTransport::<RoleServer, _, _>::new_server(read, write),
             Arc::clone(&ended),
         );

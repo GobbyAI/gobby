@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "admin_restart_start_refused_forced",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {
+      "force": "true"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "stub_schema_plan_refusal"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

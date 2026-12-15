@@ -10,7 +10,7 @@ use gobby_core::{config::QdrantConfig, qdrant};
 use serde_json::{Value, json};
 
 use crate::{
-    config::{GraphRead, VectorRead},
+    config::{GraphRead, SearchSettings, VectorRead},
     graph::{GraphSearchResult, cosine},
     store::{ListFilter, MemoryStore, MemoryType, Result, StoreError, Visibility},
 };
@@ -22,6 +22,7 @@ const VECTOR_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Search<'a> {
     pub query: &'a str,
+    pub embed_text: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub include_global: bool,
     pub memory_type: Option<MemoryType>,
@@ -30,6 +31,14 @@ pub(crate) struct Search<'a> {
     pub tags_all: &'a [String],
     pub tags_any: &'a [String],
     pub tags_none: &'a [String],
+}
+
+impl Search<'_> {
+    fn embedding_query(&self) -> &str {
+        self.embed_text
+            .filter(|text| !text.is_empty())
+            .unwrap_or(self.query)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -58,19 +67,59 @@ pub fn retrieve_candidate_vectors(
 }
 
 pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<Vec<Value>> {
+    Ok(results::http_rows(
+        search_with_metadata(store, request).await?,
+    ))
+}
+
+pub(crate) async fn search_with_metadata(
+    store: &MemoryStore,
+    request: &Search<'_>,
+) -> Result<Vec<Value>> {
     if request.limit == 0 {
         return Ok(Vec::new());
     }
     let mut settings = store.settings();
+    let rows = search_candidates_with_settings(store, request, &mut settings).await?;
+    if store
+        .surface(&rows, settings.surface_debounce())
+        .await
+        .is_err()
+    {
+        log::warn!("Memory surfaced statistics transaction failed");
+    }
+    Ok(rows)
+}
+
+pub(crate) async fn search_candidates(
+    store: &MemoryStore,
+    request: &Search<'_>,
+) -> Result<Vec<Value>> {
+    search_candidates_with_settings(store, request, &mut store.settings()).await
+}
+
+async fn search_candidates_with_settings(
+    store: &MemoryStore,
+    request: &Search<'_>,
+    settings: &mut SearchSettings,
+) -> Result<Vec<Value>> {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
     let rows = if request.query.is_empty() {
         let listed = store
-            .list(ListFilter {
-                project_id: request.project_id,
-                memory_type: request.memory_type,
-                limit: i64::try_from(request.limit).unwrap_or(i64::MAX),
-                offset: 0,
-                visibility: Visibility::Active,
-            })
+            .list_with_tags(
+                ListFilter {
+                    project_id: request.project_id,
+                    memory_type: request.memory_type,
+                    limit: i64::try_from(request.limit).unwrap_or(i64::MAX),
+                    offset: 0,
+                    visibility: Visibility::Active,
+                },
+                request.tags_all,
+                request.tags_any,
+                request.tags_none,
+            )
             .await?;
         listed["memories"].as_array().cloned().unwrap_or_default()
     } else if let Some(vector) = settings.vector(store.pool()).await
@@ -78,7 +127,7 @@ pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<
     {
         let config = binding.config.clone();
         let dim = binding.dim;
-        let query = request.query.to_owned();
+        let query = request.embedding_query().to_owned();
         let embedding = tokio::task::spawn_blocking(move || transport::embed(&config, &query, dim))
             .await
             .ok()
@@ -100,13 +149,6 @@ pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<
     } else {
         keyword_only(store, request).await?
     };
-    if store
-        .surface(&rows, settings.surface_debounce())
-        .await
-        .is_err()
-    {
-        log::warn!("Memory surfaced statistics transaction failed");
-    }
     Ok(rows)
 }
 
@@ -308,5 +350,38 @@ impl Candidates {
             keyword: keyword.into_iter().map(|(id, _)| id).collect(),
             rrf_applied,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::policy::embedding_text;
+
+    #[test]
+    fn embedding_text_override_keeps_keyword_query() {
+        let query = "ordinary memory content";
+        let why = embedding_text(query, Some("  an ordinary rationale  "));
+        let mut request = Search {
+            query,
+            embed_text: None,
+            project_id: None,
+            include_global: true,
+            memory_type: None,
+            limit: 5,
+            min_score: 0.0,
+            tags_all: &[],
+            tags_any: &[],
+            tags_none: &[],
+        };
+        assert_eq!(request.embedding_query(), query);
+        request.embed_text = Some("");
+        assert_eq!(request.embedding_query(), query);
+        request.embed_text = Some(&why);
+        assert_eq!(
+            request.embedding_query(),
+            "ordinary memory content\n\nWhy: an ordinary rationale"
+        );
+        assert_eq!(request.query, query);
     }
 }

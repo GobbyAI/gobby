@@ -1,0 +1,5 @@
+{
+  "purpose": "agent-terminal-transition",
+  "lock": "SELECT pg_advisory_xact_lock_shared(%s)",
+  "epoch": "SELECT fencing_epoch FROM deployment_runtime WHERE deployment_token = %s"
+}

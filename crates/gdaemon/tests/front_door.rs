@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use bytes::Bytes;
-use common::fixture_isolation::isolated_command;
+use common::fixture_isolation::{FixtureRoot, fixture_command, isolated_command};
 use common::{
     TIMEOUT, frame, head_has, local_non_loopback_ipv4, read_exact_into, refused_addr, self_signed,
     self_signed_settings, start_front_door, start_front_door_on, start_tls_front_door, tls_connect,
@@ -43,6 +43,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(unix)]
+#[path = "front_door/code_index.rs"]
+pub(super) mod code_index;
 #[path = "front_door/public_paths.rs"]
 mod public_paths;
 
@@ -314,7 +317,11 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
     while ports.len() < 2 {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
         let port = probe.local_addr().expect("probe addr").port();
-        if port <= 65435 && port != 60891 && !ports.contains(&port) {
+        if port <= 65435
+            && !gobby_test_support::ports::is_excluded(port)
+            && !gobby_test_support::ports::is_excluded(port + 100)
+            && !ports.contains(&port)
+        {
             ports.push(port);
         }
     }
@@ -1273,6 +1280,73 @@ fn wait_for_exit(
     }
 }
 
+/// A daemon started from an agent's pane hands none of that pane's identity, and not its agent
+/// token, to the worker it starts.
+#[cfg(unix)]
+#[test]
+fn serve_drops_the_pane_identity_it_inherits() {
+    const INHERITED: [&str; 8] = [
+        "GOBBY_TERMINAL_ID",
+        "GOBBY_NODE_ID",
+        "GOBBY_NODE_REF",
+        "GOBBY_WORKSPACE_ID",
+        "GOBBY_TAB_ID",
+        "GOBBY_PANE_ID",
+        "GOBBY_PANE_REF",
+        "GOBBY_AGENT_API_TOKEN",
+    ];
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return;
+    };
+    // The run has no Qdrant or FalkorDB, so the stored `test_mode` skips the readiness gate that
+    // the Rust runner passes before it starts the worker.
+    gobby_core::postgres::connect_readwrite_without_grant(run.url())
+        .expect("connect to the run database")
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )
+        .expect("store test_mode");
+    let root = FixtureRoot::new(run.url());
+    let mut command = fixture_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), root.path());
+    command
+        .arg("serve")
+        .env(
+            "GOBBY_BACKEND_COMMAND",
+            r#"["/bin/sh","-c","env > \"$GOBBY_HOME/env.tmp\" && mv \"$GOBBY_HOME/env.tmp\" \"$GOBBY_HOME/env\"; exec /bin/sleep 600"]"#,
+        )
+        .env("GOBBY_SCRUB_CONTROL", "kept")
+        .envs(INHERITED.map(|name| (name, "inherited")))
+        .stdin(std::process::Stdio::null());
+    let mut serve = command.spawn().expect("spawn gdaemon serve");
+    let dump = root.path().join("env");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !dump.exists()
+        && std::time::Instant::now() < deadline
+        && matches!(serve.try_wait(), Ok(None))
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let environment = std::fs::read_to_string(dump);
+    stop_native_fixture(&mut serve);
+    let environment = environment.expect("the worker wrote its environment");
+    let names: Vec<&str> = environment
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+
+    assert!(
+        names.contains(&"GOBBY_SCRUB_CONTROL"),
+        "the worker inherits the rest of the environment"
+    );
+    let leaked: Vec<&str> = INHERITED
+        .into_iter()
+        .filter(|name| names.contains(name))
+        .collect();
+    assert_eq!(leaked, Vec::<&str>::new());
+}
+
 #[cfg(unix)]
 #[test]
 fn native_owner_survives_parent_eof_and_frees_ports_on_stop() {
@@ -1599,20 +1673,24 @@ async fn concrete_bind_adds_loopback_listener() {
         );
     }
 
-    let wildcard = bind("0.0.0.0", 0, 1, false).await.expect("wildcard bind");
+    let wildcard = bind("0.0.0.0", 0, TlsMode::SelfSigned, 1, false)
+        .await
+        .expect("wildcard bind");
     assert_eq!(wildcard.len(), 1, "a wildcard bind gets no companion");
     let port = wildcard[0].listener.local_addr().expect("addr").port();
     TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("a wildcard listener accepts loopback");
-    let loopback = bind("127.0.0.1", 0, 1, false).await.expect("loopback bind");
+    let loopback = bind("127.0.0.1", 0, TlsMode::Off, 1, false)
+        .await
+        .expect("loopback bind");
     assert_eq!(loopback.len(), 1, "a loopback bind gets no companion");
 
     let Some(ip) = local_non_loopback_ipv4() else {
         eprintln!("no non-loopback IPv4 address; the live companion check is skipped");
         return;
     };
-    let listeners = bind(&ip.to_string(), 0, 1, false)
+    let listeners = bind(&ip.to_string(), 0, TlsMode::SelfSigned, 1, false)
         .await
         .expect("concrete bind");
     assert_eq!(listeners.len(), 2, "a concrete bind adds a companion");
@@ -2011,8 +2089,8 @@ async fn self_signed_generated_once_and_reused() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
         let port = probe.local_addr().expect("probe addr").port();
         if port > 65435
-            || [60891, 60892].contains(&port)
-            || [60791, 60792].contains(&port)
+            || gobby_test_support::ports::is_excluded(port)
+            || gobby_test_support::ports::is_excluded(port + 100)
             || ports.contains(&port)
             || ports.contains(&(port + 100))
         {
@@ -2336,6 +2414,34 @@ fn forwarding_door(
     routes: &[(&str, RouteBackend)],
     client: proxy::ProxyClient,
 ) -> FrontDoor {
+    forwarding_door_with_context(
+        target,
+        routes,
+        client,
+        gobby_core::family::FamilyContext::unconfigured(),
+    )
+}
+
+pub(super) fn forwarding_door_with_context(
+    target: SocketAddr,
+    routes: &[(&str, RouteBackend)],
+    client: proxy::ProxyClient,
+    context: gobby_core::family::FamilyContext,
+) -> FrontDoor {
+    let state = forwarding_state(target, client, context);
+    let routes: BTreeMap<String, RouteBackend> = routes
+        .iter()
+        .map(|(name, backend)| ((*name).to_owned(), *backend))
+        .collect();
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    FrontDoor::new(state, table)
+}
+
+fn forwarding_state(
+    target: SocketAddr,
+    client: proxy::ProxyClient,
+    context: gobby_core::family::FamilyContext,
+) -> FrontDoorState {
     let resolver: Arc<dyn KeyResolver> = Arc::new(FixedResolver {
         calls: Mutex::new(Vec::new()),
         identity: Some(KeyIdentity {
@@ -2353,16 +2459,12 @@ fn forwarding_door(
         ),
     );
     state.client = client;
-    let routes: BTreeMap<String, RouteBackend> = routes
-        .iter()
-        .map(|(name, backend)| ((*name).to_owned(), *backend))
-        .collect();
-    let table = RouteTable::new(FAMILIES, &routes, &state);
-    FrontDoor::new(state, table)
+    state.context = Arc::new(context);
+    state
 }
 
 /// An authenticated GET of `path`, asking to upgrade to WebSocket when `upgrade`.
-fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
+pub(super) fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
     let mut request = Request::get(path).header("authorization", format!("Bearer {TEST_API_KEY}"));
     if upgrade {
         request = request
@@ -2375,7 +2477,7 @@ fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
 }
 
 /// The status, headers and collected body `door` answers `request` with.
-async fn door_answer(
+pub(super) async fn door_answer(
     door: &FrontDoor,
     request: Request<Body>,
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
@@ -2416,16 +2518,26 @@ async fn no_worker_door_dials_nothing_on_any_forwarding_path() {
         let door = if case.compare_door { &compare } else { &native };
         let (status, headers, body) =
             door_answer(door, forwarding_request(case.path, case.upgrade)).await;
+        // A routed health row names an absent backend and keeps the down 503; a path no row
+        // claims, and an upgrade, answer Python's 404 (R6 commit 14).
+        let (expected_status, expected_body) = if case.path == "/api/health" {
+            (StatusCode::SERVICE_UNAVAILABLE, down.clone())
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "Not Found"}),
+            )
+        };
         assert_eq!(
             status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{} (compare door: {}) answers the down 503 without dialing; it answered {:?}",
+            expected_status,
+            "{} (compare door: {}) answers without dialing; it answered {:?}",
             case.path,
             case.compare_door,
             String::from_utf8_lossy(&body)
         );
         let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
-        assert_eq!(body, down, "{}", case.path);
+        assert_eq!(body, expected_body, "{}", case.path);
         if !case.compare_door && case.path == "/api/health" {
             assert_eq!(headers["x-gobby-served-by"], "gdaemon");
         }
@@ -2474,6 +2586,367 @@ async fn worker_door_still_forwards_on_every_path() {
             case.dials
         );
     }
+}
+
+#[tokio::test]
+async fn code_index_search_uses_proxy_default_and_native_opt_in() {
+    let (target, _) = common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let route =
+        "/api/code-index/graph/search?project_id=00000000-0000-0000-0000-000000000001&q=symbol";
+    let proxy_default = forwarding_door(target, &[], proxy::client());
+    let (status, _, body) = door_answer(&proxy_default, forwarding_request(route, false)).await;
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::OK, b"recorded".as_slice())
+    );
+
+    let native = forwarding_door(
+        target,
+        &[("code_index", RouteBackend::Native)],
+        proxy::client(),
+    );
+    let (status, _, body) = door_answer(&native, forwarding_request(route, false)).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "native search needs active state"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("native body"),
+        serde_json::json!({"detail":"Code indexer not available"})
+    );
+    let (status, _, body) = door_answer(
+        &native,
+        forwarding_request("/api/code-index/unlisted", false),
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::OK, b"recorded".as_slice())
+    );
+}
+
+struct CodeIndexMutationProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+impl gobby_core::route_family::RouteFamily<FrontDoorState> for CodeIndexMutationProbe {
+    fn name(&self) -> &'static str {
+        "code_index_mutation_probe"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/code-index"]
+    }
+
+    fn router(&self) -> axum::Router<FrontDoorState> {
+        let hits = Arc::clone(&self.0);
+        axum::Router::new().fallback(move || async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StatusCode::OK
+        })
+    }
+}
+
+#[tokio::test]
+async fn code_index_mutations_fail_closed_before_grant_binding() {
+    use gobby_core::family::{
+        ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
+    };
+    use gobby_daemon::front_door::admission::grant::GrantTable;
+
+    let (target, forwarded) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    // The production table binds these routes, so an empty one takes its place.
+    let mut extensions = Extensions::new();
+    extensions.insert(GrantTable::default());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let state = forwarding_state(target, proxy::client(), context);
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Exercise the real refusal with an otherwise callable native handler on routes
+    // no family binds.
+    let probe = Box::leak(Box::new(CodeIndexMutationProbe(Arc::clone(&writes))));
+    let routes = BTreeMap::from([("code_index_mutation_probe".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(&[probe], &routes, &state);
+    let native = FrontDoor::new(state, table);
+    for uri in [
+        "/api/code-index/graph/clear?project_id=00000000-0000-0000-0000-000000000001",
+        "/api/code-index/graph/rebuild?project_id=00000000-0000-0000-0000-000000000001",
+        "/api/code-index/invalidate",
+    ] {
+        let mut api_key = forwarding_request(uri, false);
+        *api_key.method_mut() = hyper::Method::POST;
+        let unauthenticated = Request::post(uri).body(Body::empty()).expect("request");
+        for (request, code) in [
+            (api_key, "missing_grant"),
+            (unauthenticated, "missing_auth"),
+        ] {
+            let (status, _, body) = door_answer(&native, request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("refusal body");
+            assert_eq!(body["code"], code, "{uri}");
+        }
+    }
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "refusal must bypass the native mutation handler",
+    );
+    assert_eq!(
+        forwarded.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unadmitted code-index writes must never reach a mutating backend",
+    );
+}
+
+/// Global prune is served to an API key or the break-glass credential. The front door
+/// refuses every other caller itself, and forwards them all while the family is proxied.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_prune_requires_operator_admission() {
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = code_index::Callers::new();
+    let native = callers.door(target, code_index::NATIVE, |state| state);
+    let proxied = callers.door(target, &[], |state| state);
+    let api_key = format!("Bearer {TEST_API_KEY}");
+    let served = "503 Code index pruner not available";
+    let rows: [code_index::CallerRow<'_>; 5] = [
+        ("API key", &[("authorization", &api_key)], served),
+        (
+            "break-glass",
+            &[("x-gobby-break-glass", crate::admission_local::BREAK_GLASS)],
+            served,
+        ),
+        (
+            "agent",
+            &[("authorization", &callers.agent)],
+            "401 route_not_permitted",
+        ),
+        ("no credential", &[], "401 missing_auth"),
+        (
+            "bearer scheme alone",
+            &[("authorization", "Bearer")],
+            "401 missing_auth",
+        ),
+    ];
+    let prune = (&hyper::Method::POST, "/api/code-index/prune");
+    let mut answers = code_index::Answers::default();
+    for (caller, headers, answer) in rows {
+        answers.ask(&native, caller, prune, headers, answer).await;
+        let caller = format!("{caller}, proxied");
+        answers
+            .ask(&proxied, &caller, prune, headers, code_index::FORWARDED)
+            .await;
+    }
+    answers.check(&dials);
+}
+
+/// The web client sends a nested file path with plain slashes. An encoded slash is refused
+/// under a native entry, where Python decodes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_file_read_takes_plain_slashes_only() {
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = code_index::Callers::new();
+    let native = callers.door(target, code_index::NATIVE, |state| state);
+    let proxied = callers.door(target, &[], |state| state);
+    let api_key = format!("Bearer {TEST_API_KEY}");
+    let headers = [("authorization", api_key.as_str())];
+    let mut answers = code_index::Answers::default();
+    for (path, answer) in [
+        (
+            "/api/code-index/graph/file/src/my%20file%231.rs?project_id=proj-a",
+            "503 Code graph not available",
+        ),
+        (
+            "/api/code-index/graph/file/src%2Fmy%20file%231.rs?project_id=proj-a",
+            "400 Invalid request path",
+        ),
+    ] {
+        let read = (&hyper::Method::GET, path);
+        answers.ask(&native, "native", read, &headers, answer).await;
+        answers
+            .ask(&proxied, "proxied", read, &headers, code_index::FORWARDED)
+            .await;
+    }
+    answers.check(&dials);
+}
+
+/// Each grant route requires its own brokered operation. A request with several faults is
+/// refused for the first one in Python's order, and no refusal reaches the backend. An agent
+/// presents only its own project's grant, and an operator only its own machine's. Every request
+/// is forwarded while the family is proxied.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_mutations_keep_refusal_order_and_agent_scope() {
+    use code_index::{Answers, Callers, FORWARDED, GRANT_ROUTES, Grants, NATIVE, Presenter};
+
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, None);
+    let unreadable = callers.grant_door(target, NATIVE, Grants::Unreadable, None);
+    let proxied = callers.grant_door(target, &[], Grants::Valid, None);
+    let project = Some(code_index::PROJECT);
+    let served = "503 Code indexer not available";
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        let right = route.operation();
+        let mut other_kind = right.clone();
+        other_kind.name = "other_projection".into();
+        for presenter in Presenter::operators()
+            .into_iter()
+            .chain(Presenter::agents())
+        {
+            // A grant with every fault, then one fault fewer at each step.
+            let mut grant = presenter.grant(route.store, other_kind.clone());
+            if presenter.is_agent() {
+                grant.principal.project_id = code_index::OTHER_PROJECT.into();
+            } else {
+                grant.principal.machine_id = "another-machine".into();
+            }
+            let forged = code_index::signed(&grant);
+            grant.deployment.fencing_epoch -= 1;
+            let stale = code_index::signed(&grant);
+            let nobody = Presenter::nobody();
+            let mut rows = vec![
+                (&native, &nobody, Some(stale.clone()), "401 missing_auth"),
+                (&native, &presenter, None, "401 missing_grant"),
+                (
+                    &native,
+                    &presenter,
+                    Some("not a grant".to_owned()),
+                    "401 invalid_signature",
+                ),
+                (&unreadable, &presenter, Some(stale), "409 stale_epoch"),
+                (
+                    &unreadable,
+                    &presenter,
+                    Some(forged.clone()),
+                    "503 runtime_grant_authority_unavailable",
+                ),
+                (&native, &presenter, Some(forged), "401 forged_identity"),
+            ];
+            // An operation that differs in one part is another operation.
+            let mut other_method = right.clone();
+            other_method.method = "PUT".into();
+            let mut other_path = right.clone();
+            other_path.path.push_str("/other");
+            let other_store = GRANT_ROUTES
+                .iter()
+                .map(|other| other.store)
+                .find(|store| *store != route.store)
+                .expect("the routes change two stores");
+            for (store, operation, answer) in [
+                (route.store, other_kind.clone(), "401 wrong_capability"),
+                (route.store, other_method, "401 wrong_capability"),
+                (route.store, other_path, "401 wrong_capability"),
+                (other_store, right.clone(), "401 wrong_capability"),
+                (route.store, right.clone(), served),
+            ] {
+                let grant = code_index::signed(&presenter.grant(store, operation));
+                rows.push((&native, &presenter, Some(grant), answer));
+            }
+            for (door, presenter, grant, answer) in rows {
+                let caller = format!("{}, expecting {answer}", presenter.name);
+                let request = || presenter.post(route, project, grant.as_deref());
+                answers.send(door, &caller, request(), answer).await;
+                answers
+                    .send(&proxied, "proxied", request(), FORWARDED)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
+}
+
+/// A caller with no agent bearer names its project. The grant's own project is neither a
+/// default nor a limit, and the same holds for break-glass beside an agent bearer, where Python
+/// would use the bearer's project.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_without_bearer_project_requires_project_id() {
+    use code_index::{Answers, Callers, GRANT_ROUTES, Grants, Hub, NATIVE, Presenter};
+
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, Some(&hub));
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        for presenter in Presenter::operators() {
+            let grant = code_index::signed(&presenter.grant(route.store, route.operation()));
+            for project in route.without_project() {
+                let request = presenter.post(route, *project, Some(&grant));
+                answers
+                    .send(
+                        &native,
+                        presenter.name,
+                        request,
+                        "400 project_id is required",
+                    )
+                    .await;
+            }
+            for project in [code_index::PROJECT, code_index::OTHER_PROJECT] {
+                let request = presenter.post(route, Some(project), Some(&grant));
+                let answer = route.not_indexed(project);
+                answers
+                    .send(&native, presenter.name, request, &answer)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
+}
+
+/// An agent bearer's project is the one its request changes, whatever owns the bearer. A
+/// request naming any other project is refused, an empty one included.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_uses_verified_bearer_project() {
+    use code_index::{Answers, Callers, GRANT_ROUTES, Grants, Hub, NATIVE, Presenter};
+
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, Some(&hub));
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        for presenter in Presenter::agents() {
+            let grant = code_index::signed(&presenter.grant(route.store, route.operation()));
+            let named = [code_index::PROJECT, code_index::OTHER_PROJECT].map(Some);
+            for project in named.iter().chain(route.without_project()) {
+                let answer = match *project {
+                    None | Some(code_index::PROJECT) => route.not_indexed(code_index::PROJECT),
+                    Some(_) => "403 Project does not match agent capability".to_owned(),
+                };
+                let request = presenter.post(route, *project, Some(&grant));
+                answers
+                    .send(&native, presenter.name, request, &answer)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
 }
 
 /// The text of the item `signature` opens in `source`, through the first closing brace at
@@ -2553,4 +3026,322 @@ fn no_worker_transport_gets_no_backend_token() {
         arguments.contains(&token),
         "the transport holds the backend token only in the worker form: NativeWs::new{arguments}"
     );
+}
+
+/// The two internal-call headers only gdaemon's own outbound client may present. Inbound,
+/// authentication removes both and writes neither.
+const INTERNAL_CALL_HEADERS: [&str; 2] = ["x-gobby-internal-call", "x-gobby-caller-class"];
+
+fn synthetic_identity() -> KeyIdentity {
+    KeyIdentity {
+        user_id: "synthetic-user".into(),
+        machine_id: "synthetic-machine".into(),
+        key_id: "synthetic-key".into(),
+    }
+}
+
+fn synthetic_resolver() -> Arc<FixedResolver> {
+    Arc::new(FixedResolver {
+        calls: Mutex::new(Vec::new()),
+        identity: Some(synthetic_identity()),
+    })
+}
+
+fn with_internal_call_headers(headers: &mut hyper::HeaderMap) {
+    headers.insert(
+        "x-gobby-internal-call",
+        "forged-proof".parse().expect("value"),
+    );
+    headers.insert(
+        "x-gobby-caller-class",
+        "daemon_owned".parse().expect("value"),
+    );
+}
+
+fn internal_call_survivors(headers: &hyper::HeaderMap) -> Vec<&'static str> {
+    INTERNAL_CALL_HEADERS
+        .into_iter()
+        .filter(|name| headers.contains_key(*name))
+        .collect()
+}
+
+#[tokio::test]
+async fn internal_compat_headers_are_stripped_and_never_inserted() {
+    let auth = AuthState::new(
+        "boot-secret".into(),
+        Some(synthetic_resolver()),
+        Default::default(),
+    )
+    .expect("auth state");
+    // Every authorization shape authentication can see, each of which returns at a
+    // different point: none, a non-bearer scheme, an agent bearer and a resolved API key.
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let mut survivors = Vec::new();
+    for authorization in [
+        None,
+        Some("Basic abc"),
+        Some("Bearer gobby-agent-v1.x"),
+        Some(bearer.as_str()),
+    ] {
+        let mut request = hyper::Request::new(());
+        with_internal_call_headers(request.headers_mut());
+        if let Some(authorization) = authorization {
+            request
+                .headers_mut()
+                .insert("authorization", authorization.parse().expect("value"));
+        }
+        auth.authenticate(&mut request)
+            .await
+            .expect("authenticated");
+        let headers = request.headers();
+        survivors.push((
+            authorization.map(str::to_owned),
+            internal_call_survivors(headers),
+        ));
+        if authorization == Some(bearer.as_str()) {
+            // The four headers authentication writes are unchanged.
+            let written: Vec<Option<&str>> = IDENTITY_AND_PROOF
+                .iter()
+                .map(|name| headers.get(*name).and_then(|value| value.to_str().ok()))
+                .collect();
+            assert_eq!(
+                written,
+                [
+                    Some("synthetic-user"),
+                    Some("synthetic-machine"),
+                    Some("synthetic-key"),
+                    Some("boot-secret"),
+                ]
+            );
+        }
+    }
+    let expected: Vec<(Option<String>, Vec<&str>)> = [
+        None,
+        Some("Basic abc"),
+        Some("Bearer gobby-agent-v1.x"),
+        Some(bearer.as_str()),
+    ]
+    .into_iter()
+    .map(|authorization| (authorization.map(str::to_owned), Vec::new()))
+    .collect();
+    assert_eq!(
+        survivors, expected,
+        "internal-call headers survived authentication"
+    );
+    assert_eq!(
+        gobby_daemon::front_door::auth::authenticated_headers().collect::<Vec<_>>(),
+        IDENTITY_AND_PROOF
+    );
+    // The strip the CORS preflight forward and the class B path share.
+    let mut stripped = hyper::HeaderMap::new();
+    with_internal_call_headers(&mut stripped);
+    gobby_daemon::front_door::auth::strip_authenticated(&mut stripped);
+    assert_eq!(internal_call_survivors(&stripped), Vec::<&str>::new());
+
+    // Through the front door's proxy path, anonymous and with a resolved key.
+    let (backend, mut seen) = header_backend().await;
+    let front_door = authenticated_front_door(backend, synthetic_resolver());
+    let peer: SocketAddr = "127.0.0.1:1234".parse().expect("peer");
+    let mut forwarded = Vec::new();
+    for authorization in [None, Some(bearer.as_str())] {
+        let mut request = Request::builder().uri("/api/mcp/servers");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let mut request = request.body(Body::empty()).expect("request");
+        with_internal_call_headers(request.headers_mut());
+        let response = front_door.handle(request, peer, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, headers) = tokio::time::timeout(TIMEOUT, seen.recv())
+            .await
+            .expect("backend request")
+            .expect("headers");
+        forwarded.push(internal_call_survivors(&headers));
+    }
+    assert_eq!(forwarded, vec![Vec::<&str>::new(), Vec::new()]);
+}
+
+#[tokio::test]
+async fn internal_compat_connection_nomination_is_ignored() {
+    let (backend, capture) = ws_backend(0, Vec::new()).await;
+    let auth = Arc::new(
+        AuthState::new(
+            "boot-secret".into(),
+            Some(synthetic_resolver()),
+            Default::default(),
+        )
+        .expect("auth"),
+    );
+    let address = start_authenticated_front_door(backend, auth).await;
+    let mut client = TcpStream::connect(address).await.expect("client");
+    let extra = format!(
+        "authorization: Bearer {TEST_API_KEY}\r\n\
+         x-gobby-internal-call: forged-proof\r\n\
+         x-gobby-caller-class: daemon_owned\r\n\
+         connection: X-Gobby-Internal-Call, keep-alive\r\n\
+         connection: x-gobby-CALLER-class\r\n"
+    );
+    let (response, _) = tokio::time::timeout(
+        TIMEOUT,
+        ws_upgrade(&mut client, address, "/__vite_hmr", &extra),
+    )
+    .await
+    .expect("upgrade");
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(client);
+    let capture = tokio::time::timeout(TIMEOUT, capture)
+        .await
+        .expect("capture")
+        .expect("backend");
+    let head = capture.request_head.to_ascii_lowercase();
+    let header_lines: Vec<&str> = head
+        .lines()
+        .filter(|line| {
+            INTERNAL_CALL_HEADERS
+                .iter()
+                .any(|name| line.starts_with(&format!("{name}:")))
+        })
+        .collect();
+    let nominated: Vec<&str> = head
+        .lines()
+        .filter_map(|line| line.strip_prefix("connection:"))
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|token| INTERNAL_CALL_HEADERS.contains(token))
+        .collect();
+    assert_eq!(
+        (header_lines, nominated),
+        (Vec::<&str>::new(), Vec::<&str>::new()),
+        "{head}"
+    );
+    for line in [
+        "x-gobby-user-id: synthetic-user",
+        "x-gobby-machine-id: synthetic-machine",
+        "x-gobby-key-id: synthetic-key",
+        "x-gobby-front-door: boot-secret",
+    ] {
+        assert!(head_has(&head, line), "{line}: {head}");
+    }
+}
+
+/// Spellings of a path under the compat prefix, each of which decodes and normalizes to it.
+const COMPAT_PATH_VARIANTS: [(&str, &str); 7] = [
+    ("POST", "/api/internal/mcp-compat/tools/call"),
+    ("POST", "/api/internal/mcp-compat/tools/list"),
+    ("POST", "/api/internal/%6dcp-compat/tools/call"),
+    ("POST", "/api/internal/%6Dcp%2Dcompat/tools/schema"),
+    ("POST", "/api/internal/other/../mcp-compat/tools/call"),
+    ("POST", "/api/./internal/mcp-compat/tools/context"),
+    ("POST", "/api/internal/other/%2e%2e/mcp-compat/tools/call"),
+];
+
+/// One request for a variant, with a JSON body (the node door's fake hub parses it) and the
+/// given extra headers: none, a browser cookie, or (backend door) a resolved key.
+fn compat_variant_request(method: &str, path: &str, extra: &[(&str, &str)]) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from("{}")).expect("request")
+}
+
+async fn status_and_body(response: Response<Body>) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn internal_compat_prefix_answers_404_on_the_backend_door() {
+    let (backend, mut seen) = header_backend().await;
+    let front_door = authenticated_front_door(backend, synthetic_resolver());
+    let peer: SocketAddr = "127.0.0.1:1234".parse().expect("peer");
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let header_sets: [Vec<(&str, &str)>; 3] = [
+        Vec::new(),
+        vec![("cookie", "gobby_session=synthetic-session")],
+        vec![("authorization", bearer.as_str())],
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for extra in &header_sets {
+        for (method, path) in COMPAT_PATH_VARIANTS {
+            let response = front_door
+                .handle(compat_variant_request(method, path, extra), peer, false)
+                .await;
+            let (status, body) = status_and_body(response).await;
+            let reached_backend = seen.try_recv().is_ok();
+            outcomes.push((
+                format!("{method} {path} {extra:?}"),
+                status,
+                body,
+                reached_backend,
+            ));
+            expected.push((
+                format!("{method} {path} {extra:?}"),
+                404,
+                String::new(),
+                false,
+            ));
+        }
+    }
+    // A near miss outside the prefix is still proxied.
+    let response = front_door
+        .handle(
+            compat_variant_request("POST", "/api/internal/mcp-compatible/tools/call", &[]),
+            peer,
+            false,
+        )
+        .await;
+    let (status, body) = status_and_body(response).await;
+    let near_miss = "POST /api/internal/mcp-compatible/tools/call []".to_owned();
+    outcomes.push((near_miss.clone(), status, body, seen.try_recv().is_ok()));
+    expected.push((near_miss, 200, "ok".to_owned(), true));
+    assert_eq!(outcomes, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn internal_compat_prefix_answers_404_on_the_node_door() {
+    use super::node_support::{NodeHome, fake_hub::FakeHub};
+
+    let hub = FakeHub::start().await.expect("fake hub");
+    for (_, path) in COMPAT_PATH_VARIANTS {
+        hub.script(
+            path,
+            vec![
+                (StatusCode::OK, serde_json::json!({})),
+                (StatusCode::OK, serde_json::json!({})),
+            ],
+        );
+    }
+    let node = NodeHome::new(&hub).expect("node home");
+    let front_door = FrontDoor::node(node.node.clone(), false);
+    let peer: SocketAddr = "127.0.0.1:12345".parse().expect("peer");
+    let header_sets: [Vec<(&str, &str)>; 2] = [
+        Vec::new(),
+        vec![("cookie", "gobby_session=synthetic-session")],
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for extra in &header_sets {
+        for (method, path) in COMPAT_PATH_VARIANTS {
+            let before = hub.requests().len();
+            let response = front_door
+                .handle(compat_variant_request(method, path, extra), peer, false)
+                .await;
+            let (status, body) = status_and_body(response).await;
+            let relayed = hub.requests().len() - before;
+            outcomes.push((format!("{method} {path} {extra:?}"), status, body, relayed));
+            expected.push((format!("{method} {path} {extra:?}"), 404, String::new(), 0));
+        }
+    }
+    assert_eq!(outcomes, expected);
+    hub.shutdown().await;
 }

@@ -1,0 +1,1534 @@
+[
+  {
+    "label": "new task target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "empty text target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "false target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": false,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "numeric target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": 17,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "list target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": [
+        "12345678-1234-4567-89ab-123456789abc"
+      ],
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "mapping target",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": {
+        "id": "12345678-1234-4567-89ab-123456789abc"
+      },
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "bytes target",
+    "expression": "pending_selection_fence_calls(b'17')",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "UUID excludes its own binding",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "UUID active task ignores stale bindings",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "uppercase UUID canonicalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89AB-123456789ABC",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "hyphenless UUID canonicalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "8765432143214abc8def123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "braced UUID canonicalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "{87654321-4321-4abc-8def-123456789abc}",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "URN UUID canonicalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "urn:uuid:12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "UUID performs no project lookup",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "unused",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "target differs from current task",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "87654321-4321-4abc-8def-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "stored active-task spelling is not normalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89AB-123456789ABC"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "stored binding spelling is not normalized",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "raw": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89AB-123456789ABC"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "raw"
+    ],
+    "python_queries": [],
+    "native": [
+      "raw"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "strict flags and binding shape",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "done": {
+          "pending": false,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "numeric_pending": {
+          "pending": 1,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "text_pending": {
+          "pending": "true",
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "not_fencing": {
+          "pending": true,
+          "fences_switch": false,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "numeric_fences": {
+          "pending": true,
+          "fences_switch": 1,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "text_fences": {
+          "pending": true,
+          "fences_switch": "true",
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "unbound": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": null
+        },
+        "absent_task": {
+          "pending": true,
+          "fences_switch": true
+        },
+        "absent_pending": {
+          "task_id": "87654321-4321-4abc-8def-123456789abc",
+          "fences_switch": true
+        },
+        "absent_fences": {
+          "task_id": "87654321-4321-4abc-8def-123456789abc",
+          "pending": true
+        },
+        "not_mapping": [
+          {
+            "pending": true,
+            "fences_switch": true,
+            "task_id": "87654321-4321-4abc-8def-123456789abc"
+          }
+        ]
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "known target filters mixed bindings",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "done": {
+          "pending": false,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "numeric_pending": {
+          "pending": 1,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "text_pending": {
+          "pending": "true",
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "not_fencing": {
+          "pending": true,
+          "fences_switch": false,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "numeric_fences": {
+          "pending": true,
+          "fences_switch": 1,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "text_fences": {
+          "pending": true,
+          "fences_switch": "true",
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        },
+        "unbound": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": null
+        },
+        "absent_task": {
+          "pending": true,
+          "fences_switch": true
+        },
+        "absent_pending": {
+          "task_id": "87654321-4321-4abc-8def-123456789abc",
+          "fences_switch": true
+        },
+        "absent_fences": {
+          "task_id": "87654321-4321-4abc-8def-123456789abc",
+          "pending": true
+        },
+        "not_mapping": [
+          {
+            "pending": true,
+            "fences_switch": true,
+            "task_id": "87654321-4321-4abc-8def-123456789abc"
+          }
+        ]
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "non-null malformed task values are still bound",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc",
+      "task_tool_bindings": {
+        "empty": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": ""
+        },
+        "zero": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": 0
+        },
+        "false": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": false
+        },
+        "object": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": {}
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "empty",
+      "false",
+      "object",
+      "zero"
+    ],
+    "python_queries": [],
+    "native": [
+      "empty",
+      "false",
+      "object",
+      "zero"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "code-point sort order",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "é": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a",
+      "z",
+      "é"
+    ],
+    "python_queries": [],
+    "native": [
+      "a",
+      "z",
+      "é"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "missing ledger",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "null ledger",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": null
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "list ledger",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": [
+        {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        }
+      ]
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "text ledger",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": "a:other"
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "empty ledger",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {}
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [],
+    "python_queries": [],
+    "native": [],
+    "native_queries": []
+  },
+  {
+    "label": "no manager means alias unknown",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "step context leaves alias unknown",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "found_a",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "context project fallback differs from verified project absence",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "found_a",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [
+      [
+        "#17",
+        "22222222-2222-4222-8222-222222222222"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "scoped numeric alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_a",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "scoped path alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "1.2.3",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_b",
+    "python": [
+      "z:old"
+    ],
+    "python_queries": [
+      [
+        "1.2.3",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "1.2.3",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "scoped qualified alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "fixture#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_a",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [
+      [
+        "fixture#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": [
+      [
+        "fixture#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "resolved alias already selected",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      },
+      "active_task_id": "12345678-1234-4567-89ab-123456789abc"
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_a",
+    "python": [],
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [],
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "missing alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#99",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "missing",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [
+      [
+        "#99",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "#99",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "foreign alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "different#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "foreign",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [
+      [
+        "different#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "different#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "ambiguous alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "ambiguous",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "invalid alias",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "unparsed",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "unparsed",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [
+      [
+        "unparsed",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "unparsed",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "non-ASCII sequence digits accepted only in Python",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#١٧",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "unparsed",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [
+      [
+        "#١٧",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": [
+      [
+        "#١٧",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "lookup occurs even with no bindings",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {}
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_a",
+    "python": [],
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [],
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "read error is not an empty answer",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "read_error",
+    "python": "ReadError",
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": "ReadError",
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "read error occurs even with no bindings",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {}
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "read_error",
+    "python": "ReadError",
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": "ReadError",
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "event project takes precedence",
+    "expression": "pending_selection_fence_calls(variables.requested_task)",
+    "variables": {
+      "requested_task": "#17",
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": "11111111-1111-4111-8111-111111111111",
+    "native_resolver": "found_a",
+    "python": [
+      "a:other"
+    ],
+    "python_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ],
+    "native": [
+      "a:other"
+    ],
+    "native_queries": [
+      [
+        "#17",
+        "11111111-1111-4111-8111-111111111111"
+      ]
+    ]
+  },
+  {
+    "label": "keyword task_ref",
+    "expression": "pending_selection_fence_calls(task_ref=None)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": [
+      "a:other",
+      "z:old"
+    ],
+    "python_queries": [],
+    "native": [
+      "a:other",
+      "z:old"
+    ],
+    "native_queries": []
+  },
+  {
+    "label": "missing argument",
+    "expression": "pending_selection_fence_calls()",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": "TypeError",
+    "python_queries": [],
+    "native": "TypeError",
+    "native_queries": []
+  },
+  {
+    "label": "extra argument",
+    "expression": "pending_selection_fence_calls(None, None)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": "TypeError",
+    "python_queries": [],
+    "native": "TypeError",
+    "native_queries": []
+  },
+  {
+    "label": "unknown argument",
+    "expression": "pending_selection_fence_calls(task_id=None)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": "TypeError",
+    "python_queries": [],
+    "native": "TypeError",
+    "native_queries": []
+  },
+  {
+    "label": "duplicate argument",
+    "expression": "pending_selection_fence_calls(None, task_ref=None)",
+    "variables": {
+      "requested_task": null,
+      "task_tool_bindings": {
+        "z:old": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "12345678-1234-4567-89ab-123456789abc"
+        },
+        "a:other": {
+          "pending": true,
+          "fences_switch": true,
+          "task_id": "87654321-4321-4abc-8def-123456789abc"
+        }
+      }
+    },
+    "verified_project": null,
+    "native_resolver": "unused",
+    "python": "TypeError",
+    "python_queries": [],
+    "native": "TypeError",
+    "native_queries": []
+  }
+]

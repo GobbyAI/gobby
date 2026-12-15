@@ -21,10 +21,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// and `spawn` accepts a `terminal_theme` field.
 /// `host_upgrade`: the host accepts `host_upgrade` and `ping` reports
 /// `generation` and `upgrade`.
+/// `proxy_attachment_counts`: accepts `AttachProxyTerminal` and reports owner counts.
 #[cfg(all(unix, feature = "vt-engine"))]
-pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme", "host_upgrade"];
+pub const HOST_CAPABILITIES: &[&str] =
+    &["terminal_theme", "host_upgrade", "proxy_attachment_counts"];
 #[cfg(not(all(unix, feature = "vt-engine")))]
-pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme"];
+pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme", "proxy_attachment_counts"];
 const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;
 const MAX_INFLIGHT_PER_CONNECTION: usize = 64;
 
@@ -234,6 +236,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<HostState>) {
                     json!({
                         "ok": true,
                         "host_epoch": state.host_epoch.as_str(),
+                        "connection_id": state.writer_id(conn_id),
                         "version": state.version.as_str(),
                         "protocol_version": PROTOCOL_VERSION,
                         "frame_protocol_version": crate::protocol::PROTOCOL_VERSION,
@@ -463,8 +466,8 @@ async fn dispatch(
         "spawn_commit" => state.spawn_commit(&request.extra).await,
         "kill" => state.kill(&request.extra, request.grace_ms).await,
         "resize" => state.resize(&request.extra).await,
-        "write" => state.write(&request.extra).await,
-        "write_batch" => state.write_batch(&request.extra).await,
+        "write" => state.write(conn_id, &request.extra).await,
+        "write_batch" => state.write_batch(conn_id, &request.extra).await,
         "snapshot" => state.snapshot(&request.extra).await,
         "subscribe_events" => {
             let (ack, rx) = state

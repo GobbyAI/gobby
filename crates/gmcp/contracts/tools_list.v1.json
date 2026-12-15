@@ -1,6 +1,4 @@
 {
-  "ttlMs": 0,
-  "cacheScope": "private",
   "tools": [
     {
       "name": "list_mcp_servers",
@@ -663,6 +661,5 @@
         "title": "get_variableDictOutput"
       }
     }
-  ],
-  "resultType": "complete"
+  ]
 }

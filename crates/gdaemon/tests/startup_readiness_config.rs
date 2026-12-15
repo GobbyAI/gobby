@@ -136,18 +136,20 @@ fn home(kek: Kek) -> TempDir {
     home
 }
 
+/// The serve pool as readiness meets it: its write fence is revoked until the first lease
+/// lifetime is admitted, which comes after readiness.
 fn serve_pool(url: &str) -> Arc<Pool> {
-    Arc::new(
-        Pool::build(
-            url,
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-readiness-test".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )
-        .expect("build the serve pool"),
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-readiness-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
     )
+    .expect("build the serve pool");
+    pool.revoke_fence();
+    Arc::new(pool)
 }
 
 fn reader(url: &str, home: &Path) -> StoredConfigReader {
@@ -445,11 +447,14 @@ fn unseal_failure_fails_with_the_fixed_text() -> Result<()> {
     assert_eq!(
         (
             error.as_deref(),
-            logs.contains("readiness: FalkorDB password reference could not be opened (")
+            logs.contains(
+                "readiness: FalkorDB password reference could not be opened \
+                 (secret key unavailable)"
+            )
         ),
         (Some(UNSEAL_FAILED), true),
         "an unseal failure is a fixed text, not a default and not an absent password, and the \
-         log records it"
+         log records its class: {logs}"
     );
     for secret in [text(&vector(), "encrypted_secret"), wrong_kek()] {
         assert!(
@@ -477,16 +482,16 @@ fn missing_config_state_row_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// The baseline's two idempotent role statements, under its advisory lock, and nothing else.
+/// The baseline's two idempotent role statements and nothing else, under the `pg_authid`
+/// lock the schema runner takes before the baseline. Roles are cluster-wide, so that lock
+/// keeps this setup and a concurrent baseline in turn.
 fn runtime_role_only(run: &RunDatabase) -> Result<()> {
     let baseline = gobby_core::schema::BASELINE_SQL;
     let roles = section(baseline, "DO $roles$", "$roles$;")?;
     let membership = section(baseline, "DO $runtime_membership$", "$runtime_membership$;")?;
     let mut client = connect_readwrite_without_grant(run.url())?;
     let mut transaction = client.transaction()?;
-    transaction.batch_execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0))",
-    )?;
+    transaction.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
     transaction.batch_execute(roles)?;
     transaction.batch_execute(membership)?;
     transaction.commit()?;

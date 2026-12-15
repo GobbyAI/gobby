@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "admin_restart_signed_bad_mac",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "signed_restart_bad_mac",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

@@ -1,25 +1,25 @@
 name: plan-team
 type: pipeline
-version: "4.1.0"
+version: "5.0.0"
 description: |
-  Planning runbook: launches the plan writer, plan advocate, plan adversary and plan team lead
-  into one 'Plan Team - #<task>' tab in the shared checkout. Each seat runs its own agent
-  definition, and each seat pane takes its definition name (docs/contracts/seat-titles.md).
-  Approved seats: plan-team-lead, plan-writer, plan-adversary, plan-advocate.
+  Planning runbook: launches the requested seats among the plan writer, plan advocate, plan
+  adversary and plan team lead into one 'Plan Team - <task ref>' tab in the shared checkout. Each
+  seat runs its own agent definition, and each seat pane takes its definition name
+  (docs/contracts/seat-titles.md).
 
-  Placement: the plan writer opens the Plan Team tab, or splits the seat_pane when one is
-  supplied; the plan adversary splits right of the plan writer, and the plan advocate splits
-  right of the plan writer or, without one, the plan adversary. The plan team lead launches last
-  and splits right of the team's tab. A seat requested without the plan writer splits from
-  seat_pane when one is supplied and otherwise opens its own tab.
-  Connection: the lead launches after its seats and receives their session refs. Each seat then
-  gets a connect message naming the lead and its teammates. Until that message, a seat reports to
-  report_to. The writer's final output goes to the lead, which delivers the reviewed plan and its
-  open objections to report_to.
-  Relaunch missing seats, including the lead, with a fresh run that names them in `seats`; a failed
-  runbook execution is never resumed. Supply seat_pane to add seats to an existing tab across runs.
-  A run connects every seat of the team, launched or already live for the same task, to the team's
-  lead, and the lead to every seat, so a partial run reconnects the whole roster.
+  Placement: the plan writer splits the seat_pane when one is supplied, splits the
+  'Plan Team - <task ref>' tab when the workspace already has it, and otherwise opens it; the plan
+  adversary splits right of the plan writer, and the plan advocate splits right of the plan writer
+  or, without one, the plan adversary. The plan team lead launches last and splits right of the
+  team's tab. A seat launched without the plan writer splits seat_pane when one is supplied, then
+  the existing tab, and otherwise opens the tab.
+  Connection: the lead launches after its seats and receives the session refs of the seats this
+  run launched. Each of those seats then gets a connect message naming the lead and its
+  teammates. Until that message, a seat reports to report_to. The writer's final output goes to
+  the lead, which delivers the reviewed plan and its open objections to report_to.
+  Every session ref comes from this run's own launches. A run launches every requested seat and
+  never adopts a seat already live, so request only the missing seats; a failed runbook execution
+  is never resumed. A seat from an earlier run learns about seats launched later from report_to.
   Planning child: the run reuses the task's open planning child or creates one, and the plan
   writer claims it before writing the plan file. Before end_agent_run the Writer records an
   approved implementation attestation on that child with the full final plan commit SHA and
@@ -38,7 +38,7 @@ inputs:
   task:
     type: string
     required: true
-    description: "Task the planning run is for; its tab takes the task's sequence number"
+    description: "Task the planning run is for; its tab takes the task's ref (#<seq>, or its id prefix when unnumbered)"
   seat_pane:
     type: string
     default: null
@@ -105,38 +105,22 @@ inputs:
     description: "Seat reasoning effort; override to change the default"
 
 steps:
-  - id: guard
-    mcp:
-      server: gobby-agents
-      tool: check_runbook_seats
-      arguments:
-        workspace: "${{ inputs.workspace }}"
-        requested: "${{ inputs.seats }}"
-        report_to: "${{ inputs.report_to }}"
-        require_report_to: true
-        skip_live_seats: true
-        task: "${{ inputs.task }}"
-        tab_title: Plan Team
-        catalogue:
-          - name: plan-team-lead
-            title: Plan Team Lead
-            agent: plan-team-lead
-          - name: plan-writer
-            title: Plan Writer
-            agent: plan-writer
-          - name: plan-adversary
-            title: Plan Adversary
-            agent: plan-adversary
-          - name: plan-advocate
-            title: Plan Advocate
-            agent: plan-advocate
-
+  # The team tab is 'Plan Team - <ref>', built from the task's ref (#<seq>) wherever a step
+  # names it.
   - id: target
     mcp:
       server: gobby-tasks
       tool: get_task
       arguments:
         task_id: "${{ inputs.task }}"
+
+  # The workspace's tab titles tell placement whether the team tab already exists.
+  - id: workspace-tabs
+    mcp:
+      server: gobby-workspaces
+      tool: get_workspace
+      arguments:
+        workspace: "${{ inputs.workspace }}"
 
   - id: registered-plan
     mcp:
@@ -145,12 +129,12 @@ steps:
       arguments:
         plan_id_or_ref: "${{ inputs.task }}"
         project: "${{ inputs.project_path }}"
-        required: "${{ 'plan-writer' not in inputs.seats.split(',') }}"
+        required: "${{ 'plan-writer' not in [s.strip() for s in inputs.seats.split(',')] }}"
 
   # list_tasks returns at most limit rows, and open_count is the total of open children. The count
   # comes first so the next step can list every open child.
   - id: planning-children-count
-    condition: "${{ 'plan-writer' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-writer' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-tasks
       tool: list_tasks
@@ -164,7 +148,7 @@ steps:
   # limit is the open count plus one slack row, which keeps it at least 1 and covers a child
   # added between the two reads.
   - id: planning-children
-    condition: "${{ 'plan-writer' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-writer' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-tasks
       tool: list_tasks
@@ -174,7 +158,7 @@ steps:
         limit: "${{ steps['planning-children-count'].output.get('open_count', 0) + 1 }}"
 
   - id: planning-child
-    condition: "${{ 'plan-writer' in steps.guard.output.launch and not [t for t in steps['planning-children'].output.get('tasks', []) if t.get('category') == 'planning'] }}"
+    condition: "${{ 'plan-writer' in [s.strip() for s in inputs.seats.split(',')] and not [t for t in steps['planning-children'].output.get('tasks', []) if t.get('category') == 'planning'] }}"
     mcp:
       server: gobby-tasks
       tool: create_task
@@ -185,7 +169,7 @@ steps:
         validation_criteria: "The plan file is decision-complete, passes gobby plans validate, and carries its consensus and manifest stamps."
 
   - id: plan-writer
-    condition: "${{ 'plan-writer' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-writer' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -203,12 +187,12 @@ steps:
           ${{ {'split': {'pane': inputs.seat_pane,
           'axis': 'right', 'title': 'Plan Writer'}}
           if inputs.seat_pane
-          else {'split': {'workspace': inputs.workspace, 'tab_title': steps.guard.output.tab_title,
-          'axis': 'right', 'title': 'Plan Writer'}} if steps.guard.output.tab_exists
-          else {'tab': {'workspace': inputs.workspace, 'title': steps.guard.output.tab_title}} }}
+          else {'split': {'workspace': inputs.workspace, 'tab_title': 'Plan Team - ' + steps.target.output.ref,
+          'axis': 'right', 'title': 'Plan Writer'}} if 'Plan Team - ' + steps.target.output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+          else {'tab': {'workspace': inputs.workspace, 'title': 'Plan Team - ' + steps.target.output.ref}} }}
 
   - id: plan-adversary
-    condition: "${{ 'plan-adversary' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-adversary' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -221,18 +205,18 @@ steps:
         checkout_mode: none
         project_path: "${{ inputs.project_path }}"
         reserved_run_id: "${{ invocation_id }}"
-        prompt: "You are the plan adversary seat for task ${{ inputs.task }} (${{ steps['target'].output.get('title') or inputs.task }}). Your plan file is ${{ (steps['registered-plan'].output.get('plan') or {}).get('plan_path') or ('.gobby/plans/task-' + (inputs.task | replace('#', '')) + '.md') }}. ${{ ('Your Plan Writer is session ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '\").') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }} Your current session ref is fresh; follow your installed agent definition for your standing duties and authority. Report your current session ref and every SRT denial you hit through gobby-agents:send_message(target=\"session\", target_id=\"${{ inputs.report_to }}\"). Until the connect message names your team lead, use report_to for every send and wait; after it, use your team lead. With no assigned work, wait_for_coordination(owner_session=\"${{ inputs.report_to }}\", reply=true). Use that live session for bootstrap blockers and coordination; the pipeline parent may have ended. Do not launch other seats or pipelines."
+        prompt: "You are the plan adversary seat for task ${{ inputs.task }} (${{ steps['target'].output.get('title') or inputs.task }}). Your plan file is ${{ (steps['registered-plan'].output.get('plan') or {}).get('plan_path') or ('.gobby/plans/task-' + (inputs.task | replace('#', '')) + '.md') }}. ${{ ('Your Plan Writer is session ' ~ steps['plan-writer'].output.child_session_id ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ steps['plan-writer'].output.child_session_id ~ '\").') if steps['plan-writer'].output else '' }} Your current session ref is fresh; follow your installed agent definition for your standing duties and authority. Report your current session ref and every SRT denial you hit through gobby-agents:send_message(target=\"session\", target_id=\"${{ inputs.report_to }}\"). Until the connect message names your team lead, use report_to for every send and wait; after it, use your team lead. With no assigned work, wait_for_coordination(owner_session=\"${{ inputs.report_to }}\", reply=true). Use that live session for bootstrap blockers and coordination; the pipeline parent may have ended. Do not launch other seats or pipelines."
         placement: >-
           ${{ {'split': {'pane': inputs.seat_pane or (steps['plan-writer'].output.pane_ref
-          if 'plan-writer' in steps.guard.output.launch else none),
+          if steps['plan-writer'].output is not None else none),
           'axis': 'right', 'title': 'Plan Adversary'}}
-          if inputs.seat_pane or 'plan-writer' in steps.guard.output.launch
-          else {'split': {'workspace': inputs.workspace, 'tab_title': steps.guard.output.tab_title,
-          'axis': 'right', 'title': 'Plan Adversary'}} if steps.guard.output.tab_exists
-          else {'tab': {'workspace': inputs.workspace, 'title': steps.guard.output.tab_title}} }}
+          if inputs.seat_pane or steps['plan-writer'].output is not None
+          else {'split': {'workspace': inputs.workspace, 'tab_title': 'Plan Team - ' + steps.target.output.ref,
+          'axis': 'right', 'title': 'Plan Adversary'}} if 'Plan Team - ' + steps.target.output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+          else {'tab': {'workspace': inputs.workspace, 'title': 'Plan Team - ' + steps.target.output.ref}} }}
 
   - id: plan-advocate
-    condition: "${{ 'plan-advocate' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-advocate' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -245,21 +229,21 @@ steps:
         checkout_mode: none
         project_path: "${{ inputs.project_path }}"
         reserved_run_id: "${{ invocation_id }}"
-        prompt: "You are the plan advocate seat for task ${{ inputs.task }} (${{ steps['target'].output.get('title') or inputs.task }}). Your plan file is ${{ (steps['registered-plan'].output.get('plan') or {}).get('plan_path') or ('.gobby/plans/task-' + (inputs.task | replace('#', '')) + '.md') }}. ${{ ('Your Plan Writer is session ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '\").') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }} ${{ ('Your Plan Adversary is session ' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '\").') if ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) else '' }} Your current session ref is fresh; follow your installed agent definition for your standing duties and authority. Report your current session ref and every SRT denial you hit through gobby-agents:send_message(target=\"session\", target_id=\"${{ inputs.report_to }}\"). Complete your installed required-skill bootstrap order before filesystem reads. For standing coordination, follow your installed wait protocol for each live planning seat and report_to=\"${{ inputs.report_to }}\"; discover a seat through report_to if it was not launched here. Until the connect message names your team lead, use report_to for every send and wait; after it, use your team lead. Cancel the other waits when any source replies, and never automatically repeat an hourly timeout cycle. Use that live session for bootstrap blockers and coordination; the pipeline parent may have ended. Do not launch other seats or pipelines."
+        prompt: "You are the plan advocate seat for task ${{ inputs.task }} (${{ steps['target'].output.get('title') or inputs.task }}). Your plan file is ${{ (steps['registered-plan'].output.get('plan') or {}).get('plan_path') or ('.gobby/plans/task-' + (inputs.task | replace('#', '')) + '.md') }}. ${{ ('Your Plan Writer is session ' ~ steps['plan-writer'].output.child_session_id ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ steps['plan-writer'].output.child_session_id ~ '\").') if steps['plan-writer'].output else '' }} ${{ ('Your Plan Adversary is session ' ~ steps['plan-adversary'].output.child_session_id ~ '; reach it with gobby-agents:send_message(target=\"session\", target_id=\"' ~ steps['plan-adversary'].output.child_session_id ~ '\").') if steps['plan-adversary'].output else '' }} Your current session ref is fresh; follow your installed agent definition for your standing duties and authority. Report your current session ref and every SRT denial you hit through gobby-agents:send_message(target=\"session\", target_id=\"${{ inputs.report_to }}\"). Complete your installed required-skill bootstrap order before filesystem reads. For standing coordination, follow your installed wait protocol for each live planning seat and report_to=\"${{ inputs.report_to }}\"; discover a seat through report_to if it was not launched here. Until the connect message names your team lead, use report_to for every send and wait; after it, use your team lead. Cancel the other waits when any source replies, and never automatically repeat an hourly timeout cycle. Use that live session for bootstrap blockers and coordination; the pipeline parent may have ended. Do not launch other seats or pipelines."
         placement: >-
           ${{ {'split': {'pane': inputs.seat_pane or (steps['plan-writer'].output.pane_ref
-          if 'plan-writer' in steps.guard.output.launch else steps['plan-adversary'].output.pane_ref),
+          if steps['plan-writer'].output is not None else steps['plan-adversary'].output.pane_ref),
           'axis': 'right', 'title': 'Plan Advocate'}}
-          if inputs.seat_pane or 'plan-writer' in steps.guard.output.launch
-          or 'plan-adversary' in steps.guard.output.launch
-          else {'split': {'workspace': inputs.workspace, 'tab_title': steps.guard.output.tab_title,
-          'axis': 'right', 'title': 'Plan Advocate'}} if steps.guard.output.tab_exists
-          else {'tab': {'workspace': inputs.workspace, 'title': steps.guard.output.tab_title}} }}
+          if inputs.seat_pane or steps['plan-writer'].output is not None
+          or steps['plan-adversary'].output is not None
+          else {'split': {'workspace': inputs.workspace, 'tab_title': 'Plan Team - ' + steps.target.output.ref,
+          'axis': 'right', 'title': 'Plan Advocate'}} if 'Plan Team - ' + steps.target.output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+          else {'tab': {'workspace': inputs.workspace, 'title': 'Plan Team - ' + steps.target.output.ref}} }}
 
   # The team lead launches after its seats so the roster it receives is complete. It opens no tab
   # of its own: it splits the team's tab, which the seats above have opened or already hold.
   - id: plan-team-lead
-    condition: "${{ 'plan-team-lead' in steps.guard.output.launch }}"
+    condition: "${{ 'plan-team-lead' in [s.strip() for s in inputs.seats.split(',')] }}"
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -274,94 +258,80 @@ steps:
         reserved_run_id: "${{ invocation_id }}"
         prompt: |
           You are the plan team lead for task ${{ inputs.task }} (${{ steps['target'].output.get('title') or inputs.task }}). Your plan file is ${{ (steps['registered-plan'].output.get('plan') or {}).get('plan_path') or ('.gobby/plans/task-' + (inputs.task | replace('#', '')) + '.md') }}.
-          ${{ ('Plan writer session: ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '.') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }}
-          ${{ ('Plan adversary session: ' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '.') if ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) else '' }}
-          ${{ ('Plan advocate session: ' ~ (steps['plan-advocate'].output.child_session_id if 'plan-advocate' in steps and steps['plan-advocate'].output else steps.guard.output.live.get('plan-advocate')) ~ '.') if ('plan-advocate' in steps.guard.output.launch or 'plan-advocate' in steps.guard.output.live) else '' }}
+          ${{ ('Plan writer session: ' ~ steps['plan-writer'].output.child_session_id ~ '.') if steps['plan-writer'].output else '' }}
+          ${{ ('Plan adversary session: ' ~ steps['plan-adversary'].output.child_session_id ~ '.') if steps['plan-adversary'].output else '' }}
+          ${{ ('Plan advocate session: ' ~ steps['plan-advocate'].output.child_session_id ~ '.') if steps['plan-advocate'].output else '' }}
           Stay in the shared checkout; write no plan text and no code. Read project_policy and load your procedure through get_skill_file before work. Deliver the reviewed plan and every open objection to report_to session ${{ inputs.report_to }}. Report your current session ref and every SRT denial you hit through gobby-agents:send_message(target="session", target_id="${{ inputs.report_to }}"). With no assigned work, wait_for_coordination(owner_session="${{ inputs.report_to }}", reply=true). Use that live session for bootstrap blockers and coordination; the pipeline parent may have ended. Do not launch other seats or pipelines.
         placement: >-
           ${{ {'split': {'pane': inputs.seat_pane,
           'axis': 'right', 'title': 'Plan Team Lead'}}
           if inputs.seat_pane
-          else {'split': {'workspace': inputs.workspace, 'tab_title': steps.guard.output.tab_title,
+          else {'split': {'workspace': inputs.workspace, 'tab_title': 'Plan Team - ' + steps.target.output.ref,
           'axis': 'right', 'title': 'Plan Team Lead'}}
-          if steps.guard.output.tab_exists or len(steps.guard.output.launch) > 1
-          else {'tab': {'workspace': inputs.workspace, 'title': steps.guard.output.tab_title}} }}
+          if 'Plan Team - ' + steps.target.output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['plan-writer', 'plan-adversary', 'plan-advocate'])
+          else {'tab': {'workspace': inputs.workspace, 'title': 'Plan Team - ' + steps.target.output.ref}} }}
 
-  # Each seat learns its team lead and its teammates in one message. The team is every seat this
-  # run launches or finds live for the task, so a seat live from an earlier run gets the same
-  # message and a re-run reconnects it. The connect steps run only when the lead is on the team;
-  # without a lead, seats keep reporting to report_to.
+  # Each seat this run launched learns its team lead and its teammates in one message. The connect
+  # steps run only when this run launched the lead; without one, seats keep reporting to report_to.
   - id: connect-writer
-    condition: "${{ ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) and ('plan-team-lead' in steps.guard.output.launch or 'plan-team-lead' in steps.guard.output.live) }}"
+    condition: "${{ steps['plan-writer'].output is not None and steps['plan-team-lead'].output is not None }}"
     mcp:
       server: gobby-agents
       tool: send_message
       arguments:
         target: session
-        target_id: "${{ steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer') }}"
+        target_id: "${{ steps['plan-writer'].output.child_session_id }}"
         content: |
-          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id if 'plan-team-lead' in steps and steps['plan-team-lead'].output else steps.guard.output.live.get('plan-team-lead') }}. Send it the planning-child ref, stamped plan, full SHA and attestation ID. ${{ ('Plan Adversary: session ' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '.') if ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) else '' }} ${{ ('Plan Advocate: session ' ~ (steps['plan-advocate'].output.child_session_id if 'plan-advocate' in steps and steps['plan-advocate'].output else steps.guard.output.live.get('plan-advocate')) ~ '.') if ('plan-advocate' in steps.guard.output.launch or 'plan-advocate' in steps.guard.output.live) else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
+          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id }}. Send it the planning-child ref, stamped plan, full SHA and attestation ID. ${{ ('Plan Adversary: session ' ~ steps['plan-adversary'].output.child_session_id ~ '.') if steps['plan-adversary'].output else '' }} ${{ ('Plan Advocate: session ' ~ steps['plan-advocate'].output.child_session_id ~ '.') if steps['plan-advocate'].output else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
 
   - id: connect-adversary
-    condition: "${{ ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) and ('plan-team-lead' in steps.guard.output.launch or 'plan-team-lead' in steps.guard.output.live) }}"
+    condition: "${{ steps['plan-adversary'].output is not None and steps['plan-team-lead'].output is not None }}"
     mcp:
       server: gobby-agents
       tool: send_message
       arguments:
         target: session
-        target_id: "${{ steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary') }}"
+        target_id: "${{ steps['plan-adversary'].output.child_session_id }}"
         content: |
-          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id if 'plan-team-lead' in steps and steps['plan-team-lead'].output else steps.guard.output.live.get('plan-team-lead') }}. Send your findings and completed objections to it. ${{ ('Plan Writer: session ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '.') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }} ${{ ('Plan Advocate: session ' ~ (steps['plan-advocate'].output.child_session_id if 'plan-advocate' in steps and steps['plan-advocate'].output else steps.guard.output.live.get('plan-advocate')) ~ '.') if ('plan-advocate' in steps.guard.output.launch or 'plan-advocate' in steps.guard.output.live) else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
+          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id }}. Send your findings and completed objections to it. ${{ ('Plan Writer: session ' ~ steps['plan-writer'].output.child_session_id ~ '.') if steps['plan-writer'].output else '' }} ${{ ('Plan Advocate: session ' ~ steps['plan-advocate'].output.child_session_id ~ '.') if steps['plan-advocate'].output else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
 
   - id: connect-advocate
-    condition: "${{ ('plan-advocate' in steps.guard.output.launch or 'plan-advocate' in steps.guard.output.live) and ('plan-team-lead' in steps.guard.output.launch or 'plan-team-lead' in steps.guard.output.live) }}"
+    condition: "${{ steps['plan-advocate'].output is not None and steps['plan-team-lead'].output is not None }}"
     mcp:
       server: gobby-agents
       tool: send_message
       arguments:
         target: session
-        target_id: "${{ steps['plan-advocate'].output.child_session_id if 'plan-advocate' in steps and steps['plan-advocate'].output else steps.guard.output.live.get('plan-advocate') }}"
+        target_id: "${{ steps['plan-advocate'].output.child_session_id }}"
         content: |
-          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id if 'plan-team-lead' in steps and steps['plan-team-lead'].output else steps.guard.output.live.get('plan-team-lead') }}. Send your findings and completed objections to it. ${{ ('Plan Writer: session ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '.') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }} ${{ ('Plan Adversary: session ' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '.') if ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
-
-  # A lead that was already live gets every seat of the team, launched or live, since its launch
-  # prompt cannot name them.
-  - id: connect-lead
-    condition: "${{ 'plan-team-lead' in steps.guard.output.live and len(steps.guard.output.launch) > 0 }}"
-    mcp:
-      server: gobby-agents
-      tool: send_message
-      arguments:
-        target: session
-        target_id: "${{ steps.guard.output.live.get('plan-team-lead') }}"
-        content: |
-          Seats on task ${{ inputs.task }} connected to you: ${{ ('Plan writer session: ' ~ (steps['plan-writer'].output.child_session_id if 'plan-writer' in steps and steps['plan-writer'].output else steps.guard.output.live.get('plan-writer')) ~ '.') if ('plan-writer' in steps.guard.output.launch or 'plan-writer' in steps.guard.output.live) else '' }} ${{ ('Plan adversary session: ' ~ (steps['plan-adversary'].output.child_session_id if 'plan-adversary' in steps and steps['plan-adversary'].output else steps.guard.output.live.get('plan-adversary')) ~ '.') if ('plan-adversary' in steps.guard.output.launch or 'plan-adversary' in steps.guard.output.live) else '' }} ${{ ('Plan advocate session: ' ~ (steps['plan-advocate'].output.child_session_id if 'plan-advocate' in steps and steps['plan-advocate'].output else steps.guard.output.live.get('plan-advocate')) ~ '.') if ('plan-advocate' in steps.guard.output.launch or 'plan-advocate' in steps.guard.output.live) else '' }} Relay their exchange and deliver the reviewed plan to report_to session ${{ inputs.report_to }}.
+          Your team lead for task ${{ inputs.task }} is session ${{ steps['plan-team-lead'].output.child_session_id }}. Send your findings and completed objections to it. ${{ ('Plan Writer: session ' ~ steps['plan-writer'].output.child_session_id ~ '.') if steps['plan-writer'].output else '' }} ${{ ('Plan Adversary: session ' ~ steps['plan-adversary'].output.child_session_id ~ '.') if steps['plan-adversary'].output else '' }} Send them your edits and findings with gobby-agents:send_message(target="session", target_id=<their session>).
 
   # Tiles the tab the launched seats joined, by the tab_ref their placement returned. A supplied
   # seat_pane can sit in a tab with any title, so the tab is named by ref, not by title. When no
   # seat reports a tab_ref (a restart-resumed seat's pane is gone), the team tab is found by its
   # title in the planning workspace. A refused layout is recorded and the run goes on.
   - id: arrange
-    condition: "${{ len(steps.guard.output.launch) > 0 }}"
+    condition: "${{ any(steps[s].output is not None for s in ['plan-writer', 'plan-adversary', 'plan-advocate', 'plan-team-lead']) }}"
     mcp:
       server: gobby-workspaces
       tool: rebalance_tab
       on_refused: record
       arguments:
         workspace: >-
-          ${{ none if (steps['plan-writer'].output.tab_ref if 'plan-writer' in steps.guard.output.launch else none)
-          or (steps['plan-adversary'].output.tab_ref if 'plan-adversary' in steps.guard.output.launch else none)
-          or (steps['plan-advocate'].output.tab_ref if 'plan-advocate' in steps.guard.output.launch else none)
-          or (steps['plan-team-lead'].output.tab_ref if 'plan-team-lead' in steps.guard.output.launch else none)
+          ${{ none if (steps['plan-writer'].output.tab_ref if steps['plan-writer'].output is not None else none)
+          or (steps['plan-adversary'].output.tab_ref if steps['plan-adversary'].output is not None else none)
+          or (steps['plan-advocate'].output.tab_ref if steps['plan-advocate'].output is not None else none)
+          or (steps['plan-team-lead'].output.tab_ref if steps['plan-team-lead'].output is not None else none)
           else inputs.workspace }}
         tab: >-
-          ${{ (steps['plan-writer'].output.tab_ref if 'plan-writer' in steps.guard.output.launch else none)
-          or (steps['plan-adversary'].output.tab_ref if 'plan-adversary' in steps.guard.output.launch else none)
-          or (steps['plan-advocate'].output.tab_ref if 'plan-advocate' in steps.guard.output.launch else none)
-          or (steps['plan-team-lead'].output.tab_ref if 'plan-team-lead' in steps.guard.output.launch else none)
-          or steps.guard.output.tab_title }}
+          ${{ (steps['plan-writer'].output.tab_ref if steps['plan-writer'].output is not None else none)
+          or (steps['plan-adversary'].output.tab_ref if steps['plan-adversary'].output is not None else none)
+          or (steps['plan-advocate'].output.tab_ref if steps['plan-advocate'].output is not None else none)
+          or (steps['plan-team-lead'].output.tab_ref if steps['plan-team-lead'].output is not None else none)
+          or 'Plan Team - ' + steps.target.output.ref }}
         # A seat's null pane_ref (its pane is gone) is reported as skipped, not tiled.
-        seats: "${{ [{'name': s, 'pane': steps[s].output.pane_ref} for s in steps.guard.output.launch] }}"
+        seats: "${{ [{'name': s, 'pane': steps[s].output.pane_ref} for s in ['plan-writer', 'plan-adversary', 'plan-advocate', 'plan-team-lead'] if steps[s].output is not None] }}"
         # Tiled ratios do not depend on the viewport height; rows only has to fit the tiers.
         rows: 100
         layout: tiled

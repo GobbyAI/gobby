@@ -274,6 +274,10 @@ class GrokAdapter(ACPHookAdapter):
             if permission_decision is None and response.auto_approve:
                 permission_decision = "allow"
             denied = result.get("decision") == "deny" or permission_decision == "deny"
+            if denied:
+                result["decision"] = "deny"
+                if permission_decision is not None:
+                    permission_decision = "deny"
             if denied and isinstance(result.get("hookSpecificOutput"), dict):
                 # Grok drops a denied call's additionalContext.
                 result["hookSpecificOutput"].pop("additionalContext", None)
@@ -290,7 +294,7 @@ class GrokAdapter(ACPHookAdapter):
                     hook_output["updatedInput"] = response.modified_input
             if result.get("hookSpecificOutput") == {"hookEventName": canonical_hook}:
                 result.pop("hookSpecificOutput")
-            if response.decision == "allow":
+            if response.decision == "allow" and not denied:
                 result.pop("decision", None)
         return result
 

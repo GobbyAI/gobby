@@ -194,3 +194,26 @@ fn sweep_sync_failure_deletes_nothing() {
     let links = fs::metadata(&metadata_path).expect("project.json").nlink();
     assert_eq!(links, 2);
 }
+
+/// Dropping the guard frees the sidecar even while a child still holds a copy of its
+/// description, so the next writer is never kept out because this process was starting a child.
+#[cfg(unix)]
+#[test]
+fn dropping_a_metadata_guard_frees_the_sidecar_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    use crate::mid_spawn::{MidSpawnChild, lock_is_free};
+
+    let temp = tempfile::tempdir()?;
+    let gobby = temp.path().join(".gobby");
+    std::fs::create_dir(&gobby)?;
+    let guard = super::lock(temp.path(), Duration::from_secs(1))
+        .map_err(|refusal| anyhow::anyhow!("lock refused: {refusal:?}"))?;
+    let child = MidSpawnChild::start()?;
+    drop(guard);
+    let free = lock_is_free(&gobby.join(".project.json.lock"))?;
+    child.finish()?;
+    assert!(
+        free,
+        "the dropped guard's sidecar stayed locked through the child's copy"
+    );
+    Ok(())
+}

@@ -1232,6 +1232,61 @@ async fn a_preflight_the_front_door_does_not_own_reaches_python_unauthenticated(
     );
 }
 
+/// The no-worker form has no Python to forward a preflight to, so the front door answers it as
+/// Python would. Python's answer comes from Starlette's `CORSMiddleware`, the app's outermost
+/// layer (`src/gobby/servers/app_factory.py:203-212`, "preflight requests do not require
+/// authentication"). It answers every preflight before routing, so a path no route claims
+/// gets the same 200, or 400 for a disallowed origin, as a claimed one, never the 404 of its
+/// plain requests.
+#[tokio::test]
+async fn the_no_worker_form_answers_every_preflight_as_pythons_cors_layer_does() {
+    let (backend, seen) = counting_backend().await;
+    let table = table_family();
+    let door = door_with(backend, &[table], |mut state| {
+        state.client =
+            gobby_daemon::front_door::proxy::client_for(gobby_daemon::startup::StartForm::NoWorker);
+        state
+    });
+    let cases: [(&str, Request<Body>, Answer); 3] = [
+        (
+            "python-only path",
+            preflight(
+                "/api/tasks",
+                "GET",
+                ORIGIN,
+                &[("access-control-request-headers", "x-custom")],
+            ),
+            allowed_preflight(ORIGIN, Some("x-custom")),
+        ),
+        (
+            "route-table default",
+            preflight("/cors-table/item", "GET", ORIGIN, &[]),
+            allowed_preflight(ORIGIN, None),
+        ),
+        (
+            "foreign origin",
+            preflight("/api/tasks", "GET", FOREIGN, &[]),
+            Answer {
+                status: 400,
+                body: "Disallowed CORS origin".to_owned(),
+                headers: preflight_headers(None, None),
+            },
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, request, want) in cases {
+        observed.push((label, answer(&door, request).await));
+        expected.push((label, want));
+    }
+    assert_eq!(observed, expected);
+    assert_eq!(
+        (seen.load(Ordering::SeqCst), table.hits()),
+        (0, 0),
+        "nothing is forwarded and no native handler runs"
+    );
+}
+
 #[tokio::test]
 async fn front_door_responses_vary_on_origin_as_starlettes_do() {
     let (backend, seen) = counting_backend().await;

@@ -18,6 +18,7 @@ from gobby.runner_service_readiness import require_managed_services_ready
 from gobby.scheduler.scheduler import CronScheduler
 from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.write_fence import RawRoute
 from gobby.system_automation import SystemAutomationLoop
 
 _LIFECYCLE_MODULES = (
@@ -139,7 +140,9 @@ async def test_lifecycle_consumer_observes_live_change(
     )
     repairs: list[tuple[str, int]] = []
 
-    def repair(database_url: str, *, timeout_seconds: int) -> Mapping[str, Any]:
+    def repair(
+        database_url: str, *, timeout_seconds: int, route: RawRoute | None = None
+    ) -> Mapping[str, Any]:
         repairs.append((database_url, timeout_seconds))
         return {"healthy": True, "indexes": []}
 
@@ -147,6 +150,7 @@ async def test_lifecycle_consumer_observes_live_change(
     runner = SimpleNamespace(
         config_runtime=runtime,
         startup_config=SimpleNamespace(database_url="postgresql://bootstrap/hub"),
+        database=None,
     )
 
     assert await startup_code_index._repair_code_index_bm25(cast(GobbyRunner, runner), None) is True

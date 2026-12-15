@@ -141,6 +141,13 @@ def decide_replay(
     machine_id: str | None = None,
 ) -> ReplayDecision:
     """Apply hub decisions in drain order; leave all filesystem effects to the caller."""
+    # Running Codex processes can keep emitting these after their hooks file changes.
+    # Transcripts own model and usage reporting, so there is no work to replay.
+    if envelope.get("source") == "codex" and envelope.get("hook_type") in (
+        "PreModelRequest",
+        "PostModelRequest",
+    ):
+        return ReplayDecision("unlink", "transcript_owned")
     capable = envelope_has_hook_response_capability(envelope.get("response_capability"))
     manager = getattr(getattr(app, "state", None), "hook_manager", None)
     if capable and envelope_id and manager is not None:
@@ -175,4 +182,9 @@ def decide_replay(
         return ReplayDecision(
             "below_floor", "request-carried response_capability is below hook-response.v1"
         )
+    # Once the host has stopped waiting, evaluating an authorization can produce only stale effects.
+    from gobby.adapters.capabilities import is_tool_decision
+
+    if is_tool_decision(envelope.get("source"), envelope.get("hook_type")):
+        return ReplayDecision("unlink", "expired_tool_decision")
     return ReplayDecision("execute")

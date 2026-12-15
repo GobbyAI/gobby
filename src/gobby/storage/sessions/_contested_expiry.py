@@ -23,6 +23,14 @@ from gobby.utils.datetime import utc_now
 
 _VARIABLES_ROW_TABLES = SESSION_VARIABLES_TABLES | {"sessions"}
 
+# Project once. Looking up each requested key separately repeatedly decompresses
+# the same TOASTed document, including for keys that are absent.
+PROJECT_SESSION_VARIABLES_SQL = (
+    "CASE WHEN jsonb_typeof(sv.variables) = 'object' THEN "
+    "(sv.variables - ARRAY(SELECT key FROM jsonb_object_keys(sv.variables) AS keys(key) "
+    "WHERE NOT (key = ANY(%s::text[]))))::text ELSE '{}' END"
+)
+
 
 def record_contested_terminal_expiry(
     db: HubDatabase,
@@ -92,11 +100,7 @@ def read_session_variables_row(
     params: tuple[Any, ...] = (session_id, session_id)
     cache_key: tuple[Any, ...] = ("session_variables", session_id)
     if key_scope is not None:
-        variables = (
-            "(SELECT COALESCE(jsonb_object_agg(key, sv.variables -> key), '{}'::jsonb)"
-            " FROM unnest(%s::text[]) AS requested(key)"
-            " WHERE jsonb_typeof(sv.variables) = 'object' AND sv.variables ? key)::text"
-        )
+        variables = PROJECT_SESSION_VARIABLES_SQL
         params = (list(key_scope), session_id, session_id)
         cache_key = (*cache_key, key_scope)
     row = scoped_read(

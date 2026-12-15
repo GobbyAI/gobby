@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Backstop only: `wait_for_requests` returns as soon as the request arrives.
 const REQUEST_BACKSTOP: Duration = Duration::from_secs(10);
@@ -18,6 +18,7 @@ pub struct Request {
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body: Value,
+    pub received_at: Instant,
 }
 
 pub struct Response {
@@ -36,6 +37,13 @@ impl Response {
     }
 }
 
+/// What the stub does after serving the queued HTTP replies. A missing raw reply
+/// keeps the accepted connection open until the stub is dropped.
+pub struct TransportFault {
+    pub refuse_connection: bool,
+    pub raw_reply: Option<&'static [u8]>,
+}
+
 pub struct StubDaemon {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -50,6 +58,14 @@ impl StubDaemon {
     }
 
     pub fn bind(address: SocketAddr, responses: Vec<Response>) -> anyhow::Result<Self> {
+        Self::bind_with_transport_fault(address, responses, None)
+    }
+
+    pub fn bind_with_transport_fault(
+        address: SocketAddr,
+        responses: Vec<Response>,
+        mut fault: Option<TransportFault>,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -62,8 +78,11 @@ impl StubDaemon {
         let worker = thread::spawn(move || {
             let mut responses: VecDeque<_> = responses.into();
             let mut handlers = Vec::new();
+            let mut listener = Some(listener);
+            let mut unanswered = None;
             while !stopped.load(Ordering::SeqCst) {
-                match listener.accept() {
+                let Some(socket) = &listener else { break };
+                match socket.accept() {
                     Ok((mut stream, _)) => {
                         // Accepted sockets inherit nonblocking mode on macOS.
                         stream.set_nonblocking(false).unwrap();
@@ -73,7 +92,22 @@ impl StubDaemon {
                         let request = read_request(&mut stream);
                         recorded.lock().unwrap().push(request);
                         notification.notify_all();
-                        let response = responses.pop_front().expect("unexpected request to stub");
+                        let Some(response) = responses.pop_front() else {
+                            let fault = fault.take().expect("unexpected request to stub");
+                            if let Some(raw) = fault.raw_reply {
+                                stream.write_all(raw).unwrap();
+                            } else {
+                                unanswered = Some(stream);
+                            }
+                            continue;
+                        };
+                        if responses.is_empty()
+                            && fault.as_ref().is_some_and(|fault| fault.refuse_connection)
+                        {
+                            // The retry has connected, but the handshake must encounter a
+                            // closed listener even if it starts as soon as the reply arrives.
+                            drop(listener.take());
+                        }
                         handlers.push(thread::spawn(move || {
                             thread::sleep(response.delay);
                             let wire = format!("HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.status, response.body.len(), response.body);
@@ -86,6 +120,7 @@ impl StubDaemon {
                     Err(error) => panic!("stub accept: {error}"),
                 }
             }
+            drop(unanswered);
             for handler in handlers {
                 handler.join().unwrap();
             }
@@ -157,6 +192,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
         method,
         path,
         headers,
+        received_at: Instant::now(),
         body: if body.is_empty() {
             Value::Null
         } else {

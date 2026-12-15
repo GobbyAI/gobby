@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -8,8 +9,8 @@ use std::time::Duration;
 
 use super::hook::{Action, Hook, Point};
 use super::{
-    Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Identity, Published, RelPath,
-    Unlinked, Untrusted,
+    Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Identity, Published,
+    ReadOnlyFilesHome, RelPath, Unlinked, Untrusted,
 };
 
 const OLD_BYTES: &[u8] = b"predecessor bytes\n";
@@ -224,6 +225,99 @@ impl Read for FailingSource {
 /// Every byte value, repeated to `len` bytes.
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
+}
+
+#[test]
+fn directory_scan_pages_are_bounded_and_exact() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron");
+    home.ensure_dir(&subtree).expect("create cron directory");
+    #[cfg(target_os = "linux")]
+    let raw_name = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"raw-\xff");
+    #[cfg(not(target_os = "linux"))]
+    let raw_name = OsStr::new("raw-雪");
+    let expected = [
+        OsStr::new("first"),
+        OsStr::new("fourth"),
+        raw_name,
+        OsStr::new("second"),
+        OsStr::new("third"),
+    ];
+    for name in expected {
+        fs::create_dir(root.join("cron").join(name)).expect("fixture directory");
+    }
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::new(2).expect("nonzero page limit");
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names.len(), 2);
+    assert!(!first.complete);
+    let second = home
+        .next_directory_page(&mut scan, limit)
+        .expect("second page");
+    assert_eq!(second.names.len(), 2);
+    assert!(!second.complete);
+    let last = home
+        .next_directory_page(&mut scan, limit)
+        .expect("last page");
+    assert_eq!(last.names.len(), 1);
+    assert!(last.complete);
+    let mut names = [first.names, second.names, last.names].concat();
+    names.sort();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn directory_scan_refuses_a_subtree_moved_between_pages() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron/active");
+    home.ensure_dir(&subtree).expect("create scan directory");
+    fs::create_dir(root.join("cron/active/run")).expect("fixture directory");
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::MIN;
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names, ["run"]);
+    assert!(!first.complete);
+    fs::rename(root.join("cron"), root.join("moved")).expect("move ancestor");
+    assert!(matches!(
+        home.next_directory_page(&mut scan, limit),
+        Err(FilesHomeError::IdentityChanged)
+    ));
+    assert!(root.join("moved/active/run").is_dir());
+}
+
+#[test]
+fn directory_scan_refuses_replaced_anchors() {
+    for replace_root in [false, true] {
+        let (_scratch, base) = scratch();
+        let root = private_root(&base);
+        let home = FilesHome::hold(&root).expect("trusted root");
+        let subtree = rel("cron");
+        home.ensure_dir(&subtree).expect("create cron directory");
+        let mut scan = home.scan_directory(&subtree).expect("hold scan");
+        let directory = if replace_root {
+            root.clone()
+        } else {
+            root.join("cron")
+        };
+        fs::rename(&directory, directory.with_extension("original")).expect("move original");
+        dir_with_mode(&directory, 0o700);
+        if replace_root {
+            dir_with_mode(&root.join("cron"), 0o700);
+        }
+        let limit = std::num::NonZeroUsize::new(1).expect("nonzero page limit");
+        assert!(matches!(
+            home.next_directory_page(&mut scan, limit),
+            Err(FilesHomeError::IdentityChanged)
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -672,6 +766,87 @@ fn a_name_replaced_after_the_rename_reports_replaced() {
     );
 }
 
+#[test]
+fn publication_interrupted_at_rename_has_a_durable_identity_receipt() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let receipt = rel("output.identity");
+    let writer = FilesHome::hold(&root)?;
+    let interrupted = FilesHome::hold_hooked(
+        &root,
+        once_at(Point::AfterRename, || {
+            std::panic::resume_unwind(Box::new(()))
+        }),
+    )?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        interrupted.write_stream_before_publish(
+            &raw,
+            NEW_BYTES,
+            LIMIT,
+            &Cancel::new(),
+            |identity| {
+                let record = format!("{}:{}", identity.dev, identity.ino);
+                let published =
+                    writer.write_stream(&receipt, record.as_bytes(), LIMIT, &Cancel::new())?;
+                assert_eq!(published.durability, Durability::Complete);
+                Ok(())
+            },
+        )
+    }));
+    assert!(result.is_err(), "fixture must stop after the raw rename");
+
+    let recovered = FilesHome::hold(&root)?;
+    let raw_file = recovered.open_read(&raw)?;
+    let recorded = recovered.open_read(&receipt);
+    assert!(
+        recorded.is_ok(),
+        "renamed raw file must already have its receipt: {recorded:?}"
+    );
+    let mut text = String::new();
+    recorded?.get().read_to_string(&mut text)?;
+    let identity = raw_file.identity();
+    assert_eq!(text, format!("{}:{}", identity.dev, identity.ino));
+    assert_eq!(recovered.unlink_if(&raw, identity)?, Unlinked::Removed);
+    Ok(())
+}
+
+#[test]
+fn prepublication_callback_error_preserves_old_file_and_cleans_stage() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let home = FilesHome::hold(&root)?;
+    home.write_stream(&raw, OLD_BYTES, LIMIT, &Cancel::new())?;
+
+    let rejected = home.write_stream_before_publish(&raw, NEW_BYTES, LIMIT, &Cancel::new(), |id| {
+        assert_eq!(
+            bytes_at(&root.join(raw.as_str())).as_deref(),
+            Some(OLD_BYTES)
+        );
+        let staged = names(&root)
+            .into_iter()
+            .map(|name| root.join(name))
+            .find(|path| identity_of(path) == id)
+            .expect("staged file must exist when the callback runs");
+        assert_eq!(bytes_at(&staged).as_deref(), Some(NEW_BYTES));
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "receipt refused").into())
+    });
+    assert!(
+        matches!(rejected, Err(FilesHomeError::Io(ref error))
+            if error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == "receipt refused"),
+        "callback error must propagate: {rejected:?}"
+    );
+    assert_eq!(
+        bytes_at(&root.join(raw.as_str())).as_deref(),
+        Some(OLD_BYTES)
+    );
+    assert_eq!(names(&root), [raw.as_str()]);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Symlinks, special files and hard links.
 // ---------------------------------------------------------------------------------------------
@@ -1051,6 +1226,29 @@ fn a_directory_fsync_failure_after_rename_returns_uncertain() {
     assert_eq!(names(&root), vec!["f.txt"], "no staging is left");
 }
 
+/// An Io refusal means nothing was published, so a failed `fstat` of the written file must come
+/// before the rename.
+#[test]
+fn a_failed_stat_of_the_written_file_publishes_nothing() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    fs::write(root.join("f.txt"), OLD_BYTES).expect("seed the predecessor");
+
+    let outcome = FilesHome::hold_hooked(&root, once_at(Point::WrittenStat, eio))
+        .and_then(|home| write_through(&home, "f.txt", NEW_BYTES));
+
+    assert!(
+        matches!(outcome, Err(FilesHomeError::Io(_))),
+        "the failed fstat is reported: {outcome:?}"
+    );
+    assert_eq!(
+        bytes_at(&root.join("f.txt")).as_deref(),
+        Some(OLD_BYTES),
+        "predecessor kept"
+    );
+    assert_eq!(names(&root), vec!["f.txt"], "no staging is left");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Conditional unlink through the capture namespace.
 // ---------------------------------------------------------------------------------------------
@@ -1414,5 +1612,186 @@ fn rel_path_refuses_absolute_empty_dot_dotdot_nul_and_empty_components() {
         acceptances,
         accepted.iter().map(|raw| (*raw, true)).collect::<Vec<_>>(),
         "each plain relative path is accepted unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only hold.
+// ---------------------------------------------------------------------------------------------
+
+/// A read-only hold of a trusted root creates nothing beside it: no capture directory appears.
+#[test]
+fn read_only_hold_creates_no_capture_directory() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let before = names(&base.join("parent"));
+
+    let held = ReadOnlyFilesHome::hold(&root);
+
+    assert!(
+        held.is_ok(),
+        "a 0700 root under a 0755 parent is held read-only: {held:?}"
+    );
+    assert_eq!(
+        names(&base.join("parent")),
+        before,
+        "the read-only hold leaves the root's parent unchanged"
+    );
+}
+
+/// A read-only hold reads an admitted regular file below the root.
+#[test]
+fn read_only_hold_reads_an_admitted_regular_file() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    dir_with_mode(&root.join("sub"), 0o700);
+    fs::write(root.join("sub").join("f.txt"), OLD_BYTES).expect("a file");
+
+    let outcome = ReadOnlyFilesHome::hold(&root).and_then(|home| {
+        let file = home.open_read(&rel("sub/f.txt"))?;
+        let mut out = Vec::new();
+        home.read_range(&file, 0..file.len(), &mut out)?;
+        Ok(out)
+    });
+
+    assert_eq!(
+        outcome.map_err(|error| error.to_string()),
+        Ok(OLD_BYTES.to_vec()),
+        "the admitted file's bytes are read whole"
+    );
+}
+
+/// A read-only hold keeps the root and ancestor writer boundary: an open root, a symlinked root
+/// and a root under a writable non-sticky parent are refused as `hold` refuses them.
+#[test]
+fn read_only_hold_keeps_the_root_and_ancestor_boundary() {
+    let (_temp, base) = scratch();
+    let open = dir_with_mode(&base.join("open"), 0o755);
+    let target = private_root(&base);
+    let link = base.join("parent").join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink the root");
+    let writable = dir_with_mode(&base.join("writable"), 0o755);
+    let under = dir_with_mode(&writable.join("root"), 0o700);
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).expect("chmod parent");
+
+    let outcomes = [&open, &link, &under].map(|path| {
+        ReadOnlyFilesHome::hold(path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        outcomes,
+        [
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::NotDirectory).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::AncestorWritable).to_string()),
+        ],
+        "open root: RootMode; symlinked root: NotDirectory; writable parent: AncestorWritable"
+    );
+}
+
+/// A readable hold admits a root that group and other may read and search, and reads below it.
+/// It keeps every other boundary: a root group or other may write, a symlinked root and a root
+/// under a writable non-sticky parent are refused as `hold` refuses them.
+#[test]
+fn readable_hold_admits_an_open_root_and_keeps_the_writer_boundary() {
+    let (_temp, base) = scratch();
+    let open = dir_with_mode(&base.join("open"), 0o755);
+    fs::write(open.join("f.txt"), OLD_BYTES).expect("a file");
+    let group = dir_with_mode(&base.join("group"), 0o775);
+    let other = dir_with_mode(&base.join("other"), 0o757);
+    let target = private_root(&base);
+    let link = base.join("parent").join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink the root");
+    let writable = dir_with_mode(&base.join("writable"), 0o755);
+    let under = dir_with_mode(&writable.join("root"), 0o755);
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).expect("chmod parent");
+
+    let read = ReadOnlyFilesHome::hold_readable(&open).and_then(|home| {
+        let file = home.open_read(&rel("f.txt"))?;
+        let mut out = Vec::new();
+        home.read_range(&file, 0..file.len(), &mut out)?;
+        Ok(out)
+    });
+    let refused = [&group, &other, &link, &under].map(|path| {
+        ReadOnlyFilesHome::hold_readable(path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        read.map_err(|error| error.to_string()),
+        Ok(OLD_BYTES.to_vec()),
+        "a 0755 root is held readable and its file is read"
+    );
+    assert_eq!(
+        refused,
+        [
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::NotDirectory).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::AncestorWritable).to_string()),
+        ],
+        "0775 and 0757 roots: RootMode; symlinked root: NotDirectory; writable parent: \
+         AncestorWritable"
+    );
+}
+
+/// A readable hold still refuses a root another uid owns, even one group and other may only
+/// read; the owner comes from a stub on the root's fstat.
+#[test]
+fn readable_hold_refuses_a_foreign_owned_root() {
+    let (_temp, base) = scratch();
+    let root = dir_with_mode(&base.join("open"), 0o755);
+
+    let held = FilesHome::hold_with(
+        &root,
+        false,
+        true,
+        std::sync::Mutex::new(Some(once_at(Point::HoldRoot, || Action::ForeignOwner))),
+    );
+
+    assert!(
+        matches!(held, Err(FilesHomeError::Untrusted(Untrusted::RootOwner))),
+        "a readable root another uid owns is refused as RootOwner: {held:?}"
+    );
+}
+
+/// A read-only hold admits only a regular single-link leaf: a symlink, a second hard link and a
+/// FIFO are refused, and the FIFO open never blocks.
+#[test]
+fn read_only_hold_refuses_a_symlink_hard_linked_or_non_regular_leaf() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let secret = base.join("secret.txt");
+    fs::write(&secret, OLD_BYTES).expect("a file outside the root");
+    std::os::unix::fs::symlink(&secret, root.join("link")).expect("a leaf symlink");
+    fs::write(root.join("f.txt"), OLD_BYTES).expect("a file");
+    fs::hard_link(root.join("f.txt"), root.join("g.txt")).expect("a hard link");
+    mkfifo(&root.join("fifo"));
+    let (sender, receiver) = mpsc::channel();
+    let held_root = root.clone();
+    std::thread::spawn(move || {
+        let outcome = ReadOnlyFilesHome::hold(&held_root).map(|home| {
+            ["link", "g.txt", "fifo"].map(|name| {
+                home.open_read(&rel(name))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+        });
+        let _ = sender.send(outcome.map_err(|error| error.to_string()));
+    });
+
+    let outcome = receiver.recv_timeout(Duration::from_secs(10));
+
+    assert_eq!(
+        outcome,
+        Ok(Ok([
+            Err(FilesHomeError::Symlink.to_string()),
+            Err(FilesHomeError::HardLinked.to_string()),
+            Err(FilesHomeError::NotRegular.to_string()),
+        ])),
+        "symlink: Symlink; second link: HardLinked; FIFO: NotRegular, promptly"
     );
 }

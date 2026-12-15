@@ -12,6 +12,8 @@ import psycopg
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 
+from gobby.storage.hub.write_fence import RawRoute, check_async
+
 RUN_BOUNDED_DB_CLEANUP_SLICE_SECONDS = 1.0
 
 _CANCEL_GRACE_SECONDS = 0.05
@@ -71,6 +73,8 @@ async def _run_child[T](
     statement_timeout_remaining: bool,
     lock_timeout: bool,
     state: _RunState,
+    route: RawRoute | None,
+    read_only: bool,
 ) -> T:
     connection: psycopg.AsyncConnection[Any] | None = None
     try:
@@ -79,9 +83,13 @@ async def _run_child[T](
             conninfo,
             connect_timeout=max(1, math.ceil(connect_budget)),
             prepare_threshold=None,
+            # psycopg drops a None parameter, so a dormant route adds nothing.
+            application_name=None if route is None else route.application_name,
         )
         state.connection = connection
 
+        if read_only:
+            await connection.execute("SET TRANSACTION READ ONLY")
         if statement_timeout_remaining:
             timeout_ms = _timeout_milliseconds(_require_remaining(work_cutoff))
             await connection.execute(
@@ -92,6 +100,9 @@ async def _run_child[T](
             await connection.execute(
                 sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(timeout_ms))
             )
+        # The fence runs under the bounds just set, ahead of the work.
+        if route is not None and route.fence is not None and not read_only:
+            await check_async(connection, route.fence)
 
         result = await work(connection, _require_remaining(work_cutoff))
         _require_remaining(work_cutoff)
@@ -220,8 +231,14 @@ async def run_bounded_db[T](
     deadline_seconds: float,
     statement_timeout_remaining: bool = True,
     lock_timeout: bool = False,
+    route: RawRoute | None = None,
+    read_only: bool = False,
 ) -> T:
     """Run one dedicated async transaction inside an end-to-end deadline.
+
+    ``route`` names the connection inside its hub's family and, when that hub is an
+    armed runner pool, runs the write-fence prelude ahead of the work. ``read_only``
+    makes the transaction READ ONLY instead, which needs no fence.
 
     The final second is reserved for cancellation, local socket close, a second
     cancellation that interrupts psycopg's cancel connection, and child reap.
@@ -248,6 +265,8 @@ async def run_bounded_db[T](
             statement_timeout_remaining=statement_timeout_remaining,
             lock_timeout=lock_timeout,
             state=state,
+            route=route,
+            read_only=read_only,
         ),
         name="gobby-bounded-postgres-operation",
     )

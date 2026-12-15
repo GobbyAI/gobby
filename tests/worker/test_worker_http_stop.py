@@ -146,7 +146,7 @@ async def test_http_shutdown_runs_the_armed_workers_shutdown_sequence_once(
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
-        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+        serve_worker(WorkerBoot(channel_fd=child.detach(), fencing_epoch=1, credential=CREDENTIAL))
     )
     try:
         await _exchange(reader, writer, _handshake())

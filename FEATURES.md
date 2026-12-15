@@ -417,7 +417,7 @@ Sources: [`src/gobby/communications/`](src/gobby/communications/) and
 - Feature profiles and explicit provider, model, and reasoning candidate chains.
 - Runtime provider metadata refresh and generation endpoints.
 - Speech-to-text HTTP endpoint with capability detection and guarded lazy loading.
-- Text-to-speech providers, Chatterbox support, sentence buffering, and text normalization.
+- Text-to-speech through Crane, sentence buffering, and text normalization.
 - Persistent voice vocabulary add, remove, list, and clear tools.
 
 Sources: [`src/gobby/llm/`](src/gobby/llm/),

@@ -1,0 +1,478 @@
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "id": "known-bad-bdbd24422a82",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "yes",
+      "field": "result",
+      "python_observed": true,
+      "correct": "yes",
+      "control": {
+        "input": "'yes'",
+        "python_observed": "yes"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-66265d1f988a",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "No",
+      "field": "result",
+      "python_observed": false,
+      "correct": "No",
+      "control": {
+        "input": "'No'",
+        "python_observed": "No"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-ce86845ec17a",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "on",
+      "field": "result",
+      "python_observed": true,
+      "correct": "on",
+      "control": {
+        "input": "'on'",
+        "python_observed": "on"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-c7632bc95657",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "OFF",
+      "field": "result",
+      "python_observed": false,
+      "correct": "OFF",
+      "control": {
+        "input": "'OFF'",
+        "python_observed": "OFF"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-758e4294cc8f",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "yes: a\n",
+      "field": "result",
+      "python_observed": {
+        "$python": "{True: 'a'}"
+      },
+      "correct": {
+        "yes": "a"
+      },
+      "control": {
+        "input": "'yes': a\n",
+        "python_observed": {
+          "yes": "a"
+        }
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-802c149c889b",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "0755",
+      "field": "result",
+      "python_observed": 493,
+      "correct": "0755",
+      "control": {
+        "input": "'0755'",
+        "python_observed": "0755"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-8fc23ad36fad",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "007",
+      "field": "result",
+      "python_observed": 7,
+      "correct": "007",
+      "control": {
+        "input": "'007'",
+        "python_observed": "007"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-ce413ffb2f7d",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "0o17",
+      "field": "result",
+      "python_observed": "0o17",
+      "correct": 15,
+      "control": {
+        "input": "15",
+        "python_observed": 15
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-38675f84686b",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1_000",
+      "field": "result",
+      "python_observed": 1000,
+      "correct": "1_000",
+      "control": {
+        "input": "'1_000'",
+        "python_observed": "1_000"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-9bcb531f5084",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1_000.5",
+      "field": "result",
+      "python_observed": 1000.5,
+      "correct": "1_000.5",
+      "control": {
+        "input": "'1_000.5'",
+        "python_observed": "1_000.5"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-f6e6dda77c0e",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "12:30",
+      "field": "result",
+      "python_observed": 750,
+      "correct": "12:30",
+      "control": {
+        "input": "'12:30'",
+        "python_observed": "12:30"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-5b2989ce92e0",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1:30.5",
+      "field": "result",
+      "python_observed": 90.5,
+      "correct": "1:30.5",
+      "control": {
+        "input": "'1:30.5'",
+        "python_observed": "1:30.5"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-32ef86c43ce0",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "2024-01-01",
+      "field": "result",
+      "python_observed": {
+        "$python": "datetime.date(2024, 1, 1)"
+      },
+      "correct": "2024-01-01",
+      "control": {
+        "input": "'2024-01-01'",
+        "python_observed": "2024-01-01"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-11575022f235",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "2024-01-01T10:00:00Z",
+      "field": "result",
+      "python_observed": {
+        "$python": "datetime.datetime(2024, 1, 1, 10, 0, tzinfo=datetime.timezone.utc)"
+      },
+      "correct": "2024-01-01T10:00:00Z",
+      "control": {
+        "input": "'2024-01-01T10:00:00Z'",
+        "python_observed": "2024-01-01T10:00:00Z"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-dfe0ab3e020b",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "=",
+      "field": "result",
+      "python_observed": {
+        "$raised": "ConstructorError"
+      },
+      "correct": "=",
+      "control": {
+        "input": "'='",
+        "python_observed": "="
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-9958247b8a22",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1e5",
+      "field": "result",
+      "python_observed": "1e5",
+      "correct": 100000.0,
+      "control": {
+        "input": "1.0e+5",
+        "python_observed": 100000.0
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-80b78fd278f1",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1.5e5",
+      "field": "result",
+      "python_observed": "1.5e5",
+      "correct": 150000.0,
+      "control": {
+        "input": "1.5e+5",
+        "python_observed": 150000.0
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-c30b45771788",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1E+5",
+      "field": "result",
+      "python_observed": "1E+5",
+      "correct": 100000.0,
+      "control": {
+        "input": "1.E+5",
+        "python_observed": 100000.0
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-e93cafc7d6b8",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": ".5e3",
+      "field": "result",
+      "python_observed": ".5e3",
+      "correct": 500.0,
+      "control": {
+        "input": ".5e+3",
+        "python_observed": 500.0
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-048072f33bc9",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!bool yes",
+      "field": "result",
+      "python_observed": true,
+      "correct": {
+        "error": "Invalid YAML at line 1, column 1"
+      },
+      "control": {
+        "input": "!!bool true",
+        "python_observed": true
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-032f964592f8",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!int abc",
+      "field": "result",
+      "python_observed": {
+        "$raised": "ValueError"
+      },
+      "correct": {
+        "error": "Invalid YAML at line 1, column 1"
+      },
+      "control": {
+        "input": "!!int 12",
+        "python_observed": 12
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-ef28d14dc8a8",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!binary aGk=",
+      "field": "result",
+      "python_observed": {
+        "$python": "b'hi'"
+      },
+      "correct": "aGk=",
+      "control": {
+        "input": "aGk=",
+        "python_observed": "aGk="
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-7f176f97a93c",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!timestamp 2024-01-01",
+      "field": "result",
+      "python_observed": {
+        "$python": "datetime.date(2024, 1, 1)"
+      },
+      "correct": "2024-01-01",
+      "control": {
+        "input": "!!str 2024-01-01",
+        "python_observed": "2024-01-01"
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-6dc542d978ca",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!set {a}",
+      "field": "result",
+      "python_observed": {
+        "$python": "{'a'}"
+      },
+      "correct": {
+        "a": null
+      },
+      "control": {
+        "input": "{a}",
+        "python_observed": {
+          "a": null
+        }
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-e6006b9a3ce7",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "!!omap [a: 1]",
+      "field": "result",
+      "python_observed": {
+        "$python": "[('a', 1)]"
+      },
+      "correct": [
+        {
+          "a": 1
+        }
+      ],
+      "control": {
+        "input": "[a: 1]",
+        "python_observed": [
+          {
+            "a": 1
+          }
+        ]
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-327e88938658",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "a: &x 1\nb: &x 2\nc: *x\n",
+      "field": "result",
+      "python_observed": {
+        "$raised": "ComposerError"
+      },
+      "correct": {
+        "a": 1,
+        "b": 2,
+        "c": 2
+      },
+      "control": {
+        "input": "a: &x 1\nb: &y 2\nc: *y\n",
+        "python_observed": {
+          "a": 1,
+          "b": 2,
+          "c": 2
+        }
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-777f352507b9",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "a: &b {k: 1}\nc:\n  <<: *b\n",
+      "field": "result",
+      "python_observed": {
+        "a": {
+          "k": 1
+        },
+        "c": {
+          "k": 1
+        }
+      },
+      "correct": {
+        "a": {
+          "k": 1
+        },
+        "c": {
+          "<<": {
+            "k": 1
+          }
+        }
+      },
+      "control": {
+        "input": "a: &b {k: 1}\nc:\n  '<<': *b\n",
+        "python_observed": {
+          "a": {
+            "k": 1
+          },
+          "c": {
+            "<<": {
+              "k": 1
+            }
+          }
+        }
+      },
+      "dependent_paths": []
+    },
+    {
+      "id": "known-bad-c6c8bbee23e0",
+      "ref": "#25968",
+      "entry": "yaml.safe_load",
+      "input": "1: a\n1.0: b\ntrue: c\n",
+      "field": "result",
+      "python_observed": {
+        "$python": "{1: 'c'}"
+      },
+      "correct": {
+        "nonStringKey": "1"
+      },
+      "control": {
+        "input": "'1': a\n'1.0': b\n'true': c\n",
+        "python_observed": {
+          "1": "a",
+          "1.0": "b",
+          "true": "c"
+        }
+      },
+      "dependent_paths": []
+    }
+  ]
+}

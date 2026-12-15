@@ -49,7 +49,11 @@ from gobby.config.features import (
     ToolResultOffloadConfig,
     ToolSummarizerConfig,
 )
-from gobby.config.hooks import HOOK_TRANSPORT_WINDOW_SECONDS, HookTimeoutConfig
+from gobby.config.hooks import (
+    HOOK_TRANSPORT_WINDOW_SECONDS,
+    CodexHookObservationConfig,
+    HookTimeoutConfig,
+)
 from gobby.config.indexing import IndexingConfig
 from gobby.config.logging import LoggingSettings, common_log_parent
 from gobby.config.node_reports import NodeReportsConfig
@@ -403,6 +407,10 @@ class DaemonConfig(BaseModel):
     hooks: HookTimeoutConfig = Field(
         default_factory=HookTimeoutConfig,
         description="Coordinated daemon and provider hook timeout configuration",
+    )
+    codex_hook_observations: CodexHookObservationConfig = Field(
+        default_factory=CodexHookObservationConfig,
+        description="Read budgets for local Codex hook observations",
     )
     databases: DatabasesConfig = Field(
         default_factory=DatabasesConfig,

@@ -11,16 +11,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tokio_postgres::Row;
-use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres::error::{DbError, Severity, SqlState};
 use tokio_postgres::types::ToSql;
+use tokio_postgres::{IsolationLevel, Row};
 
+use super::fence::Binding;
 use super::row::RowError;
 use super::{Pool, PoolError};
+use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
 type Callback = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+const SAVEPOINT_NAME: &str = "gobby_scoped_savepoint";
 
 tokio::task_local! {
     static IN_TRANSACTION_CALLBACK: ();
@@ -34,6 +38,13 @@ pub trait LockTarget: Sync {
     fn priority(&self) -> i32;
     /// Locked in order, each with `pg_advisory_xact_lock(hashtext(key))`.
     fn keys(&self) -> Vec<String>;
+    /// True for a target that, once held, covers each later one-key target of its priority
+    /// whose key it holds, as Python's `SessionVariableTransfer` covers a
+    /// `SessionVariableMutation`. Such a target never equals one that is not, even when
+    /// their keys match.
+    fn covers_member_keys(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,27 +57,134 @@ pub enum TransactionError {
     IndeterminateCommit(#[source] tokio_postgres::Error),
     #[error("a statement failed inside the transaction, so it was rolled back")]
     Aborted,
+    #[error("after-commit callbacks are not supported in read-only snapshots")]
+    SnapshotCallbackRegistered,
     #[error("nested lock priority must increase: {held} -> {requested}")]
     LockOrder { held: i32, requested: i32 },
     #[error("a lock target named no keys")]
     EmptyLockTarget,
     #[error(transparent)]
     Row(#[from] RowError),
+    /// The write fence refused: the lease authority this transaction was bound to is no longer
+    /// the hub's. Never a pool outage; retrying under the same authority cannot succeed.
+    #[error(transparent)]
+    Stale(#[from] StaleAuthority),
+    /// A transaction that requires the write fence was bound to a pool that was never armed.
+    /// The wiring is missing; no authority was revoked.
+    #[error("the transaction requires the write fence, and its pool was never armed")]
+    Unfenced,
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
 pub struct Transaction<'c> {
     inner: deadpool_postgres::Transaction<'c>,
     /// Set when a statement fails. PostgreSQL has then aborted the
-    /// transaction, and the seam has no savepoint to recover it, so a closure
+    /// transaction, and only a scoped child can recover its own failure, so a closure
     /// that swallows the error and returns `Ok` gets `Aborted` instead.
     failed: AtomicBool,
-    /// `(priority, keys)` of each lock target held, outermost first.
-    locks: Mutex<Vec<(i32, Vec<String>)>>,
+    /// `(priority, keys, covers_member_keys)` of each lock target held, outermost first.
+    locks: Mutex<Vec<(i32, Vec<String>, bool)>>,
     callbacks: Mutex<Vec<Callback>>,
 }
 
+/// A nested SQL scope inside a checked pool transaction.
+pub struct Savepoint<'c> {
+    inner: deadpool_postgres::Transaction<'c>,
+    failed: AtomicBool,
+    fatal: AtomicBool,
+}
+
+impl Savepoint<'_> {
+    /// Query for rows inside the savepoint.
+    pub async fn query(
+        &self,
+        statement: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, TransactionError> {
+        self.record(self.inner.query(statement, params).await)
+    }
+
+    /// Query for at most one row inside the savepoint.
+    pub async fn query_opt(
+        &self,
+        statement: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, TransactionError> {
+        self.record(self.inner.query_opt(statement, params).await)
+    }
+
+    /// Execute a statement inside the savepoint.
+    pub async fn execute(
+        &self,
+        statement: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, TransactionError> {
+        self.record(self.inner.execute(statement, params).await)
+    }
+
+    fn record<T>(&self, result: Result<T, tokio_postgres::Error>) -> Result<T, TransactionError> {
+        result.map_err(|error| {
+            self.failed.store(true, Ordering::Relaxed);
+            if error.as_db_error().is_none_or(|detail| {
+                let code = detail.code().code();
+                code.starts_with("08")
+                    || code.starts_with("40")
+                    || matches!(
+                        detail.parsed_severity(),
+                        Some(Severity::Fatal | Severity::Panic)
+                    )
+            }) {
+                self.fatal.store(true, Ordering::Relaxed);
+            }
+            TransactionError::Server(error)
+        })
+    }
+}
+
 impl Transaction<'_> {
+    /// Run an isolated SQL attempt. An inner error means the attempt was
+    /// rolled back and the caller may continue. An outer error aborts the batch.
+    pub async fn with_savepoint<T, E, F>(
+        &mut self,
+        body: F,
+    ) -> Result<Result<T, E>, TransactionError>
+    where
+        F: AsyncFnOnce(&Savepoint<'_>) -> Result<T, E>,
+    {
+        if self.failed.swap(true, Ordering::Relaxed) {
+            return Err(TransactionError::Aborted);
+        }
+        // Until release or recovery finishes, cancellation must poison the parent.
+        let (outcome, failed, fatal, rolled_back) = {
+            let child = Savepoint {
+                inner: self.inner.savepoint(SAVEPOINT_NAME).await?,
+                failed: AtomicBool::default(),
+                fatal: AtomicBool::default(),
+            };
+            let outcome = body(&child).await;
+            let failed = child.failed.into_inner();
+            let fatal = child.fatal.into_inner();
+            let rolled_back = outcome.is_err() || failed;
+            if rolled_back {
+                child.inner.rollback().await?;
+            } else {
+                child.inner.commit().await?;
+            }
+            (outcome, failed, fatal, rolled_back)
+        };
+        if rolled_back {
+            // ROLLBACK TO keeps the PostgreSQL savepoint on the stack.
+            self.inner
+                .batch_execute(&format!("RELEASE SAVEPOINT {SAVEPOINT_NAME}"))
+                .await?;
+        }
+        if fatal || (failed && outcome.is_ok()) {
+            return Err(TransactionError::Aborted);
+        }
+        self.failed.store(false, Ordering::Relaxed);
+        Ok(outcome)
+    }
+
     pub async fn query(
         &self,
         statement: &str,
@@ -99,6 +217,32 @@ impl Transaction<'_> {
         self.record(self.inner.execute(statement, params).await)
     }
 
+    async fn batch(&self, statements: &str) -> Result<(), TransactionError> {
+        self.record(self.inner.batch_execute(statements).await)
+    }
+
+    /// The write fence's two commands, pipelined in order on this transaction: the shared lock,
+    /// then the epoch read, a separate statement whose snapshot is taken after the grant. Both
+    /// results are drained and checked before the caller's SQL; a refusal leaves the
+    /// transaction to roll back, which releases the lock.
+    async fn run_prelude(&self, fence: &WriteFence) -> Result<(), TransactionError> {
+        let prelude = write_fence::prelude();
+        let lock = self.record(self.inner.prepare_cached(&prelude.lock).await)?;
+        let epoch = self.record(self.inner.prepare_cached(&prelude.epoch).await)?;
+        let key: [&(dyn ToSql + Sync); 1] = [&fence.key()];
+        let token: [&(dyn ToSql + Sync); 1] = [&fence.token()];
+        let (locked, read) = tokio::join!(
+            self.inner.query_one(&lock, &key),
+            self.inner.query_opt(&epoch, &token),
+        );
+        let locked = self.record(locked);
+        let read = self.record(read);
+        locked?;
+        let found = read?.map(|row| row.try_get::<_, i64>(0)).transpose();
+        fence.check(self.record(found)?)?;
+        Ok(())
+    }
+
     fn record<T>(&self, result: Result<T, tokio_postgres::Error>) -> Result<T, TransactionError> {
         if result.is_err() {
             self.failed.store(true, Ordering::Relaxed);
@@ -107,19 +251,32 @@ impl Transaction<'_> {
     }
 
     /// Take `target`'s locks until the transaction ends. A target already
-    /// held is a no-op; any other must outrank every target held, and both
-    /// refusals are decided before any SQL is sent.
+    /// held is a no-op, and so is a one-key target whose key a held covering
+    /// target of its priority holds; any other must outrank every target held,
+    /// and both refusals are decided before any SQL is sent.
     pub async fn acquire_lock(&self, target: &dyn LockTarget) -> Result<(), TransactionError> {
-        let identity = (target.priority(), target.keys());
+        let identity = (
+            target.priority(),
+            target.keys(),
+            target.covers_member_keys(),
+        );
         {
             let locks = locked(&self.locks);
             if locks.contains(&identity) {
                 return Ok(());
             }
+            // Python's postgres_pool.py:520-524 scans every held lock, not only the last.
+            if let (priority, [key], false) = (identity.0, identity.1.as_slice(), identity.2)
+                && locks
+                    .iter()
+                    .any(|(held, keys, covers)| *covers && *held == priority && keys.contains(key))
+            {
+                return Ok(());
+            }
             if identity.1.is_empty() {
                 return Err(TransactionError::EmptyLockTarget);
             }
-            if let Some(&(held, _)) = locks.last()
+            if let Some(&(held, _, _)) = locks.last()
                 && identity.0 <= held
             {
                 return Err(TransactionError::LockOrder {
@@ -174,11 +331,158 @@ impl Pool {
     ///
     /// The two lifetimes in `f`'s argument are independent: tying them
     /// (`&'t Transaction<'t>`) fails the `Send` check of a spawned call.
+    ///
+    /// On an armed pool the transaction is READ COMMITTED and the write fence's prelude runs
+    /// first (see [`crate::write_fence`]); a revoked pool refuses before its checkout, and a
+    /// dormant pool sends nothing extra.
     pub async fn transaction<T, E, F>(&self, lock: Option<&dyn LockTarget>, f: F) -> Result<T, E>
     where
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        self.transaction_with_local(None, lock, f).await
+    }
+
+    /// [`Pool::transaction`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout too, with [`TransactionError::Unfenced`].
+    pub async fn fenced_transaction<T, E, F>(
+        &self,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, lock, true, async |txn| f(&*txn).await)
+            .await
+    }
+
+    /// Run an observational snapshot against a consistent database view.
+    /// The database enforces read-only repeatable-read mode from the outset.
+    /// Nested snapshot calls are unsupported. Registering an after-commit
+    /// callback refuses the snapshot and rolls it back without running it.
+    pub async fn read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        if matches!(self.binding(), Binding::Revoked) {
+            return Err(TransactionError::from(StaleAuthority::revoked()).into());
+        }
+        let mut checkout = Checkout {
+            object: None,
+            armed: false,
+        };
+        let object = checkout
+            .object
+            .insert(self.get().await.map_err(TransactionError::from)?);
+        let transaction = Transaction {
+            inner: object
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(TransactionError::from)?,
+            failed: AtomicBool::default(),
+            locks: Mutex::default(),
+            callbacks: Mutex::default(),
+        };
+        // Establish the database snapshot before lending it to the callback.
+        let outcome = match transaction.query_one("SELECT 1", &[]).await {
+            Ok(_) => f(&transaction).await,
+            Err(error) => Err(error.into()),
+        };
+        let outcome = if !locked(&transaction.callbacks).is_empty() {
+            Err(TransactionError::SnapshotCallbackRegistered.into())
+        } else if outcome.is_ok() && transaction.failed.load(Ordering::Relaxed) {
+            Err(TransactionError::Aborted.into())
+        } else {
+            outcome
+        };
+        let Transaction { inner, .. } = transaction;
+
+        checkout.armed = true;
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                #[cfg(test)]
+                self.pause_at_rollback_gate().await;
+                if inner.rollback().await.is_ok() {
+                    checkout.armed = false;
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = inner.commit().await {
+            let severity = error
+                .as_db_error()
+                .and_then(DbError::parsed_severity)
+                .map(|severity| severity.to_string());
+            if is_definite_commit_rejection(error.code(), severity.as_deref()) {
+                checkout.armed = false;
+                return Err(TransactionError::Server(error).into());
+            }
+            return Err(TransactionError::IndeterminateCommit(error).into());
+        }
+        checkout.armed = false;
+        Ok(value)
+    }
+
+    /// [`Self::transaction`] with `local` (`SET LOCAL` statements) run right after `BEGIN`,
+    /// ahead of the write fence's prelude, so its bounds cover the fence wait too.
+    pub async fn transaction_with_local<T, E, F>(
+        &self,
+        local: Option<&str>,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(local, lock, false, async |txn| f(&*txn).await)
+            .await
+    }
+
+    /// Run checked SQL with access to savepoints in the same fenced transaction.
+    pub async fn transaction_with_savepoints<T, E, F>(
+        &self,
+        lock: Option<&dyn LockTarget>,
+        body: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, lock, false, body).await
+    }
+
+    /// The one path every guarded transaction takes. The binding is read once, so the
+    /// fence `fence_required` was checked against is the one the prelude runs with.
+    async fn transaction_inner<T, E, F>(
+        &self,
+        local: Option<&str>,
+        lock: Option<&dyn LockTarget>,
+        fence_required: bool,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        // Bound before the checkout wait: work admitted under one binding keeps it.
+        let fence = match self.binding() {
+            Binding::Dormant if fence_required => {
+                return Err(TransactionError::Unfenced.into());
+            }
+            Binding::Dormant => None,
+            Binding::Armed(fence) => Some(fence),
+            Binding::Revoked => {
+                return Err(TransactionError::from(StaleAuthority::revoked()).into());
+            }
+        };
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
@@ -189,18 +493,33 @@ impl Pool {
             let object = checkout
                 .object
                 .insert(self.get().await.map_err(TransactionError::from)?);
-            let transaction = Transaction {
-                inner: object.transaction().await.map_err(TransactionError::from)?,
+            // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
+            // transaction opens in it whatever the connection defaults to.
+            let mut opening = object.build_transaction();
+            if fence.is_some() {
+                opening = opening.isolation_level(IsolationLevel::ReadCommitted);
+            }
+            let mut transaction = Transaction {
+                inner: opening.start().await.map_err(TransactionError::from)?,
                 failed: AtomicBool::default(),
                 locks: Mutex::default(),
                 callbacks: Mutex::default(),
             };
-            let lock_outcome = match lock {
-                Some(target) => transaction.acquire_lock(target).await,
-                None => Ok(()),
-            };
+            let lock_outcome = async {
+                if let Some(local) = local {
+                    transaction.batch(local).await?;
+                }
+                if let Some(fence) = &fence {
+                    transaction.run_prelude(fence).await?;
+                }
+                match lock {
+                    Some(target) => transaction.acquire_lock(target).await,
+                    None => Ok(()),
+                }
+            }
+            .await;
             let outcome = match lock_outcome {
-                Ok(()) => match IN_TRANSACTION_CALLBACK.scope((), f(&transaction)).await {
+                Ok(()) => match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
                     Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
                         Err(TransactionError::Aborted.into())
                     }

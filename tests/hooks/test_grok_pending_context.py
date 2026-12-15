@@ -136,6 +136,51 @@ def test_first_prompt_context_is_stashed_as_briefing(
     ]
 
 
+def test_live_decision_keeps_context_until_its_response_is_acknowledged(
+    manager_with_mocks: HookManager,
+    session_manager: SessionManager,
+    grok_session_id: str,
+) -> None:
+    variables = _configure_manager(manager_with_mocks, session_manager)
+    message_manager = MagicMock()
+    manager_with_mocks._inter_session_msg_manager = message_manager
+    briefing = _component("p2p:first", "queued message", message_ids=["first"])
+    turn = _component("ctx:prompt:1", "queued turn")
+    variables.merge_variables(
+        grok_session_id,
+        {"grok_pending_briefing": [briefing], "grok_pending_turn_context": [turn]},
+    )
+    for carrier in ("live-first", "live-second"):
+        with worker_staging_scope():
+            response = manager_with_mocks._complete_response(
+                _event(HookEventType.BEFORE_TOOL, grok_session_id, envelope_id=carrier),
+                HookResponse(decision="allow"),
+                workflow_context=None,
+            )
+        wire = GrokAdapter().translate_from_hook_response(response, hook_type="pre_tool_use")
+        context = wire["hookSpecificOutput"]["additionalContext"]
+        assert "queued message" in context
+        assert "queued turn" in context
+        pending = variables.get_variables(grok_session_id)
+        assert pending["grok_pending_briefing"] == [briefing]
+        assert pending["grok_pending_turn_context"] == [turn]
+        message_manager.mark_delivered_batch.assert_not_called()
+
+    newer = _component("ctx:new:1", "new turn while stdout was in flight")
+    variables.merge_variables(grok_session_id, {"grok_pending_turn_context": [turn, newer]})
+    apply_acknowledged_receipt(
+        SimpleNamespace(
+            session_id=grok_session_id, staged_payload=response.metadata[STAGED_EFFECTS_FIELD]
+        ),
+        variable_manager=variables,
+        message_manager=message_manager,
+    )
+    pending = variables.get_variables(grok_session_id)
+    assert pending["grok_pending_briefing"] == []
+    assert pending["grok_pending_turn_context"] == [newer]
+    message_manager.mark_delivered_batch.assert_called_once_with(["first"], grok_session_id)
+
+
 def test_first_pre_tool_use_delivers_briefing_as_context_then_acknowledges(
     manager_with_mocks: HookManager,
     session_manager: SessionManager,
@@ -837,3 +882,48 @@ def test_queued_plan_directives_follow_current_mode_without_losing_other_receipt
     final = variables.get_variables(grok_session_id)
     assert final["other_0"] is True and final["other_1"] is True
     assert final["plan_skill_directive_delivered"] is (delivered or bool(count))
+
+
+def test_staged_plan_directive_round_trips_to_flush(
+    manager_with_mocks: HookManager,
+    session_manager: SessionManager,
+    grok_session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directive = "Load the fixture plan guide."
+    monkeypatch.setattr(
+        "gobby.hooks.grok_pending_context.skill_fetch_directive", lambda _identity: directive
+    )
+    variables = _configure_manager(manager_with_mocks, session_manager)
+    variables.merge_variables(
+        grok_session_id, {"plan_mode": True, "plan_skill_directive_delivered": False}
+    )
+    staged = {
+        "session_id": grok_session_id,
+        "session_variables": {"plan_skill_directive_delivered": True, "other": "kept"},
+    }
+    passive = HookResponse(metadata={STAGED_EFFECTS_FIELD: staged})
+    passive.add_context(("skill:fixture-plan-guide", directive), ("notes", "Keep the notes."))
+    with worker_staging_scope():
+        manager_with_mocks._complete_response(
+            _event(HookEventType.BEFORE_AGENT, grok_session_id, envelope_id="fixture-plan-prompt"),
+            passive,
+            workflow_context=None,
+        )
+    briefing = variables.get_variables(grok_session_id)["grok_pending_briefing"]
+    assert briefing[0].get("plan_directive") == directive
+    assert briefing[0]["staged_effects"] == staged
+
+    variables.merge_variables(grok_session_id, {"plan_mode": False})
+    with worker_staging_scope():
+        response = manager_with_mocks._complete_response(
+            _event(HookEventType.BEFORE_TOOL, grok_session_id, envelope_id="fixture-plan-gate"),
+            HookResponse(decision="allow"),
+            workflow_context=None,
+        )
+    wire = json.dumps(
+        GrokAdapter().translate_from_hook_response(response, hook_type="pre_tool_use")
+    )
+    assert directive not in wire
+    assert "Keep the notes." in wire
+    assert response.metadata[STAGED_EFFECTS_FIELD]["session_variables"] == {"other": "kept"}

@@ -810,6 +810,9 @@ async def probe_missing_worktree_git_state(
     if not branch_name:
         if merged_into is not None:
             return await _probe_missing_detached(git_manager, Path(worktree_path), merged_into)
+        absent, error = await worktree_registration_is_absent(git_manager, Path(worktree_path))
+        if absent or error is not None:
+            return absent, error
         return False, "Cannot verify missing worktree without its source branch"
     try:
         branch_result = await git_manager.run_git_command(

@@ -29,6 +29,7 @@ async def _repair_code_index_bm25(
         unavailable_bm25_status,
     )
     from gobby.runner_init.services import mark_service_degraded
+    from gobby.storage.hub.write_fence import raw_route
 
     database_url = runner.startup_config.database_url
     if database_url:
@@ -37,6 +38,7 @@ async def _repair_code_index_bm25(
                 repair_bm25_indexes,
                 database_url,
                 timeout_seconds=config.code_index.maintenance_index_timeout_seconds,
+                route=raw_route(runner.database, "bm25-repair"),
             )
         except Exception as exc:
             logger.exception("Unexpected code-index BM25 recovery failure")
@@ -82,7 +84,11 @@ def _start_code_index_tasks(runner: GobbyRunner, tracker: StartupTracker | None)
 
     config = runner.config_runtime.capture().snapshot.active
     runner._code_index_task = None
-    if runner.code_indexer:
+    # A marked worker runs maintenance as its periodic group, and the two schedulers never
+    # both fire, so this start leaves the loop out there and still starts the sync worker.
+    from gobby.worker.gate import in_worker
+
+    if runner.code_indexer and not in_worker():
         from gobby.code_index.maintenance import code_index_maintenance_loop
 
         summarizer = None

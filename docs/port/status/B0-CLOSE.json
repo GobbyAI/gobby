@@ -1,0 +1,10 @@
+{
+  "chunk": "B0-CLOSE",
+  "rows": [
+    {
+      "row": "MCP gobby-tasks:link_commit",
+      "status": "partial",
+      "evidence": "Dormant lane-local D84 limitation, coordinator ruling bc14b797: explicitly linking a non-merge commit has interim net-path parity; an explicit merge commit refuses fail-closed with Python's net-diff error until B0-CLOSE-NET-PATCH ports the full linked-set net patch and merge handling. Admission red b87ac3bb1468c6cb58eaed5ad3bc4876f1601a1e, green 2a96e1e14ecc3c6d0e3c92001ad2829d679e7edd, fixture correction a3df886851bde7bf00b2bc402999ee70b986d32c, independent order 223 31 passed, 15 skipped; dormant D106 stage cd5d4c62-af93-4d8c-8061-39d5e845e67d. This is not a parity waiver, route claim, or activation approval. Tasks activation must refuse while this limitation is open."
+    }
+  ]
+}

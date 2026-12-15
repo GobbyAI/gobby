@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import AsyncExitStack
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from gobby.events.live_wake import wake_debounced_result, wake_failure
 from gobby.events.wake import NativeWakeTarget
@@ -20,13 +23,170 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _NoticeMarker:
+    active: bool = True
+
+
+# Set while a daemon notice dispatches its wakes. A task the notice spawns copies the
+# context, so the marker is a shared object that the notice turns off when it ends.
+_NOTICE: ContextVar[_NoticeMarker | None] = ContextVar("wake_batch_notice", default=None)
+
+
+@contextmanager
+def notice_dispatch() -> Iterator[None]:
+    """Mark the batch wakes dispatched inside this block as a daemon notice's."""
+    marker = _NoticeMarker()
+    token = _NOTICE.set(marker)
+    try:
+        yield
+    finally:
+        marker.active = False
+        _NOTICE.reset(token)
+
+
+def in_notice_dispatch() -> bool:
+    """Whether the current batch wake belongs to a daemon notice."""
+    marker = _NOTICE.get()
+    return marker is not None and marker.active
+
+
+@dataclass
+class _Lookup:
+    session: Any
+    failure: dict[str, Any] | None = None
+
+
+@dataclass
+class _Fallback:
+    """A recipient that takes the single-recipient path."""
+
+    session: Any
+
+
+@dataclass
+class _Candidate:
+    """A native recipient that passed the checks made before its composer lock."""
+
+    session: Any
+    terminal: Any
+
+
+# A recipient's preparation ends in a wake result, a fallback, a candidate or a native target.
+_Prepared = dict[str, Any] | _Fallback | _Candidate | NativeWakeTarget
+
+
+async def _in_order[T, R](
+    items: list[T], step: Callable[[T], Awaitable[R]], *, concurrent: bool
+) -> list[R]:
+    """Run ``step`` over ``items`` in turn or together; the first error in input order raises."""
+    if not concurrent:
+        return [await step(item) for item in items]
+    outcomes = await asyncio.gather(*(step(item) for item in items), return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+    return cast(list[R], outcomes)
+
+
+async def _read_session(dispatcher: WakeDispatcher, session_id: str) -> _Lookup:
+    def read_session() -> Any | None:
+        with dispatcher._session_manager.db.bounded_transaction():
+            return dispatcher._session_manager.get(session_id)
+
+    try:
+        return _Lookup(await dispatcher._run_db(read_session))
+    except Exception as exc:
+        logger.warning("Session lookup failed before batch wake", exc_info=True)
+        return _Lookup(
+            None,
+            wake_failure(
+                session_id,
+                method=None,
+                error_code="session_lookup_failed",
+                error_message=str(exc) or type(exc).__name__,
+            ),
+        )
+
+
+async def _before_lock(dispatcher: WakeDispatcher, session_id: str, lookup: _Lookup) -> _Prepared:
+    if lookup.failure is not None:
+        return lookup.failure
+    session = lookup.session
+    if session is None:
+        return wake_failure(
+            session_id,
+            method=None,
+            error_code="session_not_found",
+            error_message=f"Session {session_id} not found",
+        )
+    # A pending compact needs its own continuation prompt and receipt
+    # rechecks, so use the single-recipient path instead of the batch's
+    # common check-messages payload.
+    status = getattr(session, "status", None)
+    if status in {"active", "awaiting_handoff"}:
+        return _Fallback(session)
+    if (
+        getattr(session, "agent_depth", 0) != 0
+        or dispatcher._terminal_manager is None
+        or dispatcher._terminal_sender is None
+        or dispatcher._native_batch_sender is None
+    ):
+        return _Fallback(session)
+    terminal_route = await dispatcher._terminal_route_for_session(session)
+    terminal = terminal_route.managed_terminal
+    if terminal is None or getattr(terminal, "backend", None) != "native":
+        return _Fallback(session)
+    if not await dispatcher._should_send_live_wake(session_id):
+        return wake_debounced_result(session_id, method="terminal")
+    return _Candidate(session, terminal)
+
+
+async def _after_lock(
+    dispatcher: WakeDispatcher, session_id: str, prepared: _Prepared
+) -> _Prepared:
+    if not isinstance(prepared, _Candidate):
+        return prepared
+    session, terminal = prepared.session, prepared.terminal
+    current, state_failure = await dispatcher._preflight_live_side_effect(session_id)
+    if state_failure is not None:
+        return state_failure
+    if current is not None:
+        session = current
+    # No prompt: a stranded wake stays withheld here, and its composer
+    # retry submits it through the single-recipient path, which can
+    # press Enter alone while this batch holds every target's lock.
+    blocked, composer = await dispatcher._composer_blocks_wake(
+        session_id, session, terminal, method="terminal"
+    )
+    if blocked is not None:
+        return blocked
+    refused = await target_gate(session_id, terminal, getattr(session, "terminal_context", None))
+    if refused is not None:
+        return refused
+    # target_gate withheld every node terminal above, so each target here is local.
+    return NativeWakeTarget(
+        session_id=session_id,
+        terminal_id=str(terminal.id),
+        cli_source=getattr(session, "source", None),
+        drain=composer != "empty",
+    )
+
+
 async def dispatch_live_wakes(
     dispatcher: WakeDispatcher,
     session_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """Use one host exchange for native targets and existing paths for the rest."""
+    """Use one host exchange for native targets and existing paths for the rest.
+
+    A daemon notice prepares its recipients together, so one slow recipient does not hold
+    the others' preparation; every other batch prepares them in turn. Either way each
+    recipient passes its checks in the same order, and the native targets go to the host
+    in one request in input order.
+    """
     if not session_ids:
         return []
+    concurrent = in_notice_dispatch()
 
     locks: list[asyncio.Lock] = []
     for session_id in sorted(set(session_ids)):
@@ -40,95 +200,57 @@ async def dispatch_live_wakes(
         for lock in locks:
             await stack.enter_async_context(lock)
 
-        sessions: dict[str, Any] = {}
-        results: dict[str, dict[str, Any]] = {}
-        for session_id in session_ids:
+        lookups = await _in_order(
+            session_ids,
+            lambda session_id: _read_session(dispatcher, session_id),
+            concurrent=concurrent,
+        )
 
-            def read_session(current_id: str = session_id) -> Any | None:
-                with dispatcher._session_manager.db.bounded_transaction():
-                    return dispatcher._session_manager.get(current_id)
-
-            try:
-                sessions[session_id] = await dispatcher._run_db(read_session)
-            except Exception as exc:
-                logger.warning("Session lookup failed before batch wake", exc_info=True)
-                results[session_id] = wake_failure(
-                    session_id,
-                    method=None,
-                    error_code="session_lookup_failed",
-                    error_message=str(exc) or type(exc).__name__,
-                )
-
-        fallback: list[tuple[str, Any]] = []
-        native_targets: list[NativeWakeTarget] = []
-        for session_id in session_ids:
-            if session_id in results:
-                continue
-            session = sessions[session_id]
-            if session is None:
-                results[session_id] = wake_failure(
-                    session_id,
-                    method=None,
-                    error_code="session_not_found",
-                    error_message=f"Session {session_id} not found",
-                )
-                continue
-            # A pending compact needs its own continuation prompt and receipt
-            # rechecks, so use the single-recipient path instead of the batch's
-            # common check-messages payload.
-            status = getattr(session, "status", None)
-            if status in {"active", "awaiting_handoff"}:
-                fallback.append((session_id, session))
-                continue
-            if (
-                getattr(session, "agent_depth", 0) != 0
-                or dispatcher._terminal_manager is None
-                or dispatcher._terminal_sender is None
-                or dispatcher._native_batch_sender is None
-            ):
-                fallback.append((session_id, session))
-                continue
-            terminal_route = await dispatcher._terminal_route_for_session(session)
-            terminal = terminal_route.managed_terminal
-            if terminal is None or getattr(terminal, "backend", None) != "native":
-                fallback.append((session_id, session))
-                continue
-            if not await dispatcher._should_send_live_wake(session_id):
-                results[session_id] = wake_debounced_result(session_id, method="terminal")
-                continue
+        async def lock_composer(prepared: _Prepared) -> None:
             # Hold the shared composer lock across this terminal's probe and its
             # batch send so a handoff cannot stage text between the empty read
             # and the wake write. The stack releases it after the batch lands.
-            await stack.enter_async_context(composer_action_lock(str(terminal.id)))
-            current, state_failure = await dispatcher._preflight_live_side_effect(session_id)
-            if state_failure is not None:
-                results[session_id] = state_failure
-                continue
-            if current is not None:
-                session = current
-            # No prompt: a stranded wake stays withheld here, and its composer
-            # retry submits it through the single-recipient path, which can
-            # press Enter alone while this batch holds every target's lock.
-            blocked, composer = await dispatcher._composer_blocks_wake(
-                session_id, session, terminal, method="terminal"
+            # The lock is reentrant per task, so this task takes every one.
+            if isinstance(prepared, _Candidate):
+                await stack.enter_async_context(composer_action_lock(str(prepared.terminal.id)))
+
+        pairs = list(zip(session_ids, lookups, strict=True))
+        prepared: list[_Prepared | None] = []
+        if concurrent:
+            unlocked = await _in_order(
+                pairs, lambda pair: _before_lock(dispatcher, *pair), concurrent=True
             )
-            if blocked is not None:
-                results[session_id] = blocked
-                continue
-            refused = await target_gate(
-                session_id, terminal, getattr(session, "terminal_context", None)
+            for step in unlocked:
+                await lock_composer(step)
+            prepared[:] = await _in_order(
+                list(zip(session_ids, unlocked, strict=True)),
+                lambda pair: _after_lock(dispatcher, *pair),
+                concurrent=True,
             )
-            if refused is not None:
-                results[session_id] = refused
-                continue
-            target = NativeWakeTarget(
-                session_id=session_id,
-                terminal_id=str(terminal.id),
-                cli_source=getattr(session, "source", None),
-                drain=composer != "empty",
-            )
-            # target_gate withheld every node terminal above, so each target here is local.
-            native_targets.append(target)
+        else:
+            # A repeated recipient that already has a result keeps it (None).
+            resolved = {session_id for session_id, lookup in pairs if lookup.failure is not None}
+            for session_id, lookup in pairs:
+                if session_id in resolved:
+                    prepared.append(None if lookup.failure is None else lookup.failure)
+                    continue
+                step = await _before_lock(dispatcher, session_id, lookup)
+                await lock_composer(step)
+                step = await _after_lock(dispatcher, session_id, step)
+                if isinstance(step, dict):
+                    resolved.add(session_id)
+                prepared.append(step)
+
+        results: dict[str, dict[str, Any]] = {}
+        fallback: list[tuple[str, Any]] = []
+        native_targets: list[NativeWakeTarget] = []
+        for session_id, outcome in zip(session_ids, prepared, strict=True):
+            if isinstance(outcome, NativeWakeTarget):
+                native_targets.append(outcome)
+            elif isinstance(outcome, _Fallback):
+                fallback.append((session_id, outcome.session))
+            elif isinstance(outcome, dict):
+                results[session_id] = outcome
 
         async with asyncio.TaskGroup() as group:
             native_task = (

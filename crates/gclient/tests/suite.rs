@@ -65,6 +65,9 @@ mod loop_liveness;
 #[path = "marks.rs"]
 mod marks;
 
+#[path = "mcp_server.rs"]
+mod mcp_server;
+
 #[path = "menu_bar.rs"]
 mod menu_bar;
 

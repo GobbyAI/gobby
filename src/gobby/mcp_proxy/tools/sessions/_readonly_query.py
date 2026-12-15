@@ -33,6 +33,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import count
 from typing import Any, NamedTuple
 
 import psycopg
@@ -86,9 +87,11 @@ SQL_FROM_TEXT_FUNCTIONS = frozenset(
         "ts_stat",
     }
 )
-# Catalogs that expose password hashes or host files, plus every SQL-from-text built-in.
+# Catalogs that expose password hashes or host files, every SQL-from-text built-in, and
+# pg_notify: READ ONLY admits a notification, which wakes listeners outside the query.
 DENIED_NAMES = SQL_FROM_TEXT_FUNCTIONS | frozenset(
     {
+        "pg_notify",
         "pg_authid",
         "pg_shadow",
         "pg_user_mapping",
@@ -96,9 +99,13 @@ DENIED_NAMES = SQL_FROM_TEXT_FUNCTIONS | frozenset(
         "pg_stat_file",
     }
 )
-# Functions that read files, signal backends, or execute SQL held in text.
+# Functions that read files, signal backends, execute SQL held in text, or take advisory
+# locks. READ ONLY admits every advisory-lock call, session and transaction, shared and
+# exclusive, blocking and try, and one can hold the deployment write fence against its gate.
 DENIED_PREFIXES = (
     "dblink",
+    "pg_advisory_",
+    "pg_try_advisory_",
     "lo_",
     "pg_ls_",
     "pg_read_",
@@ -139,6 +146,7 @@ _LINE_BREAK = re.compile(r"[\n\r]")
 _BLANK = frozenset(" \t\n\r\f\v")
 _UNICODE_ESCAPE = re.compile(r"\bu&", re.IGNORECASE)
 _STATEMENT_START = re.compile(r"(select|with)\b", re.IGNORECASE)
+_PLACEHOLDER = re.compile(r"%[%sbt]")
 
 
 @dataclass(frozen=True)
@@ -344,8 +352,22 @@ def _name_refusal(
         )
     for name in names:
         if name.startswith(DENIED_PREFIXES) or any(f in name for f in DENIED_FRAGMENTS):
-            return f"{name} reads files, signals backends, or runs SQL from text; it is refused."
+            return (
+                f"{name} reads files, signals backends, runs SQL from text, or takes an "
+                "advisory lock; it is refused."
+            )
     return None
+
+
+def _bound_text(sql: str) -> str:
+    """The text psycopg sends for sql with positional params: numbered placeholders, "%%" as "%".
+
+    psycopg raises on every other placeholder before it sends anything.
+    """
+    numbers = count(1)
+    return _PLACEHOLDER.sub(
+        lambda match: "%" if match.group() == "%%" else f"${next(numbers)}", sql
+    )
 
 
 def _load_catalog(txn: Transaction) -> _Catalog:
@@ -379,11 +401,19 @@ def _run(db: HubDatabase, sql: str, params: list[Any], limit: int) -> dict[str, 
         refusal = _name_refusal(_names(statement, params), called, dotted, catalog)
         if refusal is not None:
             return _refused(refusal)
+        wrapped = f"SELECT * FROM (\n{statement}\n) AS readonly_result LIMIT {limit}"
+        if params:
+            # Binding rewrites the text, which can move a quote boundary. Judge what the server
+            # parses too.
+            bound = _bound_text(wrapped)
+            called, dotted = _references(bound, catalog.keywords)
+            refusal = _name_refusal(_names(bound, ()), called, dotted, catalog)
+            if refusal is not None:
+                return _refused(refusal)
         txn.execute(f"SET LOCAL ROLE {QUERY_ROLE}")
         # The lexer reads plain strings with standard_conforming_strings on. Pin it so the
         # statement parses the way the lexer read it.
         txn.execute("SET LOCAL standard_conforming_strings = on")
-        wrapped = f"SELECT * FROM (\n{statement}\n) AS readonly_result LIMIT {limit}"
         rows = txn.execute(wrapped, params).fetchall()
     return {
         "success": True,

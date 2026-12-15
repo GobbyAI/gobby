@@ -6,11 +6,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gobby_core::family::StartupRecorder;
+use gobby_core::write_fence::WriteFence;
 
 use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, disposition};
-use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
-use crate::startup::hub::{HubOutcome, HubRefusal, PgHubConnector, run_hub_step};
+use anyhow::Context;
+use gobby_core::schema::SchemaRunner;
+
+use crate::startup::hub::{
+    HubOutcome, HubRefusal, PgHubConnector, VerifyRefusal, run_hub_step, verify_database_identity,
+};
 use crate::startup::progress::{StartupProgress, shared};
 use crate::startup::readiness::{
     ReadinessConfigReader, ReadinessFailure, ReadinessProbes, run_readiness,
@@ -19,12 +24,20 @@ use crate::startup::readiness::{
 /// The routed target of the start's records.
 const TARGET: &str = "gobby.daemon";
 
-/// The no-worker form's hub step.
+/// The sticky refusal of a start that cannot publish its break-glass credential.
+pub const BREAK_GLASS_UNAVAILABLE: &str = "break-glass credential unavailable";
+
+/// The hub's steps before bind: the no-worker form's hub step, and the worker form's read-only
+/// schema verify.
 pub trait HubStep {
     fn run(
         &self,
         progress: &StartupProgress,
     ) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send;
+
+    /// Proves the hub's schema identity is this binary's without changing it. A refusal leaves
+    /// every predecessor untouched, because the startup gate runs only later, on the held lease.
+    fn verify(&self) -> impl Future<Output = HubOutcome<(), HubRefusal>> + Send;
 }
 
 /// The production hub step on the bootstrap's database.
@@ -54,6 +67,38 @@ impl HubStep for PgHubStep {
             progress,
         )
     }
+
+    async fn verify(&self) -> HubOutcome<(), HubRefusal> {
+        let connector = Arc::clone(&self.connector);
+        match tokio::task::spawn_blocking(move || verify_schema(&connector)).await {
+            Ok(Ok(())) => HubOutcome::Ready(()),
+            Ok(Err(error)) => match error.downcast::<VerifyRefusal>() {
+                Ok(refusal) => HubOutcome::Refused(HubRefusal::Verify(refusal)),
+                Err(error) => HubOutcome::Exit(error.context("schema verify failed")),
+            },
+            Err(error) => HubOutcome::Exit(anyhow::anyhow!("schema verify failed: {error}")),
+        }
+    }
+}
+
+/// The application name of the verify's own session, outside the startup gate's prefix.
+const VERIFY_APPLICATION: &str = "gobby-gdaemon-verify";
+
+/// Proves the hub's schema identity on one session of its own and changes nothing; an
+/// uninitialised hub is a refusal like any other mismatch.
+fn verify_schema(connector: &PgHubConnector) -> anyhow::Result<()> {
+    let mut client = connector.connect()?;
+    client.execute(
+        "SELECT set_config('application_name', $1, false)",
+        &[&VERIFY_APPLICATION],
+    )?;
+    let schema: Option<String> = client
+        .query_one("SELECT current_schema()", &[])?
+        .try_get(0)?;
+    let schema = schema.context("PostgreSQL connection has no current schema")?;
+    let mut runner = SchemaRunner::new(&mut client, &schema)?;
+    verify_database_identity(&mut runner, false)?;
+    Ok(())
 }
 
 /// The no-worker form's content phase.
@@ -77,10 +122,22 @@ impl ContentPhase for NativeContentSteps {
     }
 }
 
+/// The body of an [`AfterAdmissionStep`]: it takes the fence its lifetime admitted with.
+pub type AfterAdmissionFn =
+    dyn Fn(WriteFence) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync;
+
+/// The no-worker form's step after each admission. Its owner puts it in the families'
+/// extensions. The lease's services run it once per admitted lifetime, after the families
+/// activate, under the fence that lifetime admitted with. A worker-form start, a context with
+/// no form and a lifetime with no fence run nothing. Every lifetime runs it again, so it must be
+/// idempotent. Its error is logged and never ends the lifetime. The lease is not heartbeated
+/// while it runs, so a slow step risks the lease.
+#[derive(Clone)]
+pub struct AfterAdmissionStep(pub Arc<AfterAdmissionFn>);
+
 /// Everything [`before_bind`] runs over. `bootstrap_path` has no default: the caller passes the
 /// path it resolved.
 pub struct BeforeBind<'a, H, R, P, K> {
-    pub mode: RunnerMode,
     pub hub: &'a H,
     pub config: &'a R,
     pub probes: &'a P,
@@ -99,8 +156,12 @@ pub enum StartOutcome {
 
 /// Runs the start up to bind for `form`.
 ///
-/// The worker form reads the configuration and runs readiness only in Rust mode, then runs the
-/// family start hooks. The no-worker form runs the hub step, the configuration read and
+/// Either form first publishes the break-glass credential under the home; a start that cannot
+/// is a sticky refusal before anything else runs.
+///
+/// The worker form runs the read-only schema verify, then reads the configuration and runs
+/// readiness; a verify refusal is sticky and leaves every predecessor connected. It then runs
+/// the family start hooks. The no-worker form runs the hub step, the configuration read and
 /// readiness, the content phase and the family start hooks, then finishes the progress state. A
 /// hub refusal ends it before anything else runs.
 pub async fn before_bind<H, R, P, K>(
@@ -114,7 +175,6 @@ where
     K: ContentPhase,
 {
     let BeforeBind {
-        mode,
         hub,
         config,
         probes,
@@ -123,11 +183,30 @@ where
         progress,
         bootstrap_path: _,
     } = inputs;
+    if let Err(error) = write_break_glass(prepare.home.clone()).await {
+        tracing::warn!(
+            target: TARGET,
+            "gdaemon serve: could not create the break-glass credential: {error:#}"
+        );
+        return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
+    }
+    if let Err(error) = create_signing_key(prepare.home.clone()).await {
+        tracing::warn!(
+            target: TARGET,
+            "gdaemon serve: could not create or check the capability signing key; agent tokens \
+             are refused unless it can be read: {error:#}"
+        );
+    }
     match form {
         StartForm::Worker => {
-            if mode == RunnerMode::Rust {
-                readiness(config, probes).await?;
+            match hub.verify().await {
+                HubOutcome::Ready(()) => {}
+                HubOutcome::Refused(refusal) => {
+                    return Ok(StartOutcome::Refused(refusal.public_reason()));
+                }
+                HubOutcome::Exit(error) => return Err(error),
             }
+            readiness(config, probes).await?;
         }
         StartForm::NoWorker => {
             match hub.run(progress).await {
@@ -143,6 +222,7 @@ where
     }
     let recorder: Arc<dyn StartupRecorder> = shared().clone();
     prepare.startup = Some(recorder);
+    prepare.extensions.insert(form);
     match family_start::prepare(prepare).await {
         Ok(families) => {
             if form == StartForm::NoWorker {
@@ -167,6 +247,22 @@ where
             }
         },
     }
+}
+
+/// Publishes the break-glass credential under `home` off the runtime's threads; it fsyncs.
+async fn write_break_glass(home: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || gobby_core::break_glass::ensure_credential(&home))
+        .await??;
+    Ok(())
+}
+
+/// Creates the capability signing key when the home has none, and checks that it reads.
+async fn create_signing_key(home: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        gobby_core::capability_signing_key::ensure_capability_signing_key(&home)
+    })
+    .await??;
+    Ok(())
 }
 
 /// Reads the stored configuration and runs readiness on it; the error is a [`ReadinessFailure`]

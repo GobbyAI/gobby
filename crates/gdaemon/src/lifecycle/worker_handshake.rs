@@ -1,6 +1,6 @@
 //! Rust side of the private worker protocol (frozen contract, protocol v1).
 //!
-//! Under the Python default the supervisor performs no exchange. In Rust mode the
+//! In Python mode the supervisor performs no exchange. In Rust mode, the default, the
 //! supervisor runs the handshake for each worker it spawns, while that child's start
 //! is supervised (`lifecycle/backend/handshake.rs`): a sticky failure refuses the
 //! supervisor, and a crash ends the child so that the next spawn takes a new
@@ -55,13 +55,14 @@ const ENVELOPE_KEYS: [&str; 5] = [
 ];
 /// The handshake result's `commands`, sorted (contract 5.5).
 const HANDSHAKE_COMMANDS: [&str; 3] = [HANDSHAKE, INITIALIZE, INVOKE];
+const RUNTIME_SERVICES_PHASE: &str = "runtime_services";
 /// The initialize phases in declaration order (contract 5.4).
 pub(crate) const INIT_PHASES: [&str; 5] = [
     "storage_and_config",
     "content_refusal",
     "startup_content",
     "config_runtime",
-    "runtime_services",
+    RUNTIME_SERVICES_PHASE,
 ];
 /// The keys of an initialize result. All five are always present.
 const PHASE_REPLY_KEYS: [&str; 5] = ["phase", "status", "next_phase", "message", "error_type"];
@@ -115,20 +116,21 @@ const INVOKE_ERROR_CODES: [&str; 8] = [
     OP_FAILED,
 ];
 
-/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Python.
+/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Rust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerMode {
     Python,
     Rust,
 }
 
-/// The compiled runner default, `Python`. It is the mode of a supervisor built without one and
-/// picks the startup-progress row's default backend.
-pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Python;
+/// The compiled runner default, `Rust`. It is the mode `gdaemon serve` runs in and picks the
+/// default backend of the startup-progress and admin lifecycle rows.
+pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Rust;
 
-/// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
+/// Which Python content steps run. A false member is sent on its owning phase's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentSteps {
+    pub check_bundled_content: bool,
     pub sync_bundled: bool,
     pub import_landed: bool,
 }
@@ -136,6 +138,7 @@ pub struct ContentSteps {
 impl ContentSteps {
     /// Every step runs: the full runner's content phase.
     pub const ALL: Self = Self {
+        check_bundled_content: true,
         sync_bundled: true,
         import_landed: true,
     };
@@ -173,11 +176,14 @@ pub enum SessionError {
     ZeroGeneration,
 }
 
-/// One worker generation's client state: the generation and the operation sequence.
+/// One worker generation's client state: the generation, the operation sequence and the op
+/// last sent, which names the op a retire cut.
 #[derive(Debug)]
 pub struct WorkerSession {
     generation: u64,
     next_seq: u64,
+    last_op: Option<String>,
+    cron_install_generation: Option<u64>,
 }
 
 impl WorkerSession {
@@ -189,12 +195,24 @@ impl WorkerSession {
         Ok(Self {
             generation,
             next_seq: 1,
+            last_op: None,
+            cron_install_generation: None,
         })
+    }
+
+    /// The op of the last invoke sent on this session, if any.
+    pub fn last_op(&self) -> Option<&str> {
+        self.last_op.as_deref()
     }
 
     /// Starts a session for the generation the source assigns next.
     pub fn spawn(source: &GenerationSource) -> Result<Self, SessionError> {
         Self::new(source.next_generation())
+    }
+
+    /// Generation whose runtime-services phase installed native cron ownership.
+    pub fn cron_install_generation(&self) -> Option<u64> {
+        self.cron_install_generation
     }
 
     pub fn generation(&self) -> u64 {
@@ -216,12 +234,26 @@ pub struct ChannelError;
 
 /// One request-reply exchange with the worker. A caller performs one exchange per command.
 pub trait WorkerChannel {
+    /// A pre-Ready attachment can close admission without closing its in-flight transport.
+    fn start_fence(&self) -> Option<StartFence> {
+        None
+    }
+
     /// Sends `request` and returns the reply, which is at most `reply_limit` bytes.
     fn exchange(
         &mut self,
         request: &[u8],
         reply_limit: usize,
     ) -> impl Future<Output = Result<Vec<u8>, ChannelError>> + Send;
+}
+
+/// Why a pre-Ready attachment cannot continue its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFence {
+    /// A reservation fenced the next exchange.
+    ReservedStop,
+    /// The supervisor handed the start future to the drain.
+    Interrupted,
 }
 
 /// A command whose reply was lost. The effect may have happened, and nothing was resent.
@@ -262,6 +294,8 @@ pub enum ProtocolViolation {
 /// Why a worker call did not produce a result.
 #[derive(Debug)]
 pub enum WorkerCallError {
+    /// The generation closed admission to the startup command.
+    Fenced(StartFence),
     /// The handshake credential was empty. Nothing was sent.
     CredentialMissing,
     /// The request exceeded its bound. Nothing was sent.
@@ -281,6 +315,8 @@ pub enum WorkerCallError {
 /// next spawn starts a new generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeOutcome {
+    /// Startup stopped before completing the handshake.
+    Aborted,
     Sticky,
     Crash,
 }
@@ -292,6 +328,7 @@ pub enum HandshakeOutcome {
 pub fn handshake_outcome(error: &WorkerCallError) -> HandshakeOutcome {
     match error {
         WorkerCallError::Unknown(_) => HandshakeOutcome::Crash,
+        WorkerCallError::Fenced(_) => HandshakeOutcome::Aborted,
         WorkerCallError::CredentialMissing
         | WorkerCallError::RequestTooLarge { .. }
         | WorkerCallError::Protocol(_)
@@ -328,7 +365,7 @@ pub struct PhaseReply {
 /// The outcome of the supervisor's handshake for a runner mode.
 #[derive(Debug)]
 pub enum WorkerHandshake {
-    /// The mode performs no exchange (the Python default).
+    /// The mode performs no exchange (Python mode).
     Dormant,
     Ready(HandshakeResult),
 }
@@ -396,7 +433,9 @@ pub async fn perform_handshake<C: WorkerChannel>(
 /// only when false, in the order `sync_bundled`, `import_landed`.
 fn initialize_body(phase: &str, steps: ContentSteps) -> Value {
     let mut body = json!({ "phase": phase });
-    if phase == INIT_PHASES[2] {
+    if phase == INIT_PHASES[1] && !steps.check_bundled_content {
+        body["check_bundled_content"] = Value::Bool(false);
+    } else if phase == INIT_PHASES[2] {
         for (member, on) in [
             ("sync_bundled", steps.sync_bundled),
             ("import_landed", steps.import_landed),
@@ -416,11 +455,29 @@ pub async fn perform_initialize<C: WorkerChannel>(
     phase: &str,
     steps: ContentSteps,
 ) -> Result<PhaseReply, WorkerCallError> {
+    perform_initialize_with_cron_handlers(channel, session, phase, steps, &[]).await
+}
+
+pub(super) async fn perform_initialize_with_cron_handlers<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    phase: &str,
+    steps: ContentSteps,
+    cron_handlers: &[&str],
+) -> Result<PhaseReply, WorkerCallError> {
+    let mut body = initialize_body(phase, steps);
+    let installs_cron = phase == RUNTIME_SERVICES_PHASE && !cron_handlers.is_empty();
+    if phase == RUNTIME_SERVICES_PHASE {
+        session.cron_install_generation = None;
+    }
+    if installs_cron {
+        body["native_cron_handlers"] = json!(cron_handlers);
+    }
     let (call, reply) = exchange(
         channel,
         session,
         INITIALIZE,
-        initialize_body(phase, steps),
+        body,
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
         Some(COMMAND_REPLY_DEADLINE),
@@ -429,6 +486,9 @@ pub async fn perform_initialize<C: WorkerChannel>(
     let value = into_result(&call, reply)?;
     let reply = decode_phase_reply(value).map_err(|violation| call.violation(violation))?;
     check_phase_reply(&reply, phase).map_err(|violation| call.violation(violation))?;
+    if installs_cron && reply.status == "ready" {
+        session.cron_install_generation = Some(session.generation());
+    }
     Ok(reply)
 }
 
@@ -439,6 +499,7 @@ pub async fn perform_invoke<C: WorkerChannel>(
     op: &str,
     params: Value,
 ) -> Result<Value, WorkerCallError> {
+    session.last_op = Some(op.to_owned());
     let (call, reply) = exchange(
         channel,
         session,
@@ -461,6 +522,7 @@ pub async fn perform_recovery_invoke<C: WorkerChannel>(
     op: &str,
     params: Value,
 ) -> Result<Value, WorkerCallError> {
+    session.last_op = Some(op.to_owned());
     let (call, reply) = exchange(
         channel,
         session,
@@ -506,12 +568,20 @@ async fn exchange<C: WorkerChannel>(
             limit: request_limit,
         });
     }
+    if let Some(fence) = channel.start_fence() {
+        return Err(WorkerCallError::Fenced(fence));
+    }
     let outcome = match deadline {
         Some(deadline) => timeout(deadline, channel.exchange(&request, reply_limit))
             .await
             .unwrap_or(Err(ChannelError)),
         None => channel.exchange(&request, reply_limit).await,
     };
+    // Drain an already-admitted reply before consulting the fence again. Startup must not
+    // report the reply as progress or dispatch anything else after the supervisor takes it.
+    if let Some(fence) = channel.start_fence() {
+        return Err(WorkerCallError::Fenced(fence));
+    }
     let reply_bytes = match outcome {
         Ok(bytes) => bytes,
         Err(ChannelError) => return Err(call.unknown()),

@@ -424,7 +424,15 @@ class HubDatabase(Protocol):
         """Open a transaction with transaction-local statement and lock bounds.
 
         ``repeatable_read_read_only`` makes the transaction a REPEATABLE READ READ ONLY
-        snapshot, enforced by Postgres, before any statement runs.
+        snapshot, enforced by Postgres, before any statement runs. It raises
+        ``RuntimeError`` inside an open transaction.
+        """
+        ...
+
+    def read_only_snapshot(self) -> AbstractContextManager[Transaction]:
+        """Open the same REPEATABLE READ READ ONLY snapshot without added bounds.
+
+        Raises ``RuntimeError`` inside an open transaction, whose isolation is already set.
         """
         ...
 

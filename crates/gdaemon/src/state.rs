@@ -11,6 +11,8 @@ use crate::{
         pid_file::{PidFileClaim, claim_from_environment},
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
+    startup::gate::PgStartGate,
+    websocket::transport::NativeWs,
 };
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
@@ -22,6 +24,15 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+
+/// The adopted claim when one was handed over, else a direct claim of `home`'s `gobby.pid`.
+/// A refused adoption never reaches here, so no refusal falls back to a direct claim.
+fn held_or_direct(home: &Path, claim: Option<PidFileClaim>) -> Result<Option<PidFileClaim>> {
+    match claim {
+        Some(claim) => Ok(Some(claim)),
+        None => Ok(claim_from_environment(&home.join("gobby.pid"))?),
+    }
+}
 
 /// Only a Rust-managed worker has a local admission generation.
 pub(crate) fn worker_admission(
@@ -39,6 +50,9 @@ pub(crate) fn worker_admission(
 pub struct NodeServices {
     pub bootstrap_path: PathBuf,
     pub relay: HubRelay,
+    /// Whether attachment requests take the Projects family's relay, read once at start.
+    pub serves_attachments: bool,
+    pub serves_chat_history: bool,
     pub hook_ledger: crate::nodes::hooks::ledger::Ledger,
     pub agents: Arc<crate::nodes::agents::NodeAgents>,
     /// Command launches read this. Its installation is verified once at startup, so a node
@@ -51,6 +65,17 @@ impl NodeServices {
         bootstrap: &HubDatabaseBootstrap,
         path: &Path,
         home: &Path,
+    ) -> Result<Option<(Arc<Self>, PidFileClaim)>> {
+        Self::prepare_claimed(bootstrap, path, home, None)
+    }
+
+    /// [`Self::prepare`] holding `claim`, an adopted inherited claim, or claiming directly
+    /// when it is `None`.
+    pub fn prepare_claimed(
+        bootstrap: &HubDatabaseBootstrap,
+        path: &Path,
+        home: &Path,
+        claim: Option<PidFileClaim>,
     ) -> Result<Option<(Arc<Self>, PidFileClaim)>> {
         bootstrap.api_key.as_ref().with_context(|| {
             format!(
@@ -77,8 +102,8 @@ impl NodeServices {
         } else {
             None
         };
-        let relay = HubRelay::new(hub_daemon_url, pem.as_deref())?;
-        let Some(claim) = claim_from_environment(&home.join("gobby.pid"))? else {
+        let relay = HubRelay::new(hub_daemon_url, pem.as_deref())?.with_history_bootstrap(path);
+        let Some(claim) = held_or_direct(home, claim)? else {
             return Ok(None);
         };
         let installation =
@@ -120,6 +145,13 @@ impl NodeServices {
         let node = Arc::new(Self {
             bootstrap_path: path.to_owned(),
             relay,
+            serves_attachments: crate::front_door::files_owner::serves_attachments(
+                &bootstrap.front_door.routes,
+            ),
+            serves_chat_history: matches!(
+                bootstrap.front_door.routes.get("chat"),
+                Some(gobby_core::bootstrap::RouteBackend::Native)
+            ),
             hook_ledger: crate::nodes::hooks::ledger::Ledger::new(home.join("hooks/inbox")),
             agents: Arc::new(crate::nodes::agents::NodeAgents::open(home)?),
             launch: Arc::new(launch),
@@ -168,17 +200,33 @@ impl RuntimeState {
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
+        Self::prepare_claimed(bootstrap, home, secret, pool, runner, None)
+    }
+
+    /// [`Self::prepare_with_runner`] holding `claim`, an adopted inherited claim, or claiming
+    /// directly when it is `None`.
+    pub fn prepare_claimed(
+        bootstrap: &HubDatabaseBootstrap,
+        home: &Path,
+        secret: &str,
+        pool: Option<Arc<Pool>>,
+        runner: RunnerMode,
+        claim: Option<PidFileClaim>,
+    ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
         if bootstrap.mode == RunMode::Node {
             anyhow::bail!(
                 "a node takes no native runtime; NodeServices::prepare claims its PID file"
             );
         }
-        let Some(claim) = claim_from_environment(&home.join("gobby.pid"))? else {
+        let Some(claim) = held_or_direct(home, claim)? else {
             return Ok(None);
         };
         let pool = pool.context("native runtime ownership requires bootstrap database_url")?;
         let machine = gobby_core::machine::read_machine_id_from_home(home)?;
         let token = gobby_core::grant::deployment_token(home);
+        // The serve pool writes only inside a lifetime admitted on the lease: until then, and
+        // between lifetimes, its guarded transactions are refused before any checkout.
+        pool.revoke_fence();
         let lease = ActiveDaemonLease::new(pool, &machine, &token, bootstrap.mode)?;
         let lease_state = Some(lease.subscribe());
         let lease = Some(Arc::new(NamedLock::new(lease)));
@@ -195,7 +243,15 @@ impl RuntimeState {
             .environment
             .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
         let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
+        let mut supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
+        // The Rust runner fences its predecessors on the held lease; Python's worker runs its
+        // own gate. A hub or standalone runtime always has a lease here.
+        if runner == RunnerMode::Rust && lease.is_some() {
+            // The fence key and hub prefix derive from Python's deployment token, byte for byte.
+            supervisor = supervisor.with_gate(Arc::new(PgStartGate {
+                token: gobby_core::deployment::deployment_token(home),
+            }));
+        }
         let state = Arc::new(Self {
             mode: bootstrap.mode,
             lease,
@@ -208,6 +264,9 @@ impl RuntimeState {
         Ok(Some((state, supervisor)))
     }
 
+    /// Runs lease lifetimes until shutdown or an exit that ends the process. The last one's
+    /// families deactivate before `native_ws` shuts down, and its other services stop after.
+    #[allow(clippy::too_many_arguments, reason = "the owner's whole start")]
     pub async fn run(
         &self,
         mut supervisor: BackendSupervisor,
@@ -215,11 +274,17 @@ impl RuntimeState {
         bootstrap: HubDatabaseBootstrap,
         terminals: gobby_terminals::family::RouteLatch,
         home: std::path::PathBuf,
-        families: crate::family_start::ProcessFamilies,
+        (families, native_routes): (
+            crate::family_start::ProcessFamilies,
+            crate::nodes::NativeRoutes,
+        ),
+        native_ws: Option<NativeWs>,
     ) -> Result<()> {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
         let mut previous: Option<LeaseLifetime> = None;
+        // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
+        let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -254,19 +319,31 @@ impl RuntimeState {
                     }
                 }
             };
-            let services = crate::state_services::ActiveServices::start(
-                &bootstrap,
-                &terminals,
-                &home,
-                self.write_token.clone(),
-                &families,
-            )
-            .await?;
-            *self
-                .terminal_route
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = services.route();
-            let outcome = supervisor.run(shutdown.clone()).await;
+            // The lease's services start inside the lifetime, under the fence it admitted with.
+            let mut services = None;
+            let outcome = supervisor
+                .run_admitting(shutdown.clone(), async |fence| {
+                    if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
+                        pool.rebind_fence(fence.clone());
+                    }
+                    let started = crate::state_services::ActiveServices::start(
+                        &bootstrap,
+                        &terminals,
+                        &home,
+                        self.write_token.clone(),
+                        &families,
+                        &native_routes,
+                        fence,
+                    )
+                    .await?;
+                    *self
+                        .terminal_route
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner) = started.route();
+                    services = Some(started);
+                    Ok(())
+                })
+                .await;
             if !matches!(outcome, Ok(SupervisorExit::RestartTerminals))
                 && let Some(lifetime) = &lifetime
             {
@@ -279,7 +356,25 @@ impl RuntimeState {
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            services.stop(drain).await?;
+            // Only a lifetime that ends the process ends the sockets; any other keeps them open.
+            let ending = *shutdown.borrow()
+                || matches!(
+                    outcome,
+                    Err(_) | Ok(SupervisorExit::Stopped | SupervisorExit::StopTerminals)
+                );
+            let native_ws = native_ws.as_ref().filter(|_| ending);
+            let started = services.is_some();
+            let stopped =
+                crate::state_services::end_services(services, &supervisor, drain, native_ws).await;
+            if started && stopped.is_ok() {
+                supervisor.teardown_phase("services_stopped");
+            }
+            // Until the old epoch rotates, a write still bound to it would pass its check, so
+            // the revoke precedes a failed stop's error too.
+            if let Some(pool) = &serve_pool {
+                pool.revoke_fence();
+            }
+            stopped?;
             match outcome? {
                 SupervisorExit::Stopped | SupervisorExit::StopTerminals => return Ok(()),
                 SupervisorExit::Refused => {

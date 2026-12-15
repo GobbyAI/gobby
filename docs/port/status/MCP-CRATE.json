@@ -1,0 +1,10 @@
+{
+  "chunk": "MCP-CRATE",
+  "rows": [
+    {
+      "row": "CLI gobby mcp-server",
+      "status": "partial",
+      "evidence": "Native launcher and gmcp are built and tested. CP-WAVE3-CUT owns gmcp promotion, S3-NAME owns switching the public gobby name, V1B owns direct installer entries, and S3-DELETE owns deleting the Python wrapper. Bound/unbound stdio replay: RED 224636b384a7de5c4bd74c78274871300bca9d6c, GREEN 048c7960feb86764fb0c8be37b021f9b8ed9e4be. Authenticated call cancellation: RED fd69d6c20db6b0b24c0b6acf656e8102eb03290b, GREEN dbfa02213479aee37cb95f3b105b487dad4c6c9f. Managed expiry: RED 719b2dde1d0e3c24b198599ccc2b1c635aeaad8e, GREEN 83a7be798431a69e5611c156e5e02fa568ea1104. Launcher: RED d2b253d37832a7ef4bc25c63ce9b591f6ee2767d, GREEN 36c4d429a9ce126857f0fd35d438b24c18229771. macOS Nextest: launcher 7/7 with explicit candidate and 7/7 with CI setup and no override, startup 21/21, daemon MCP replay/cancel 46/46, default v3 proxy replay 1/1, gmcp 95/95. Scoped Clippy, workspace format and test audits passed. The isolated Python CLI, v3 corpus and recorder gate had 399 passes including both MCP stdio rows and the retained CLI contracts. Three MUX cases stopped at isolated gterm startup before sending requests, then hit teardown timeouts. Diagnostics went to the coordinator."
+    }
+  ]
+}

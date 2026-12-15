@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, LeaseState};
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -14,6 +15,8 @@ pub(super) mod hub_lock;
 struct TestDb {
     admin: Client,
     pool: Arc<Pool>,
+    /// The pool's URL, which already names the case's schema.
+    pool_url: String,
     schema: String,
 }
 
@@ -323,7 +326,7 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     ensure!(
         config.get_dbname() == Some("gobby_test")
             && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "lease tests require the protected isolated test hub"
     );
@@ -348,9 +351,11 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     // The generated schema identifier is safe to encode in the URL. Production
     // gcore parses the connection options and enforces its TLS contract.
     let separator = if url.contains('?') { '&' } else { '?' };
+    let pool_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
     let db = TestDb {
         admin,
-        pool: pool(&format!("{url}{separator}options=-csearch_path%3D{schema}"))?,
+        pool: pool(&pool_url)?,
+        pool_url,
         schema,
     };
     let outcome = std::panic::AssertUnwindSafe(case(&db)).catch_unwind().await;
@@ -792,6 +797,135 @@ async fn a_lease_published_lost_fails_its_heartbeat_and_keeps_its_session() -> R
             "a loss published after the release replaced Standby"
         );
         Ok(())
+    })
+    .await
+}
+
+/// Forwards PostgreSQL traffic to the test hub and can hold the server's replies, so a lease
+/// query is answered late while the server itself answers at once.
+struct ReplyHold {
+    addr: std::net::SocketAddr,
+    gate: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// The `127.0.0.1:port` of the test hub `url` names; `database_case` admits only that host.
+fn hub_addr(url: &str) -> Result<String> {
+    let config: tokio_postgres::Config = url.parse()?;
+    match config.get_ports() {
+        [port] => Ok(format!("127.0.0.1:{port}")),
+        ports => anyhow::bail!("the URL names one test hub port, not {ports:?}"),
+    }
+}
+
+async fn reply_hold(hub: String) -> Result<ReplyHold> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let accept_gate = Arc::clone(&gate);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let gate = Arc::clone(&accept_gate);
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(&hub).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let requests = tokio::io::copy(&mut client_read, &mut server_write);
+                let replies = async {
+                    let mut buffer = vec![0; 8192];
+                    loop {
+                        let read = server_read.read(&mut buffer).await?;
+                        if read == 0 {
+                            return std::io::Result::Ok(());
+                        }
+                        let _open = gate.read().await;
+                        client_write.write_all(&buffer[..read]).await?;
+                    }
+                };
+                // Either side closing ends the connection.
+                tokio::select! {
+                    _ = requests => {}
+                    _ = replies => {}
+                }
+            });
+        }
+    });
+    Ok(ReplyHold { addr, gate })
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("captured logs")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().expect("captured logs"))
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_heartbeat_answered_after_more_than_a_second_logs_one_warning() -> Result<()> {
+    database_case(async |db| {
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        // This test's runtime has one thread, so the default covers every poll of the lease.
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let hub = hub_addr(&db.pool_url)?;
+        let hold = reply_hold(hub.clone()).await?;
+        let proxied = db.pool_url.replacen(&hub, &hold.addr.to_string(), 1);
+        ensure!(proxied != db.pool_url, "the pool URL names the test hub");
+        let mut lease = ActiveDaemonLease::new(
+            pool(&proxied)?,
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
+            LeaseMode::Hub,
+        )?;
+        ensure!(lease.try_acquire().await?, "fixture must hold the lease");
+        lease.heartbeat().await?;
+
+        let held = hold.gate.write().await;
+        let (beat, ()) = tokio::join!(lease.heartbeat(), async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(held);
+        });
+        beat.context("a late answer is still an answer")?;
+        let slow: Vec<String> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("lease heartbeat answered after"))
+            .collect();
+        assert_eq!(
+            slow.len(),
+            1,
+            "only the held heartbeat took over a second: {slow:?}"
+        );
+        assert!(slow[0].contains("WARN"), "{}", slow[0]);
+        lease.release().await
     })
     .await
 }

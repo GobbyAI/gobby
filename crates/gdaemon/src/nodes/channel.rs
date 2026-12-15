@@ -13,7 +13,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{Sink, SinkExt, StreamExt};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{sync::oneshot, time::Instant};
@@ -186,28 +186,35 @@ fn hello_version(message: Message) -> Option<String> {
         .then_some(hello.node_version)
 }
 
+/// Writes one hello's or ping's heartbeat under the serve pool's binding as the frame arrived.
+/// One that waits across a rebind is refused; the channel's next ping takes the new binding.
 fn persist_heartbeat(
     nodes: Arc<HubNodes>,
     machine: Uuid,
     connection: Uuid,
     version: String,
 ) -> tokio::task::JoinHandle<PersistOutcome<anyhow::Result<()>>> {
-    tokio::spawn(async move {
+    let fence = nodes.db.capture_fence();
+    tokio::spawn(fence.scope(async move {
         nodes
             .registry
             .persist(machine, connection, async {
-                let client = nodes.db.get().await?;
-                client
-                    .execute(
-                        "UPDATE machines SET last_heartbeat_at=now(),node_version=$2 \
-                 WHERE id=$1::text::uuid",
-                        &[&machine.to_string(), &version],
-                    )
-                    .await?;
-                Ok(())
+                nodes
+                    .db
+                    .transaction(None, async |txn| {
+                        txn.execute(
+                            "UPDATE machines SET last_heartbeat_at=now(),node_version=$2 \
+                     WHERE id=$1::text::uuid",
+                            &[&machine.to_string(), &version],
+                        )
+                        .await
+                        .map(drop)
+                    })
+                    .await
+                    .map_err(|error: TransactionError| anyhow::Error::from(error))
             })
             .await
-    })
+    }))
 }
 
 async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid, key: Uuid) {

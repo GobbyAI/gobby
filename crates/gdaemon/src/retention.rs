@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use gobby_core::postgres_pool::{DedicatedSession, Pool};
+use gobby_core::postgres_pool::{DedicatedSession, Pool, TransactionError};
 use tokio::sync::watch;
 
 const OWNER_LOCK: &str = "hub-retention:token-events";
@@ -13,6 +13,8 @@ const BATCH_YIELD: Duration = Duration::from_millis(100);
 const DAY_SECONDS: u64 = 24 * 60 * 60;
 const DAILY_RUN_SECONDS: u64 = 3 * 60 * 60 + 30 * 60;
 const PRUNE_SQL: &str = include_str!("retention/prune.sql");
+/// The cycle session's bounds, applied to each batch transaction too.
+const BATCH_BOUNDS: &str = "SET LOCAL statement_timeout = '30s'; SET LOCAL lock_timeout = '2s'";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CycleReport {
@@ -57,10 +59,13 @@ async fn run_cycle(pool: &Pool, stop: &mut watch::Receiver<bool>) -> Result<Cycl
         )
         .await?;
     let cutoff: String = rows[0].try_get(0)?;
-    cycle_at(&session, &cutoff, stop).await
+    cycle_at(pool, &session, &cutoff, stop).await
 }
 
+/// One cycle: `session` holds the owner lock, and each batch is its own guarded transaction
+/// on `pool`, so a batch commits only under the lifetime's write fence.
 async fn cycle_at(
+    pool: &Pool,
     session: &DedicatedSession,
     cutoff: &str,
     stop: &mut watch::Receiver<bool>,
@@ -78,7 +83,7 @@ async fn cycle_at(
         if stopping(stop) {
             break;
         }
-        let deleted = prune_batch(session, cutoff).await?;
+        let deleted = prune_batch(pool, cutoff).await?;
         if deleted == 0 {
             break;
         }
@@ -103,12 +108,14 @@ async fn cycle_at(
 /// Archives and deletes one batch of expired events. Usage is archived per (session, message
 /// key), with unkeyed events under the `''` key, so the audit can tell which expired events
 /// are already counted.
-async fn prune_batch(session: &DedicatedSession, cutoff: &str) -> Result<u64> {
-    let rows = session
-        .query(PRUNE_SQL, &[&cutoff])
+async fn prune_batch(pool: &Pool, cutoff: &str) -> Result<u64> {
+    let count: i64 = pool
+        .transaction_with_local(Some(BATCH_BOUNDS), None, async |txn| {
+            let rows = txn.query(PRUNE_SQL, &[&cutoff]).await?;
+            Ok::<_, TransactionError>(rows[0].try_get(0)?)
+        })
         .await
         .context("archive and delete expired token-event batch")?;
-    let count: i64 = rows[0].try_get(0)?;
     u64::try_from(count).context("invalid token-event deletion count")
 }
 

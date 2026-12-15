@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
@@ -26,7 +27,10 @@ from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.hooks.session_types import HookSessionManager
 from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.definitions.rules import RuleDefinitionManager
-from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.definitions.variables import SessionVariableDefaultManager
+from gobby.storage.hub.protocol import HubDatabase, Row
+from gobby.storage.hub.read_scope import hub_read_scope
+from gobby.storage.machines import LocalMachineManager
 from gobby.storage.projects import Project
 from gobby.storage.session_models import Session
 from gobby.storage.session_tasks import SessionTaskManager
@@ -34,8 +38,10 @@ from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.utils.daemon_git import GitFailed, GitResult, GitTimeout, daemon_git
+from gobby.workflows.checkout_fingerprint import file_fingerprint
 from gobby.workflows.commit_guard import (
     DirtyEditOwnershipInspectionError,
+    _live_path_owners,
     active_owned_dirty_paths,
     foreign_dirty_edit_conflict,
     foreign_owned_dirty_paths,
@@ -55,7 +61,10 @@ from gobby.workflows.git_operation_ownership import (
     owned_operation,
 )
 from gobby.workflows.hooks import WorkflowHookHandler
-from gobby.workflows.state_manager import SessionVariableManager
+from gobby.workflows.state_manager import (
+    SessionVariableManager,
+    _clear_variable_defaults_caches,
+)
 from gobby.workflows.task_tool_bindings import TaskToolBindings
 from gobby.workflows.worktree_shell_attribution import (
     OVERLAPS_VARIABLE,
@@ -64,6 +73,10 @@ from gobby.workflows.worktree_shell_attribution import (
 )
 from tests.fixtures.background_notices import owner_transcript
 from tests.fixtures.isolated_checkout import IsolatedCheckoutFactory
+from tests.fixtures.postgres import TEST_USER_ID
+
+if TYPE_CHECKING:
+    from _collections_abc import dict_items
 
 pytestmark = pytest.mark.unit
 
@@ -978,16 +991,23 @@ async def test_rule3_directory_write_allows_requester_owned_child(
     _git(h.repo, "add", "sub/owned.txt")
     _git(h.repo, "commit", "-m", "owned subdirectory base")
     (h.repo / "sub/owned.txt").write_text("requester dirt\n", encoding="utf-8")
+    unrelated = h.repo / "unrelated.txt"
+    unrelated.write_text("other owned work\n", encoding="utf-8")
+    recorded = ["sub/owned.txt", "unrelated.txt"]
     SessionVariableManager(h.db).merge_variables(
         h.current_session.id,
         {
-            "session_dirty_files": ["sub/owned.txt"],
-            "session_dirty_file_checkouts": {str(h.repo): ["sub/owned.txt"]},
-            **_content_ledger(h, h.current_task, ["sub/owned.txt"]),
+            "session_dirty_files": recorded,
+            "session_dirty_file_checkouts": {str(h.repo): recorded},
+            **_content_ledger(h, h.current_task, recorded),
         },
     )
-    response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
+    with patch(
+        "gobby.workflows.dirty_edit_grants.file_fingerprint", wraps=file_fingerprint
+    ) as digest:
+        response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
     assert response.decision == "allow", response.reason
+    assert {call.args[0] for call in digest.call_args_list} == {h.repo / "sub/owned.txt"}
 
 
 @pytest.mark.asyncio
@@ -1676,6 +1696,124 @@ async def test_same_second_history_only_edit_stays_owned(guard_harness: GuardHar
     decision = await h.handler._evaluate_rules(h.edit_event("orphan.txt"))
 
     assert decision.decision == "allow", decision.reason
+
+
+def test_live_owners_read_history_once_for_all_held_paths(guard_harness: GuardHarness) -> None:
+    h = guard_harness
+    root = str(h.repo.resolve())
+
+    class History(dict[str, float]):
+        scans = 0
+
+        def items(self) -> dict_items[str, float]:
+            self.scans += 1
+            return super().items()
+
+    starts = History({f"other/{i}": 99.0 for i in range(300)})
+    starts["src/"] = 2.0
+    times = History(starts)
+    times["src/file/deeper"] = 5.0
+    paths = ["src/file", "src/next", "other", "src", "src2", "."]
+    variables = {
+        "session_dirty_files": paths,
+        "claimed_tasks": {h.foreign_task.id: f"#{h.foreign_task.seq_num}"},
+        "task_live_edit_starts": {h.foreign_task.id: {root: starts}},
+        "task_edited_checkout_times": {h.foreign_task.id: {root: times}},
+        "session_unclaimed_edits": {root: {"src/next": {"edited_at": 7.0}}},
+    }
+    with patch.object(SessionVariableManager, "layer_variable_subset", return_value=variables):
+        owners = _live_path_owners(
+            h.db, checkout_root=root, exclude_session_id=h.current_session.id
+        )
+    assert {path: holders[0].edited_at for path, holders in owners.items()} == {
+        "src/file": 5.0,
+        "src/next": 7.0,
+        "other": 99.0,
+        "src": 7.0,
+        "src2": None,
+        ".": 99.0,
+    }
+    assert {path for path, holders in owners.items() if holders[0].owner_task_id} == {
+        "src/file",
+        "src/next",
+    }
+    assert starts.scans <= 1 and times.scans <= 1
+
+
+def test_shell_owner_query_returns_only_the_requested_checkout(
+    guard_harness: GuardHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.workflows.dirty_edit_grants import claimed_task_owned_paths
+
+    h = guard_harness
+    task = h.current_task.id
+    root = str(h.repo.resolve())
+    marker = "unrelated-history.txt"
+    manager = SessionVariableManager(h.db)
+    manager.merge_variables(
+        h.current_session.id,
+        {
+            "task_edited_checkout_hashes": {
+                task: {root: {"absent.txt": None, "shared.txt": None}, root + "-2": {marker: None}},
+            },
+            "task_edited_checkout_times": {
+                task: {root: {"absent.txt": 1, "shared.txt": 1}, root + "-2": {marker: 2}},
+            },
+        },
+    )
+    # Another seat's later matching record in this checkout still wins.
+    other = h.foreign_task.id
+    manager.merge_variables(
+        h.foreign_session.id,
+        {
+            "task_edited_checkout_hashes": {other: {root: {"shared.txt": None}}},
+            "task_edited_checkout_times": {other: {root: {"shared.txt": 3}}},
+        },
+    )
+    returned: list[str] = []
+    fetchall = h.db.fetchall
+
+    def fetch(sql: str, params: Sequence[Any] | Mapping[str, Any] = ()) -> list[Row]:
+        rows = fetchall(sql, params)
+        returned.extend(str(dict(row)) for row in rows)
+        return rows
+
+    monkeypatch.setattr(h.db, "fetchall", fetch)
+    assert claimed_task_owned_paths(h.db, session_id=h.current_session.id, checkout_root=root) == {
+        "absent.txt": (task, None),
+    }
+    assert all(marker not in row for row in returned)
+    # A claimant with no history here need not retrieve the other seat's files.
+    manager.merge_variables(h.current_session.id, {"task_edited_checkout_hashes": {}})
+    returned.clear()
+    assert claimed_task_owned_paths(h.db, session_id=h.current_session.id, checkout_root=root) == {}
+    assert all("shared.txt" not in row for row in returned)
+
+
+def test_shell_snapshot_reads_the_owned_content_once(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.workflows.dirty_edit_grants import claimed_task_owned_paths
+
+    h = guard_harness
+    path = h.repo / "owned.txt"
+    path.write_bytes(b"recorded")
+    _record_claimant_edit(h, path.name)
+    expected = file_fingerprint(path)
+    reads: list[Path] = []
+
+    def count_read(file: Path) -> str | None:
+        reads.append(file)
+        return file_fingerprint(file)
+
+    monkeypatch.setattr("gobby.workflows.dirty_edit_grants.file_fingerprint", count_read)
+    owned = claimed_task_owned_paths(
+        h.db, session_id=h.current_session.id, checkout_root=str(h.repo)
+    )
+    assert path.name in owned
+    assert owned[path.name][1] == expected
+    assert reads == [path]
 
 
 @pytest.mark.asyncio
@@ -4409,3 +4547,202 @@ async def test_unbound_content_without_a_claim_stays_refused(guard_harness: Guar
     decision = await h.handler._evaluate_rules(h.edit_event("new.txt"))
 
     assert decision.decision == "block"
+
+
+OTHER_MACHINE_ID = "21000000-0000-4000-8000-000000000009"
+_SESSION_VARIABLES_TABLE = re.compile(r"\bsession_variables\b")
+
+
+def _record_database_reads(db: HubDatabase, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record, in order, every statement and checkout the test database serves."""
+    seen: list[str] = []
+    for name in ("fetchone", "fetchall", "execute"):
+        original: Callable[..., Any] = getattr(db, name)
+
+        def record(
+            sql: str, *args: Any, _original: Callable[..., Any] = original, **kwargs: Any
+        ) -> Any:
+            seen.append(sql)
+            return _original(sql, *args, **kwargs)
+
+        monkeypatch.setattr(db, name, record)
+    transaction: Callable[..., Any] = db.transaction
+
+    def checkout(*args: Any, **kwargs: Any) -> Any:
+        seen.append("<transaction>")
+        return transaction(*args, **kwargs)
+
+    monkeypatch.setattr(db, "transaction", checkout)
+    return seen
+
+
+def _owner_facts(
+    owners: Mapping[str, tuple[ForeignPathOwner, ...]],
+) -> dict[str, list[tuple[str, str | None, str, float | None, str | None]]]:
+    return {
+        path: [
+            (
+                holder.owner_session_id,
+                holder.owner_task_id,
+                holder.task_ref,
+                holder.edited_at,
+                holder.ledger_task_id,
+            )
+            for holder in holders
+        ]
+        for path, holders in owners.items()
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_owner_scan_reads_fleet_variables_once_as_live_sessions_grow(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = guard_harness
+    root = str(h.repo)
+    foreign_ref = f"#{h.foreign_task.seq_num}"
+    (h.repo / "shared.txt").write_text("contested work\n", encoding="utf-8")
+    SessionVariableDefaultManager(h.db).create(
+        "session_unclaimed_edits",
+        {root: {"shared.txt": {"edited_at": 3.0}}},
+        project_id=h.project.id,
+    )
+    variables = SessionVariableManager(h.db)
+
+    LocalMachineManager(h.db).upsert_seen(OTHER_MACHINE_ID, TEST_USER_ID)
+
+    def register(name: str, machine_id: str = LOCAL_MACHINE_ID) -> Session:
+        # Register each session as its own machine's daemon would.
+        with monkeypatch.context() as registration:
+            registration.setattr(
+                "gobby.storage.workspace_machine_scope.require_machine_id",
+                lambda _machine_id=None: machine_id,
+            )
+            return h.session_manager.register(
+                external_id=name, machine_id=machine_id, source="claude", project_id=h.project.id
+            )
+
+    def hold(session: Session, paths: list[str], checkout: str = root, **extra: Any) -> None:
+        variables.merge_variables(
+            session.id,
+            {
+                "session_dirty_files": paths,
+                "session_dirty_file_checkouts": {checkout: paths},
+                **extra,
+            },
+        )
+
+    # A stored override beats the project default; the competitor falls back to it.
+    hold(
+        h.foreign_session,
+        ["foreign.txt", "shared.txt"],
+        session_unclaimed_edits={root: {"shared.txt": {"edited_at": 9.0}}},
+    )
+    competitor = register("competing-holder")
+    hold(
+        competitor,
+        ["shared.txt"],
+        claimed_tasks={h.foreign_task.id: foreign_ref},
+        task_edited_file_checkouts={h.foreign_task.id: {root: ["shared.txt"]}},
+    )
+    register("no-variables-row")
+    hold(h.current_session, ["owned.txt", "shared.txt"])
+    hold(register("other-machine-holder", OTHER_MACHINE_ID), ["shared.txt"])
+    hold(register("other-checkout-holder"), ["shared.txt"], checkout=str(h.repo.parent))
+    expected = {
+        "foreign.txt": [(h.foreign_session.id, h.foreign_task.id, foreign_ref, None, None)],
+        "shared.txt": [
+            # No live interval or file record ties shared.txt to the foreign claim.
+            (h.foreign_session.id, None, "", 9.0, None),
+            (competitor.id, h.foreign_task.id, foreign_ref, 3.0, None),
+        ],
+    }
+    reads = _record_database_reads(h.db, monkeypatch)
+
+    async def scan() -> tuple[dict[str, Any], list[str]]:
+        decision = await h.handler._evaluate_rules(h.edit_event("shared.txt"))
+        assert decision.decision == "block"
+        assert decision.reason is not None
+        assert h.foreign_session.ref in decision.reason
+        assert competitor.ref in decision.reason
+        _clear_variable_defaults_caches()
+        reads.clear()
+        owners = _live_path_owners(
+            h.db, checkout_root=root, exclude_session_id=h.current_session.id
+        )
+        return _owner_facts(owners), list(reads)
+
+    few_owners, few_reads = await scan()
+    assert few_owners == expected
+
+    extras = [register(f"extra-holder-{index}") for index in range(6)]
+    for index, extra in enumerate(extras):
+        hold(extra, [f"extra-{index}.txt"])
+    many_owners, many_reads = await scan()
+    assert many_owners == {
+        **expected,
+        **{f"extra-{i}.txt": [(extra.id, None, "", None, None)] for i, extra in enumerate(extras)},
+    }
+
+    # The owners above held on both scans; only the reads that found them may differ.
+    for statements in (few_reads, many_reads):
+        variable_reads = [sql for sql in statements if _SESSION_VARIABLES_TABLE.search(sql)]
+        assert len(variable_reads) == 2
+        fleet, ledger = variable_reads
+        assert "sessions.status = ANY" in fleet
+        assert "task_edited_checkout_hashes" in ledger
+        assert not any("FROM (SELECT 1) AS one" in sql for sql in statements)
+    assert len(many_reads) == len(few_reads)
+
+
+def test_live_owner_scans_in_one_hook_event_share_one_fleet_snapshot(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = guard_harness
+    root = str(h.repo)
+    reads = _record_database_reads(h.db, monkeypatch)
+
+    def scan() -> dict[str, Any]:
+        return _owner_facts(
+            _live_path_owners(h.db, checkout_root=root, exclude_session_id=h.current_session.id)
+        )
+
+    with hub_read_scope():
+        first = scan()
+        # The commit check's later unclaimed-path scan reads the same snapshot.
+        second = scan()
+    fleet_reads = [sql for sql in reads if "sessions.status = ANY" in sql]
+    assert second == first
+    assert set(first) == {"foreign.txt"}
+    assert len(fleet_reads) == 1
+
+
+@pytest.mark.parametrize(
+    ("spelling", "expected_paths"),
+    [
+        (str.upper, {"foreign.txt"}),
+        (lambda session_id: session_id.replace("-", ""), {"foreign.txt"}),
+        (lambda _session_id: "not-a-session-uuid", {"foreign.txt", "owned.txt"}),
+    ],
+    ids=["uppercase", "unhyphenated", "unparsable"],
+)
+def test_live_owner_scan_excludes_the_caller_by_uuid_value(
+    guard_harness: GuardHarness,
+    spelling: Callable[[str], str],
+    expected_paths: set[str],
+) -> None:
+    h = guard_harness
+    root = str(h.repo)
+    SessionVariableManager(h.db).merge_variables(
+        h.current_session.id,
+        {
+            "session_dirty_files": ["owned.txt"],
+            "session_dirty_file_checkouts": {root: ["owned.txt"]},
+        },
+    )
+
+    owners = _live_path_owners(
+        h.db, checkout_root=root, exclude_session_id=spelling(h.current_session.id)
+    )
+
+    assert set(owners) == expected_paths

@@ -19,12 +19,16 @@ from gobby.hooks._path_scope import checkout_root
 from gobby.hooks.checkout_reads import event_machine_id
 from gobby.hooks.events import tool_execution_id
 from gobby.hooks.normalization import is_shell_tool, tool_input_error
+from gobby.storage.hub.read_scope import SESSION_VARIABLES_TABLES, scoped_read
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
+from gobby.storage.sessions._contested_expiry import PROJECT_SESSION_VARIABLES_SQL
 from gobby.utils.daemon_git import GitFailed, GitOk, GitResult, daemon_git, parse_porcelain_v1_z
+from gobby.utils.uuid_validation import parse_uuid_reference
 from gobby.workflows.commit_guard_conflicts import (
     ForeignPathOwner as ForeignPathOwner,
 )
 from gobby.workflows.commit_guard_conflicts import (
+    HeldPaths,
     format_conflict_reason,
     format_dirty_edit_reason,
     format_session_ref,
@@ -45,7 +49,7 @@ from gobby.workflows.git_commit_parsing import (
 )
 from gobby.workflows.git_operation_ownership import (
     GitOperationInspectionError,
-    latest_edit_time,
+    latest_edit_times,
     operation_exemptions,
 )
 from gobby.workflows.ledger_reconcile import (
@@ -54,7 +58,7 @@ from gobby.workflows.ledger_reconcile import (
     session_dirty_file_set_for_checkout,
 )
 from gobby.workflows.observer_utils import _extract_shell_command
-from gobby.workflows.state_manager import SessionVariableManager
+from gobby.workflows.state_manager import SessionVariableManager, variable_key_scope
 from gobby.workflows.task_claim_state import (
     effective_tool_cwd,
     normalize_task_checkout_root,
@@ -345,13 +349,11 @@ async def foreign_dirty_edit_conflict(
             rels = await asyncio.to_thread(_git_backed_targets, root, rels)
             if not rels:
                 continue
-            # Only dirt whose current content this session's own ledger recorded counts as its own.
-            own = await asyncio.to_thread(
-                content_recorded_paths,
-                variables,
-                root,
-                session_dirty_file_set_for_checkout(variables, root),
+            # A directory write needs its dirty children, and a file can have a ledger ancestor.
+            recorded_targets = overlapping_task_edit_paths(
+                session_dirty_file_set_for_checkout(variables, root), rels
             )
+            own = await asyncio.to_thread(content_recorded_paths, variables, root, recorded_targets)
             owners = await asyncio.to_thread(
                 _live_path_owners,
                 db,
@@ -364,10 +366,7 @@ async def foreign_dirty_edit_conflict(
             own |= {
                 path
                 for path in await asyncio.to_thread(
-                    unclaimed_content_paths,
-                    variables,
-                    root,
-                    session_dirty_file_set_for_checkout(variables, root),
+                    unclaimed_content_paths, variables, root, recorded_targets
                 )
                 if not _covered_by_holder(path, owners)
             }
@@ -568,6 +567,19 @@ def live_session_held_paths(
     return frozenset(owners)
 
 
+_OWNER_VARIABLE_KEYS = (
+    SESSION_DIRTY_FILES_VARIABLE,
+    SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE,
+    "claimed_tasks",
+    "task_edited_file_checkouts",
+    "task_live_edit_starts",
+    "task_selection_history",
+    "task_edited_checkout_times",
+    "session_unclaimed_edits",
+)
+_OWNER_FLEET_TABLES = SESSION_VARIABLES_TABLES | {"sessions", "projects"}
+
+
 def _live_path_owners(
     db: HubDatabase,
     *,
@@ -575,39 +587,44 @@ def _live_path_owners(
     paths: AbstractSet[str] | None = None,
     exclude_session_id: str | None = None,
 ) -> dict[str, tuple[ForeignPathOwner, ...]]:
-    rows = db.fetchall(
-        """
-        SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
-               sessions.project_id AS session_project_id, projects.name AS project_name
-        FROM sessions
-        LEFT JOIN projects ON projects.id = sessions.project_id
-        WHERE sessions.id IS DISTINCT FROM %s AND sessions.status = ANY(%s)
-          AND sessions.machine_id = %s
-        ORDER BY sessions.seq_num
-        """,
-        (exclude_session_id, list(LIVE_SESSION_STATUS_ORDER), event_machine_id()),
+    key_scope = variable_key_scope(_OWNER_VARIABLE_KEYS)
+    machine_id = event_machine_id()
+    # One read projects every live session's owner variables, and every scan in one hook
+    # event reuses that snapshot; a missing row reads as unstored.
+    rows = scoped_read(
+        db,
+        ("live_path_owner_fleet", machine_id, tuple(key_scope)),
+        _OWNER_FLEET_TABLES,
+        lambda: db.fetchall(
+            f"""
+            SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
+                   sessions.project_id AS project_id, projects.name AS project_name,
+                   sv.session_id IS NOT NULL AS stored,
+                   {PROJECT_SESSION_VARIABLES_SQL} AS variables
+            FROM sessions
+            LEFT JOIN projects ON projects.id = sessions.project_id
+            LEFT JOIN session_variables sv ON sv.session_id = sessions.id
+            WHERE sessions.status = ANY(%s) AND sessions.machine_id = %s
+            ORDER BY sessions.seq_num
+            """,
+            (key_scope, list(LIVE_SESSION_STATUS_ORDER), machine_id),
+        ),
     )
+    # Exclude by UUID value, as the session column compares; an unparsable id excludes nothing.
+    excluded = parse_uuid_reference(exclude_session_id)
+    excluded_id = None if excluded is None else str(excluded)
     variable_manager = SessionVariableManager(db)
     live_sessions: list[tuple[Any, str, dict[str, Any], AbstractSet[str]]] = []
     for row in rows:
         owner_session_id = str(row["session_id"])
-        variables = variable_manager.get_variable_subset(
-            owner_session_id,
-            (
-                SESSION_DIRTY_FILES_VARIABLE,
-                SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE,
-                "claimed_tasks",
-                "task_edited_file_checkouts",
-                "task_live_edit_starts",
-                "task_selection_history",
-                "task_edited_checkout_times",
-                "session_unclaimed_edits",
-            ),
-        )
+        if owner_session_id == excluded_id:
+            continue
+        variables = variable_manager.layer_variable_subset(row, key_scope)
         held: AbstractSet[str] = session_dirty_file_set_for_checkout(variables, checkout_root)
         if paths is not None:
             held = overlapping_task_edit_paths(held, paths)
-        live_sessions.append((row, owner_session_id, variables, held))
+        if held:
+            live_sessions.append((row, owner_session_id, variables, held))
     # The newest Gobby edit of a held path names its ledger owner, whichever session holds it.
     ledger_owners = checkout_path_owners(
         db,
@@ -615,12 +632,12 @@ def _live_path_owners(
         paths={path for _, _, _, held in live_sessions for path in held},
     )
     owners: dict[str, list[ForeignPathOwner]] = {}
+    root_key = normalize_task_checkout_root(checkout_root) or ""
     for row, owner_session_id, variables, held in live_sessions:
         claims = variables.get("claimed_tasks")
         claimed_tasks = claims if isinstance(claims, dict) else {}
         live = variables.get("task_live_edit_starts")
         live_starts = live if isinstance(live, dict) else {}
-        root_key = normalize_task_checkout_root(checkout_root) or ""
         # Only a claim selects a task, so a task's latest selection is its current claim.
         claimed_at: dict[str, float] = {}
         for at, selected in task_selection_events(variables.get("task_selection_history")) or []:
@@ -630,20 +647,22 @@ def _live_path_owners(
             row["session_seq_num"],
             owner_session_id,
             project_name=row["project_name"],
-            project_id=row["session_project_id"],
+            project_id=row["project_id"],
         )
+        scope = HeldPaths(held)
+        task_ids = _live_interval_tasks(live_starts, claimed_tasks, claimed_at, root_key, scope)
+        # A claim with no live interval falls back to the first claim with an exact file record.
+        missing = held - task_ids.keys()
+        for task in claimed_tasks:
+            if not missing:
+                break
+            matches = missing & task_edited_file_set_for_checkout(variables, task, checkout_root)
+            for path in matches:
+                task_ids[path] = task
+            missing -= matches
+        edit_times = latest_edit_times(variables, checkout_root, scope)
         for path in held:
-            # Edit history outlives a clean reconcile; the live interval names the owner.
-            task_id = _live_interval_task(
-                live_starts, claimed_tasks, claimed_at, root_key, path
-            ) or next(
-                (
-                    task
-                    for task in claimed_tasks
-                    if path in task_edited_file_set_for_checkout(variables, task, checkout_root)
-                ),
-                None,
-            )
+            task_id = task_ids.get(path)
             task_ref = str(claimed_tasks[task_id]) if task_id is not None else ""
             owners.setdefault(path, []).append(
                 ForeignPathOwner(
@@ -653,38 +672,37 @@ def _live_path_owners(
                     owner_session_id=owner_session_id,
                     owner_task_id=task_id,
                     ledger_task_id=ledger_owners.get(path),
-                    edited_at=latest_edit_time(variables, checkout_root, path),
+                    edited_at=edit_times.get(path),
                 )
             )
     return {path: tuple(holders) for path, holders in owners.items()}
 
 
-def _live_interval_task(
+def _live_interval_tasks(
     live_starts: dict[str, Any],
     claimed_tasks: dict[str, Any],
     claimed_at: dict[str, float],
     root_key: str,
-    path: str,
-) -> str | None:
-    """The claim whose live attribution interval covers path.
+    held: HeldPaths,
+) -> dict[str, str]:
+    """Select the claim whose live attribution interval covers each held path.
 
     The latest start wins and an equal start goes to the later claim. A claim with no
     recorded selection ranks oldest; the task id keeps the order total.
     """
-    candidates: list[tuple[float, float, str]] = []
+    newest: dict[str, tuple[float, float, str]] = {}
     for task in claimed_tasks:
         by_root = live_starts.get(task)
         starts = by_root.get(root_key) if isinstance(by_root, dict) else None
         if not isinstance(starts, dict):
             continue
-        stamps = [
-            float(stamp)
-            for entry, stamp in starts.items()
-            if isinstance(stamp, (int, float)) and task_edit_path_covers(entry, path)
-        ]
-        if stamps:
-            candidates.append((max(stamps), claimed_at.get(task, 0.0), task))
-    return max(candidates)[2] if candidates else None
+        for entry, stamp in starts.items():
+            if isinstance(stamp, (int, float)):
+                for path in held.covered_by(entry):
+                    candidate = (float(stamp), claimed_at.get(task, 0.0), task)
+                    if path not in newest or candidate > newest[path]:
+                        newest[path] = candidate
+    return {path: rank[2] for path, rank in newest.items()}
 
 
 def _covered_by_holder(path: str, holders: Iterable[str]) -> bool:

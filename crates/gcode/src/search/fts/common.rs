@@ -35,6 +35,7 @@ pub(super) enum SymbolOrder {
     Bm25Score,
     Name,
     ExactCaseFirst(String),
+    GraphName { exact: String, prefix: String },
 }
 
 impl SymbolOrder {
@@ -45,6 +46,9 @@ impl SymbolOrder {
                 format!("{} DESC, cs.id ASC", bm25_score_expr(&row_id))
             }
             Self::Name => "cs.name ASC, cs.file_path ASC, cs.line_start ASC".to_string(),
+            Self::GraphName { exact, prefix } => format!(
+                "(cs.name = {exact}) DESC, (cs.name LIKE {prefix} ESCAPE '\\') DESC, cs.name, cs.id"
+            ),
             Self::ExactCaseFirst(query_param) => format!(
                 "CASE WHEN cs.name = {q} OR cs.qualified_name = {q} THEN 0 ELSE 1 END,
                  cs.file_path ASC,

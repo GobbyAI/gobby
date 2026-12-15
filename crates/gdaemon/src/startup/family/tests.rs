@@ -17,10 +17,10 @@ fn row_backend_maps_each_mode() {
 }
 
 #[test]
-fn row_default_is_proxy_under_the_shipped_default() {
+fn row_default_is_native_under_the_shipped_default() {
     assert_eq!(
         StartupProgressFamily.default_backend(),
-        RouteBackend::Proxy,
-        "the shipped runner default proxies the row to Python"
+        RouteBackend::Native,
+        "the shipped runner default serves the row natively"
     );
 }

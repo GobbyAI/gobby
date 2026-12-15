@@ -1,5 +1,7 @@
-//! Python's runtime-grant routes (`grant_auth.py` `_GRANT_ROUTES`). No native caller class
-//! presents a runtime grant, so admission refuses every request on one of these routes.
+//! Python's runtime-grant routes (`grant_auth.py` `_GRANT_ROUTES`). A family binds one of
+//! them through `RouteFamily::grant_requirements`, and only a route in this table may be
+//! bound ([`super::grant::GrantTable::build`]). Admission refuses every request on a route no
+//! family binds.
 //!
 //! A route matches a path segment for segment. The path is the decoded request path with
 //! its leading and trailing slashes stripped, and a path with an empty segment matches no

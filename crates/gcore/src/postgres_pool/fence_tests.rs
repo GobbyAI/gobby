@@ -1,0 +1,767 @@
+//! The write fence on the isolated test hub: each case runs in its own scratch schema holding a
+//! `deployment_runtime` row and a scratch table the runtime role may write.
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio_postgres::NoTls;
+
+use super::*;
+use crate::postgres_pool::{PoolSettings, TransactionError};
+use crate::write_fence::{StaleAuthority, WriteFence};
+
+fn database_url() -> Option<String> {
+    match gobby_test_support::hub_guard::database_url_with_env(&|name| std::env::var(name).ok()) {
+        Ok(url) => Some(url),
+        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
+            eprintln!("DATABASE_URL is unset; skipping write fence test");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// One scratch schema, its admin session, its pool URL, and a token (so a fence key) no other
+/// case shares: the advisory locks are database-wide.
+struct Scratch {
+    admin: tokio_postgres::Client,
+    schema: String,
+    pool_url: String,
+    token: String,
+}
+
+impl Scratch {
+    async fn open(url: &str, with_runtime_row: bool) -> Result<Self> {
+        let (admin, connection) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(connection);
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let token = unique[..16].to_owned();
+        let schema = format!("test_rust_fence_{unique}");
+        admin
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO gobby_daemon_runtime; \
+                 CREATE TABLE {schema}.writes (id text PRIMARY KEY); \
+                 GRANT SELECT, INSERT ON {schema}.writes TO gobby_daemon_runtime"
+            ))
+            .await?;
+        if with_runtime_row {
+            admin
+                .batch_execute(&format!(
+                    "CREATE TABLE {schema}.deployment_runtime (deployment_token text PRIMARY KEY, \
+                     fencing_epoch bigint NOT NULL); \
+                     GRANT SELECT ON {schema}.deployment_runtime TO gobby_daemon_runtime; \
+                     INSERT INTO {schema}.deployment_runtime VALUES ('{token}', 1)"
+                ))
+                .await?;
+        }
+        let separator = if url.contains('?') { '&' } else { '?' };
+        Ok(Self {
+            admin,
+            pool_url: format!("{url}{separator}options=-csearch_path%3D{schema}"),
+            schema,
+            token,
+        })
+    }
+
+    fn fence(&self, epoch: i64) -> WriteFence {
+        WriteFence::new(&self.token, epoch)
+    }
+
+    fn pool(&self) -> Result<Pool> {
+        Ok(Pool::build(
+            &self.pool_url,
+            PoolSettings {
+                max_size: 2,
+                application_name: format!("gobby-gdaemon-fence-{}", uuid::Uuid::new_v4().simple()),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?)
+    }
+
+    async fn rotate(&self, epoch: i64) -> Result<()> {
+        self.admin
+            .execute(
+                &format!(
+                    "UPDATE {}.deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2",
+                    self.schema
+                ),
+                &[&epoch, &self.token],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn written(&self) -> Result<Vec<String>> {
+        Ok(self
+            .admin
+            .query(
+                &format!("SELECT id FROM {}.writes ORDER BY id", self.schema),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
+    /// The backends holding the fence key, with their lock mode.
+    async fn fence_holders(&self) -> Result<Vec<(i32, String)>> {
+        let key = self.fence(0).key();
+        Ok(self
+            .admin
+            .query(
+                "SELECT pid, mode FROM pg_locks WHERE locktype = 'advisory' AND granted \
+                 AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1 \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                &[&key],
+            )
+            .await?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
+    async fn close(self) -> Result<()> {
+        self.admin
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .await?;
+        Ok(())
+    }
+}
+
+async fn insert(pool: &Pool, id: &str) -> Result<(), TransactionError> {
+    pool.transaction(None, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+async fn insert_fenced(pool: &Pool, id: &str) -> Result<(), TransactionError> {
+    pool.fenced_transaction(None, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+fn stale(outcome: Result<(), TransactionError>) -> Option<StaleAuthority> {
+    match outcome {
+        Err(TransactionError::Stale(stale)) => Some(stale),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn savepoint_statement_failure_allows_fenced_sibling_commit() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+
+    let outcome = pool
+        .transaction_with_savepoints(None, async |txn| {
+            let duplicate = txn
+                .with_savepoint(async |child| {
+                    child
+                        .execute(
+                            "INSERT INTO writes (id) VALUES ('child-before-failure')",
+                            &[],
+                        )
+                        .await?;
+                    child
+                        .execute("INSERT INTO writes (id) VALUES ('existing')", &[])
+                        .await
+                })
+                .await?;
+            assert!(matches!(duplicate, Err(TransactionError::Server(error))
+                if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)));
+            let holders = scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)?;
+            assert_eq!(
+                holders.len(),
+                1,
+                "child rollback must retain the outer fence"
+            );
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok::<_, TransactionError>(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        outcome.is_ok(),
+        "child rollback must allow sibling commit: {outcome:?}"
+    );
+    assert_eq!(written, ["existing", "sibling"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_outer_fence_refuses_savepoint_body_and_siblings() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+    scratch.rotate(2).await?;
+    let mut entered = false;
+
+    let outcome = pool
+        .transaction_with_savepoints(None, async |txn| {
+            entered = true;
+            txn.with_savepoint(async |child| {
+                child
+                    .execute("INSERT INTO writes (id) VALUES ('child')", &[])
+                    .await
+            })
+            .await??;
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert_eq!(stale(outcome), Some(ROTATED));
+    assert!(
+        !entered,
+        "stale authority must refuse before the outer callback"
+    );
+    assert_eq!(written, ["existing"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn armed_transaction_refuses_a_rotated_epoch() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+
+    insert(&pool, "under-epoch-1").await?;
+    scratch.rotate(2).await?;
+    let refused = insert(&pool, "after-rotation").await;
+
+    assert_eq!(
+        stale(refused),
+        Some(StaleAuthority {
+            expected: Some(1),
+            found: Some(2)
+        }),
+        "a transaction bound to epoch 1 refuses once the hub holds 2"
+    );
+    assert_eq!(scratch.written().await?, vec!["under-epoch-1".to_owned()]);
+    scratch.close().await
+}
+
+#[tokio::test]
+async fn armed_transaction_refuses_a_missing_row() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch
+        .pool()?
+        .with_fence(WriteFence::new("0000000000000000", 1));
+
+    let refused = insert(&pool, "no-row").await;
+
+    assert_eq!(
+        stale(refused),
+        Some(StaleAuthority {
+            expected: Some(1),
+            found: None
+        })
+    );
+    assert!(scratch.written().await?.is_empty());
+    scratch.close().await
+}
+
+#[tokio::test]
+async fn armed_transaction_holds_the_shared_fence_until_it_ends() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+
+    let (inside, pid) = pool
+        .transaction(None, async |txn| {
+            let pid: i32 = txn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            let holders = scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)?;
+            Ok::<_, TransactionError>((holders, pid))
+        })
+        .await?;
+
+    assert_eq!(
+        inside,
+        vec![(pid, "ShareLock".to_owned())],
+        "the transaction holds the fence shared while it runs"
+    );
+    assert!(
+        scratch.fence_holders().await?.is_empty(),
+        "COMMIT releases it"
+    );
+    scratch.close().await
+}
+
+/// A dormant pool sends no extra statement: no fence lock is taken, and the epoch table need
+/// not exist.
+#[tokio::test]
+async fn dormant_pool_sends_no_extra_statement() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = scratch.pool()?;
+
+    let holders = pool
+        .transaction(None, async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ('dormant')", &[])
+                .await?;
+            scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)
+        })
+        .await?;
+
+    assert!(holders.is_empty(), "no fence lock: {holders:?}");
+    assert_eq!(scratch.written().await?, vec!["dormant".to_owned()]);
+    scratch.close().await
+}
+
+#[tokio::test]
+async fn revoked_pool_refuses_before_its_checkout() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    pool.revoke_fence();
+
+    let refused = insert(&pool, "revoked").await;
+
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert_eq!(pool.status().size, 0, "no connection was opened");
+    scratch.close().await
+}
+
+/// Work admitted under one lifetime keeps its epoch across a rebind of its pool.
+#[tokio::test]
+async fn captured_binding_survives_a_rebind() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let admitted = pool.capture_fence();
+
+    scratch.rotate(2).await?;
+    pool.rebind_fence(scratch.fence(2));
+    let old = admitted.scope(insert(&pool, "old-request")).await;
+    let new = insert(&pool, "new-request").await;
+
+    assert_eq!(
+        stale(old),
+        Some(StaleAuthority {
+            expected: Some(1),
+            found: Some(2)
+        }),
+        "the request admitted under epoch 1 keeps it"
+    );
+    assert!(
+        new.is_ok(),
+        "new work runs under the rebound epoch: {new:?}"
+    );
+    assert_eq!(scratch.written().await?, vec!["new-request".to_owned()]);
+    scratch.close().await
+}
+
+/// A task a request spawns through `carry` keeps the request's binding across a rebind; one
+/// spawned without it runs under the pool's current binding.
+#[tokio::test]
+async fn carried_spawn_keeps_the_request_binding() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = std::sync::Arc::new(scratch.pool()?.with_fence(scratch.fence(1)));
+    let admitted = pool.capture_fence();
+
+    scratch.rotate(2).await?;
+    pool.rebind_fence(scratch.fence(2));
+    let (carried, bare) = admitted
+        .scope(async {
+            let carried = tokio::spawn(FenceCapture::carry({
+                let pool = std::sync::Arc::clone(&pool);
+                async move { insert(&pool, "carried").await }
+            }));
+            let bare = tokio::spawn({
+                let pool = std::sync::Arc::clone(&pool);
+                async move { insert(&pool, "bare").await }
+            });
+            (carried.await, bare.await)
+        })
+        .await;
+
+    assert_eq!(
+        stale(carried?),
+        Some(StaleAuthority {
+            expected: Some(1),
+            found: Some(2)
+        }),
+        "the carried task keeps the request's epoch 1"
+    );
+    let bare = bare?;
+    assert!(
+        bare.is_ok(),
+        "an uncarried task runs under epoch 2: {bare:?}"
+    );
+    assert_eq!(scratch.written().await?, vec!["bare".to_owned()]);
+    scratch.close().await
+}
+
+/// A transaction whose lock waits behind an exclusive holder reads the epoch the holder
+/// committed: the read is a separate statement, with a snapshot taken after the grant.
+#[tokio::test]
+async fn epoch_read_follows_the_lock_grant() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let outcome = queued_write(&url, "gobby-gdaemon-fence-queued", "").await?;
+    assert_eq!(outcome, (Some(ROTATED), Vec::new()));
+    Ok(())
+}
+
+/// The fence sets READ COMMITTED itself: under a connection default of REPEATABLE READ the
+/// epoch read would reuse the snapshot the lock wait began with, and the write would commit.
+#[tokio::test]
+async fn epoch_read_follows_the_lock_grant_under_a_repeatable_read_default() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let outcome = queued_write(
+        &url,
+        "gobby-gdaemon-fence-queued-rr",
+        "%20-cdefault_transaction_isolation%3Drepeatable%5C%20read",
+    )
+    .await?;
+    assert_eq!(outcome, (Some(ROTATED), Vec::new()));
+    Ok(())
+}
+
+/// The refusal of a write bound to epoch 1 that saw the rotation to epoch 2.
+const ROTATED: StaleAuthority = StaleAuthority {
+    expected: Some(1),
+    found: Some(2),
+};
+
+/// Queues one armed write behind an exclusive holder that rotates the epoch, on a pool whose
+/// connections add `options` to their startup options. Returns the write's refusal and the
+/// rows written.
+async fn queued_write(
+    url: &str,
+    name: &'static str,
+    options: &str,
+) -> Result<(Option<StaleAuthority>, Vec<String>)> {
+    let scratch = Scratch::open(url, true).await?;
+    let (barrier, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(connection);
+    let key = scratch.fence(0).key();
+    barrier.batch_execute("BEGIN").await?;
+    barrier
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
+        .await?;
+
+    let queued = tokio::spawn({
+        let pool_url = format!("{}{options}", scratch.pool_url);
+        let fence = scratch.fence(1);
+        async move {
+            let pool = Pool::build(
+                &pool_url,
+                PoolSettings {
+                    max_size: 2,
+                    application_name: name.to_owned(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("pool builds")
+            .with_fence(fence);
+            insert(&pool, "queued").await
+        }
+    });
+    wait_for_lock_wait(&scratch.admin, name).await?;
+    barrier
+        .execute(
+            &format!(
+                "UPDATE {}.deployment_runtime SET fencing_epoch = 2",
+                scratch.schema
+            ),
+            &[],
+        )
+        .await?;
+    barrier.batch_execute("COMMIT").await?;
+    let outcome = (stale(queued.await?), scratch.written().await?);
+    scratch.close().await?;
+    Ok(outcome)
+}
+
+/// Waits until the backend named `name` is blocked on an advisory lock.
+async fn wait_for_lock_wait(admin: &tokio_postgres::Client, name: &str) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        let waiting: bool = admin
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 \
+                 AND wait_event_type = 'Lock' AND wait_event = 'advisory')",
+                &[&name],
+            )
+            .await?
+            .get(0);
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("{name} never waited on the fence")
+}
+
+#[test]
+fn stale_authority_is_not_a_pool_outage() {
+    let error = TransactionError::from(StaleAuthority::revoked());
+    assert!(matches!(error, TransactionError::Stale(_)));
+    assert!(
+        !matches!(error, TransactionError::Pool(_)),
+        "stale authority never reads as an unavailable pool"
+    );
+}
+
+#[tokio::test]
+async fn read_snapshot_reports_database_mode() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let snapshot: Result<(String, String), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            let row = txn
+                .query_one(
+                    "SELECT current_setting('transaction_read_only'), \
+                     current_setting('transaction_isolation')",
+                    &[],
+                )
+                .await?;
+            Ok((row.get(0), row.get(1)))
+        })
+        .await;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    assert_eq!(
+        snapshot.unwrap(),
+        ("on".to_owned(), "repeatable read".to_owned())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_keeps_stable_view_across_committed_write() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let reader = scratch.pool()?.with_fence(scratch.fence(1));
+    let writer = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&writer, "first").await?;
+    let snapshot: Result<(Vec<String>, Vec<String>), TransactionError> = reader
+        .read_snapshot(async |txn| {
+            let before = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            insert(&writer, "later").await?;
+            let after = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            Ok((before, after))
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    let (before, after) = snapshot.unwrap();
+    assert_eq!(before, ["first"]);
+    assert_eq!(after, before);
+    assert_eq!(committed, ["first", "later"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_database_refuses_writes() -> Result<()> {
+    use tokio_postgres::error::SqlState;
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = scratch.pool()?;
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&"fixture"])
+                .await
+                .map(drop)
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::Server(error))
+            if error.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION)
+    ));
+    assert!(committed.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_rejects_after_commit_registration() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let called = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&called);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async move |txn| {
+            txn.after_commit(Box::new(move || {
+                marker.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+            Ok(())
+        })
+        .await;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::SnapshotCallbackRegistered)
+    ));
+    assert!(!called.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_revoked_pool_refuses_before_checkout() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    pool.revoke_fence();
+    let called = AtomicBool::new(false);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |_| {
+            called.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let connections = pool.status().size;
+    scratch.close().await?;
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(connections, 0, "no connection was opened");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_refuses_an_unarmed_pool_before_its_checkout() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+
+    let refused = insert_fenced(&pool, "unarmed").await;
+
+    let connections = pool.status().size;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(
+        matches!(refused, Err(TransactionError::Unfenced)),
+        "an unarmed pool is refused: {refused:?}"
+    );
+    assert_eq!(connections, 0, "no connection was opened");
+    assert!(written.is_empty(), "nothing was written: {written:?}");
+    Ok(())
+}
+
+/// A request admitted before its pool was armed stays unfenced, whatever the pool holds now.
+#[tokio::test]
+async fn fenced_transaction_refuses_a_captured_unarmed_binding() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+    let admitted = pool.capture_fence();
+    pool.rebind_fence(scratch.fence(1));
+
+    let old = admitted.scope(insert_fenced(&pool, "old-request")).await;
+    let new = insert_fenced(&pool, "new-request").await;
+
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(
+        matches!(old, Err(TransactionError::Unfenced)),
+        "the request keeps its unarmed binding: {old:?}"
+    );
+    assert!(new.is_ok(), "new work runs under the armed pool: {new:?}");
+    assert_eq!(written, vec!["new-request".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+
+    let armed = insert_fenced(&pool, "armed").await;
+    pool.revoke_fence();
+    let revoked = insert_fenced(&pool, "revoked").await;
+
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(armed.is_ok(), "an armed pool commits: {armed:?}");
+    assert_eq!(stale(revoked), Some(StaleAuthority::revoked()));
+    assert_eq!(written, vec!["armed".to_owned()]);
+    Ok(())
+}

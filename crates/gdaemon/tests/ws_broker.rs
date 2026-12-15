@@ -18,6 +18,7 @@ use gobby_daemon::websocket::broker::{
     Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES, Registration,
 };
 use gobby_daemon::websocket::subscriptions::EntryMode;
+use gobby_terminals::{WorkspaceEventScope, WorkspaceSubscription};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, advance, sleep};
@@ -182,9 +183,11 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
         let frames = browser.drain().await;
         let replies = texts(&frames);
         assert_eq!(replies.len(), 1);
-        let response: Value = serde_json::from_str(replies[0]).unwrap();
-        assert_eq!(response["type"], "error", "{control}");
-        assert_eq!(response["message"], "Browser message refused");
+        assert_eq!(
+            replies[0],
+            super::seam_ws::confined_refusal_frame(),
+            "{control}"
+        );
         let selected = json!({"type": "workspace_event", "workspace_id": "X"});
         let foreign = json!({"type": "workspace_event", "workspace_id": "Y"});
         broker.publish(&foreign, &batch(&["foreign"]));
@@ -206,6 +209,70 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
         broker.receive(&browser.registration, application),
         Some(application)
     );
+}
+
+/// Python's confinement check runs before dispatch, so a confined caller's frame without a
+/// string type meets the uniform refusal. An unconfined caller keeps the broker's error.
+#[tokio::test(start_paused = true)]
+async fn confined_broker_refuses_frames_without_a_string_type() {
+    let broker = BroadcastBroker::default();
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let mut operator = connect(&broker, 2, EntryMode::Browser, false);
+    for frame in [
+        r#"{"type":1}"#,
+        r#"{"type":null}"#,
+        r#"{"events":["*"]}"#,
+        "{\"\\u0074ype\":1}",
+    ] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![super::seam_ws::confined_refusal_frame()],
+            "{frame}: confined"
+        );
+        assert_eq!(
+            broker.receive(&operator.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&operator.drain().await),
+            vec![
+                r#"{"type": "error", "code": "ERROR", "message": "Message type must be a string"}"#
+            ],
+            "{frame}: unconfined"
+        );
+    }
+    // A control is never allow-listed, so a malformed one is refused too.
+    let malformed = r#"{"type":"subscribe","events":[1]}"#;
+    assert_eq!(broker.receive(&browser.registration, malformed), None);
+    assert_eq!(
+        texts(&browser.drain().await),
+        vec![super::seam_ws::confined_refusal_frame()],
+        "malformed control: confined"
+    );
+    // Python answers invalid JSON and a non-object before confinement.
+    for (frame, message) in [
+        ("{", "Invalid JSON format"),
+        ("[]", "Message must be a JSON object"),
+    ] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![format!(
+                r#"{{"type": "error", "code": "ERROR", "message": "{message}"}}"#
+            )],
+            "{frame}: confined"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -244,6 +311,125 @@ async fn confined_broker_delivers_only_exact_server_subscriptions() {
     );
     broker.add_subscriptions(browser.registration.id(), vec!["*".into()]);
     broker.publish(&messages[1], &batch(&["wildcard must not widen"]));
+    assert!(browser.drain().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_scope_selects_matching_project_and_proven_global_events() {
+    let broker = BroadcastBroker::default();
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let mut operator = connect(&broker, 2, EntryMode::Browser, false);
+    broker
+        .subscribe_workspace(
+            &browser.registration,
+            WorkspaceSubscription {
+                workspace_id: "workspace-a".into(),
+                project_id: Some("project-a".into()),
+            },
+        )
+        .expect("register the verified project selector");
+    broker
+        .subscribe_workspace(
+            &operator.registration,
+            WorkspaceSubscription {
+                workspace_id: "workspace-a".into(),
+                project_id: None,
+            },
+        )
+        .expect("register the operator's workspace selector");
+
+    let events = [
+        (
+            "workspace-a",
+            WorkspaceEventScope::Project("project-a"),
+            "own",
+        ),
+        (
+            "workspace-a",
+            WorkspaceEventScope::Project("project-b"),
+            "foreign",
+        ),
+        ("workspace-a", WorkspaceEventScope::Ambiguous, "ambiguous"),
+        (
+            "workspace-b",
+            WorkspaceEventScope::Project("project-a"),
+            "other-workspace",
+        ),
+        ("workspace-a", WorkspaceEventScope::Global, "global"),
+        ("workspace-b", WorkspaceEventScope::Global, "other-global"),
+    ];
+    for (workspace_id, scope, label) in events {
+        broker.publish_workspace(workspace_id, scope, &batch(&[label]));
+    }
+    assert_eq!(texts(&browser.drain().await), vec!["own", "global"]);
+    assert_eq!(
+        texts(&operator.drain().await),
+        vec!["own", "foreign", "ambiguous", "global"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_scope_rejects_retired_handles_and_unscoped_confined_registration() {
+    let broker = BroadcastBroker::default();
+    let stale = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    broker.disconnect(&stale.registration);
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let verified = WorkspaceSubscription {
+        workspace_id: "workspace-a".into(),
+        project_id: Some("project-a".into()),
+    };
+    assert!(
+        broker
+            .subscribe_workspace(&stale.registration, verified.clone())
+            .is_err()
+    );
+    assert!(
+        broker
+            .subscribe_workspace(
+                &browser.registration,
+                WorkspaceSubscription {
+                    project_id: None,
+                    ..verified.clone()
+                }
+            )
+            .is_err()
+    );
+
+    broker.publish_workspace(
+        "workspace-a",
+        WorkspaceEventScope::Global,
+        &batch(&["global"]),
+    );
+    assert!(browser.drain().await.is_empty());
+    broker
+        .subscribe_workspace(&browser.registration, verified)
+        .expect("register the fresh confined handle");
+    broker.publish_workspace(
+        "workspace-a",
+        WorkspaceEventScope::Global,
+        &batch(&["global"]),
+    );
+    assert_eq!(texts(&browser.drain().await), vec!["global"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_scope_cannot_be_granted_by_public_subscribe() {
+    let broker = BroadcastBroker::default();
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let request =
+        r#"{"type":"subscribe","events":["*","workspace_event:workspace_id=workspace-a"]}"#;
+    assert!(broker.receive(&browser.registration, request).is_none());
+    let response = browser.drain().await;
+    assert_eq!(texts(&response).len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(texts(&response)[0]).unwrap()["message"],
+        "Browser message refused"
+    );
+    broker.publish_workspace(
+        "workspace-a",
+        WorkspaceEventScope::Global,
+        &batch(&["global"]),
+    );
     assert!(browser.drain().await.is_empty());
 }
 

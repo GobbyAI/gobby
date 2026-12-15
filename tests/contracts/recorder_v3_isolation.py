@@ -269,6 +269,12 @@ def isolated_daemon_env(
     }
     if run_id := os.environ.get(RUN_ID_ENV):
         env[RUN_ID_ENV] = run_id
+    # The bundled-content escape is set only while an admin lifecycle daemon starts
+    # (recorder_admin.admin_daemon_environment), so its restart start proof skips the check.
+    from gobby.sync.integrity import DIRTY_BUNDLED_CONTENT_OVERRIDE_ENV as DIRTY_ESCAPE
+
+    if os.environ.get(DIRTY_ESCAPE) == "1":
+        env[DIRTY_ESCAPE] = "1"
     if base_url is not None:
         probe = dict(os.environ)
         if guard_worktree_override(probe, base_url, None):

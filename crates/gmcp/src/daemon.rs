@@ -13,9 +13,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "daemon/tests.rs"]
+mod tests;
+
 type Headers = BTreeMap<String, String>;
 
 const RESTART_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// The header naming a cancellable call's client-chosen id.
+const CALL_ID_HEADER: &str = "X-Gobby-Call-Id";
+
+/// The daemon route that cancels a call by its id in the caller's namespace.
+const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
+
+/// The daemon route that rotates an expired managed capability for this execution.
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+/// The bound on one re-handshake after a managed capability expired (Python's
+/// `_REHANDSHAKE_TIMEOUT_SECONDS`).
+const REHANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The typed daemon error for a managed capability past its expiry.
+const CAPABILITY_EXPIRED: &str = "capability_expired";
 
 /// A daemon answer, or an unavailable answer for a request the daemon never received.
 enum Answer {
@@ -47,6 +67,9 @@ pub struct Dialer {
     tool_timeouts: Mutex<Option<BTreeMap<String, Duration>>>,
     /// Credentials the daemon handed out for Codex threads under the shared worker.
     thread_credentials: Mutex<BTreeMap<String, SessionCredential>>,
+    /// Serializes re-handshakes so concurrent expiries never rotate the same execution
+    /// at once. Unlike the identity locks, it is held across the handshake request.
+    rehandshake: Mutex<()>,
 }
 
 thread_local! {
@@ -83,6 +106,13 @@ pub struct RequestOptions<'a> {
     pub timeout: Duration,
     pub preflight: bool,
     pub params: &'a [(&'a str, &'a str)],
+    /// The client-chosen id of a call the client can cancel, sent as its call-id header.
+    pub call_id: Option<&'a str>,
+    /// The cancellation state of that call; every send is admitted through it.
+    pub dispatch: Option<&'a CallDispatch>,
+    /// A lookup made on the call's behalf: its sends stop once the call is cancelled, but
+    /// never record or replace the call's cancel binding.
+    pub observe_only: bool,
 }
 
 impl Default for RequestOptions<'_> {
@@ -93,8 +123,101 @@ impl Default for RequestOptions<'_> {
             timeout: Duration::from_secs(30),
             preflight: false,
             params: &[],
+            call_id: None,
+            dispatch: None,
+            observe_only: false,
         }
     }
+}
+
+/// The context one attempt of a cancellable call was sent with: its endpoint, caller
+/// headers and the credential it presented. A cancel reuses exactly this context.
+/// Deliberately not `Debug`: it holds the caller's bearer.
+pub(crate) struct CancelBinding {
+    base: String,
+    headers: Headers,
+    auth: Headers,
+    /// The shared-host thread binding the attempt presented, if any.
+    thread_binding: Option<(String, SessionCredential)>,
+}
+
+enum DispatchPhase {
+    /// Nothing has been sent yet.
+    Pending,
+    /// An attempt was admitted with this context.
+    Sent(CancelBinding),
+    Cancelled,
+}
+
+/// The per-call cancellation state shared by the call, its blocking worker and its
+/// cancel. Once cancelled, no further attempt of the call is admitted.
+pub struct CallDispatch {
+    call_id: String,
+    phase: Mutex<DispatchPhase>,
+}
+
+impl Default for CallDispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallDispatch {
+    pub fn new() -> Self {
+        Self {
+            call_id: uuid::Uuid::new_v4().to_string(),
+            phase: Mutex::new(DispatchPhase::Pending),
+        }
+    }
+
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    fn phase(&self) -> MutexGuard<'_, DispatchPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(*self.phase(), DispatchPhase::Cancelled)
+    }
+
+    /// Mark an attempt in flight with `binding`, unless the call was cancelled.
+    fn admit(&self, binding: CancelBinding) -> bool {
+        let mut phase = self.phase();
+        if matches!(*phase, DispatchPhase::Cancelled) {
+            return false;
+        }
+        *phase = DispatchPhase::Sent(binding);
+        true
+    }
+
+    /// Cancel the call. Returns the context of the attempt in flight the first time
+    /// only, and nothing when no attempt was ever sent.
+    pub(crate) fn cancel(&self) -> Option<CancelBinding> {
+        match std::mem::replace(&mut *self.phase(), DispatchPhase::Cancelled) {
+            DispatchPhase::Sent(binding) => Some(binding),
+            DispatchPhase::Pending | DispatchPhase::Cancelled => None,
+        }
+    }
+}
+
+/// The local answer for a call the client cancelled before it was sent. rmcp drops it.
+pub(crate) fn cancelled_call() -> Value {
+    json!({"success": false, "error": "the client cancelled this call"})
+}
+
+/// A caller's id as a header value. HTTP would drop padding and name another session or
+/// project, so a padded id is refused with the text of Python's client.
+fn unpadded(id: &str) -> anyhow::Result<&str> {
+    anyhow::ensure!(
+        id.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']) == id,
+        "Illegal header value b'{}'",
+        id.as_bytes().escape_ascii()
+    );
+    Ok(id)
 }
 
 impl Dialer {
@@ -134,6 +257,7 @@ impl Dialer {
                 .build(),
             tool_timeouts: Mutex::new(None),
             thread_credentials: Mutex::new(BTreeMap::new()),
+            rehandshake: Mutex::new(()),
             state: Mutex::new(CachedState {
                 // Only a managed run carries the machine key; an unspawned client never
                 // reads it.
@@ -153,16 +277,31 @@ impl Dialer {
         &self.cwd
     }
 
-    /// Capture the daemon's active tool budgets once, without locking target I/O.
-    pub(crate) fn tool_timeout(&self, tool: &str) -> Option<Duration> {
+    /// Capture the daemon's active tool budgets once, without locking target I/O. A lookup
+    /// for a call observes that call's cancellation, including after waiting for the
+    /// lookup lock, and carries neither its call id nor its cancel binding.
+    pub(crate) fn tool_timeout(
+        &self,
+        tool: &str,
+        dispatch: Option<&CallDispatch>,
+    ) -> Option<Duration> {
+        let cancelled = || dispatch.is_some_and(CallDispatch::is_cancelled);
+        if cancelled() {
+            return None;
+        }
         let mut cached = self.tool_timeouts.lock().ok()?;
         if cached.is_none() {
+            if cancelled() {
+                return None;
+            }
             let answer = self.request(
                 "GET",
                 "/api/mcp/bridge/tool-timeouts",
                 None,
                 RequestOptions {
                     timeout: Duration::from_secs(2),
+                    dispatch,
+                    observe_only: true,
                     ..RequestOptions::default()
                 },
             );
@@ -224,13 +363,43 @@ impl Dialer {
             .map_err(|_| anyhow::anyhow!("dialer cache lock poisoned"))
     }
 
+    /// Reread the managed credential and publish it to other calls once `admit` accepts an
+    /// attempt that presents it. None for a cancelled call, which publishes nothing. The
+    /// cache lock spans the read and the publication, so an older read never replaces a
+    /// newer credential; no request is sent under it.
+    fn refresh_auth(
+        &self,
+        dispatch: Option<&CallDispatch>,
+        admit: impl FnOnce(&Headers) -> bool,
+    ) -> anyhow::Result<Option<Headers>> {
+        let mut state = self.cached()?;
+        if dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return Ok(None);
+        }
+        let fresh = auth_headers()?;
+        if !admit(&fresh) {
+            return Ok(None);
+        }
+        state.auth = fresh.clone();
+        Ok(Some(fresh))
+    }
+
     /// The credential for `thread`, cached or exchanged from the daemon. None until the
-    /// thread's start has registered it to this worker and its session row exists.
-    fn thread_binding(&self, base: &str, thread: &str) -> Option<SessionCredential> {
+    /// thread's start has registered it to this worker and its session row exists, and for
+    /// a call cancelled before the exchange.
+    fn thread_binding(
+        &self,
+        base: &str,
+        thread: &str,
+        dispatch: Option<&CallDispatch>,
+    ) -> Option<SessionCredential> {
         if let Some(credential) = self.thread_credentials.lock().ok()?.get(thread) {
             return Some(credential.clone());
         }
         let machine_key = local_token::read_api_key().ok()?;
+        if dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return None;
+        }
         let credential = exchange_thread_credential(&self.agent, base, &machine_key, thread)?;
         self.thread_credentials
             .lock()
@@ -246,6 +415,10 @@ impl Dialer {
         body: Option<&Value>,
         options: &RequestOptions<'_>,
     ) -> anyhow::Result<Answer> {
+        // A cancelled call resolves no binding, exchanges nothing and sends nothing more.
+        if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return Ok(Answer::Final(cancelled_call()));
+        }
         // An unspawned client sends only its own session's credential. Without one it
         // refuses locally, before any connection, so the machine key never travels for it.
         let managed = session_credential::is_managed_environment();
@@ -257,9 +430,12 @@ impl Dialer {
             bound_thread = call_thread();
             binding = bound_thread
                 .as_deref()
-                .and_then(|thread| self.thread_binding(&base, thread));
+                .and_then(|thread| self.thread_binding(&base, thread, options.dispatch));
         }
         if !managed && binding.is_none() {
+            if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+                return Ok(Answer::Final(cancelled_call()));
+            }
             return Ok(Answer::Final(unbound_refusal()));
         }
         if options.preflight {
@@ -314,6 +490,8 @@ impl Dialer {
         if let Some(project) = options
             .project_id
             .filter(|id| !id.is_empty())
+            .map(unpadded)
+            .transpose()?
             .or(caller.as_deref())
         {
             headers.insert("X-Gobby-Project-Id".into(), project.into());
@@ -330,6 +508,10 @@ impl Dialer {
         if let Some(record) = &binding {
             headers.insert(SESSION_ID_HEADER.into(), record.session_id.clone());
         } else if let Some(session) = session {
+            let session = match self.environment_session {
+                Some(_) => session,
+                None => unpadded(session)?,
+            };
             headers.insert("X-Gobby-Session-Id".into(), session.into());
         } else {
             headers.insert(
@@ -340,67 +522,93 @@ impl Dialer {
         if let Some(run) = env_value("GOBBY_AGENT_RUN_ID") {
             headers.insert("X-Gobby-Agent-Run-Id".into(), run);
         }
-        if std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some() {
-            let fresh = auth_headers()?;
-            self.cached()?.auth = fresh;
-        }
-        let mut auth = match &binding {
-            Some(record) => Headers::from([(
-                "Authorization".into(),
-                local_token::authorization_bearer(&record.token),
-            )]),
-            None => self.cached()?.auth.clone(),
+        // Publish the context of the attempt being dispatched; a cancelled call sends nothing.
+        // The cancel carries the caller headers without the call's own id header.
+        let cancel_headers = headers.clone();
+        let admit = |auth: &Headers| {
+            options.dispatch.is_none_or(|dispatch| {
+                if options.observe_only {
+                    return !dispatch.is_cancelled();
+                }
+                dispatch.admit(CancelBinding {
+                    base: base.clone(),
+                    headers: cancel_headers.clone(),
+                    auth: auth.clone(),
+                    thread_binding: bound_thread.clone().zip(binding.clone()),
+                })
+            })
         };
-        let mut response = self.send(
-            method,
-            &format!("{base}{path}"),
-            body,
-            options,
-            &headers,
-            &auth,
-        );
+        let admitted = match &binding {
+            Some(record) => {
+                let bearer = local_token::authorization_bearer(&record.token);
+                let auth = Headers::from([("Authorization".into(), bearer)]);
+                admit(&auth).then_some(auth)
+            }
+            None if std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some() => {
+                self.refresh_auth(options.dispatch, admit)?
+            }
+            None => {
+                let auth = self.cached()?.auth.clone();
+                admit(&auth).then_some(auth)
+            }
+        };
+        let Some(auth) = admitted else {
+            return Ok(Answer::Final(cancelled_call()));
+        };
+        if let Some(call_id) = options.call_id {
+            headers.insert(CALL_ID_HEADER.into(), call_id.into());
+        }
+        let url = format!("{base}{path}");
+        let attempt = |auth: &Headers| {
+            let response = self.send(method, &url, body, options, &headers, auth);
+            self.read_reply(response, &base, path, options, bound_thread.as_ref())
+        };
+        let first = self.send(method, &url, body, options, &headers, &auth);
         // Only a managed run falls back to the machine key on rejection; a bound session
         // never does.
-        if managed && matches!(&response, Ok(response) if response.status() == 401) {
-            auth = auth_headers()?;
-            self.cached()?.auth = auth.clone();
-            response = self.send(
-                method,
-                &format!("{base}{path}"),
-                body,
-                options,
-                &headers,
-                &auth,
-            );
-        }
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                self.cached()?.last_preflight = None;
-                return Ok(if is_timeout(error.as_ref()) {
-                    Answer::Final(request_timeout(path, options.timeout))
-                } else if error.kind() == ureq::ErrorKind::ConnectionFailed {
-                    // Nothing accepted the connection, so nothing ran.
-                    Answer::Undelivered(unavailable(&base, "connection failed"))
-                } else {
-                    Answer::Final(unavailable(&base, "connection failed"))
-                });
-            }
-        };
-        let status = response.status();
-        if status == 401
-            && let Some(thread) = &bound_thread
-            && let Ok(mut credentials) = self.thread_credentials.lock()
+        let (reply, recovered) = if managed
+            && matches!(&first, Ok(response) if response.status() == 401)
         {
-            // The session ended or the key rotated; the next call exchanges again.
-            credentials.remove(thread);
-        }
-        let text = match response.into_string() {
-            Ok(text) => text,
-            Err(error) if is_timeout(&error) => {
-                return Ok(Answer::Final(request_timeout(path, options.timeout)));
+            // A cancelled call neither rereads the credential nor publishes it to other calls.
+            let Some(auth) = self.refresh_auth(options.dispatch, admit)? else {
+                return Ok(Answer::Final(cancelled_call()));
+            };
+            match attempt(&auth)? {
+                // An expired capability gets one re-handshake and one resend.
+                Ok((_, text)) if error_code(&text).as_deref() == Some(CAPABILITY_EXPIRED) => {
+                    let renewed = match self.rehandshake(&base, &auth, options.dispatch)? {
+                        Ok(renewed) => renewed,
+                        Err(answer) => return Ok(Answer::Final(answer)),
+                    };
+                    if !admit(&renewed) {
+                        return Ok(Answer::Final(cancelled_call()));
+                    }
+                    let reply = attempt(&renewed)?;
+                    if matches!(&reply, Ok((_, text)) if error_code(text).as_deref() == Some(CAPABILITY_EXPIRED))
+                    {
+                        return Ok(Answer::Final(capability_expired(
+                            "handshake succeeded but still expired",
+                        )));
+                    }
+                    (reply, true)
+                }
+                reply => (reply, false),
             }
-            Err(error) => return Err(error.into()),
+        } else {
+            (
+                self.read_reply(first, &base, path, options, bound_thread.as_ref())?,
+                false,
+            )
+        };
+        // A finished recovery is terminal: the restart hold never replays it, so the
+        // logical call makes at most one handshake and one resend.
+        let settle = |answer: Answer| match answer {
+            Answer::Undelivered(value) if recovered => Answer::Final(value),
+            answer => answer,
+        };
+        let (status, text) = match reply {
+            Ok(reply) => reply,
+            Err(answer) => return Ok(settle(answer)),
         };
         if status == 200 {
             return serde_json::from_str(&text)
@@ -410,7 +618,7 @@ impl Dialer {
         if status == 503
             && let Some(detail) = backend_unavailable(&text)
         {
-            return Ok(Answer::Undelivered(unavailable(&base, &detail)));
+            return Ok(settle(Answer::Undelivered(unavailable(&base, &detail))));
         }
         if status == 409
             && let Ok(value) = serde_json::from_str::<Value>(&text)
@@ -422,6 +630,142 @@ impl Dialer {
         Ok(Answer::Final(
             json!({"success": false, "error": format!("HTTP {status}: {text}")}),
         ))
+    }
+
+    /// Read one attempt's status and body, or the final answer when its transport failed.
+    fn read_reply(
+        &self,
+        response: Result<ureq::Response, Box<ureq::Transport>>,
+        base: &str,
+        path: &str,
+        options: &RequestOptions<'_>,
+        bound_thread: Option<&String>,
+    ) -> anyhow::Result<Result<(u16, String), Answer>> {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.cached()?.last_preflight = None;
+                return Ok(Err(if is_timeout(error.as_ref()) {
+                    Answer::Final(request_timeout(path, options.timeout))
+                } else if error.kind() == ureq::ErrorKind::ConnectionFailed {
+                    // Nothing accepted the connection, so nothing ran.
+                    Answer::Undelivered(unavailable(base, "connection failed"))
+                } else {
+                    Answer::Final(unavailable(base, "connection failed"))
+                }));
+            }
+        };
+        let status = response.status();
+        if status == 401
+            && let Some(thread) = bound_thread
+            && let Ok(mut credentials) = self.thread_credentials.lock()
+        {
+            // The session ended or the key rotated; the next call exchanges again.
+            credentials.remove(thread);
+        }
+        match response.into_string() {
+            Ok(text) => Ok(Ok((status, text))),
+            Err(error) if is_timeout(&error) => {
+                Ok(Err(Answer::Final(request_timeout(path, options.timeout))))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Re-handshake once after the managed capability expired, serialized across this
+    /// process's calls (stdio_proxy.py:245-280). A call that waited behind a recovery
+    /// which already renewed the credential reuses it without another handshake. Returns
+    /// the renewed credential headers for one resend, or the final answer: the typed
+    /// blocker (including a renewed credential that cannot be reloaded), or the
+    /// cancelled answer.
+    fn rehandshake(
+        &self,
+        base: &str,
+        auth: &Headers,
+        dispatch: Option<&CallDispatch>,
+    ) -> anyhow::Result<Result<Headers, Value>> {
+        let cancelled = || dispatch.is_some_and(CallDispatch::is_cancelled);
+        if cancelled() {
+            return Ok(Err(cancelled_call()));
+        }
+        let _serialized = self
+            .rehandshake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled() {
+            return Ok(Err(cancelled_call()));
+        }
+        // A recovery that finished while this call waited already replaced the credential
+        // this call's resend was refused with; its one resend reuses that credential.
+        let current = self.cached()?.auth.clone();
+        if current != *auth {
+            return Ok(Ok(current));
+        }
+        let packet = json!({
+            "machine_id": gobby_core::machine::read_local_machine_id().unwrap_or_default(),
+            "project_id": std::env::var("GOBBY_PROJECT_ID").unwrap_or_default(),
+            "session_id": env_value("GOBBY_SESSION_ID"),
+        });
+        let options = RequestOptions {
+            timeout: REHANDSHAKE_TIMEOUT,
+            ..RequestOptions::default()
+        };
+        // The handshake presents only the current credential, never the call's headers.
+        let response = self.send(
+            "POST",
+            &format!("{base}{HANDSHAKE_PATH}"),
+            Some(&packet),
+            &options,
+            &Headers::new(),
+            auth,
+        );
+        let failure = match response {
+            Err(error) => transport_failure(error.kind(), is_timeout(error.as_ref())).to_owned(),
+            Ok(response) => {
+                let status = response.status();
+                match response.into_string() {
+                    Err(error) => {
+                        transport_failure(ureq::ErrorKind::Io, is_timeout(&error)).to_owned()
+                    }
+                    // A failed reload is typed and bounded: the answer names no cause or path,
+                    // and no credential falls back for the resend.
+                    // The handshake was admitted, so a later cancel does not withhold its result.
+                    Ok(_) if status == 200 => match self.refresh_auth(None, |_| true) {
+                        Ok(Some(renewed)) => return Ok(Ok(renewed)),
+                        _ => "CredentialReloadError".to_owned(),
+                    },
+                    Ok(text) => error_code(&text).unwrap_or_else(|| format!("HTTP {status}")),
+                }
+            }
+        };
+        Ok(Err(capability_expired(&format!(
+            "re-handshake failed ({failure})"
+        ))))
+    }
+
+    /// Send at most one cancel for a call, with the exact context its attempt in flight
+    /// used. It never exchanges, refreshes, re-handshakes, preflights or retries. Under the
+    /// shared worker it sends nothing unless the call's thread binding is still the cached
+    /// one. The answer is discarded.
+    pub(crate) fn cancel_call(&self, call_id: &str, binding: CancelBinding) {
+        if let Some((thread, credential)) = &binding.thread_binding {
+            let current = self
+                .thread_credentials
+                .lock()
+                .ok()
+                .and_then(|credentials| credentials.get(thread).cloned());
+            if call_thread().as_ref() != Some(thread) || current.as_ref() != Some(credential) {
+                return;
+            }
+        }
+        let _ = self.send(
+            "POST",
+            &format!("{}{CANCEL_PATH}", binding.base),
+            Some(&json!({"call_id": call_id})),
+            &RequestOptions::default(),
+            &binding.headers,
+            &binding.auth,
+        );
     }
 
     fn send(
@@ -522,13 +866,54 @@ pub fn exchange_thread_credential(
 }
 
 /// The local answer for an unspawned client with no session-bound credential. Nothing
-/// was sent, so nothing ran.
+/// was sent, so nothing ran. Python's text also says a Codex TUI on the shared app-server
+/// cannot be bound; gmcp binds those threads, so that sentence is left out.
 fn unbound_refusal() -> Value {
     json!({
         "success": false,
         "error_code": "session_credential_unbound",
-        "error": "this session has no session-bound credential, so the request was not sent; start the session from its CLI so its SessionStart hook stores one. A Codex thread on Codex's shared app-server binds once its start has registered it to that worker and its session exists; if it still cannot, relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)",
+        "error": "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act.",
     })
+}
+
+/// A typed daemon error from a JSON body: `error_code`, else the authentication
+/// middleware's `code` (stdio_proxy.py:116-123). Python's falsy values select nothing.
+fn error_code(text: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    let truthy = |value: &&Value| match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    };
+    [&body["error_code"], &body["code"]]
+        .into_iter()
+        .find(truthy)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The typed blocker for a seat whose managed capability can no longer be refreshed.
+fn capability_expired(detail: &str) -> Value {
+    json!({
+        "success": false,
+        "error_code": CAPABILITY_EXPIRED,
+        "error": format!("managed capability expired; {detail}; this seat cannot refresh its Gobby access"),
+    })
+}
+
+/// The name Python's httpx gives a handshake transport failure. A timeout while writing
+/// the request reads `ReadTimeout` here, where httpx names it `WriteTimeout`.
+fn transport_failure(kind: ureq::ErrorKind, timed_out: bool) -> &'static str {
+    match kind {
+        ureq::ErrorKind::Dns => "ConnectError",
+        ureq::ErrorKind::ConnectionFailed if timed_out => "ConnectTimeout",
+        ureq::ErrorKind::ConnectionFailed => "ConnectError",
+        _ if timed_out => "ReadTimeout",
+        _ => "TransportError",
+    }
 }
 
 fn backend_unavailable(text: &str) -> Option<String> {

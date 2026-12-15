@@ -735,7 +735,7 @@ def test_resume_that_replays_from_the_cursor_keeps_composer_state(
 ) -> None:
     ledger = _tracked()
     ledger.observe_host_event(_host(5, submit=True))
-    ledger.resume_host("e1", seq, since=since, gap=False)
+    ledger.resume_host("e1", seq, since=since, gap=False, composer_floor=0)
 
     assert ledger.read("t1") == _DRAFT
     assert ledger.host_cursor == ("e1", 5)
@@ -772,9 +772,10 @@ def test_spawn_on_a_new_host_replays_that_host_from_its_first_event() -> None:
     assert ledger.read("t2") == _EMPTY
     assert ledger.host_cursor == ("e2", 0)
     # The reader resubscribes from the cursor and replays the spawn's input.
-    ledger.resume_host("e2", 3, since=0, gap=False)
+    ledger.resume_host("e2", 3, since=0, gap=False, composer_floor=0)
     ledger.observe_host_event(_host(1, terminal_id="t1", epoch="e1"))
     assert ledger.read("t2") == _EMPTY
+    ledger.observe_host_event(_host(1, terminal_id="other", epoch="e2"))
     ledger.observe_host_event(_host(2, terminal_id="t2", epoch="e2"))
     assert ledger.read("t2") == _DRAFT
     assert ledger.host_cursor == ("e2", 2)

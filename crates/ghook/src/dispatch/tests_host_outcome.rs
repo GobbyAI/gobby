@@ -108,8 +108,8 @@ fn refused_dispatch(source: &str) -> usize {
 }
 
 #[test]
-fn admission_refusal_keeps_a_queued_non_git_hook() {
-    assert_eq!(refused_dispatch("codex"), 1);
+fn admission_refusal_leaves_no_live_tool_call_to_replay() {
+    assert_eq!(refused_dispatch("codex"), 0);
 }
 
 #[test]

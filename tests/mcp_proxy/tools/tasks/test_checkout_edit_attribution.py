@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -17,12 +18,53 @@ from gobby.storage.session_models import Session
 from gobby.storage.tasks import LocalTaskManager
 from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.utils.machine_id import require_machine_id
-from gobby.workflows.checkout_task_attribution import checkout_owned_by_other_claim
+from gobby.workflows.checkout_task_attribution import (
+    checkout_owned_by_other_claim,
+    checkout_task_selections,
+)
 from gobby.workflows.state_manager import SessionVariableManager
 from gobby.workflows.task_claim_state import task_edited_file_set_for_checkout
 from gobby.workflows.task_tool_bindings import TaskToolBindings
 
 pytestmark = pytest.mark.unit
+
+
+def test_unrelated_checkout_owners_do_not_add_task_reads_to_tool_start(
+    temp_db: HubDatabase, sample_project: dict[str, Any], tmp_path: Path
+) -> None:
+    project = sample_project["id"]
+    tasks = LocalTaskManager(temp_db)
+    checkouts = LocalWorktreeManager(temp_db)
+    epic = tasks.create_task(project, "Shared checkout", task_type="epic")
+    selected = tasks.create_task(project, "Selected child", parent_task_id=epic.id)
+    root = tmp_path / "shared"
+    checkouts.create(project, "shared", str(root), task_id=epic.id)
+    now = datetime.now(UTC)
+    variables = {
+        "claimed_tasks": {selected.id: {}},
+        "task_selection_history": [{"epoch": now.isoformat(), "task_id": selected.id}],
+    }
+
+    def snapshot() -> tuple[dict[str, str | None], int]:
+        with (
+            patch.object(temp_db, "fetchone", wraps=temp_db.fetchone) as one,
+            patch.object(temp_db, "fetchall", wraps=temp_db.fetchall) as many,
+        ):
+            result = checkout_task_selections(temp_db, variables, project, now.timestamp())
+        return result, one.call_count + many.call_count
+
+    expected: dict[str, str | None] = {str(root.resolve()): selected.id}
+    before, baseline_reads = snapshot()
+    assert before == expected
+    for task_type in ("task", "epic"):
+        owner = tasks.create_task(project, f"Unrelated {task_type}", task_type=task_type)
+        path = tmp_path / task_type
+        checkouts.create(project, task_type, str(path), task_id=owner.id)
+        expected[str(path.resolve())] = None
+
+    after, expanded_reads = snapshot()
+    assert after == expected
+    assert expanded_reads == baseline_reads
 
 
 def edit_event(session: Session, project_id: str, root: Path) -> HookEvent:
@@ -106,21 +148,23 @@ def test_checkout_owner_overrides_later_selection_only_in_registered_tree(
 
 
 @pytest.mark.parametrize("release", [False, True])
-def test_shared_epic_retains_tool_start_descendant_after_selection_or_release(
+@pytest.mark.parametrize("parent_type", ["epic", "task"])
+def test_shared_parent_retains_tool_start_descendant_after_selection_or_release(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
     canonical_task_session: Session,
     tmp_path: Path,
     release: bool,
+    parent_type: str,
 ) -> None:
     tasks = LocalTaskManager(temp_db)
-    epic = tasks.create_task(sample_project["id"], "Shared implementation", task_type="epic")
-    first = tasks.create_task(sample_project["id"], "First child", parent_task_id=epic.id)
-    second = tasks.create_task(sample_project["id"], "Second child", parent_task_id=epic.id)
+    parent = tasks.create_task(sample_project["id"], "Shared implementation", task_type=parent_type)
+    first = tasks.create_task(sample_project["id"], "First child", parent_task_id=parent.id)
+    second = tasks.create_task(sample_project["id"], "Second child", parent_task_id=parent.id)
     session_id = canonical_task_session.id
     tasks.claim_task_for_agent(first.id, session_id)
     LocalWorktreeManager(temp_db).create(
-        sample_project["id"], "shared", str(tmp_path), task_id=epic.id
+        sample_project["id"], "shared", str(tmp_path), task_id=parent.id
     )
     variables = SessionVariableManager(temp_db)
     binding = TaskToolBindings(variables, session_id)
@@ -143,7 +187,7 @@ def test_shared_epic_retains_tool_start_descendant_after_selection_or_release(
         set() if release else {"owned.py"}
     )
     assert task_edited_file_set_for_checkout(saved, second.id, str(tmp_path)) == set()
-    assert task_edited_file_set_for_checkout(saved, epic.id, str(tmp_path)) == set()
+    assert task_edited_file_set_for_checkout(saved, parent.id, str(tmp_path)) == set()
     if release:
         assert str(tmp_path) in saved["session_unclaimed_edits"]
 
@@ -182,7 +226,9 @@ async def test_close_and_claim_release_ignore_another_claims_registered_leaf_dir
     assert _uncommitted_refusal(context, canonical_task_session, second.id) is None
 
 
-@pytest.mark.parametrize("role,claimed", [("epic", True), ("task", False)])
+@pytest.mark.parametrize(
+    "role,claimed,is_parent", [("epic", True, False), ("task", False, False), ("task", True, True)]
+)
 def test_ambiguous_or_foreign_checkout_is_not_exempt_from_dirty_checks(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
@@ -190,10 +236,13 @@ def test_ambiguous_or_foreign_checkout_is_not_exempt_from_dirty_checks(
     tmp_path: Path,
     role: str,
     claimed: bool,
+    is_parent: bool,
 ) -> None:
     tasks = LocalTaskManager(temp_db)
     owner = tasks.create_task(sample_project["id"], "Checkout owner", task_type=role)
-    current = tasks.create_task(sample_project["id"], "Current claim")
+    current = tasks.create_task(
+        sample_project["id"], "Current claim", parent_task_id=owner.id if is_parent else None
+    )
     if claimed:
         tasks.claim_task_for_agent(owner.id, canonical_task_session.id)
     tasks.claim_task_for_agent(current.id, canonical_task_session.id)

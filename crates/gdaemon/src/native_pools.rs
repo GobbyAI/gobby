@@ -9,6 +9,7 @@ use gobby_core::database_concurrency::pool_budget::{
     POOL_SHARE, PoolBudget, StoredKeys, resolve_pool_budget,
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 
 /// The pools that exist while the native runtime holds the lease.
 pub struct NativePools {
@@ -51,8 +52,17 @@ pub fn build_serve(url: &str) -> Result<Pool> {
 }
 
 /// The lease-scoped pools. A daemon that owns the terminals also builds their two pools.
-pub fn build_set(url: &str, owner: bool) -> Result<NativePools> {
-    let active = build(url, "gobby-gdaemon-active", LEASE_ACQUIRE)?;
+/// Each is built for one lifetime, so `fence`, that lifetime's write fence, arms every
+/// transaction it runs; without one (no lease) they stay dormant.
+pub fn build_set(url: &str, owner: bool, fence: Option<&WriteFence>) -> Result<NativePools> {
+    let lease_pool = |name: &str| -> Result<Pool> {
+        let pool = build(url, name, LEASE_ACQUIRE)?;
+        Ok(match fence {
+            Some(fence) => pool.with_fence(fence.clone()),
+            None => pool,
+        })
+    };
+    let active = lease_pool("gobby-gdaemon-active")?;
     if !owner {
         return Ok(NativePools {
             active,
@@ -62,8 +72,8 @@ pub fn build_set(url: &str, owner: bool) -> Result<NativePools> {
     }
     Ok(NativePools {
         active,
-        terminal_writes: Some(build(url, "gobby-gdaemon-terminal-writes", LEASE_ACQUIRE)?),
-        terminal_authority: Some(build(url, "gobby-gdaemon-terminals", LEASE_ACQUIRE)?),
+        terminal_writes: Some(lease_pool("gobby-gdaemon-terminal-writes")?),
+        terminal_authority: Some(lease_pool("gobby-gdaemon-terminals")?),
     })
 }
 
@@ -204,10 +214,10 @@ mod tests {
         let serve = build_serve(LAZY_URL).expect("the serve pool builds lazily");
         assert_eq!(serve.status().max_size, 2);
 
-        let owner = build_set(LAZY_URL, true).expect("the owner set builds lazily");
+        let owner = build_set(LAZY_URL, true, None).expect("the owner set builds lazily");
         assert_eq!(max_sizes(&owner), vec![Some(2), Some(2), Some(2)]);
 
-        let follower = build_set(LAZY_URL, false).expect("the follower set builds lazily");
+        let follower = build_set(LAZY_URL, false, None).expect("the follower set builds lazily");
         assert_eq!(max_sizes(&follower), vec![Some(2), None, None]);
     }
 

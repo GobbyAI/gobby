@@ -49,6 +49,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
     Answer, CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, FixtureSessions, Gap, Probe,
     Relayed, SESSION, Shared, api_key_owner, auth, json_response, native_headers, send,
@@ -142,34 +143,27 @@ impl ToolFamily for Family {
                         },
                     );
                 }
-                let definition = ToolDefinition::new(
-                    name,
-                    description,
-                    move |_ctx: ToolContext, arguments: Value| {
-                        *dispatched.lock().expect("dispatches") += 1;
-                        async move {
-                            if arguments["invalid"] == true {
-                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
-                                    "invalid fixture arguments".into(),
-                                ));
-                            }
-                            // The handler's own refusal, with the text the call sends.
-                            if let Some(message) = arguments["refuse"].as_str() {
-                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
-                                    message.to_owned(),
-                                ));
-                            }
-                            // Raises with the text the call sends.
-                            if let Some(message) = arguments["raise"].as_str() {
-                                panic!("{message}");
-                            }
-                            if arguments["returned_failure"] == true {
-                                return Ok(json!({"success": false, "error": "fixture result"}));
-                            }
-                            Ok(json!({"success": true}))
-                        }
-                    },
-                );
+                let definition = if *name == "first_tool" {
+                    // Declares the keys its handler reads, which the gateway's argument
+                    // check otherwise refuses.
+                    ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, FirstToolArgs(arguments)| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { fixture_answer(&arguments) }
+                        },
+                    )
+                } else {
+                    ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, arguments: Value| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { fixture_answer(&arguments) }
+                        },
+                    )
+                };
                 let definition = if *name == "second_tool" {
                     definition.output_schema::<bool>()
                 } else {
@@ -183,6 +177,31 @@ impl ToolFamily for Family {
             .collect();
         ToolServer::new(self.server, self.description, tools)
     }
+}
+
+fixture_args!(FirstToolArgs { "invalid", "refuse", "raise", "returned_failure" });
+
+/// A default fixture tool's answer to `arguments`.
+fn fixture_answer(arguments: &Value) -> Result<Value, gobby_core::mcp::ToolError> {
+    if arguments["invalid"] == true {
+        return Err(gobby_core::mcp::ToolError::InvalidArguments(
+            "invalid fixture arguments".into(),
+        ));
+    }
+    // The handler's own refusal, with the text the call sends.
+    if let Some(message) = arguments["refuse"].as_str() {
+        return Err(gobby_core::mcp::ToolError::InvalidArguments(
+            message.to_owned(),
+        ));
+    }
+    // Raises with the text the call sends.
+    if let Some(message) = arguments["raise"].as_str() {
+        panic!("{message}");
+    }
+    if arguments["returned_failure"] == true {
+        return Ok(json!({"success": false, "error": "fixture result"}));
+    }
+    Ok(json!({"success": true}))
 }
 
 /// The input of a fixture tool whose schema requires a session and a project argument.
@@ -251,6 +270,7 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
                 ("ranged", "Ranged. Detail.", None),
                 ("bounded", "Bounded. Detail.", None),
                 ("scoped", "Scoped. Detail.", None),
+                ("empty_schema", "Empty schema. Detail.", None),
             ],
         ),
         family(
@@ -741,7 +761,7 @@ const NATIVE_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{
 const MERGED_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_only\",\n      \"brief\": \"Python only.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"proxy_tool\",\n      \"brief\": \"Python proxy.\"\n    },\n    {\n      \"name\": \"compare_tool\",\n      \"brief\": \"Python compare.\"\n    },\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 6\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_only","brief":"Python only."},{"name":"native_early","brief":"Native early."},{"name":"proxy_tool","brief":"Python proxy."},{"name":"compare_tool","brief":"Python compare."},{"name":"native_late","brief":"Native late."},{"name":"native_only","brief":"Native only."}],"tool_count":6}}}"#;
 const NATIVE_ONLY_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 3\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"native_late","brief":"Native late."},{"name":"native_early","brief":"Native early."},{"name":"native_only","brief":"Native only."}],"tool_count":3}}}"#;
 const PARTIAL_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_served\",\n      \"brief\": \"Python served.\"\n    },\n    {\n      \"name\": \"partial_native\",\n      \"brief\": \"Partial native.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_served","brief":"Python served."},{"name":"partial_native","brief":"Partial native."}],"tool_count":2}}}"#;
-const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{}}}}}"#;
+const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"invalid\": {},\n        \"refuse\": {},\n        \"raise\": {},\n        \"returned_failure\": {}\n      }\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{"type":"object","properties":{"invalid":{},"refuse":{},"raise":{},"returned_failure":{}}}}}}}"#;
 const SECOND_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"second_tool\",\n    \"description\": \"Second. More text.\",\n    \"inputSchema\": {},\n    \"outputSchema\": {\n      \"type\": \"boolean\"\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"second_tool","description":"Second. More text.","inputSchema":{},"outputSchema":{"type":"boolean"}}}}}"#;
 const EARLY_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"native_early\",\n    \"description\": \"Native early. Detail.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"native_early","description":"Native early. Detail.","inputSchema":{}}}}}"#;
 
@@ -1442,10 +1462,7 @@ impl gobby_daemon::mcp::intercept::CallerSessions for MetricsSessions {
                 "#8" => None,
                 _ => return None,
             };
-            Some(CallContext {
-                session_id: CALLER_SESSION.into(),
-                project_id,
-            })
+            Some(CallContext::new(CALLER_SESSION, project_id))
         })
     }
 }
@@ -1630,6 +1647,18 @@ async fn a_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
         wanted.push((label, 200, hooked));
     }
     assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn a_tool_with_an_empty_schema_dispatches_once_without_arguments() {
+    let gateway = Discovery::new(Arc::new(RecordingStore::default())).await;
+    assert!(gateway.ensure_entry(api_key_owner("key-1")));
+    let door = gateway.door("key-1");
+    let call = native_call(2, TYPED, "empty_schema", json!({}));
+    let answer = send(&door, &call).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(served_result(&answer.body), (json!(false), json!({})));
+    assert_eq!(gateway.effects().dispatched, 1);
 }
 
 /// Python fills a required `session_id` or `project_id` the arguments lack with the caller's
@@ -1860,11 +1889,16 @@ const FLAGS_SCHEMA_TEXT: &str =
 
 /// The text Python's `/mcp` wrapper flattens its pre-validation refusal to
 /// (server.py:356-380): the error `Invalid arguments: <errors>`, with the errors as Python's
-/// list repr (schema_guidance.py:78-84), then the default hint and the input schema.
+/// list repr (schema_guidance.py:78-84), then the default hint and any nonempty input schema.
 fn prevalidation_text(errors: &str, schema: &str) -> String {
-    format!(
-        "Error: Invalid arguments: {errors}\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{schema}"
-    )
+    let guidance = format!(
+        "Error: Invalid arguments: {errors}\n\nReview the schema for the accepted arguments."
+    );
+    if schema == "{}" {
+        guidance
+    } else {
+        format!("{guidance}\n\nCorrect schema:\n{schema}")
+    }
 }
 
 /// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally
@@ -1936,10 +1970,15 @@ fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches
             })
     };
     assert_eq!(
-        (schema_text("ranged"), schema_text("native_only")),
+        (
+            schema_text("ranged"),
+            schema_text("native_only"),
+            schema_text("empty_schema"),
+        ),
         (
             Some(RANGED_SCHEMA_TEXT.to_owned()),
-            Some(FLAGS_SCHEMA_TEXT.to_owned())
+            Some(FLAGS_SCHEMA_TEXT.to_owned()),
+            Some("{}".to_owned()),
         ),
         "the fixture schemas are the ones Python was asked about"
     );
@@ -1983,6 +2022,14 @@ fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches
             json!({"flag": true}),
             r#"["Unknown parameter 'flag'. Valid parameters: []"]"#,
             FLAGS_SCHEMA_TEXT,
+        ),
+        (
+            "a property against an empty schema",
+            TYPED,
+            "empty_schema",
+            json!({"x": 1}),
+            r#"["Unknown parameter 'x'. Valid parameters: []"]"#,
+            "{}",
         ),
     ];
     let run = lease_database();
@@ -2060,8 +2107,9 @@ fn an_unknown_parameter_named_with_an_unassigned_code_point_prints_escaped_as_py
 /// except path's schema guidance (tool_execution.py:743-783): the message as its error, the
 /// default hint, and the tool's input schema as get_tool_schema gives it
 /// (tool_discovery.py:154-159), which the wrapper prints only when it is not empty
-/// (server.py:371-375). The schema is an object even when empty, so call_tool's latch records
-/// the lease (tool_execution.py:222-234, schema_guidance.py:44-65).
+/// (server.py:371-375); each row's tool declares properties, so both print it. The schema is an
+/// object, so call_tool's latch records the lease (tool_execution.py:222-234,
+/// schema_guidance.py:44-65).
 #[tokio::test]
 async fn a_raised_argument_error_answers_pythons_guidance_and_latches_the_schema_lease() {
     let store = Arc::new(RecordingStore::default());
@@ -2072,7 +2120,7 @@ async fn a_raised_argument_error_answers_pythons_guidance_and_latches_the_schema
             NATIVE,
             "first_tool",
             json!({"raise": "fixture rejects the missing value"}),
-            "Error: fixture rejects the missing value\n\nReview the schema for the accepted arguments."
+            "Error: fixture rejects the missing value\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"invalid\": {},\n    \"refuse\": {},\n    \"raise\": {},\n    \"returned_failure\": {}\n  }\n}"
                 .to_owned(),
         ),
         (

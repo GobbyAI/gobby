@@ -20,6 +20,7 @@ from gobby.hooks.envelope_dedupe import (
     release_envelope_processing_claim,
     renew_envelope_processing_lease,
 )
+from gobby.hooks.events import TOOL_DECISION_EVENTS, HookEvent
 from gobby.hooks.fifo_lock import CrossLoopFifoLock
 from gobby.hooks.receipt_effects import (
     STAGED_EFFECTS_FIELD,
@@ -29,6 +30,29 @@ from gobby.hooks.receipt_effects import (
 from gobby.workflows.evaluation_runtime import WorkflowEvaluationTimeout
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolDecisionDelivery:
+    carrier: str | None
+    settle_receipts: Callable[[str], None]
+    session_id: str | None = None
+    evaluated: bool = False
+
+
+_decision: ContextVar[ToolDecisionDelivery | None] = ContextVar("tool_decision", default=None)
+
+
+def decision_delivery(event: HookEvent) -> ToolDecisionDelivery | None:
+    current = _decision.get()
+    if (
+        current
+        and event.event_type in TOOL_DECISION_EVENTS
+        and event.data.get("source_event_id") == current.carrier
+    ):
+        return current
+    return None
+
 
 # Each worker blocks for the whole rule pass (including the bridged memory recall),
 # so this matches the 16-thread rule-loop pool it waits on; 8 queued fanout wakes (#23063).
@@ -78,6 +102,12 @@ class AdapterHookTimeout(TimeoutError):
         self.admission_wait_seconds = admission_wait_seconds
         self.queue_duration_seconds = queue_duration_seconds
         self.execution_duration_seconds = execution_duration_seconds
+
+
+def _retrieve_late_outcome(pending: asyncio.Future[dict[str, Any]]) -> None:
+    """Own a departed request's late worker outcome; the timeout path finalizes it."""
+    if not pending.cancelled():
+        pending.exception()
 
 
 def start_envelope_lease_renewal(envelope_id: str, owner_token: str) -> asyncio.Task[None]:
@@ -286,6 +316,7 @@ async def run_adapter_hook(
     hook_manager: Any,
     *,
     timeout_seconds: float | None,
+    decision: ToolDecisionDelivery | None = None,
 ) -> dict[str, Any]:
     """Run blocking hook work in the bounded adapter executor.
 
@@ -335,6 +366,7 @@ async def run_adapter_hook(
         # that lands on those shared threads (#21427).
         release_token = _current_session_admission_release.set(end_worker_admission)
         input_data = payload.get("input_data") or {}
+        decision_token = _decision.set(decision)
         with (
             worker_staging_scope(),
             delivery_scope(input_data.get("machine_id"), loop, input_data.get("cwd") or ""),
@@ -348,6 +380,7 @@ async def run_adapter_hook(
                 attached[STAGED_EFFECTS_FIELD] = staged
                 return attached
             finally:
+                _decision.reset(decision_token)
                 _current_session_admission_release.reset(release_token)
                 finished_at = time.perf_counter()
 
@@ -381,7 +414,17 @@ async def run_adapter_hook(
         if timeout_seconds is None:
             return await pending
         remaining = max(0.0, timeout_seconds - (submitted_at - arrived_at))
-        return await asyncio.wait_for(asyncio.shield(pending), timeout=remaining)
+        # A spent budget times out without yielding, so no result bridged later is taken.
+        if remaining > 0:
+            try:
+                await asyncio.wait((pending,), timeout=remaining)
+            except asyncio.CancelledError:
+                pending.add_done_callback(_retrieve_late_outcome)
+                raise
+        if not pending.done():
+            pending.add_done_callback(_retrieve_late_outcome)
+            raise TimeoutError
+        return pending.result()
     except WorkflowEvaluationTimeout as exc:
         exception_type = type(exc).__name__
         (
@@ -416,11 +459,13 @@ async def run_adapter_hook(
         admission_wait, queue_duration, execution_duration = durations()
         input_data = payload.get("input_data")
         payload_session_id = input_data.get("session_id") if isinstance(input_data, dict) else None
-        logger.debug(
+        source = payload.get("source")
+        logger.log(
+            logging.INFO if source == "codex" else logging.DEBUG,
             "Hook adapter timing",
             extra={
                 "hook_type": payload.get("hook_type"),
-                "source": payload.get("source"),
+                "source": source,
                 "session_id": session_id or payload_session_id,
                 "timeout_seconds": timeout_seconds,
                 "admission_wait_seconds": admission_wait,

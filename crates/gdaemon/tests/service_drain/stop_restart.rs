@@ -4,14 +4,14 @@
 //! reaches a new open generation.
 
 use std::thread;
+use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::pid_alive;
 use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::{
-    Drain, Leg, assert_clean, case, gobby_cli, http_stop_frame_failures, start, test_hub,
-    wait_until,
+    Drain, assert_clean, case, gobby_cli, http_stop_frame_failures, start, test_hub, wait_until,
 };
 
 /// The two sessions a message goes between, both live.
@@ -124,18 +124,23 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         &["sessions", "session_inbox"],
         json!({"park": {"step": "stop_hook_grace", "mode": "yield", "release": true}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
     }
     let worker = drain.daemon.current_worker_pid().expect("a worker");
+    // When each stop phase was reached, from the CLI's start; reported with the CLI's own text
+    // when anything fails, since the CLI names why it left the admin route for a signal.
+    let began = Instant::now();
+    let mut phases: Vec<(&str, Duration)> = Vec::new();
     let stop = cli_thread(&drain, "stop");
     if let Err(failure) = drain.wait_parked("the Stop-hook grace") {
         failures.push(failure);
     } else {
+        phases.push(("parked in the grace", began.elapsed()));
         let admission = drain.admission();
         if admission.as_deref() != Some("open") {
             failures.push(format!(
@@ -143,6 +148,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             ));
         }
         let (status, body) = stop_hook(&drain);
+        phases.push(("stop hook answered", began.elapsed()));
         if status != 200 {
             failures.push(format!(
                 "a Stop hook in the grace is forwarded and served: {status} {body}"
@@ -157,6 +163,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             ));
         }
         let (status, body) = send_message(&drain);
+        phases.push(("write answered", began.elapsed()));
         if status != 200 {
             failures.push(format!(
                 "a write in the grace is forwarded and served: {status} {body}"
@@ -165,10 +172,13 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         if let Err(failure) = drain.release() {
             failures.push(failure);
         }
+        phases.push(("released", began.elapsed()));
     }
     // Admission is read until gdaemon exits; once the worker has exited, the exit's reset leaves
     // it unbound.
-    match drain.sample_until_exit(worker) {
+    let sampled = drain.sample_until_exit(worker);
+    phases.push(("gdaemon exited", began.elapsed()));
+    match sampled {
         Ok(samples) => {
             let after: Vec<_> = samples
                 .iter()
@@ -183,13 +193,16 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         }
         Err(failure) => failures.push(failure),
     }
-    if let Err(failure) = join(stop) {
-        failures.push(failure);
-    }
+    let cli = join(stop).unwrap_or_else(|failure| {
+        failures.push("`gobby stop` failed; its text is below".to_owned());
+        failure
+    });
+    phases.push(("gobby stop returned", began.elapsed()));
     let events = drain.events_of(worker);
-    if events != ["shutdown", "exit"] {
+    if events != ["signal", "shutdown", "exit"] {
         failures.push(format!(
-            "the route stopped the worker: no signal, one shutdown, a clean exit: {events:?}"
+            "the route stopped the worker: gdaemon's SIGTERM (W2, worker_terminated), one \
+             shutdown, a clean exit: {events:?}"
         ));
     }
     failures.extend(http_stop_frame_failures(&drain.frames()));
@@ -199,7 +212,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             drain.boots()
         ));
     }
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             for (label, kind, wanted) in [
                 ("peer", "message", 1),
@@ -216,7 +229,14 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         }
         Err(failure) => failures.push(failure),
     }
+    let home = drain.home.clone();
     failures.extend(drain.teardown());
+    if !failures.is_empty() {
+        failures.push(format!(
+            "stop phases after `gobby stop` began: {phases:?}; home {}; `gobby stop` said:\n{cli}",
+            home.display()
+        ));
+    }
     assert_clean(&failures);
 }
 
@@ -231,9 +251,9 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
         &["sessions", "session_inbox"],
         json!({"park": {"step": "admission_closed", "mode": "yield", "release": true}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -263,7 +283,7 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
     if let Err(failure) = join(stop) {
         failures.push(failure);
     }
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             let observed = inbox_count(&snapshot, "peer", "message");
             if observed != Some(0) {
@@ -291,9 +311,9 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         &["sessions", "session_inbox"],
         json!({"path": node}),
     );
-    let drain = start(&drain, Leg::Rust).expect("start");
+    let drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -329,7 +349,7 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
     if let Err(failure) = join(restart) {
         failures.push(failure);
     }
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     }
     let reopened = drain.generation();
@@ -340,9 +360,10 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         )),
     }
     let events = drain.events_of(worker);
-    if events != ["shutdown", "exit"] {
+    if events != ["signal", "shutdown", "exit"] {
         failures.push(format!(
-            "the route retired the worker: no signal, one shutdown, a clean exit: {events:?}"
+            "the route retired the worker: gdaemon's SIGTERM (W2, worker_terminated), one \
+             shutdown, a clean exit: {events:?}"
         ));
     }
     let retired: Vec<Value> = drain
@@ -351,7 +372,7 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         .filter(|frame| frame["pid"] == json!(worker))
         .collect();
     failures.extend(http_stop_frame_failures(&retired));
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             for label in ["listener", "peer"] {
                 let observed = inbox_count(&snapshot, label, "daemon_hold");

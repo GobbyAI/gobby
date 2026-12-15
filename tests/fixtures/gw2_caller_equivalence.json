@@ -1,0 +1,123 @@
+{
+  "owner_user_id": "23000000-0000-4000-8000-0000000000a1",
+  "owned_machine_id": "23000000-0000-4000-8000-0000000000b1",
+  "unknown_machine_id": "23000000-0000-4000-8000-0000000000b2",
+  "unlaunched_scope": {"bound": false, "user_id": null},
+  "requests": [
+    {
+      "case": "api_key",
+      "inputs": {
+        "user_id": "23000000-0000-4000-8000-0000000000a1",
+        "machine_id": "23000000-0000-4000-8000-0000000000b1"
+      },
+      "python": {
+        "workflow_enforced": false,
+        "resolved_user_id": "23000000-0000-4000-8000-0000000000a1",
+        "break_glass": false,
+        "speaks_for_foreign_session": true,
+        "cancel_namespace": false,
+        "scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "launched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "relaunched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"}
+      }
+    },
+    {
+      "case": "break_glass",
+      "inputs": {},
+      "python": {
+        "workflow_enforced": false,
+        "resolved_user_id": null,
+        "break_glass": true,
+        "speaks_for_foreign_session": true,
+        "cancel_namespace": false,
+        "scope": {"bound": false, "user_id": null},
+        "launched_scope": {"bound": false, "user_id": null},
+        "relaunched_scope": {"bound": false, "user_id": null}
+      }
+    },
+    {
+      "case": "browser",
+      "inputs": {"user_id": "23000000-0000-4000-8000-0000000000a1"},
+      "python": {
+        "workflow_enforced": false,
+        "resolved_user_id": "23000000-0000-4000-8000-0000000000a1",
+        "break_glass": false,
+        "speaks_for_foreign_session": true,
+        "cancel_namespace": false,
+        "scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "launched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "relaunched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"}
+      }
+    },
+    {
+      "case": "browser_confined",
+      "inputs": {"user_id": "23000000-0000-4000-8000-0000000000a1", "bound_session": true},
+      "python": {
+        "workflow_enforced": false,
+        "resolved_user_id": null,
+        "break_glass": false,
+        "speaks_for_foreign_session": true,
+        "cancel_namespace": false,
+        "scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "launched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "relaunched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"}
+      }
+    },
+    {
+      "case": "agent_token_owned_machine",
+      "inputs": {"kind": "agent_run", "machine_row": true},
+      "python": {
+        "workflow_enforced": true,
+        "resolved_user_id": "23000000-0000-4000-8000-0000000000a1",
+        "break_glass": false,
+        "speaks_for_foreign_session": false,
+        "cancel_namespace": true,
+        "scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "launched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "relaunched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"}
+      }
+    },
+    {
+      "case": "agent_token_unknown_machine",
+      "inputs": {"kind": "agent_run", "machine_row": false},
+      "python": {
+        "workflow_enforced": true,
+        "resolved_user_id": null,
+        "break_glass": false,
+        "speaks_for_foreign_session": false,
+        "cancel_namespace": true,
+        "scope": {"bound": true, "user_id": null},
+        "launched_scope": {"bound": true, "user_id": null},
+        "relaunched_scope": {"bound": true, "user_id": null}
+      }
+    },
+    {
+      "case": "session_token_owned_machine",
+      "inputs": {"kind": "session", "machine_row": true},
+      "python": {
+        "workflow_enforced": true,
+        "resolved_user_id": "23000000-0000-4000-8000-0000000000a1",
+        "break_glass": false,
+        "speaks_for_foreign_session": false,
+        "cancel_namespace": true,
+        "scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "launched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"},
+        "relaunched_scope": {"bound": true, "user_id": "23000000-0000-4000-8000-0000000000a1"}
+      }
+    },
+    {
+      "case": "session_token_unknown_machine",
+      "inputs": {"kind": "session", "machine_row": false},
+      "python": {
+        "workflow_enforced": true,
+        "resolved_user_id": null,
+        "break_glass": false,
+        "speaks_for_foreign_session": false,
+        "cancel_namespace": true,
+        "scope": {"bound": true, "user_id": null},
+        "launched_scope": {"bound": true, "user_id": null},
+        "relaunched_scope": {"bound": true, "user_id": null}
+      }
+    }
+  ]
+}

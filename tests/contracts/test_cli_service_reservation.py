@@ -5,12 +5,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from tests.contracts import recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError, check_cli_send
 from tests.contracts.test_recorder_v3_cli import FAMILY_DAEMON_URL, _credential, _run_database
+
+if TYPE_CHECKING:
+    from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 
 
 @pytest.mark.parametrize("value", ["true", 1, None])
@@ -47,7 +51,10 @@ def test_service_install_then_enable_needs_a_declared_reset(
     entry_point.chmod(0o755)
     monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", entry_point)
     run = _run_database()
-    daemon = SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential)
+    daemon = cast(
+        "RecorderDaemon",
+        SimpleNamespace(http_url=FAMILY_DAEMON_URL, ws_port=61235, operator_token=_credential),
+    )
 
     def send(verb: str, **invocation: bool) -> dict[str, object]:
         case = {

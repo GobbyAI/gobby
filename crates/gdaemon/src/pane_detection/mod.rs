@@ -25,6 +25,7 @@ pub use manifest::{DetectionState, ManifestError};
 pub use matcher::{
     CompiledManifest, DetectionMatch, IssueCode, ManifestIssue, MatchEvaluation, compile_manifest,
 };
+pub(crate) use prompt::pane_fingerprint;
 pub use prompt::{DetectedPrompt, PromptDetector, PromptKind};
 pub use quota::{ProviderQuotaExhaustion, capacity_pane_message, detect_provider_quota};
 pub use stall::{StallClassification, StallClassifier, StallRunState, StallStatus};

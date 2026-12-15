@@ -1,26 +1,38 @@
-//! Compare a proxied handshake without issuing a second PostgreSQL credential.
+//! Compare a proxied handshake or managed challenge without issuing a second PostgreSQL
+//! credential.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use axum::body::{Bytes, to_bytes};
+use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
-use gobby_core::admission::{self, CallerClass};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::grant::presentation::{PresentationContext, Rejection, verify_static};
 use gobby_core::grant::{
     GRANT_VERSION, GrantBundle, GrantPrincipal, MACHINE_HEADER, PostgresCapability, PrincipalKind,
     deployment_token,
 };
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::ProxiedCheck;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::RuntimeState;
 use crate::capabilities::capabilities_from_snapshot;
+use crate::challenge::answer_managed;
 use crate::config::active_state;
 use crate::grant::{read_fence, unix_now};
-use crate::handshake::{GRANT_TTL_SECONDS, HandshakeRequest, active_secrets};
+use crate::handshake::{
+    GRANT_TTL_SECONDS, HandshakeRequest, ManagedIdentity, active_secrets, managed_identity,
+};
+use crate::managed::{CurrentBinding, current_binding};
 use crate::secrets::SecretStore;
+use crate::{HANDSHAKE_PATH, RuntimeState, claims_managed_challenge};
+
+const GENERATION: &str = "/grant/capabilities/postgres/credential_generation";
 
 #[derive(Deserialize)]
 struct HandshakeResponse {
@@ -29,46 +41,169 @@ struct HandshakeResponse {
     fencing_epoch: i64,
 }
 
+/// Whose grant a handshake answered.
+enum Subject<'a> {
+    Interactive,
+    Managed {
+        claims: &'a AgentClaims,
+        identity: ManagedIdentity<'a>,
+        /// The presented token's expiry; `None` for a renewal, whose token has expired.
+        token_exp: Option<i64>,
+    },
+}
+
+/// Checks Python's answer to a request the family claims (R29). Every check reads only, and a
+/// reason is a pointer, never a value or a key of the answer.
 pub(crate) async fn check(
-    state: &RuntimeState,
+    state: &Arc<RuntimeState>,
     parts: &Parts,
     request: &[u8],
     status: StatusCode,
     response: &[u8],
 ) -> ProxiedCheck {
-    if status != StatusCode::OK
-        || parts.method != Method::POST
-        || parts.uri.path() != "/api/runtime/handshake"
-        || admission::of(parts).class() != Some(CallerClass::ApiKey)
-    {
-        return ProxiedCheck::Skipped;
+    let checked = if claims_managed_challenge(parts) {
+        check_challenge(state, parts, request, status, response).await
+    } else if parts.method == Method::POST && parts.uri.path() == HANDSHAKE_PATH {
+        check_handshake(state, parts, request, status, response).await
+    } else {
+        Ok(ProxiedCheck::Skipped)
+    };
+    checked.unwrap_or_else(|pointer| ProxiedCheck::Mismatch(pointer.to_owned()))
+}
+
+/// The managed challenge is a pure function of the request and the signing key, so Python's
+/// answer must equal the native one.
+async fn check_challenge(
+    state: &Arc<RuntimeState>,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> Result<ProxiedCheck, &'static str> {
+    let native = answer_managed(
+        State(Arc::clone(state)),
+        parts.headers.clone(),
+        Bytes::copy_from_slice(request),
+    )
+    .await;
+    if status != native.status() {
+        return Err("/status");
     }
-    match verify(state, parts, request, response).await {
-        Ok(result) => result,
-        Err(pointer) => ProxiedCheck::Mismatch(pointer.to_owned()),
+    let native = to_bytes(native.into_body(), usize::MAX)
+        .await
+        .map_err(|_| "/response")?;
+    let expected: Value = serde_json::from_slice(&native).map_err(|_| "/response")?;
+    let actual: Value = serde_json::from_slice(response).map_err(|_| "/response")?;
+    for (key, pointer) in [
+        ("proof", "/proof"),
+        ("code", "/code"),
+        ("error", "/error"),
+        ("message", "/message"),
+        ("detail", "/detail"),
+    ] {
+        if expected.get(key) != actual.get(key) {
+            return Err(pointer);
+        }
     }
+    if expected != actual {
+        return Err("/response");
+    }
+    Ok(ProxiedCheck::Verified)
+}
+
+async fn check_handshake(
+    state: &RuntimeState,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> Result<ProxiedCheck, &'static str> {
+    // Only an attached admission is read: a request the door never admitted is not checked.
+    let (claims, token_exp) = match parts.extensions.get::<Admission>() {
+        Some(Admission::Rejected(refusal)) => {
+            return refused(status, response, refusal.status, refusal.code);
+        }
+        Some(Admission::Admitted(Caller::ApiKey { .. })) => {
+            return match &state.pool {
+                Some(pool) if status == StatusCode::OK => {
+                    verify(state, pool, parts, request, response, Subject::Interactive).await
+                }
+                // Without a pool there is no published state to recompute the grant from.
+                _ => Ok(ProxiedCheck::Skipped),
+            };
+        }
+        Some(Admission::Admitted(Caller::Agent(claims))) => (claims, Some(claims.exp)),
+        Some(Admission::Admitted(Caller::AgentRenewal(claims))) => (claims, None),
+        _ => return Ok(ProxiedCheck::Skipped),
+    };
+    let Ok(body) = serde_json::from_slice::<HandshakeRequest>(request) else {
+        return refused(status, response, StatusCode::UNPROCESSABLE_ENTITY, None);
+    };
+    let forbidden = StatusCode::FORBIDDEN;
+    let Ok(identity) = managed_identity(claims, &body) else {
+        return refused(status, response, forbidden, Some("claims_mismatch"));
+    };
+    if status != StatusCode::OK {
+        return refused(
+            status,
+            response,
+            forbidden,
+            Some("credential_issuance_failed"),
+        );
+    }
+    // The checks above read no database. Those of a grant do.
+    let Some(pool) = &state.pool else {
+        return Ok(ProxiedCheck::Skipped);
+    };
+    let subject = Subject::Managed {
+        claims,
+        identity,
+        token_exp,
+    };
+    verify(state, pool, parts, request, response, subject).await
+}
+
+/// A refusal is compared by its status and code.
+fn refused(
+    status: StatusCode,
+    response: &[u8],
+    expected_status: StatusCode,
+    expected_code: Option<&str>,
+) -> Result<ProxiedCheck, &'static str> {
+    if status != expected_status {
+        return Err("/status");
+    }
+    let response: Value = serde_json::from_slice(response).map_err(|_| "/response")?;
+    if response.get("code") != expected_code.map(Value::from).as_ref() {
+        return Err("/code");
+    }
+    Ok(ProxiedCheck::Verified)
 }
 
 async fn verify(
     state: &RuntimeState,
+    pool: &Arc<Pool>,
     parts: &Parts,
     request: &[u8],
     response: &[u8],
+    subject: Subject<'_>,
 ) -> Result<ProxiedCheck, &'static str> {
     let token = deployment_token(&state.home);
     // Read one published snapshot before checking the grant. A revision move means
-    // its original capabilities can no longer be recomputed from the active row.
-    let active = active_state(&state.pool, &token)
+    // its original capabilities can no longer be recomputed from the active row. An
+    // interactive check then skips at once, and a managed one after its other checks (R29).
+    let active = active_state(pool, &token)
         .await
         .map_err(|_| "/grant/config_revision")?
         .ok_or("/grant/config_revision")?;
     let reply: HandshakeResponse = serde_json::from_slice(response).map_err(|_| "/response")?;
     let grant = &reply.grant;
-    if active.revision != grant.config_revision {
+    let moved = active.revision != grant.config_revision;
+    if moved && matches!(subject, Subject::Interactive) {
         return Ok(ProxiedCheck::Skipped);
     }
     let request: HandshakeRequest = serde_json::from_slice(request).map_err(|_| "/request")?;
-    let fence = read_fence(&state.pool, &token)
+    let fence = read_fence(pool, &token)
         .await
         .map_err(|_| "/grant/deployment")?
         .ok_or("/grant/deployment")?;
@@ -94,25 +229,36 @@ async fn verify(
     if reply.fencing_epoch != grant.deployment.fencing_epoch {
         return Err("/fencing_epoch");
     }
-    let machine = parts
-        .headers
-        .get(MACHINE_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or("/grant/principal/machine_id")?;
-    let expected = GrantPrincipal {
-        kind: PrincipalKind::Interactive,
-        machine_id: machine.to_owned(),
-        project_id: request.project_id,
-        execution_id: None,
-        session_id: request.session_id,
-        code_overlay_project_id: request
-            .code_overlay_project_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| "/request")?
-            .map(|overlay| overlay.to_string()),
+    let mut expires_by = grant.issued_at.checked_add(GRANT_TTL_SECONDS);
+    let (expected, generation) = match subject {
+        Subject::Interactive => (interactive_principal(parts, request)?, None),
+        Subject::Managed {
+            claims,
+            identity,
+            token_exp,
+        } => {
+            let binding = binding(state, pool, identity.execution)
+                .await
+                .ok_or(GENERATION)?;
+            // Python's lifetime is `max(1, exp - now)` at least.
+            if let Some(exp) = token_exp {
+                let limit = exp.max(grant.issued_at.saturating_add(1));
+                expires_by = expires_by.map(|by| by.min(limit));
+            }
+            let maintenance = identity.kind == PrincipalKind::Maintenance;
+            let principal = GrantPrincipal {
+                kind: identity.kind,
+                machine_id: claims.machine_id.clone(),
+                project_id: claims.project_id.clone(),
+                execution_id: Some(identity.execution.to_owned()),
+                session_id: (!maintenance).then(|| claims.session_id.clone()),
+                code_overlay_project_id: binding
+                    .code_overlay_project_id
+                    .filter(|_| maintenance)
+                    .map(|overlay| overlay.to_string()),
+            };
+            (principal, Some(i64::from(binding.credential_generation)))
+        }
     };
     if let Some(pointer) = first_difference(
         &serde_json::to_value(expected).map_err(|_| "/grant/principal")?,
@@ -121,11 +267,7 @@ async fn verify(
     ) {
         return Ok(ProxiedCheck::Mismatch(pointer));
     }
-    if grant
-        .issued_at
-        .checked_add(GRANT_TTL_SECONDS)
-        .is_none_or(|limit| grant.expires_at > limit)
-    {
+    if expires_by.is_none_or(|limit| grant.expires_at > limit) {
         return Err("/grant/expires_at");
     }
     match &grant.capabilities.postgres {
@@ -133,7 +275,13 @@ async fn verify(
         PostgresCapability::Direct { .. } => return Err("/grant/expires_at"),
         _ => return Err("/grant/capabilities/postgres/valid_until"),
     }
-    let store = SecretStore::new(state.pool.clone(), state.home.clone());
+    if generation.is_some() && grant.credential_generation() != generation {
+        return Err(GENERATION);
+    }
+    if moved {
+        return Ok(ProxiedCheck::Skipped);
+    }
+    let store = SecretStore::new(pool.clone(), state.home.clone());
     let secrets = active_secrets(&store, &token, &active)
         .await
         .map_err(|_| "/grant/capabilities")?;
@@ -150,6 +298,40 @@ async fn verify(
         "/grant/capabilities".to_owned(),
     );
     Ok(pointer.map_or(ProxiedCheck::Verified, ProxiedCheck::Mismatch))
+}
+
+fn interactive_principal(
+    parts: &Parts,
+    request: HandshakeRequest,
+) -> Result<GrantPrincipal, &'static str> {
+    let machine = parts
+        .headers
+        .get(MACHINE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or("/grant/principal/machine_id")?;
+    Ok(GrantPrincipal {
+        kind: PrincipalKind::Interactive,
+        machine_id: machine.to_owned(),
+        project_id: request.project_id,
+        execution_id: None,
+        session_id: request.session_id,
+        code_overlay_project_id: request
+            .code_overlay_project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| "/request")?
+            .map(|overlay| overlay.to_string()),
+    })
+}
+
+/// The execution's one current binding on this machine.
+async fn binding(state: &RuntimeState, pool: &Pool, execution: &str) -> Option<CurrentBinding> {
+    let machine = read_machine_id_from_home(&state.home).ok()?;
+    let machine = Uuid::parse_str(machine.trim()).ok()?;
+    let execution = Uuid::parse_str(execution).ok()?;
+    current_binding(pool, machine, execution).await.ok()?
 }
 
 // Mirrors compare's pointer-only JSON traversal. Inputs are typed grant fields,

@@ -914,6 +914,14 @@ class TestGrokCurrentHookContract:
 
         assert result == {"continue": True}
 
+    def test_pre_tool_use_permission_deny_reaches_native_gate(self) -> None:
+        result = GrokAdapter().translate_from_hook_response(
+            HookResponse(decision="allow", permission_decision="deny", reason="Policy refusal"),
+            hook_type="pre_tool_use",
+        )
+        assert result.get("decision") == "deny"
+        assert result["reason"] == "Policy refusal"
+
     def test_pre_tool_use_deny_omits_context_and_updated_input(self) -> None:
         result = GrokAdapter().translate_from_hook_response(
             HookResponse(
@@ -931,3 +939,37 @@ class TestGrokCurrentHookContract:
         assert "additionalContext" not in result
         assert "systemMessage" not in result
         assert "hookSpecificOutput" not in result
+
+
+def test_grok_carried_context_has_event_framing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page can contain carried text even when there are no fresh contributors."""
+
+    def page_context(parts: list[tuple[str, str]], **_kwargs: Any) -> str:
+        assert not parts
+        return "carried context"
+
+    monkeypatch.setattr("gobby.adapters.acp_hook_adapter.page_context_for_adapter", page_context)
+    result = GrokAdapter().translate_from_hook_response(
+        HookResponse(decision="allow"), hook_type="pre_tool_use"
+    )
+
+    assert result == {
+        "continue": True,
+        "hookSpecificOutput": {
+            "hookEventName": "pre_tool_use",
+            "additionalContext": "carried context",
+        },
+    }
+
+
+def test_grok_empty_carried_context_keeps_neutral_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    def page_context(parts: list[tuple[str, str]], **_kwargs: Any) -> str:
+        assert not parts
+        return ""
+
+    monkeypatch.setattr("gobby.adapters.acp_hook_adapter.page_context_for_adapter", page_context)
+    result = GrokAdapter().translate_from_hook_response(
+        HookResponse(decision="allow"), hook_type="pre_tool_use"
+    )
+
+    assert result == {"continue": True}

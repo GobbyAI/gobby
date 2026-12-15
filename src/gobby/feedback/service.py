@@ -15,11 +15,18 @@ from gobby.feedback.agent import (
 )
 from gobby.feedback.digest import render_digest
 from gobby.feedback.report import combine_report
-from gobby.feedback.storage import FeedbackReviewStore, FeedbackRow, write_review_report
+from gobby.feedback.storage import (
+    FeedbackReviewRun,
+    FeedbackReviewStore,
+    FeedbackRow,
+    write_review_report,
+)
 from gobby.prompts.loader import PromptLoader
 from gobby.storage.hub.protocol import HubDatabase
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from gobby.config.sessions import FeedbackReviewConfig
 
 # Give the reviewer two hours, leaving the cron wrapper's separate grace period for
@@ -43,11 +50,27 @@ class FeedbackReviewService:
         self.config = config
         self.actions = FeedbackActions(db, config, task_manager)
 
-    async def run_review(self, *, dry_run: bool = False) -> dict[str, Any]:
+    async def run_review(
+        self, *, dry_run: bool = False, review_id: UUID | None = None
+    ) -> dict[str, Any]:
         """Review an immutable batch; consume only observations with recorded outcomes."""
-        batch = self.store.freeze_batch(self.config.max_rows_per_run, dry_run=dry_run)
+        batch = self.store.freeze_batch(
+            self.config.max_rows_per_run, dry_run=dry_run, review_id=review_id
+        )
         if batch is None:
             return {"status": "no_rows", "run_id": None, "rows_considered": 0}
+        if isinstance(batch, FeedbackReviewRun):
+            stored_actions = batch.actions or {}
+            return {
+                "status": batch.status,
+                "run_id": batch.id,
+                "dry_run": batch.dry_run,
+                "rows_considered": batch.rows_considered,
+                "tasks_filed": len(stored_actions.get("filed", [])),
+                "deduplicated": stored_actions.get("deduplicated", 0),
+                "reviewer_agent_run_id": stored_actions.get("reviewer_agent_run_id"),
+                "report_path": stored_actions.get("report_path"),
+            }
         run_id, rows = batch
         reviewer_agent_run_id: str | None = None
         findings: dict[str, Any] = {}

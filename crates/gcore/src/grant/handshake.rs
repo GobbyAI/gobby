@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::bundle::{GrantBundle, GrantPrincipal, PrincipalKind, parse_grant_json};
 use super::cache::normalize_endpoint;
 use super::inspection::annotate_source;
-use super::{GrantError, daemon_rejection_code, hex_encode, sha256};
+use super::{GrantError, daemon_rejection_code, hex_encode};
 
 pub const GRANT_HEADER: &str = "X-Gobby-Runtime-Grant";
 pub const MACHINE_HEADER: &str = "X-Gobby-Machine-Id";
@@ -122,9 +122,9 @@ pub fn encode_grant_header(grant: &GrantBundle) -> Result<String, GrantError> {
     Ok(b64url_encode(&grant.model_dump_canonical()?))
 }
 
+/// The deployment token the lease, the grant and Python share: Python's derivation, byte for byte.
 pub fn deployment_token(data_root: &Path) -> String {
-    let root = resolve_path(data_root);
-    hex_encode(&sha256(root.to_string_lossy().as_bytes()))[..16].to_string()
+    crate::deployment::deployment_token(data_root)
 }
 
 pub fn parse_capability_token(token: &str) -> Result<CapabilityClaims, GrantError> {
@@ -309,12 +309,13 @@ pub fn http_json(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<HttpResponse, GrantError> {
-    let mut request = match method {
-        "GET" => ureq::get(url),
-        "POST" => ureq::post(url),
-        _ => ureq::request(method, url),
-    }
-    .timeout(timeout);
+    // ureq keeps custom headers on a redirect, so following one could send
+    // the grant and identity headers to another origin.
+    let mut request = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .request(method, url)
+        .timeout(timeout);
     if let Some(token) = bearer {
         request = request.set(
             crate::local_token::AUTHORIZATION_HEADER,
@@ -436,18 +437,6 @@ fn host_is_loopback(host: &str) -> bool {
 
 fn trim_url(url: &str) -> String {
     normalize_endpoint(url)
-}
-
-fn resolve_path(path: &Path) -> std::path::PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(path)
-        }
-    })
 }
 
 fn random_nonce() -> Result<[u8; 32], GrantError> {

@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "admin_shutdown_protected",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "protected_run"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "restart_protected",
+      "message": "Shutdown blocked by active protected cron runs",
+      "protected_runs": [
+        {
+          "run_id": "@mask@",
+          "job_id": "@mask@",
+          "job_name": "corpus-protected",
+          "started_at": "@mask@",
+          "elapsed_seconds": "@mask@",
+          "remaining_seconds": "@mask@"
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/response/body/protected_runs/0/run_id",
+    "/response/body/protected_runs/0/job_id",
+    "/response/body/protected_runs/0/started_at",
+    "/response/body/protected_runs/0/elapsed_seconds",
+    "/response/body/protected_runs/0/remaining_seconds"
+  ]
+}

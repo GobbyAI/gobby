@@ -122,12 +122,16 @@ def promote_workspace_binary_set(
     metadata: WorkspacePromotionMetadata | None = None,
     workspace_root: Path | None = None,
     source_identities: Mapping[str, str] | None = None,
+    source_commits: Mapping[str, str | None] | None = None,
     prepare_staged: Mapping[str, Callable[[Path], None]] | None = None,
     settle: Callable[[str], None] | None = None,
     after_swap: Callable[[], None] | None = None,
     allow_unstamped_ghook: bool = False,
 ) -> None:
     """Promote a coherent partial or complete workspace binary set.
+
+    Each promoted member records its commit from `source_commits` when named there, and the
+    workspace's checked-out commit otherwise.
 
     Each member is copied into staging and codesigned there, with `prepare_staged[member]` run
     on the copy after that, before the store guard is taken. The guard covers the swaps, the
@@ -250,7 +254,7 @@ def promote_workspace_binary_set(
                     finally:
                         # Recorded whatever happened after the swaps: the members already in
                         # place are installed, so the record must say so.
-                        _record_promotion(bin_dir, promoted, source_commit)
+                        _record_promotion(bin_dir, promoted, source_commit, source_commits)
     except Exception as exc:
         if promoted and len(promoted) == len(ordered):
             subject = f"workspace binary set (promoted: {_member_list(promoted)})"
@@ -368,10 +372,17 @@ def _require_promotable(
             raise BinaryReleaseVersionError(f"{member}: {refusal}")
 
 
-def _record_promotion(bin_dir: Path, promoted: list[str], source_commit: str | None) -> None:
-    """Note the promoted set with its source commit; a failure here must not undo it."""
+def _record_promotion(
+    bin_dir: Path,
+    promoted: list[str],
+    source_commit: str | None,
+    source_commits: Mapping[str, str | None] | None,
+) -> None:
+    """Note the promoted set with its source commits; a failure here must not undo it."""
     try:
-        record_promotion(bin_dir, promoted, source_commit=source_commit)
+        record_promotion(
+            bin_dir, promoted, source_commit=source_commit, source_commits=source_commits
+        )
     except GenerationStoreError:
         logger.warning(
             "binary set was promoted but its installed record was not written", exc_info=True

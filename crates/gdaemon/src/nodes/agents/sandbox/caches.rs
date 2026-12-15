@@ -20,6 +20,8 @@ const CARGO_HOME: &str = "CARGO_HOME";
 const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
 const PATH: &str = "PATH";
 const SESSION_ENV: &str = "GOBBY_SESSION_ID";
+/// The shared sandbox cache folder that holds the run's Zig package mirror.
+pub(super) const ZIG_CACHE: &str = "zig-packages";
 
 /// `SANDBOX_CACHE_POLICY`: each toolchain cache variable and its `<tmp>/gobby/` directory.
 const SANDBOX_CACHE_POLICY: &[(&str, &str)] = &[
@@ -84,7 +86,7 @@ fn session_of(env: &BTreeMap<String, String>) -> Result<String> {
 }
 
 /// `_safe_component`: replace unsafe characters, trim dashes, and cap the length.
-pub(super) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
+pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
     let safe: String = value
         .chars()
         .map(|c| {
@@ -122,10 +124,7 @@ fn shared_cargo_home(gobby: &Path) -> PathBuf {
 
 /// `native_bin_dir`: the managed native-tool directory, from the daemon's own environment.
 fn managed_tool_bin(inputs: &PolicyInputs) -> String {
-    match std::env::var_os("GOBBY_NATIVE_BIN_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => dir.to_string_lossy().into_owned(),
-        None => text(&inputs.home.join(".gobby").join("bin")),
-    }
+    text(&gobby_core::installed_set::native_bin_dir_for(&inputs.home))
 }
 
 /// `merge_spawn_path`: keep the preferred entries, drop duplicates, and put the managed
@@ -410,6 +409,8 @@ pub(super) struct RunLayout {
     /// The build root's `sandbox` folder. `cargo_target` must resolve under it.
     pub build_sandbox: PathBuf,
     pub cargo_target: PathBuf,
+    /// The run's `LIBGHOSTTY_VT_ZIG_SYSTEM_DIR`, set once the Zig mirror is complete.
+    pub zig_system_dir: Option<PathBuf>,
 }
 
 impl RunLayout {
@@ -449,6 +450,9 @@ impl RunLayout {
         values.insert("TMPPREFIX".to_string(), text(&self.tmp.join("zsh")));
         values.insert("GOBBY_LOG_DIR".to_string(), text(&self.logs));
         values.insert("OCR_NO_UPDATE".to_string(), "1".to_string());
+        if let Some(dir) = &self.zig_system_dir {
+            values.insert("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR".to_string(), text(dir));
+        }
         values
     }
 }
@@ -524,6 +528,7 @@ pub(super) fn run_layout(
         .join(super::checkout_component(&inputs.workspace));
     check_cache_path(&shared_cache, &shared_cache.join("cargo-home"))?;
     check_cache_path(&build_sandbox, &cargo_target)?;
+    check_cache_path(&shared_cache, &shared_cache.join(ZIG_CACHE))?;
     Ok(RunLayout {
         root: root.clone(),
         tmp: root.join("tmp"),
@@ -533,6 +538,7 @@ pub(super) fn run_layout(
         shared_cache,
         build_sandbox,
         cargo_target,
+        zig_system_dir: None,
     })
 }
 

@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "name": "admin_shutdown_backend_down",
+  "family": "admin_lifecycle",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "status": "unavailable",
+      "backend": {
+        "state": "down",
+        "target": "@mask@"
+      }
+    }
+  },
+  "mask": [
+    "/response/body/backend/target"
+  ],
+  "waiver": "admin-lifecycle.shutdown.worker-down-keyless",
+  "native_response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  }
+}

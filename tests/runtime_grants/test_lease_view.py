@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from gobby.runtime_grants.lease_view import RuntimeLeaseView, current_lease
+from gobby.storage.hub.write_fence import StaleDeploymentAuthority
 
 pytestmark = pytest.mark.integration
 
@@ -87,3 +88,49 @@ def test_bind_closes_connection_on_failure(
     assert lease_connection.closed
     assert not view.owns_live_lease()
     assert current_lease() is not view
+
+
+@pytest.mark.parametrize("database_epoch", ["6", "8"], ids=["behind", "ahead"])
+def test_bind_refuses_an_epoch_other_than_the_launch_epoch(
+    postgres_database_url: str,
+    lease_connection: psycopg.Connection[tuple[Any, ...]],
+    database_epoch: str,
+) -> None:
+    """A marked worker binds only the epoch gdaemon launched it under; it never adopts one."""
+    lease_connection.execute(
+        "INSERT INTO deployment_runtime VALUES (%s, %s, %s)",
+        ("test-deployment", database_epoch, "test-signing-secret"),
+    )
+    view = RuntimeLeaseView(
+        postgres_database_url,
+        machine_id="test-machine",
+        deployment_token="test-deployment",
+        expected_epoch=7,
+    )
+    with pytest.raises(StaleDeploymentAuthority, match="launched at epoch 7"):
+        view.bind()
+    assert lease_connection.closed
+    assert not view.owns_live_lease()
+    assert view.fencing_epoch is None and view.grant_signing_secret is None
+    assert current_lease() is not view
+
+
+def test_bind_accepts_the_launch_epoch(
+    postgres_database_url: str, lease_connection: psycopg.Connection[tuple[Any, ...]]
+) -> None:
+    lease_connection.execute(
+        "INSERT INTO deployment_runtime VALUES (%s, %s, %s)",
+        ("test-deployment", "7", "test-signing-secret"),
+    )
+    view = RuntimeLeaseView(
+        postgres_database_url,
+        machine_id="test-machine",
+        deployment_token="test-deployment",
+        expected_epoch=7,
+    )
+    try:
+        view.bind()
+        assert view.fencing_epoch == 7
+        assert current_lease() is view
+    finally:
+        view.release()

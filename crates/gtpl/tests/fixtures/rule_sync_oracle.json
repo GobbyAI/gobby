@@ -1,0 +1,244 @@
+{
+  "digests": [
+    {
+      "name": "ordering_and_ascii",
+      "input": "{\"z\": { \"\u00e9\": \"\u6f22\u5b57\ud83d\ude00\", \"a\": {\"\ud83c\udf4e\": 4, \"\u03b1\": 3, \"Q\": [true, null]}}, \"control\": \"\\u0000\\n\\t\\u007f\"}",
+      "canonical": "{\"control\":\"\\u0000\\n\\t\\u007f\",\"z\":{\"a\":{\"Q\":[true,null],\"\\u03b1\":3,\"\\ud83c\\udf4e\":4},\"\\u00e9\":\"\\u6f22\\u5b57\\ud83d\\ude00\"}}",
+      "sha256": "86fc7996bbaf93915575d25877da7db5bcf0bf89cecdee225f766611ca61ca65",
+      "resolved": "{\"z\": { \"\u00e9\": \"\u6f22\u5b57\ud83d\ude00\", \"a\": {\"\ud83c\udf4e\": 4, \"\u03b1\": 3, \"Q\": [true, null]}}, \"control\": \"\\u0000\\n\\t\\u007f\"}"
+    },
+    {
+      "name": "float_thresholds",
+      "input": "{\"numbers\": [-0.0, 0, 1.0, 1e15, 1e16, 1e-4, 1e-5, 1e-7, -1e30, 1.2345678901234567, 2.2250738585072014e-308, 5e-324, 1.7976931348623157e308]}",
+      "canonical": "{\"numbers\":[-0.0,0,1.0,1000000000000000.0,1e+16,0.0001,1e-05,1e-07,-1e+30,1.2345678901234567,2.2250738585072014e-308,5e-324,1.7976931348623157e+308]}",
+      "sha256": "c0d1ee7e68e4130fd9dcb10dfd1f2eb58297eec18f821eb64d4973a9a9d630c5",
+      "resolved": "{\"numbers\": [-0.0, 0, 1.0, 1e15, 1e16, 1e-4, 1e-5, 1e-7, -1e30, 1.2345678901234567, 2.2250738585072014e-308, 5e-324, 1.7976931348623157e308]}"
+    },
+    {
+      "name": "unresolved_placeholders",
+      "input": "{ \"z\": \"{{ rule_digest }} / {{ rule_digest }}\", \"a\": [{\"b\": \"{{ other }}\", \"A\": \"{{ rule_digest }}\"}] }",
+      "canonical": "{\"a\":[{\"A\":\"{{ rule_digest }}\",\"b\":\"{{ other }}\"}],\"z\":\"{{ rule_digest }} / {{ rule_digest }}\"}",
+      "sha256": "fdd00e095135889dc2f9e22ba54764be5988f94d0c7075349f0511ff0f3dbba7",
+      "resolved": "{ \"z\": \"fdd00e095135889dc2f9e22ba54764be5988f94d0c7075349f0511ff0f3dbba7 / fdd00e095135889dc2f9e22ba54764be5988f94d0c7075349f0511ff0f3dbba7\", \"a\": [{\"b\": \"{{ other }}\", \"A\": \"fdd00e095135889dc2f9e22ba54764be5988f94d0c7075349f0511ff0f3dbba7\"}] }"
+    },
+    {
+      "name": "unchanged_text",
+      "input": "{ \"z\": \"unchanged\", \"a\": \"{{ other }}\" }",
+      "canonical": "{\"a\":\"{{ other }}\",\"z\":\"unchanged\"}",
+      "sha256": "e0067b64d1b04d8c56a949f570f006361ec6e5b2cdc1a815d65c6481fd52624a",
+      "resolved": "{ \"z\": \"unchanged\", \"a\": \"{{ other }}\" }"
+    }
+  ],
+  "normalization": [
+    {
+      "entry": {
+        "event": "before_tool",
+        "effect": {
+          "type": "block",
+          "reason": "synthetic"
+        },
+        "override": true
+      },
+      "defaults": {
+        "group": "synth-default",
+        "sources": [
+          "synth-source"
+        ],
+        "tags": [
+          "synth-tag"
+        ]
+      },
+      "body": {
+        "event": "before_tool",
+        "group": "synth-default",
+        "effects": [
+          {
+            "type": "block",
+            "reason": "synthetic"
+          }
+        ]
+      },
+      "metadata": {
+        "tags": [
+          "synth-tag"
+        ]
+      },
+      "prepared": {
+        "event": "before_tool",
+        "group": "synth-default",
+        "effects": [
+          {
+            "type": "block",
+            "reason": "synthetic"
+          }
+        ]
+      }
+    },
+    {
+      "entry": {
+        "event": "turn_start",
+        "when": "not variables.get('synth_seen')",
+        "effects": [
+          {
+            "type": "inject_context",
+            "template": "synthetic"
+          },
+          {
+            "type": "set_variable",
+            "variable": "synth_seen",
+            "value": true
+          }
+        ],
+        "description": "synthetic",
+        "tags": [
+          "synth-local"
+        ],
+        "priority": 3,
+        "enabled": false
+      },
+      "defaults": {
+        "group": "synth-default",
+        "sources": [
+          "synth-source"
+        ],
+        "tags": [
+          "synth-tag"
+        ]
+      },
+      "body": {
+        "event": "turn_start",
+        "when": "not variables.get('synth_seen')",
+        "effects": [
+          {
+            "type": "inject_context",
+            "template": "synthetic"
+          },
+          {
+            "type": "set_variable",
+            "variable": "synth_seen",
+            "value": true
+          }
+        ],
+        "group": "synth-default"
+      },
+      "metadata": {
+        "description": "synthetic",
+        "enabled": false,
+        "priority": 3,
+        "tags": [
+          "synth-local"
+        ]
+      },
+      "prepared": {
+        "event": "turn_start",
+        "when": "not variables.get('synth_seen')",
+        "effects": [
+          {
+            "type": "inject_context",
+            "template": "synthetic",
+            "delivery": "on_receipt"
+          },
+          {
+            "type": "set_variable",
+            "variable": "synth_seen",
+            "value": true,
+            "delivery": "on_receipt"
+          }
+        ],
+        "group": "synth-default"
+      }
+    }
+  ],
+  "revisions": {
+    "sync_rules_first_full": [
+      3
+    ],
+    "sync_rules_repeat_no_write": [
+      1,
+      1
+    ],
+    "sync_rules_enabled_default_flip": [
+      1,
+      1,
+      2
+    ],
+    "sync_rules_explicit_disable_preserved": [
+      1,
+      2,
+      2,
+      3
+    ],
+    "sync_rules_user_row_not_overwritten": [
+      1,
+      1
+    ],
+    "sync_rules_override_takes_template_name": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "sync_rules_soft_deleted_template_row_restored": [
+      1,
+      2,
+      3
+    ],
+    "sync_rules_soft_deleted_user_row_adopted": [
+      1,
+      2,
+      4
+    ],
+    "sync_rules_orphan_soft_deleted": [
+      2,
+      2,
+      3
+    ],
+    "sync_rules_invalid_when_siblings_written": [
+      1
+    ],
+    "sync_rules_invalid_tags_type": [
+      1
+    ],
+    "sync_rules_invalid_sources_type": [
+      1
+    ],
+    "sync_rules_entry_not_mapping": [
+      1
+    ],
+    "sync_rules_missing_rules_mapping": [
+      0,
+      0
+    ],
+    "sync_rules_duplicate_key_file_refused": [
+      2,
+      2,
+      3
+    ],
+    "sync_rules_delivery_disposition_migrated": [
+      1,
+      2,
+      2
+    ],
+    "sync_rules_unresolved_warning_filtered": [
+      1
+    ],
+    "sync_rules_ambiguous_row_rolls_back": [
+      1,
+      2,
+      2
+    ],
+    "sync_rules_partial_write_fails_rolls_back": [
+      1,
+      2,
+      2
+    ],
+    "sync_rules_concurrent_edit_rolls_back": [
+      1,
+      2,
+      2
+    ],
+    "sync_rules_project_root_scoped": [
+      2
+    ]
+  }
+}

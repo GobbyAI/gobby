@@ -19,6 +19,7 @@ from gobby.memory.services import lifecycle as lifecycle_module
 from gobby.memory.services import secondary_reconciliation as recon_module
 from gobby.memory.vectorstore import VectorStore
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.write_fence import WriteFence
 from gobby.storage.memories_crud import _memory_lock_key
 from gobby.storage.projects import PERSONAL_PROJECT_ID
 
@@ -225,8 +226,9 @@ async def test_purge_hidden_commits_before_external_deletes(
         connection: psycopg.AsyncConnection[Any],
         deadline_seconds: float,
         work: Callable[[psycopg.AsyncConnection[Any]], Awaitable[T]],
+        fence: WriteFence | None = None,
     ) -> T:
-        result = await real_slice(connection, deadline_seconds, work)
+        result = await real_slice(connection, deadline_seconds, work, fence)
         order.append("sql_committed")
         async with await psycopg.AsyncConnection.connect(hub_db.conninfo) as probe:
             async with probe.cursor() as cursor:
@@ -272,9 +274,10 @@ async def test_purge_hidden_splits_supersession_budget(
         connection: psycopg.AsyncConnection[Any],
         deadline_seconds: float,
         work: Callable[[psycopg.AsyncConnection[Any]], Awaitable[T]],
+        fence: WriteFence | None = None,
     ) -> T:
         sql_deadlines.append(deadline_seconds)
-        return await real_slice(connection, deadline_seconds, work)
+        return await real_slice(connection, deadline_seconds, work, fence)
 
     async def tracking_wait_for(awaitable: Awaitable[Any], *, timeout: float | None = None) -> Any:
         if timeout is not None:

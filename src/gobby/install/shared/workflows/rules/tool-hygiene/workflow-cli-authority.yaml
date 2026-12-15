@@ -1,4 +1,4 @@
-version: "1.1.0"
+version: "1.1.1"
 tags: [gobby, default, tool-hygiene]
 
 # The command matcher unwraps uv options, Python module entrypoints and shell
@@ -41,7 +41,7 @@ rules:
       - type: block
         tools: [Bash]
         mask_quoted: true
-        command_pattern: '(^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*rules\s+(?:enable|disable)\b'
+        command_pattern: '(?:^|[;&|(`\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*rules\s+(?:enable|disable)\b'
         reason: >-
           CLI rule toggles require manage_workflow_definitions,
           manage_rule_enforcement or the operator's terminal. Ask an authorized
@@ -61,7 +61,7 @@ rules:
       - type: block
         tools: [Bash]
         mask_quoted: true
-        command_pattern: '(^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*variables\s+set\b'
+        command_pattern: '(?:^|[;&|(`\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*variables\s+set\b'
         reason: >-
           CLI session-variable writes require write_session_variables or the
           operator's terminal. Request the exact session, scope, name and value
@@ -78,7 +78,7 @@ rules:
       - type: block
         tools: [Bash]
         mask_quoted: true
-        command_pattern: '(^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*(?:mcp-proxy\s+call-tool|agents\s+spawn)\b'
+        command_pattern: '(?:^|[;&|(`\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby\s+(?:--config(?:=[^\s;&|]*|\s+[^\s;&|]*)\s+)*(?:mcp-proxy\s+call-tool|agents\s+spawn)\b'
         reason: >-
           Seated agents must execute tools and spawn through MCP so caller authority and
           workflow enforcement stay active. The CLI call-tool route is reserved

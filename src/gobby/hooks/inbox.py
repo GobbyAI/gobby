@@ -30,7 +30,7 @@ from gobby.hooks.envelope_dedupe import (
 from gobby.hooks.inbox_lifecycle import replay_stopping, start_replay
 from gobby.hooks.replay_decision import acknowledge_and_apply_receipt, decide_replay
 from gobby.hooks.replay_fence import defer_live_hook
-from gobby.storage.hook_receipts import HookReceipt, get_receipt
+from gobby.storage.hook_receipts import HookReceipt, get_receipt, prepared_receipt_carriers
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.utils import daemon_url as daemon_address
 from gobby.utils.local_token import (
@@ -192,6 +192,40 @@ def _restore_orphaned_receipt_claims(inbox_dir: Path) -> int:
     if restored:
         logger.info("Restored %d delivery-receipt ack(s) an earlier daemon left claimed", restored)
     return restored
+
+
+def consume_session_delivery_receipts(app: Any, session_id: str) -> None:
+    """Land this session's delivered effects before evaluating its next live tool call."""
+    db = _hub_database(app)
+    if db is None:
+        return
+    inbox_dir = inbox_envelopes.get_hook_inbox_dir()
+    for envelope_id, receipt_id, generation in prepared_receipt_carriers(db, session_id):
+        if not envelope_id or Path(envelope_id).name != envelope_id or envelope_id.startswith("."):
+            continue
+        path = inbox_dir / f"{envelope_id}.json"
+        signature = inbox_envelopes.file_signature(path)
+        if signature is None or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            ack = json.loads(path.read_bytes())
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if (
+            isinstance(ack, dict)
+            and ack.get("kind") == "delivery-receipt"
+            and ack.get("receipt_id") == receipt_id
+            and type(ack.get("delivery_generation")) is int
+            and ack["delivery_generation"] == generation
+        ):
+            _consume_inbox_delivery_receipt(
+                app,
+                ack,
+                path,
+                envelope_id,
+                processed_dir=get_processed_envelope_dir(inbox_dir),
+                expected_signature=signature,
+            )
 
 
 def consume_pending_delivery_receipts(app: Any, inbox_dir: Path | None = None) -> int:

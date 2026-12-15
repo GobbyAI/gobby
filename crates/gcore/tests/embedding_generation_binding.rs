@@ -101,9 +101,9 @@ fn captured(revision: i64) -> CapturedEmbeddingConfig {
 }
 
 fn managed() -> EmbeddingGenerationSnapshot {
-    EmbeddingGenerationSnapshot {
-        revision: 12,
-        rows: vec![
+    EmbeddingGenerationSnapshot::from_rows(
+        12,
+        vec![
             row(MODEL, json!("synthetic-serving-model"), 9),
             row(DIM, json!(3), 8),
             row("ai.embeddings.catalog_key", json!("synthetic"), 9),
@@ -141,7 +141,7 @@ fn managed() -> EmbeddingGenerationSnapshot {
                 12,
             ),
         ],
-    }
+    )
 }
 
 #[test]
@@ -212,6 +212,21 @@ fn managed_binding_rejects_each_mismatched_captured_setting() {
 }
 
 #[test]
+fn managed_binding_rejects_absent_non_default_overrides() {
+    for key in [DIM, MODEL] {
+        let mut snapshot = managed();
+        snapshot.rows.retain(|row| row.key != key);
+        assert!(
+            matches!(
+                serving_binding(&snapshot, captured(snapshot.revision), 0),
+                Err(EmbeddingGenerationError::InvalidCompletion)
+            ),
+            "an absent {key} cannot prove a non-default value"
+        );
+    }
+}
+
+#[test]
 fn zero_revision_cannot_prove_a_managed_completion() {
     let mut snapshot = managed();
     find_row(&mut snapshot, COMPLETED).value["committed_revision"] = json!(0);
@@ -274,10 +289,7 @@ fn invalid_completion_fences_serving_and_bad_journal_cannot_retarget() {
 
 #[test]
 fn legacy_binding_keeps_config_revision_and_logical_collection() {
-    let snapshot = EmbeddingGenerationSnapshot {
-        revision: 12,
-        rows: Vec::new(),
-    };
+    let snapshot = EmbeddingGenerationSnapshot::from_rows(12, Vec::new());
     let result = serving_binding(&snapshot, captured(12), 41);
     assert!(result.is_ok(), "{:?}", result.as_ref().err());
     let binding = result.unwrap();
@@ -355,9 +367,20 @@ fn snapshot_reads_global_and_per_row_revisions_with_json_nulls() {
 
 #[test]
 fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
+    assert_eq!(check_python_lifecycle_binding(true), Ok(()));
+}
+
+#[test]
+fn serving_binding_accepts_python_completion_with_absent_default_overrides() {
+    assert_eq!(check_python_lifecycle_binding(false), Ok(()));
+}
+
+fn check_python_lifecycle_binding(
+    has_previous_overrides: bool,
+) -> Result<(), (bool, bool, bool, bool)> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
-        Err(DbUrlError::Unset) => return,
+        Err(DbUrlError::Unset) => return Ok(()),
         Err(error) => panic!("{error}"),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
@@ -411,13 +434,15 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
             "physical_names": {"memories": physical, "tool_embeddings": "tool_embeddings@1024-cafe4080"}
         }),
     );
-    client
-        .batch_execute(
-            "INSERT INTO config_store (key, value, revision, is_secret) VALUES
-          ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
-          ('ai.embeddings.dim', '768', 0, false);",
-        )
-        .expect("persist the old dimension and seed an unrelated secret-marked key");
+    if has_previous_overrides {
+        client
+            .batch_execute(
+                "INSERT INTO config_store (key, value, revision, is_secret) VALUES
+                 ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
+                 ('ai.embeddings.dim', '768', 0, false);",
+            )
+            .expect("persist the old dimension and seed an unrelated secret-marked key");
+    }
     let staged = runtime
         .block_on(EmbeddingGenerationSnapshot::read(&pool))
         .unwrap();
@@ -432,6 +457,16 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
     let revision = python_lifecycle(run.url(), "complete", &Value::Null)
         .as_i64()
         .expect("Python completion revision");
+    if !has_previous_overrides {
+        let defaults_absent: bool = client
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM config_store WHERE key IN ($1, $2))",
+                &[&MODEL, &DIM],
+            )
+            .expect("check whether Python stored default overrides")
+            .get(0);
+        assert!(defaults_absent, "Python should omit the default overrides");
+    }
     let completed = runtime
         .block_on(EmbeddingGenerationSnapshot::read(&pool))
         .unwrap();
@@ -439,7 +474,7 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
     let binding = serving_binding(
         &completed,
         CapturedEmbeddingConfig {
-            config,
+            config: config.clone(),
             dim: 1024,
             revision,
         },
@@ -450,14 +485,40 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
             .collection(ProjectionSourceKind::Memory, "memories")
             .is_ok_and(|name| name == physical)
     });
-    assert_eq!(
-        (
-            journal_visible,
-            staged_target_visible,
-            proof_visible,
-            binding_uses_physical
-        ),
-        (true, true, true, true),
-        "Python journal, staged projection target, proof and physical serving collection must be visible"
+    let observed = (
+        journal_visible,
+        staged_target_visible,
+        proof_visible,
+        binding_uses_physical,
     );
+    if observed != (true, true, true, true) {
+        return Err(observed);
+    }
+
+    if !has_previous_overrides {
+        client
+            .execute(
+                "INSERT INTO config_store (key, value, revision, is_secret)
+                 VALUES ($1, '1024', $2, true)",
+                &[&DIM, &revision],
+            )
+            .expect("insert a secret-marked dimension equal to the declared default");
+        let excluded = runtime
+            .block_on(EmbeddingGenerationSnapshot::read(&pool))
+            .unwrap();
+        assert!(!excluded.rows.iter().any(|row| row.key == DIM));
+        assert!(matches!(
+            serving_binding(
+                &excluded,
+                CapturedEmbeddingConfig {
+                    config,
+                    dim: 1024,
+                    revision,
+                },
+                0,
+            ),
+            Err(EmbeddingGenerationError::InvalidCompletion)
+        ));
+    }
+    Ok(())
 }

@@ -1,11 +1,21 @@
 //! HTTP record contract probes against a private, migrated PostgreSQL database.
 
+#[path = "backup.rs"]
+mod backup;
 #[path = "graph_reads.rs"]
 mod graph_reads;
+#[path = "mcp_descriptors.rs"]
+mod mcp_descriptors;
+#[path = "mcp_reads.rs"]
+mod mcp_reads;
+#[path = "mcp_writes.rs"]
+mod mcp_writes;
 #[path = "search.rs"]
 mod search;
 #[path = "search_graph_transport.rs"]
 mod search_graph_transport;
+#[path = "session_reads.rs"]
+mod session_reads;
 #[path = "writes.rs"]
 mod writes;
 

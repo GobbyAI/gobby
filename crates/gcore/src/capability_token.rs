@@ -184,7 +184,7 @@ fn non_empty_str(value: &Value) -> Option<String> {
 /// are skipped, decoding stops once a quantum's padding is complete, and unused low bits
 /// of the last character are ignored. A non-ASCII part, or one whose data characters do
 /// not end on a quantum boundary, is refused.
-fn urlsafe_decode(part: &str) -> Option<Vec<u8>> {
+pub fn urlsafe_decode(part: &str) -> Option<Vec<u8>> {
     if !part.is_ascii() {
         return None;
     }

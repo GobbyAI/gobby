@@ -49,7 +49,7 @@ async def test_node_bootstrap_refuses_before_lease(
     monkeypatch.setattr("gobby.runner_backend.watch_supervisor", forbidden)
     create = AsyncMock(side_effect=AssertionError("a node must not construct a runner"))
     monkeypatch.setattr(GobbyRunner, "create", create)
-    worker = WorkerBoot(channel_fd=-1, credential="") if worker_marked else None
+    worker = WorkerBoot(channel_fd=-1, fencing_epoch=1, credential="") if worker_marked else None
     with pytest.raises(StartRefusal) as refused:
         await run_gobby(ownership_resolution=ownership, worker=worker)
     assert str(refused.value) == (

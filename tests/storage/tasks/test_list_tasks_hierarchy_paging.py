@@ -26,7 +26,6 @@ pytestmark = pytest.mark.unit
 
 KEY_COLUMNS = "SELECT id, parent_task_id, priority, created_at"
 KEY_ORDER = "ORDER BY priority ASC, created_at ASC, id ASC"
-SNAPSHOT_SQL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
 
 
 def _at(day: int) -> datetime:
@@ -65,7 +64,7 @@ def _fake_db(
         raise AssertionError(f"unexpected query: {query}")
 
     @contextlib.contextmanager
-    def transaction() -> Iterator[MagicMock]:
+    def read_only_snapshot() -> Iterator[MagicMock]:
         db.snapshot_depth += 1
         try:
             yield db.txn
@@ -73,7 +72,7 @@ def _fake_db(
             db.snapshot_depth -= 1
 
     db.fetchall.side_effect = fetchall
-    db.transaction.side_effect = transaction
+    db.read_only_snapshot.side_effect = read_only_snapshot
     return db
 
 
@@ -255,9 +254,8 @@ def test_the_page_is_read_from_one_snapshot() -> None:
 
     assert db.reads_outside_snapshot == []
     assert depths == [1], "blocking hydration belongs to the page's snapshot"
-    assert db.transaction.call_count == 1, "one snapshot, not one per read"
-    statements = [call.args[0] for call in db.txn.execute.call_args_list]
-    assert statements[:1] == [SNAPSHOT_SQL], "the snapshot must be declared before any read"
+    assert db.read_only_snapshot.call_count == 1, "one snapshot, not one per read"
+    assert db.transaction.call_count == 0, "a listing opens no writable transaction"
 
 
 def test_the_page_inherits_an_open_snapshot_instead_of_opening_its_own() -> None:
@@ -276,7 +274,7 @@ def test_the_page_inherits_an_open_snapshot_instead_of_opening_its_own() -> None
         result = _page(db, limit=4)
 
     assert len(result) == 4
-    assert db.transaction.call_count == 0, "the caller's transaction is the snapshot"
+    assert db.read_only_snapshot.call_count == 0, "the caller's transaction is the snapshot"
     assert db.txn.execute.call_args_list == [], "the caller's isolation level stands"
 
 

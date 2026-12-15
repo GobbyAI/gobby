@@ -1,0 +1,45 @@
+{
+  "cases": [
+    {
+      "bytes": "{\"credential_generation\":1,\"database_url\":\"user=gobby_agent_a1000000000040008000000000000004_1 password=@redacted:role_password@ dbname=gobby_vector host=127.0.0.1 port=60892 options=-ctimezone=UTC application_name=gobby-agent-a1000000-0000-4000-8000-000000000004\",\"expires_at\":\"2026-01-01T00:50:00+00:00\",\"managed_execution_id\":\"a1000000-0000-4000-8000-000000000004\",\"role_name\":\"gobby_agent_a1000000000040008000000000000004_1\"}",
+      "credential_generation": 1,
+      "directory_entries": [
+        "bootstrap.json"
+      ],
+      "execution_dir_mode": "0o700",
+      "expires_at": "2026-01-01T00:50:00+00:00",
+      "file_mode": "0o600",
+      "hub_conninfo": "postgresql://gobby_vector_hub:@redacted:hub_password@@127.0.0.1:60892/gobby_vector?options=-ctimezone%3DUTC",
+      "managed_execution_id": "a1000000-0000-4000-8000-000000000004",
+      "name": "conninfo_0",
+      "password": "@redacted:role_password@",
+      "path": "a1000000-0000-4000-8000-000000000004/bootstrap.json",
+      "role_name": "gobby_agent_a1000000000040008000000000000004_1",
+      "runtime_root_mode": "0o700",
+      "scoped_dsn": "user=gobby_agent_a1000000000040008000000000000004_1 password=@redacted:role_password@ dbname=gobby_vector host=127.0.0.1 port=60892 options=-ctimezone=UTC application_name=gobby-agent-a1000000-0000-4000-8000-000000000004"
+    },
+    {
+      "bytes": "{\"credential_generation\":1,\"database_url\":\"user=gobby_agent_a1000000000040008000000000000004_1 password=@redacted:role_password@ dbname=gobby_vector host=127.0.0.1 port=60892 options=-ctimezone=UTC application_name=gobby-agent-a1000000-0000-4000-8000-000000000004\",\"expires_at\":\"2026-01-01T00:50:00+00:00\",\"managed_execution_id\":\"a1000000-0000-4000-8000-000000000004\",\"role_name\":\"gobby_agent_a1000000000040008000000000000004_1\"}",
+      "credential_generation": 1,
+      "directory_entries": [
+        "bootstrap.json"
+      ],
+      "execution_dir_mode": "0o700",
+      "expires_at": "2026-01-01T00:50:00+00:00",
+      "file_mode": "0o600",
+      "hub_conninfo": "host=127.0.0.1 port=60892 dbname=gobby_vector user=gobby_vector_hub password=@redacted:hub_password@ options=-ctimezone=UTC",
+      "managed_execution_id": "a1000000-0000-4000-8000-000000000004",
+      "name": "conninfo_1",
+      "password": "@redacted:role_password@",
+      "path": "a1000000-0000-4000-8000-000000000004/bootstrap.json",
+      "role_name": "gobby_agent_a1000000000040008000000000000004_1",
+      "runtime_root_mode": "0o700",
+      "scoped_dsn": "user=gobby_agent_a1000000000040008000000000000004_1 password=@redacted:role_password@ dbname=gobby_vector host=127.0.0.1 port=60892 options=-ctimezone=UTC application_name=gobby-agent-a1000000-0000-4000-8000-000000000004"
+    }
+  ],
+  "description": "ManagedCredentialManager._scoped_dsn and _materialize_bootstrap outputs (storage/managed_credentials.py); synthetic values only",
+  "placeholder_values_hex": {
+    "hub_password": "61312d766563746f722d6875622d70617373776f7264",
+    "role_password": "61312d766563746f722d726f6c652d70617373776f7264"
+  }
+}

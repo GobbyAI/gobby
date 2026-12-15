@@ -42,6 +42,10 @@ class CronSessionError(RuntimeError):
     """A cron pipeline launch could not obtain its cron session."""
 
 
+class CronActionTimeout(RuntimeError):
+    """An action reached its configured cron deadline."""
+
+
 @dataclass(frozen=True)
 class ActionOutcome:
     """Normalized cron action result."""
@@ -156,7 +160,7 @@ class CronExecutor:
         try:
             return await asyncio.wait_for(action_factory(), timeout=timeout)
         except TimeoutError as exc:
-            raise RuntimeError(
+            raise CronActionTimeout(
                 f"{job.action_type} cron action timed out after {timeout:g}s"
             ) from exc
 
@@ -174,43 +178,7 @@ class CronExecutor:
         await self._run_db(self.storage.update_run, run.id, status="running", started_at=now)
         record_automation_event("cron", "fired")
 
-        outcome: ActionOutcome
-        # Cron actions are daemon-owned execution; their sends are admitted as the daemon's.
-        daemon_token = set_daemon_execution()
-        try:
-            raw_output: object
-            if job.action_type == "agent_spawn":
-                raw_output = await self._wait_for_action(
-                    job,
-                    lambda: self._execute_agent_spawn(job, run),
-                )
-            elif job.action_type == "pipeline":
-                raw_output = await self._wait_for_action(
-                    job,
-                    lambda: self._execute_pipeline(job, run),
-                )
-            elif job.action_type == "shell":
-                raw_output = await self._execute_shell(job)
-            elif job.action_type == "handler":
-                raw_output = await self._wait_for_action(
-                    job,
-                    lambda: self._execute_handler(job),
-                )
-            else:
-                raise ValueError(f"Unknown action_type: {job.action_type}")
-
-            outcome = self._coerce_action_result(raw_output)
-        except Exception as e:
-            logger.exception("Cron job %s (%s) failed", job.id, job.name)
-            captured = getattr(e, "output", None)
-            outcome = ActionOutcome(
-                status="failed",
-                output=captured if isinstance(captured, str) else None,
-                error=str(e),
-            )
-        finally:
-            reset_daemon_execution(daemon_token)
-
+        outcome = await self.run_action(job, run)
         completed_at = datetime.now(UTC).isoformat()
         updated = await self._run_db(
             self.storage.update_run,
@@ -232,6 +200,52 @@ class CronExecutor:
             terminal_outcome = "failed" if outcome.status == "failed" else "succeeded"
             record_automation_event("cron", terminal_outcome)
         return updated or run
+
+    async def run_action(
+        self,
+        job: CronJob,
+        run: CronRun,
+        *,
+        handler: Callable[[], Awaitable[object]] | None = None,
+        pipeline_timeout: Callable[[str], None] | None = None,
+        link_pipeline: Callable[[str, str], None] | None = None,
+    ) -> ActionOutcome:
+        """Run domain effects with daemon authority, leaving cron row updates to the caller."""
+        daemon_token = set_daemon_execution()
+        try:
+            raw_output: object
+            if job.action_type == "agent_spawn":
+                raw_output = await self._wait_for_action(
+                    job, lambda: self._execute_agent_spawn(job, run)
+                )
+            elif job.action_type == "pipeline":
+                raw_output = await self._wait_for_action(
+                    job,
+                    lambda: self._execute_pipeline(job, run)
+                    if pipeline_timeout is None and link_pipeline is None
+                    else self._execute_pipeline(
+                        job, run, pipeline_timeout=pipeline_timeout, link_pipeline=link_pipeline
+                    ),
+                )
+            elif job.action_type == "shell":
+                raw_output = await self._execute_shell(job)
+            elif job.action_type == "handler":
+                raw_output = await self._wait_for_action(
+                    job, handler or (lambda: self._execute_handler(job))
+                )
+            else:
+                raise ValueError(f"Unknown action_type: {job.action_type}")
+            return self._coerce_action_result(raw_output)
+        except Exception as exc:
+            logger.exception("Cron job %s (%s) failed", job.id, job.name)
+            captured = getattr(exc, "output", None)
+            return ActionOutcome(
+                status="failed",
+                output=captured if isinstance(captured, str) else None,
+                error=str(exc),
+            )
+        finally:
+            reset_daemon_execution(daemon_token)
 
     def _coerce_action_result(self, result: object) -> ActionOutcome:
         if isinstance(result, ActionOutcome):
@@ -452,7 +466,14 @@ class CronExecutor:
         error = result.get("error", "unknown")
         return ActionOutcome(status="failed", error=f"Agent spawn failed: {error}")
 
-    async def _execute_pipeline(self, job: CronJob, run: CronRun) -> ActionOutcome:
+    async def _execute_pipeline(
+        self,
+        job: CronJob,
+        run: CronRun,
+        *,
+        pipeline_timeout: Callable[[str], None] | None = None,
+        link_pipeline: Callable[[str, str], None] | None = None,
+    ) -> ActionOutcome:
         """Execute a pipeline action."""
         skipped = cast(
             ActionOutcome | None,
@@ -521,12 +542,37 @@ class CronExecutor:
                 {"name": pipeline.name, "error": "serialization failed"}
             )
 
-        execution = await self._run_db(
-            execution_manager.create_execution,
-            pipeline_name=pipeline.name,
-            inputs_json=json.dumps(inputs),
-            session_id=session_id,
-            definition_json=definition_snapshot,
+        def create_execution() -> str:
+            return cast(
+                str,
+                execution_manager.create_execution(
+                    pipeline_name=pipeline.name,
+                    inputs_json=json.dumps(inputs),
+                    session_id=session_id,
+                    definition_json=definition_snapshot,
+                ).id,
+            )
+
+        def create_and_link() -> str:
+            if execution_manager.db is not self.storage.db or link_pipeline is None:
+                raise CronSessionError("pipeline and cron require the same hub transaction")
+            from gobby.workflows.pipeline_state import ExecutionStatus
+
+            with self.storage.db.transaction():
+                execution_id = create_execution()
+                link_pipeline(execution_id, f"Pipeline dispatched: execution_id={execution_id}")
+                # The restart owner must see this admitted execution even if dispatch loses its reply.
+                if (
+                    execution_manager.update_execution_status(
+                        execution_id, status=ExecutionStatus.RUNNING
+                    )
+                    is None
+                ):
+                    raise CronSessionError("could not admit the linked pipeline execution")
+                return execution_id
+
+        execution_id = cast(
+            str, await self._run_db(create_and_link if link_pipeline else create_execution)
         )
 
         def _background() -> Coroutine[Any, Any, None]:
@@ -537,18 +583,19 @@ class CronExecutor:
                 inputs=inputs,
                 project_id=job.project_id,
                 cron_run_id=run.id,
-                execution_id=execution.id,
+                execution_id=execution_id,
                 pipeline_name=pipeline.name,
                 session_id=session_id,
                 project_ctx=project_ctx,
+                pipeline_timeout=pipeline_timeout,
             )
 
         return ActionOutcome(
             status="dispatched",
-            output=f"Pipeline dispatched: execution_id={execution.id}",
-            pipeline_execution_id=execution.id,
+            output=f"Pipeline dispatched: execution_id={execution_id}",
+            pipeline_execution_id=execution_id,
             background=_background,
-            background_name=f"cron-pipeline-{pipeline.name}-{execution.id[:8]}",
+            background_name=f"cron-pipeline-{pipeline.name}-{execution_id[:8]}",
         )
 
     def _pipeline_project_context(self, project_id: str) -> dict[str, Any]:
@@ -577,6 +624,7 @@ class CronExecutor:
         pipeline_name: str,
         session_id: str | None,
         project_ctx: dict[str, Any] | None,
+        pipeline_timeout: Callable[[str], None] | None = None,
     ) -> None:
         """Run a pre-created pipeline execution in the background."""
         from gobby.utils.project_context import reset_project_context, set_project_context
@@ -598,6 +646,9 @@ class CronExecutor:
             except ApprovalRequired:
                 return
             except Exception as e:
+                if isinstance(e, CronActionTimeout) and pipeline_timeout is not None:
+                    pipeline_timeout(str(e))
+                    return
                 logger.exception("Background pipeline '%s' failed: %s", pipeline_name, e)
                 try:
                     await self._run_db(
@@ -652,6 +703,29 @@ class CronExecutor:
                 record_automation_event("cron", "succeeded")
         finally:
             reset_project_context(token)
+
+    async def fail_owned_pipeline(self, project_id: str, execution_id: str, error: str) -> None:
+        """Apply a native cron timeout to the execution in its own project."""
+        pipeline_executor = self._pipeline_executor_for(project_id)
+        if pipeline_executor is None:
+            raise RuntimeError("pipeline_executor not configured for cron executor")
+        manager = pipeline_executor.execution_manager
+        if manager.project_id != project_id:
+            raise ValueError("pipeline executor does not own the cron project")
+
+        def fail_execution() -> None:
+            with manager.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT status FROM pipeline_executions WHERE id = %s AND project_id = %s"
+                    " FOR UPDATE",
+                    (execution_id, project_id),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("pipeline execution not found in cron project")
+                if row["status"] in ("pending", "running", "interrupted"):
+                    self._record_pipeline_execution_failure(pipeline_executor, execution_id, error)
+
+        await self._run_db(fail_execution)
 
     def _record_pipeline_execution_failure(
         self,

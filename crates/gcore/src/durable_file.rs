@@ -1,5 +1,4 @@
-//! The bootstrap file's sidecar lock and its durable replace, as Python's
-//! `gobby.utils.durable_file` takes and writes them (`exclusive_file_lock`, `durable_replace`).
+//! Bootstrap and export sidecar locks, and durable file replacement.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -8,20 +7,52 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// An exclusive lock on a file's `.<name>.lock` sidecar, released when dropped.
+/// An exclusive lock on an open file, released when dropped.
+///
+/// The drop unlocks before it closes. A child forked before its exec holds a copy of every open
+/// file description, so a lock released only by the close would stay held until that child execs.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: File,
+    file: File,
+}
+
+impl FileLock {
+    /// Wraps a file whose exclusive lock the caller has just taken.
+    pub fn from_locked(file: File) -> Self {
+        Self { file }
+    }
+
+    /// The locked file.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: `flock` reads only the descriptor, which `self.file` owns and keeps open
+            // here. A failed unlock leaves the close to release the lock, so it is ignored.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 /// Takes the exclusive sidecar lock for `path`: `.<name>.lock` in the same directory, created
 /// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
 #[cfg(unix)]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(&sibling(path, ".", ".lock")?)
+}
+
+/// Opens the exact lock path at mode 0600 and holds an exclusive flock until drop.
+#[cfg(unix)]
+pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
     use std::os::fd::AsRawFd as _;
 
-    let lock_path = sibling(path, ".", ".lock")?;
-    fs::create_dir_all(parent_of(path))?;
+    fs::create_dir_all(parent_of(lock_path))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -33,7 +64,7 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
     loop {
         // SAFETY: `flock` reads only the descriptor, which `file` owns and keeps open here.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(FileLock { _file: file });
+            return Ok(FileLock::from_locked(file));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -44,11 +75,110 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
 
 /// The bootstrap lock is unix-only; every other target refuses before the file is read.
 #[cfg(not(unix))]
-pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
+pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(path)
+}
+
+/// Exact-path file locking is unavailable on this platform.
+#[cfg(not(unix))]
+pub fn exclusive_lock_file(_lock_path: &Path) -> io::Result<FileLock> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the bootstrap lock is not supported on this platform",
     ))
+}
+
+/// Acquire the blocking sidecar lock shared with the JSONL exporter, preserving its mode.
+#[cfg(unix)]
+pub fn exclusive_export_file_lock(path: &Path) -> io::Result<FileLock> {
+    use std::os::fd::AsRawFd as _;
+
+    let lock_path = sibling(path, ".", ".lock")?;
+    fs::create_dir_all(parent_of(path))?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => File::open(&lock_path)?,
+        Err(error) => return Err(error),
+    };
+    loop {
+        // SAFETY: `file` owns the open descriptor for the duration of the blocking call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(FileLock::from_locked(file));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Acquire the same one-byte sidecar lock as the Windows JSONL exporter.
+#[cfg(windows)]
+pub fn exclusive_export_file_lock(path: &Path) -> io::Result<FileLock> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let lock_path = sibling(path, ".", ".lock")?;
+    fs::create_dir_all(parent_of(path))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.set_len(1)?;
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: `file` owns a synchronous handle, and the offset-zero OVERLAPPED
+    // structure remains live during the blocking lock of the first byte.
+    if unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileLock::from_locked(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn exclusive_export_file_lock(_path: &Path) -> io::Result<FileLock> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the export lock is not supported on this platform",
+    ))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn export_lock_preserves_existing_mode_and_serializes() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("records.jsonl");
+    let sidecar = directory.path().join(".records.jsonl.lock");
+    fs::write(&sidecar, []).unwrap();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o400)).unwrap();
+    let guard = exclusive_export_file_lock(&target).unwrap();
+    let other = File::open(&sidecar).unwrap();
+    assert!(!try_exclusive_lock(&other).unwrap());
+    assert_eq!(
+        fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    drop(guard);
+    assert!(try_exclusive_lock(&other).unwrap());
 }
 
 /// One non-blocking attempt at the exclusive lock on an open sidecar: `Ok(false)` while another

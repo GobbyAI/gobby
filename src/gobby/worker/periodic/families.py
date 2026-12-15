@@ -40,7 +40,7 @@ from gobby.llm.model_registry import ModelInfo
 from gobby.mcp_proxy import oauth_keepalive
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.worker.periodic.runtime import GroupDef, StepContext, StepDef
-from gobby.worker.periodic.schedule import Immediate
+from gobby.worker.periodic.schedule import FixedDelay, Immediate
 
 if TYPE_CHECKING:
     from gobby.code_index.community_labeler import CommunityLabeler
@@ -308,7 +308,8 @@ def _code_index_group(owner: object, config: Any) -> GroupDef | None:
     return GroupDef(
         name=CODE_INDEX,
         steps=(StepDef(name="code-index-maintenance", body=maintenance),),
-        first_run=Immediate(),
+        # One interval after the schedule, so a worker boot never starts a full reindex at once.
+        first_run=FixedDelay(config.code_index.maintenance_interval_seconds * 1000),
         capture=capture,
         next_delay_ms=next_delay_ms,
     )

@@ -29,8 +29,8 @@ fn vectors(document: &Value) -> &Vec<Value> {
     document["vectors"].as_array().expect("vectors array")
 }
 
-/// The shared file's size when this floor was set: 11 accept and 42 refuse vectors (53 in all).
-const MIN_VECTOR_COUNT: usize = 53;
+/// The shared file's size when this floor was set: 14 accept and 42 refuse vectors (56 in all).
+const MIN_VECTOR_COUNT: usize = 56;
 
 /// Fails unless the vector set holds at least `MIN_VECTOR_COUNT` vectors. An emptied or truncated
 /// file would otherwise pass the verdict loop without checking anything.
@@ -234,6 +234,48 @@ fn shared_ports_copy_equals_the_vector_file() {
     from_file.sort_unstable();
     copy.sort_unstable();
     assert_eq!(copy, from_file);
+}
+
+fn test_hub_url_on(port: u16) -> String {
+    format!("postgresql://gobby_test:gobby_test@127.0.0.1:{port}/gobby_test")
+}
+
+/// Across every port, the test-hub mode admits exactly the vector file's `test_hub_ports`.
+#[test]
+fn the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() {
+    let document = document();
+    let listed: Vec<u16> = document["test_hub_ports"]
+        .as_array()
+        .expect("test_hub_ports")
+        .iter()
+        .map(|port| u16::try_from(port.as_u64().expect("port")).expect("port fits u16"))
+        .collect();
+    let admitted: Vec<u16> = (1..=u16::MAX)
+        .filter(|port| check_test_hub(Some(&test_hub_url_on(*port)), &|_| None, None).is_ok())
+        .collect();
+    assert_eq!(admitted, listed);
+}
+
+#[test]
+fn third_and_fourth_test_hub_ports_are_admitted() {
+    let admitted = [60894, 60895].map(|port| {
+        let url = test_hub_url_on(port);
+        check_test_hub(Some(&url), &|_| None, None).is_ok()
+    });
+    assert_eq!(admitted, [true, true]);
+}
+
+#[test]
+fn adjacent_ports_are_refused_with_the_test_hub_range() {
+    for port in [60891, 60896] {
+        let refused = check_test_hub(Some(&test_hub_url_on(port)), &|_| None, None)
+            .expect_err("a port outside the test hub range");
+        assert_eq!(
+            (refused.rule, refused.detail.as_str()),
+            ("R3", "DATABASE_URL must use a port from 60892 to 60895"),
+            "port {port}"
+        );
+    }
 }
 
 #[test]

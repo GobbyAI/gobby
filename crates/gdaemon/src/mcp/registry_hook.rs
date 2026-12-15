@@ -1,0 +1,168 @@
+//! The one ordered place native tool families join the production gateway registry.
+//!
+//! `production_families` is the composer. Its `Vec` position is the contract: within a
+//! server, `ToolRegistry::new` lists a family's tools after every earlier family's
+//! tools, so discovery order is exactly this order. A chunk that contributes native tools
+//! adds one line here, at the position its plan names, in its own commit. No second
+//! composer exists. Rename or reorder a line only together with its owner.
+
+use std::sync::{Arc, OnceLock, Weak};
+
+use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
+use gobby_core::postgres_pool::Pool;
+use gobby_sessions::composer::ComposerReleasePort;
+use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments, write_fragments};
+use gobby_workflows::condition::rule_queries::QueryFuture;
+use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+
+use crate::front_door::sessions;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::mcp::intercept::NativeTools;
+
+/// The gateway's `NativeTools`, for a family composed before serve builds them.
+///
+/// `production_registry` puts one empty slot in `ServeDeps::services` before any family
+/// composes, so a family's routes and hooks read it with
+/// `FamilyContext::extension::<NativeToolsSlot>()`. Serve fills it once, before admission,
+/// from the `NativeTools` it inserts in the same bag (`fill_native_tools`). The slot holds
+/// them weakly, because `NativeTools` owns the registry that owns the families: `get` is
+/// `None` before the fill and after serve drops them, and a caller maps `None` to its own
+/// typed refusal.
+#[derive(Clone, Default)]
+pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
+
+impl NativeToolsSlot {
+    /// Read the gateway's operator tool classification for a hook pass.
+    pub fn tool_class_policy(&self) -> ToolClassPolicy {
+        let Some(tools) = self.get() else {
+            return ToolClassPolicy::default();
+        };
+        let registry = tools.registry();
+        ToolClassPolicy::new(
+            registry
+                .servers()
+                .flat_map(|(server, _)| registry.tools(server))
+                .filter(|tool| tool.terminal_control())
+                .map(|tool| tool.name()),
+        )
+    }
+
+    /// The filled tools, while serve still holds them.
+    pub fn get(&self) -> Option<Arc<NativeTools>> {
+        self.0.get()?.upgrade()
+    }
+
+    /// Points the slot at `tools`. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, tools: &Arc<NativeTools>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.0.set(Arc::downgrade(tools));
+    }
+}
+
+impl ToolRegistrations for NativeToolsSlot {
+    fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self.get().is_some_and(|tools| {
+                tools
+                    .registry()
+                    .tool(server, tool)
+                    .is_some_and(|registration| registration.read_only())
+            }))
+        })
+    }
+}
+
+/// Fills the bag's `NativeToolsSlot` from the bag's `NativeTools`, so the slot reaches the
+/// very instance every route reads. Serve calls it on the start context, before admission.
+pub fn fill_native_tools(ctx: &FamilyContext) {
+    if let (Some(slot), Some(tools)) = (
+        ctx.extension::<NativeToolsSlot>(),
+        ctx.extension::<NativeTools>(),
+    ) {
+        slot.fill(&tools);
+    }
+}
+
+/// What the production composer hands its contributors. A contributor that needs more
+/// adds a field here in its own commit.
+pub struct ServeDeps<'a> {
+    pub pool: Arc<Pool>,
+    /// The bag that becomes every route family's `FamilyContext` extensions.
+    ///
+    /// A tool family that shares a service with its routes builds the service once, keeps an
+    /// `Arc` of it, and inserts the same `Arc` here inside a wrapper type the family owns; a
+    /// route reads it back with `FamilyContext::extension::<Wrapper>()`. The bag holds one
+    /// value per type, so a second insert of the same type replaces the first: always insert
+    /// a named wrapper, never a bare `Arc<Pool>` or other shared type. A service that can
+    /// only be built after the registry (one that needs the registry itself) goes in as a
+    /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
+    pub services: &'a mut Extensions,
+    /// The terminal owner shared with the Sessions HTTP routes.
+    pub composer_release: Option<ComposerReleasePort>,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
+}
+
+/// The native tool families of the production gateway, in listing order.
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    production_families_with_broker(deps, None)
+}
+
+fn production_families_with_broker(
+    deps: &mut ServeDeps<'_>,
+    broker: Option<crate::websocket::broker::BroadcastBroker>,
+) -> Vec<Box<dyn ToolFamily>> {
+    // Python registers each write before the reads of its slot (create_task before
+    // get_task, add_dependency before get_dependency_tree).
+    let mut fragments = write_fragments(Arc::clone(&deps.pool));
+    fragments.extend(read_fragments(Arc::clone(&deps.pool)));
+    fragments.push(Fragment {
+        slot: Slot::HubCrossProjectSessions,
+        family: Box::new(sessions::hub_tools(&deps.pool)),
+    });
+    let mut families = compose(fragments);
+    let mut tools = sessions::tools(&deps.pool);
+    if let Some(port) = deps.composer_release.clone() {
+        tools = tools.with_composer_release(port);
+    }
+    families.push(Box::new(tools));
+    #[cfg(unix)]
+    families.push(crate::terminal_tools::family(
+        Arc::clone(&deps.pool),
+        deps.worker_ops.clone(),
+    ));
+    families.push(gobby_workflows::registry::contribute(
+        Arc::clone(&deps.pool),
+        deps.services,
+    ));
+    families.push(gobby_workflows::registry::contribute_session_tools(
+        Arc::clone(&deps.pool),
+        sessions::definition_capabilities(Arc::clone(&deps.pool)),
+    ));
+    families.push(crate::agent_tools::family(
+        Arc::clone(&deps.pool),
+        broker,
+        #[cfg(unix)]
+        deps.worker_ops.clone(),
+    ));
+    families
+}
+
+/// The production registry: an empty `NativeToolsSlot` in the bag, then
+/// `production_families` compiled by `ToolRegistry::new`.
+pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
+    deps.services.insert(NativeToolsSlot::default());
+    ToolRegistry::new(production_families(deps))
+}
+
+#[cfg(unix)]
+pub(crate) fn registry_with_broker(
+    deps: &mut ServeDeps<'_>,
+    broker: crate::websocket::broker::BroadcastBroker,
+) -> Result<ToolRegistry, RegistryError> {
+    deps.services.insert(NativeToolsSlot::default());
+    ToolRegistry::new(production_families_with_broker(deps, Some(broker)))
+}

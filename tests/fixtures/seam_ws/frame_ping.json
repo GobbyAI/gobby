@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "seam_ws_ping",
+  "kind": "ws",
+  "family": "seam_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7aee9040e8d116804c46043d0acb1ac1dfe610bb"
+  ],
+  "ledger_key": "WS message ping",
+  "invocation": {
+    "frames": [
+      "{\"type\":\"ping\"}"
+    ]
+  },
+  "response": [
+    "{\"type\": \"pong\", \"latency\": 0.0}"
+  ],
+  "normalizers": {},
+  "mask": []
+}

@@ -138,6 +138,7 @@ async fn update(
         content,
         tags,
         memory_type,
+        rationale: None,
     };
     apply(state, raw_id, id, scope, change).await
 }

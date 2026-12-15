@@ -17,6 +17,7 @@ use common::{
 };
 use futures_util::{SinkExt, StreamExt};
 use gobby_core::bootstrap::parse_hub_database_bootstrap;
+use gobby_core::write_fence::WriteFence;
 
 use gobby_daemon::{
     front_door::routes::{FAMILIES, RouteTable},
@@ -26,7 +27,7 @@ use gobby_daemon::{
         health::BackendState,
     },
     nodes::{
-        NativeRoutes,
+        HubNodes, NativeRoutes,
         channel::{self, AckOutcome},
         registry::{PersistOutcome, Registry},
     },
@@ -1812,6 +1813,119 @@ async fn replaced_channel_cannot_overwrite_successor_bookkeeping() -> Result<()>
         ack(&mut second, db.machine).await?;
         assert!(hub.nodes.registry.is_connected(db.machine));
         assert_eq!(db.row().await?.1.as_deref(), Some("pre-ack-new"));
+        Ok(())
+    })
+    .await
+}
+
+const FENCED_DEPLOYMENT: &str = "0123456789abcdef";
+
+/// A channel hub whose serve pool is bound to epoch 1. Every ping is due a heartbeat.
+async fn fenced_hub(db: &ChannelDb) -> Result<ChannelHub> {
+    db.admin
+        .batch_execute(&format!(
+            "CREATE TABLE {0}.deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL); \
+             GRANT SELECT ON {0}.deployment_runtime TO gobby_daemon_runtime; \
+             INSERT INTO {0}.deployment_runtime VALUES ('{FENCED_DEPLOYMENT}', 1)",
+            db.schema
+        ))
+        .await?;
+    let mut timing = channel_timing();
+    timing.heartbeat_write = Duration::ZERO;
+    let hub = channel_hub(db, timing).await?;
+    hub.nodes
+        .db
+        .rebind_fence(WriteFence::new(FENCED_DEPLOYMENT, 1));
+    Ok(hub)
+}
+
+/// Replaces epoch 1 with a second lifetime's and binds the serve pool to it.
+async fn admit_second_lifetime(db: &ChannelDb, nodes: &HubNodes) -> Result<()> {
+    db.admin
+        .batch_execute(&format!(
+            "UPDATE {}.deployment_runtime SET fencing_epoch = 2",
+            db.schema
+        ))
+        .await?;
+    nodes.db.rebind_fence(WriteFence::new(FENCED_DEPLOYMENT, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_ping_queued_across_a_rebind_writes_nothing_and_the_next_ping_writes() -> Result<()> {
+    channel_database(async |db| {
+        let hub = fenced_hub(db).await?;
+        let registry = &hub.nodes.registry;
+        let mut peer = open_channel(hub.addr).await?;
+        hello(&mut peer, "survivor").await?;
+        ack(&mut peer, db.machine).await?;
+        let admitted = db.row().await?;
+        let connection = registry.connection_id(db.machine).context("connection")?;
+
+        // The machine's gate is held here, so the ping's heartbeat waits on it.
+        let held = registry
+            .persist(db.machine, connection, async {
+                peer.send(PeerMessage::Ping(vec![1].into())).await?;
+                let pong = timeout(TIMEOUT, peer.next()).await?.context("pong")??;
+                assert_eq!(pong, PeerMessage::Pong(vec![1].into()));
+                admit_second_lifetime(db, &hub.nodes).await
+            })
+            .await;
+        assert!(matches!(held, PersistOutcome::Written(Ok(()))), "{held:?}");
+        // The gate is fair, so this read runs after the waiting heartbeat.
+        let PersistOutcome::Written(after) = registry
+            .persist(db.machine, connection, async { db.row().await })
+            .await
+        else {
+            anyhow::bail!("the channel did not survive the rebind");
+        };
+        assert_eq!(after?, admitted, "a queued ping wrote under the next epoch");
+
+        peer.send(PeerMessage::Ping(vec![2].into())).await?;
+        timeout(TIMEOUT, async {
+            let mut poll = tokio::time::interval(Duration::from_millis(5));
+            while db.row().await?.0 <= admitted.0 {
+                poll.tick().await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("a fresh ping on the surviving channel never wrote")??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_hello_queued_across_a_rebind_is_refused() -> Result<()> {
+    channel_database(async |db| {
+        let hub = fenced_hub(db).await?;
+        let registry = &hub.nodes.registry;
+        let mut first = open_channel(hub.addr).await?;
+        hello(&mut first, "first").await?;
+        ack(&mut first, db.machine).await?;
+        let admitted = db.row().await?;
+        let connection = registry.connection_id(db.machine).context("connection")?;
+
+        let mut second = open_channel(hub.addr).await?;
+        let held = registry
+            .persist(db.machine, connection, async {
+                hello(&mut second, "second").await?;
+                // The second channel registers as it queues its first heartbeat.
+                timeout(TIMEOUT, async {
+                    let mut poll = tokio::time::interval(Duration::from_millis(5));
+                    while registry.connection_id(db.machine) == Some(connection) {
+                        poll.tick().await;
+                    }
+                })
+                .await?;
+                admit_second_lifetime(db, &hub.nodes).await
+            })
+            .await;
+        assert!(matches!(held, PersistOutcome::Written(Ok(()))), "{held:?}");
+        close_code(&mut second, 1011).await?;
+        assert_eq!(db.row().await?, admitted);
         Ok(())
     })
     .await

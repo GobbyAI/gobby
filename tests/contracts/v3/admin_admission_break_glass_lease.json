@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_break_glass_lease",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP POST /api/admin/lease/handoff",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/lease/handoff",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "handoff": "accepted"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": [
+        {
+          "source": "lease_handoff",
+          "intent": "stop",
+          "sender_pid": "@mask@",
+          "timestamp": "@mask@",
+          "details": {
+            "sender_argv": "@mask@",
+            "sender_ppid": "@mask@",
+            "sender_cwd": "@mask@"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/side_effects/0/recorded/0/sender_pid",
+    "/side_effects/0/recorded/0/timestamp",
+    "/side_effects/0/recorded/0/details/sender_argv",
+    "/side_effects/0/recorded/0/details/sender_ppid",
+    "/side_effects/0/recorded/0/details/sender_cwd"
+  ]
+}

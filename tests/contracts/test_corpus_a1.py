@@ -322,7 +322,10 @@ def test_config_values_patch_uses_seq_rank() -> None:
 
 
 def test_a1_cases_pass_send_policy() -> None:
-    policy = _policy()
+    families = pilot_policy.load_family_policies()
+    policy = pilot_policy.effective_policy(
+        _policy(), {name: families[name] for name in FAMILIES if name in families}
+    )
     tools = _known_tools(policy)
     activation = [(p["method"], p["route"]) for p in policy["routes"]["activation"]]
     refused: list[str] = []

@@ -1,4 +1,4 @@
-version: "3.0.0"
+version: "3.0.1"
 tags: [roles, runbook, enforcement, gobby]
 
 # Definitions select this policy group and exclude the permissions they grant.
@@ -64,7 +64,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?pipelines\\s+run\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?pipelines\\s+run\\b"
         reason: >-
           Only the Orchestrator launches pipelines, and the Assistant only while the
           Orchestrator is down: a pipeline's steps run outside seat rules. Runbooks
@@ -79,7 +79,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?agents\\s+spawn\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?agents\\s+spawn\\b"
         reason: >-
           Seats do not spawn agents from the shell. Agents start through
           gobby-agents spawn_agent or a runbook; seats without that authority send

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::periodic::AdmissionDeps;
 use crate::periodic::driver::{Backoff, PeriodicRequest, PortError, WorkerPort};
-use crate::periodic::registry::{GroupSpec, Registry};
+use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 /// One segment of a group's plan for the generation, as `periodic.schedule` returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub(crate) struct Admission {
 
 /// The first slot `spec` needs that is missing from `succeeded`. `None` when the group
 /// passes its gates; `Some(None)` when the group is not part of this daemon's lease.
-fn missing_slot(
+pub(crate) fn missing_slot(
     spec: &GroupSpec,
     succeeded: &BTreeSet<RecoverySlot>,
     deps: AdmissionDeps,
@@ -62,21 +62,19 @@ fn missing_slot(
 
 /// Admits `generation`: evaluates each op group's slot gates against `succeeded`, sends
 /// `periodic.schedule`, and returns the groups the worker built. Returns `None` when the
-/// schedule exchange ends without a usable reply; no group starts then.
+/// schedule exchange ends without a usable reply, or when a worker row in the reply
+/// disagrees with the advertised bound natives; no group starts then.
 pub(crate) async fn admit_generation(
     generation: u64,
     port: &dyn WorkerPort,
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
-    gate: Option<(crate::front_door::worker_admission::AdmissionHandle, u64)>,
 ) -> Option<Admission> {
-    if let Some((admission, round)) = gate {
-        admission.wait_open(round).await.ok()?;
-    }
+    let specs = registry.groups();
     let mut gated = Vec::new();
-    for (index, spec) in registry.groups().iter().enumerate() {
-        if spec.is_native_only() {
+    for (index, spec) in specs.iter().enumerate() {
+        if spec.origin != GroupOrigin::WorkerRow {
             continue;
         }
         match missing_slot(spec, succeeded, deps) {
@@ -88,7 +86,11 @@ pub(crate) async fn admit_generation(
         }
     }
 
-    let reply = schedule(generation, port, registry.bound_natives()).await?;
+    // The same list goes in the request and into the agreement check below. On a worker row
+    // whose ready receipt refuses this generation, the receipt owner's cohort, or the owner
+    // alone, is advertised unbound for it.
+    let bound = registry.advertised_natives(generation);
+    let reply = schedule(generation, port, &bound).await?;
     let Some(built) = parse_schedule(&reply) else {
         tracing::warn!(
             generation,
@@ -96,10 +98,24 @@ pub(crate) async fn admit_generation(
         );
         return None;
     };
+    if let Some(spec) = specs.iter().find(|spec| {
+        spec.origin == GroupOrigin::WorkerRow
+            && built
+                .get(spec.group.as_str())
+                .is_some_and(|(_, kinds)| *kinds != expected_kinds(spec, &bound))
+    }) {
+        tracing::warn!(
+            generation,
+            group = %spec.group,
+            "schedule_reply_disagrees: the worker's segment plan does not match the \
+             advertised bound natives; no group starts"
+        );
+        return None;
+    }
 
     let mut groups = Vec::new();
     for index in gated {
-        let Some(spec) = registry.groups().get(index) else {
+        let Some(spec) = specs.get(index) else {
             continue;
         };
         match built.get(spec.group.as_str()) {
@@ -134,13 +150,13 @@ pub(crate) async fn admit_generation(
 async fn schedule(
     generation: u64,
     port: &dyn WorkerPort,
-    bound_natives: Vec<String>,
+    bound_natives: &[String],
 ) -> Option<Value> {
     let mut backoff = Backoff::new();
     loop {
         let request = PeriodicRequest::Schedule {
             generation,
-            bound_natives: bound_natives.clone(),
+            bound_natives: bound_natives.to_vec(),
         };
         match port.request(request).await {
             Ok(delivered) => return Some(delivered.reply),
@@ -155,6 +171,25 @@ async fn schedule(
             }
         }
     }
+}
+
+/// The segment kinds a worker row must have, given the bound natives the request advertised:
+/// its ordered steps, each bound one as its own native segment and each run of the others as
+/// one Python segment, as the worker partitions the row.
+fn expected_kinds(spec: &GroupSpec, bound: &[String]) -> Vec<Option<String>> {
+    let mut kinds = Vec::new();
+    let steps = spec.segments.iter().flat_map(|segment| match segment {
+        SegmentSpec::Python { steps } => steps.as_slice(),
+        SegmentSpec::Native { step, .. } => std::slice::from_ref(step),
+    });
+    for step in steps {
+        if bound.contains(step) {
+            kinds.push(Some(step.clone()));
+        } else if kinds.last() != Some(&None) {
+            kinds.push(None);
+        }
+    }
+    kinds
 }
 
 /// Each built group's first run and segment kinds (`None`: Python, `Some(step)`: native),

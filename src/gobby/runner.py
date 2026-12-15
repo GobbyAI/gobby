@@ -107,6 +107,8 @@ silence_http_client_loggers()
 
 logger = logging.getLogger(__name__)
 
+RETIRED_RUNNER_REFUSAL = "The Python runner has been retired. Start Gobby through gdaemon."
+
 
 async def _run_blocking_startup_phase(
     function: Callable[..., None], *args: Any, **kwargs: Any
@@ -288,7 +290,11 @@ class GobbyRunner:
                 init_startup_content,
                 open_storage_and_config,
             )
-            from gobby.worker.gate import phase_scope, worker_gate_active
+            from gobby.worker.gate import (
+                phase_scope,
+                should_check_bundled_content,
+                worker_gate_active,
+            )
             from gobby.worker.phase_ids import InitPhase
 
             self.worker_form = worker_gate_active()
@@ -304,7 +310,9 @@ class GobbyRunner:
             async with phase_scope(InitPhase.CONTENT_REFUSAL, self):
                 # The refusal asks Git, so it runs off the loop, ahead of every bundled
                 # publish (#22829).
-                if refusal := await asyncio.to_thread(bundled_content_refusal, self):
+                if should_check_bundled_content() and (
+                    refusal := await asyncio.to_thread(bundled_content_refusal, self)
+                ):
                     raise StartRefusal(refusal)
             async with phase_scope(InitPhase.STARTUP_CONTENT, self):
                 await _run_blocking_startup_phase(init_startup_content, self)
@@ -414,16 +422,21 @@ async def run_gobby(
     from gobby.cli.utils import get_gobby_home
     from gobby.config.bootstrap import load_bootstrap, node_daemon_refusal, resolve_bootstrap_path
     from gobby.deployment import deployment_token
-    from gobby.runner_backend import supervisor_fd, watch_supervisor
-    from gobby.runner_init import StartRefusal
+    from gobby.runner_backend import read_supervisor_pipe, supervisor_fd, watch_supervisor
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
+    from gobby.start_refusal import StartRefusal
+    from gobby.storage.hub import write_fence
     from gobby.storage.schema_contract import SchemaVerifyRefusal, verify_schema
     from gobby.utils.break_glass import ensure_break_glass_credential
     from gobby.utils.dependency_requirements import unsupported_platform_error
     from gobby.utils.local_token import bind_daemon_bootstrap, daemon_bootstrap_path
     from gobby.utils.machine_id import require_machine_id
 
+    if worker is not None:
+        # Armed first, before any runner pool exists, with the epoch of the lease gdaemon
+        # held at spawn: every runner pool then fences its writes against it.
+        write_fence.arm(worker.fencing_epoch)
     try:
         bootstrap = load_bootstrap(
             str(config_path) if config_path else None, resolve_database_url=True
@@ -452,7 +465,9 @@ async def run_gobby(
             bootstrap.database_url,
             machine_id=require_machine_id(),
             deployment_token=deployment_token(),
+            expected_epoch=worker.fencing_epoch,
         )
+        from gobby.providers.version_gate import probe_and_publish_agy_support
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
 
@@ -463,8 +478,13 @@ async def run_gobby(
             await asyncio.to_thread(ensure_break_glass_credential, credential_home)
         except Exception:
             logger.warning("Could not create break-glass credential", exc_info=True)
+        # Only for the write token, which the native WebSocket bind proves. The pipe's end stops
+        # nothing here: gdaemon stops a worker through its channel and writes the stop markers.
+        token_reader = asyncio.create_task(read_supervisor_pipe(), name="supervisor-token")
         try:
             await asyncio.to_thread(worker_lease.bind)
+            # The worker's HTTP startup refuses to run until this has published a record.
+            await probe_and_publish_agy_support()
             await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
         except asyncio.CancelledError:
             # http_serve cancels this task when its bound listener ends unannounced. That
@@ -477,6 +497,9 @@ async def run_gobby(
             raise SystemExit(1) from None
         finally:
             worker_lease.release()
+            token_reader.cancel()
+            with suppress(asyncio.CancelledError):
+                await token_reader
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:
@@ -673,14 +696,10 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
         for name in ("GOBBY_SERVICE_LAUNCH", "GOBBY_SERVICE_NONCE", "GOBBY_SINGLETON_LOCK_FD"):
             os.environ.pop(name, None)
 
-    # Must precede any torch import (torch is lazy, voice-only): PyTorch's
-    # default MPS high watermark is 1.7x Metal's recommended working set,
-    # which lets unified-memory allocations balloon past physical RAM.
-    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.8")
     _raise_fd_limit()
 
     from gobby.runner_backend import take_front_door_secret, take_supervisor_fd
-    from gobby.runner_init import StartRefusal
+    from gobby.start_refusal import StartRefusal
     from gobby.utils.spawn import seal_inherited_descriptors
     from gobby.worker.channel import take_worker_boot
 
@@ -703,6 +722,18 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
         print(refusal, file=sys.stderr)
         sys.exit(78)
 
+    # gdaemon owns the daemon: an unmarked start is the retired full runner, so it
+    # refuses before either owner is constructed.
+    if worker is None:
+        print(RETIRED_RUNNER_REFUSAL, file=sys.stderr)
+        sys.exit(78)
+
+    # Own the root stderr handler before the MCP SDK's basicConfig, a no-op once the root
+    # has a handler, would install its rich renderer; the level matches the SDK's INFO.
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
     try:
         asyncio.run(
             run_gobby(config_path=config_path, verbose=verbose, worker=worker),
@@ -722,8 +753,16 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
 
 def _standalone_main(config_path: Path | None = None, verbose: bool = False) -> None:
     """Own process termination only for the module's standalone entry point."""
+    run_standalone(lambda: main(config_path=config_path, verbose=verbose))
+
+
+def run_standalone(body: Callable[[], None]) -> None:
+    """Run ``body`` as the process's whole life, then end it without module finalization.
+
+    Every process ``python -m gobby.runner`` starts, the marked worker included, ends here.
+    """
     try:
-        main(config_path=config_path, verbose=verbose)
+        body()
     except BaseException as exc:
         # Hard exit bypasses the interpreter's usual uncaught-exception report.
         if isinstance(exc, SystemExit):

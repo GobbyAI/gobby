@@ -311,9 +311,9 @@ def create_cron_router(server: "HTTPServer") -> APIRouter:
                         headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
                     ) from exc
                 except CronRunRejected as exc:
-                    status_code = 409 if exc.code == "cron_job_already_running" else 429
+                    conflict = exc.code in {"cron_job_already_running", "cron_job_native_owned"}
                     raise HTTPException(
-                        status_code=status_code,
+                        status_code=409 if conflict else 429,
                         detail={"code": exc.code, "message": str(exc)},
                     ) from exc
                 if not run:

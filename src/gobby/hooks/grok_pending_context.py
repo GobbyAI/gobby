@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 BRIEFING_VARIABLE = "grok_pending_briefing"
 TURN_CONTEXT_VARIABLE = "grok_pending_turn_context"
 DELIVERY_VARIABLE = "grok_pending_delivery"
+PLAN_DELIVERED = "plan_skill_directive_delivered"
 
 BRIEFING_MAX_COMPONENTS = 64
 P2P_MAX_PER_SELECTION = 16
@@ -57,6 +58,7 @@ class PendingContextComponent(TypedDict):
     text: str
     message_ids: list[str]
     staged_effects: NotRequired[dict[str, Any]]
+    plan_directive: NotRequired[str]
     # Labeled contributors whose separator join equals ``text``.
     parts: NotRequired[list[ContextPart]]
 
@@ -141,6 +143,9 @@ def _components(value: object) -> list[PendingContextComponent]:
         staged = item.get("staged_effects")
         if isinstance(staged, dict) and staged:
             result[-1]["staged_effects"] = staged
+        directive = item.get("plan_directive")
+        if isinstance(directive, str) and directive:
+            result[-1]["plan_directive"] = directive
         parts = _stored_parts(item.get("parts"), text)
         if parts:
             result[-1]["parts"] = parts
@@ -196,6 +201,100 @@ def _component_parts(components: Sequence[PendingContextComponent]) -> list[Cont
 def _keep_first_directive(text: str, directive: str, keep: bool) -> str:
     before, _, after = text.partition(directive)
     return before + (directive if keep else "") + after.replace(directive, "")
+
+
+def _plan_directive() -> str:
+    return skill_fetch_directive("gobby:references/plan/overview.md")
+
+
+def _is_plan_contributor(label: str, text: str, directive: str) -> bool:
+    return label.startswith("skill:") and text == directive
+
+
+def _plan_origin(component_id: str) -> str:
+    if not component_id.startswith("page:"):
+        return component_id
+    length, _, tail = component_id[5:].encode().partition(b":")
+    try:
+        end = int(length)
+        number, total = tail[end + 1 :].split(b":", 1)
+        if end >= 0 and tail[end : end + 1] == b":" and 1 <= int(number) <= int(total) > 1:
+            return tail[:end].decode()
+    except ValueError:
+        pass
+    return component_id
+
+
+def _clear_staged_plan_flag(component: PendingContextComponent) -> None:
+    effects = component.get("staged_effects", {})
+    updates = effects.get("session_variables")
+    if isinstance(updates, dict) and PLAN_DELIVERED in updates:
+        updated_effects = dict(effects)
+        updates = dict(updates)
+        updates.pop(PLAN_DELIVERED)
+        if updates:
+            updated_effects["session_variables"] = updates
+        else:
+            updated_effects.pop("session_variables")
+        component["staged_effects"] = updated_effects
+
+
+def _filter_plan_directives(
+    briefing: list[PendingContextComponent], variables: dict[str, Any]
+) -> None:
+    needs_plan = bool(variables.get("plan_mode")) and not variables.get(PLAN_DELIVERED)
+    keep_origin = None
+    kept_contributor = False
+    legacy_directive = _plan_directive()
+    for component in briefing:
+        directive = component.get("plan_directive")
+        if directive:
+            origin = _plan_origin(component["id"])
+            if needs_plan:
+                keep_origin = origin
+                needs_plan = False
+            keep = keep_origin == origin
+            rewritten = []
+            for label, part in component.get("parts", []):
+                if _is_plan_contributor(label, part, directive):
+                    if not keep or kept_contributor:
+                        continue
+                    kept_contributor = True
+                rewritten.append((label, part))
+            if "parts" in component:
+                component["parts"] = rewritten
+                component["text"] = CONTEXT_SEPARATOR.join(part for _, part in rewritten)
+            if not keep:
+                component.pop("plan_directive")
+                _clear_staged_plan_flag(component)
+            continue
+
+        # Pending rows created before the marker was added still use the Python
+        # flush path until the activation check confirms that they are drained.
+        effects = component.get("staged_effects", {})
+        updates = effects.get("session_variables", {})
+        if not isinstance(updates, dict) or not updates.get(PLAN_DELIVERED):
+            continue
+        if legacy_directive not in component["text"]:
+            continue
+        if "parts" in component:
+            keep = needs_plan
+            rewritten = []
+            for label, part in component["parts"]:
+                if legacy_directive in part:
+                    part = _keep_first_directive(part, legacy_directive, keep)
+                    keep = False
+                if part.strip():
+                    rewritten.append((label, part))
+            component["parts"] = rewritten
+            component["text"] = CONTEXT_SEPARATOR.join(part for _, part in rewritten)
+        else:
+            component["text"] = _keep_first_directive(
+                component["text"], legacy_directive, needs_plan
+            )
+        if not needs_plan:
+            _clear_staged_plan_flag(component)
+        needs_plan = False
 
 
 def _inbox_path(envelope_id: str) -> Path:
@@ -273,6 +372,10 @@ def stash_response(
     staged = merge_staged_payloads(
         staged if isinstance(staged, dict) else {}, peek_worker_staging()
     )
+    updates = staged.get("session_variables")
+    directive = (
+        _plan_directive() if isinstance(updates, dict) and updates.get(PLAN_DELIVERED) else ""
+    )
     is_briefing = bool(
         event.event_type == HookEventType.SESSION_START
         or event.metadata.get("_session_just_materialized")
@@ -306,6 +409,8 @@ def stash_response(
         }
         if staged:
             component["staged_effects"] = staged
+        if directive and any(_is_plan_contributor(label, part, directive) for label, part in parts):
+            component["plan_directive"] = directive
         if is_briefing:
             if len(components) >= BRIEFING_MAX_COMPONENTS:
                 logger.error(
@@ -481,38 +586,7 @@ def _flush_plan(
 
     briefing = _components(variables.get(BRIEFING_VARIABLE))
     turn_context = _components(variables.get(TURN_CONTEXT_VARIABLE))
-    # Passive prompts can wait across a mode change or queue before the first
-    # receipt. Deliver the canonical directive once for the current period,
-    # preserving the other text and receipt effects in each mixed component.
-    directive = skill_fetch_directive("gobby:references/plan/overview.md")
-    needs_plan = bool(variables.get("plan_mode")) and not variables.get(
-        "plan_skill_directive_delivered"
-    )
-    for component in briefing:
-        effects = component.get("staged_effects", {})
-        updates = effects.get("session_variables", {})
-        if not isinstance(updates, dict) or not updates.get("plan_skill_directive_delivered"):
-            continue
-        if directive not in component["text"]:
-            continue
-        if "parts" in component:
-            keep = needs_plan
-            rewritten: list[ContextPart] = []
-            for label, part in component["parts"]:
-                if directive in part:
-                    part = _keep_first_directive(part, directive, keep)
-                    keep = False
-                if part.strip():
-                    rewritten.append((label, part))
-            component["parts"] = rewritten
-            component["text"] = CONTEXT_SEPARATOR.join(part for _, part in rewritten)
-        else:
-            component["text"] = _keep_first_directive(component["text"], directive, needs_plan)
-        if not needs_plan:
-            updates = dict(updates)
-            updates.pop("plan_skill_directive_delivered")
-            component["staged_effects"] = {**effects, "session_variables": updates}
-        needs_plan = False
+    _filter_plan_directives(briefing, variables)
     remaining = [
         component
         for component in briefing
@@ -539,15 +613,28 @@ def _flush_plan(
     # Grok reads only the top-level decision; a bare permission_decision is not a gate.
     real_gate = response.decision in {"block", "deny"}
     envelope_id = _source_envelope_id(event)
-    marker_absent = bool(envelope_id and envelope_terminal_response(envelope_id) is None)
-
     if is_pretool:
         # Grok clips a denied call's reason to ~256 characters and drops its
         # additionalContext, so pending text waits for an allowed call.
         denied = real_gate or response.permission_decision == "deny"
         if denied or not (briefing or turn_context):
             return None, changed
-        if not marker_absent or envelope_id is None:
+        if envelope_id and envelope_id.startswith("live-"):
+            components = [*briefing, *turn_context]
+            staged["grok_context_ids"] = [item["id"] for item in components]
+            messages = [mid for item in briefing for mid in item["message_ids"]]
+            if messages:
+                staged = merge_staged_payloads(
+                    staged,
+                    {
+                        "pending_message_ids": messages,
+                        "pending_message_session_id": _platform_session_id(event),
+                    },
+                )
+            return _FlushPlan(
+                "pretool_context", context_parts=_component_parts(components), staged_effects=staged
+            ), changed
+        if envelope_id is None or envelope_terminal_response(envelope_id) is not None:
             return None, changed
         if briefing:
             variables[DELIVERY_VARIABLE] = {
@@ -566,7 +653,7 @@ def _flush_plan(
         )
 
     if briefing:
-        if not marker_absent or envelope_id is None:
+        if envelope_id is None or envelope_terminal_response(envelope_id) is not None:
             return None, changed
         variables[DELIVERY_VARIABLE] = {
             "envelope_id": envelope_id,
@@ -589,6 +676,24 @@ def _flush_plan(
     if real_gate:
         return _FlushPlan("stop_turn", context_parts=_component_parts(turn_context)), True
     return _FlushPlan("drop"), True
+
+
+def acknowledge_context(
+    manager: SessionVariableManager, session_id: str, component_ids: set[str]
+) -> None:
+    """Remove only the Grok components represented in this acknowledged response."""
+
+    def mutate(variables: dict[str, Any]) -> tuple[None, bool]:
+        changed = False
+        for key in (BRIEFING_VARIABLE, TURN_CONTEXT_VARIABLE):
+            queued = _components(variables.get(key))
+            retained = [item for item in queued if item["id"] not in component_ids]
+            if len(retained) != len(queued):
+                variables[key] = retained
+                changed = True
+        return None, changed
+
+    manager._mutate_variables(session_id, mutate, keys=(BRIEFING_VARIABLE, TURN_CONTEXT_VARIABLE))
 
 
 def flush_response(
@@ -614,7 +719,7 @@ def flush_response(
             TURN_CONTEXT_VARIABLE,
             DELIVERY_VARIABLE,
             "plan_mode",
-            "plan_skill_directive_delivered",
+            PLAN_DELIVERED,
         ),
     )
     if plan is None or plan.kind == "drop":

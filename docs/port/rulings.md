@@ -701,14 +701,16 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       REC-MEMORY-COMMS, REC-CLI) finish as they are.
     - This amends ruling 38's second item for REC-WORKFLOWS only. Every family is still
       recorded before its Rust route is trusted; the recording moves into the porting chunk.
-41. No numeric caps without Josh's authorization, and load is his call (Josh, 2026-12-01
-    ~19:50 and ~19:58 CT, over Telegram). "No numeric caps unless authorized by me. You should
-    stop and alert me when load gets excessive. It should decrease dramatically once we're
-    off the python runner." and "You can make temporary calls based on load if I'm
-    unavailable, but they should persist as open questions."
-    - No session adds or raises a numeric cap, limit or bound (slot counts, timeouts, test or
-      gate bounds, resource sizes) on its own. Earlier that day: "18 isn't high load on this
-      machine".
+41. Load is Josh's call, and no session sets an arbitrary limit on the number of concurrent
+    builds (Josh, 2026-12-01 ~19:50 and ~19:58 CT, over Telegram; narrowed by him on
+    2026-12-03). "You should stop and alert me when load gets excessive. It should decrease
+    dramatically once we're off the python runner." and "You can make temporary calls based
+    on load if I'm unavailable, but they should persist as open questions."
+    - Scope, in his words (2026-12-03 ~14:52 CT): "Remove the line about caps. You keep
+      misinterpreting it. It's about setting arbitrary limitations on number of concurrent
+      builds." This ruling covers nothing else. Timeouts, loop and test bounds, sizes, ported
+      Python limits and native timers are judged on their merits and are never cited under
+      this ruling. Earlier: "18 isn't high load on this machine".
     - When load is excessive the port session stops adding work and alerts Josh. If he is
       unavailable it may make a temporary call, which stays listed as an open question until
       he rules on it.
@@ -734,3 +736,178 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       CP-TEMPLATE-CUT". An ORDER dependency gates the cut that activates the chunk.
       Josh retains ownership of activation order, reviews and cutovers. Existing
       review and cutover prerequisites and any explicit landing conditions still apply.
+44. Hook decisions do not wait on the inbox queue, and a decision hook with no verdict denies
+    on a spawned seat and warns on an unspawned one
+    (Josh, 2026-12-02 about 2:40 to 5:40 PM Central, in the port coordinator's terminal and over
+    Telegram to gobby#22918, and through his seat gobby#23087, which owns the fix under
+    #26147). Josh's words, verbatim and in order:
+    - "that sounds like the wrong design. hooks need to be fast. I don't care about whether a hook should have blocked but timed out because of the inbox if the core function of the hook is what we're sacrificing."
+    - "I told 23087 not to preserve hooks since I'm the only user"
+    - "spawned seats need to fail closed on hooks while the daemon is down. this isn't a spawned seat."
+    - "and we're not hardcoding a session in code"
+    - "In normal operation, after we've ported, we'll go back to runbooks. right now I'm not running them to remove friction while we're porting."
+    - "I'm not as hardcore about the hook taking longer than 250ms. It's a goal not a hard requirement, as long as the daemon is stable."
+    - "If we can improve latency great, otherwise good enough until the rust port is done is fine"
+    - "why do we need a one second stop? some hooks take longer than 1s to process"
+    - Asked whether to drop the one-second stop: "yeah fast as in not waiting on an inbox queue"
+    - "if a hook fails due to a timeout, it should fail closed"
+    - Asked which hooks that covers: "think about what we're trying to accomplish. what would a developer expect"
+    - "How does post-tool issue a block? That doesn't make sense"
+    - "Ok, I think we need to make a distinction between spawned seats and not spawned seats. spawned seats always need to fail closed on hook timeouts. seats that aren't spawned should fail open on timeouts with a warning."
+
+    The contract the port carries:
+    - A managed pre-tool request, and each provider's equivalent, goes straight to the daemon.
+      Its decision does not wait on the hook inbox queue.
+    - There is no one-second cutoff. The existing deadlines stay as they are: blocking effects,
+      then workflow evaluation, then the daemon adapter, then the ghook transport, each longer
+      than the one before. A p95 of 250 ms for an allowed call is a goal and gates nothing.
+    - A hook that decides whether an action may happen is PreToolUse with each provider's
+      equivalent, and PermissionRequest. When it gets no verdict by its deadline, the outcome
+      keys on the spawned flag only. On a spawned seat the hook denies: the denial is
+      host-native and says plainly that Gobby could not decide and the tool did not run. On an
+      unspawned seat the tool runs and a visible warning says Gobby could not decide. An
+      explicit deny binds every seat. A late result never authorizes or denies the call and a
+      stale decision is never replayed.
+    - A hook that observes or records never blocks: post-tool, post-tool batch, compaction,
+      subagent and model-switch events. Durable delivery carries the event.
+    - Daemon down (a connection failure): a spawned seat blocks with the existing "[Gobby]
+      Daemon down. Please wait." and keeps its allowlist of coordination and recovery calls. An
+      unspawned seat proceeds. The rule keys on the spawned flag only. No session, seat name or
+      designation appears in code.
+    - Codex PreModelRequest and PostModelRequest are retired. The transcript is the source for
+      per-turn model and token reporting. Lost and accepted: immediate per-attempt
+      notifications, including a failed attempt that Codex retries successfully. Claude's
+      model-switch hooks and AGY's invocation hooks are unchanged.
+    - Unchanged: rule denials, input rewrites, required context, WorktreeCreate, critical
+      session lifecycle hooks, Git hooks and human approval.
+
+    Coordinator's reading, open with Josh where marked:
+    - As landed in 5dc2dea024 (#26147), only a timeout follows the spawned and unspawned
+      split: the daemon adapter's timeout answer or a socket timeout. A response without the
+      daemon's evaluated marker, a malformed verdict and the daemon's `retry` answer refuse
+      the tool on every seat, with a host-native denial that says the tool did not run and to
+      retry the call. Josh's words name the timeout. The coordinator recommended that the
+      other three follow the split too. Open with Josh; the landed behavior stands until he
+      rules.
+    - Claude's UserPromptSubmit can reject a prompt. With no verdict it lets the prompt
+      through, so a stalled daemon never eats what the user typed. Open with Josh.
+    - A Stop hook with no verdict lets the turn end. Blocking it would trap a seat in a retry
+      loop. Open with Josh.
+    - Port seats are launched in panes and are unspawned only for the port. After it, seats are
+      spawned through runbooks and block while the daemon is down. Nothing is built for the
+      interim.
+    - Where this differs from Python at the oracle commit, the Rust port follows this ruling.
+      A recorded Python case that pins continue-on-retry or continue-on-timeout for a decision
+      hook, an inbox envelope on a pre-tool request, or either Codex model-request hook is
+      retired with a record line naming this ruling. A family recorded after the Python fix
+      landed already carries the new contract (ruling 40).
+    - Map: an edge from the hook chunks (HOOK-ENV, HOOK-1 and the adapter chunks after them) to
+      this ruling, and the model-request hooks leave the Codex adapter chunk's goal text.
+    - Rollout: gobby#23087 landed the Python and ghook changes. The port session (gobby#23088,
+      which replaced gobby#22918 on 2026-12-02) activates them in one cutover with its own
+      backup and restore test (ruling 36). That cutover bumps once every managed binary whose
+      source changed since the last one (ruling 29): gcode, gdaemon, ghook, gclient and gmcp.
+      Port seats are unspawned, so a timeout after the cutover runs the tool with a warning
+      and the cutover waits on no timeout count.
+45. The fancy-regex crate is a permanent dependency for patterns the regex crate refuses
+    (Josh, 2026-12-02 about 1:00 PM Central, over Telegram). Josh: "7 sittings , yes on Regex engine change"
+    The regex crate stays first. D33 records the fallback and the refusal of patterns that
+    neither engine accepts.
+46. The 24 checkpoint stops are grouped into seven sittings with the operator
+    (Josh, 2026-12-02 about 1:00 PM Central, over Telegram). Josh: "7 sittings , yes on Regex engine change"
+    The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
+    pre-delete with final, and node with post-clean. Each checkpoint retains its review,
+    evidence and approval.
+47. Engine code carries no runbook-specific concept, and teams are removed from the port
+    (Josh, 2026-12-14, through his helper gobby#23326, relayed by the coordinator gobby#23332
+    at 1:32 PM Central). Josh: "The agents still appear to be hardcoding runbook specific
+    concepts in code. Runbooks are custom and specific to user workflows. we provide rhe engine
+    and examples, but concepts like teams and team admission (not Microsoft Teams) need to be
+    further audited and removed. all we care about is whether the engine works and the yaml
+    validates. we have had so many commits addressing this issue and we still have agents
+    doing it. talk to 23332, get it fixed". On timing, earlier the same day at 12:29 PM
+    Central: "1. Rework, but after the rust runner cutover."
+    - Teams, team admission, team managers, plan-review or reviewer slots, seat hierarchy and
+      task-closure policy tied to a roster are example content. None of them belongs in `.rs`
+      or `.py` code, tests or comments, whatever it is named. Ruling 39 named the definitions;
+      this ruling extends it to the concepts they carry.
+    - What stays is generally useful engine operations (cancellation, task links, workspace
+      safety, authorization, lifecycle APIs) and generic validation of every example: syntax,
+      resolved tool and data references, and an engine dry run. Behavior tests use synthetic
+      definitions only.
+    - Every freeze note, static read and port handoff asks: "Would the behavior still make
+      sense if all example workflows, names and roles were absent?" A reader who answers no
+      returns HOLD. A name scan does not answer it.
+    - D10 and AG-5 are superseded (map-v2, "Changed on 2026-12-14"). Rust does not port
+      admit_team, check_runbook_seats, get_team or team_progress. The example pipelines,
+      agents, rules, skill text and fixtures that depend on those tools migrate first. The
+      providers are removed after that.
+    - The removal starts after the Rust runner cutover. Until then, nothing team-specific is
+      added to 0.9.0.
+
+48. Speech output engines (Josh, 2026-12-05, over Telegram to the port coordinator
+    gobby#23088). Item 8, about 11:06 AM Central (888ce482): "It needs to work as part of the
+    port". About 11:25 AM (4df3d119): "I was thinking we build our own version of Crane into
+    gobby-voice". At 12:10 PM (c16a6e55) he answered "Agreed." to the recommendation that
+    gobby-voice be its own supervised binary. At 12:54 PM (4f6c618d): "Push it", for the Crane fork branch. About 1:57 PM
+    (3625c8fb): "1. Yes" to the automatic weight download on first local speech, "2. Chatterbox
+    should be removed entirely" and "3. Yes" to `tts_device: cuda` running on the CPU. About
+    3:28 PM (a754c2ca): "We’re not using the python code for chatterbox so whenever is fine.
+    Probably before we build gobby-voice".
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Two engines sit behind VOICE's one text-to-speech trait. `tts_provider: local` runs Crane's
+      Qwen3-TTS in `gobby-voice`, its own binary, which the voice family installs, starts lazily
+      through S13's shared child port and supervises. The binary is built from crates/gvoice-engine
+      (package gobby-voice-engine) on GobbyAI/Crane at rev
+      412014a6d5019dada49b733fb7ab62bba0164d58, a Cargo git dependency. `crane` keeps the port of
+      tts_crane.py over HTTP at `voice.tts_crane_url`.
+    - gdaemon's dependency closure contains no Crane code and no candle. The family crate talks to
+      the binary only through crates/gvoice-wire, length-prefixed frames on the child's stdin and
+      stdout.
+    - The voice family downloads the Qwen3-TTS weights (about 2.52 GB) on first local speech. It
+      verifies each file against a pinned SHA-256 before publishing it and again before every
+      spawn. The engine makes no network request. The approval covers the download, not a new
+      host: the weight byte host is verified before the download commit.
+    - Chatterbox is removed entirely: no alias, no native mention, no migration (AGENTS.md rule
+      10). A stored `chatterbox` value gets the unknown-provider status like any other unknown
+      value. Task 26186 removed the Python engine, its load guard, the chatterbox-tts dependency,
+      the UI option and the three Chatterbox-only keys (72319b6b1f, 2026-12-06), and it made
+      `crane` the default. VOICE's activation commit at CP-WAVE3-CUT makes `local` the default and
+      offers both values in Settings.
+    - `tts_device: cuda` runs on the CPU, a recorded limitation. VOICE builds no CUDA feature. macOS
+      arm64 runs on Metal. macOS x64, Linux and Windows run on the CPU, with one record line each.
+      Windows is compile-checked only (ruling 31, task 26184).
+    - D107's speech-to-text half stands: whisper-rs 0.16.0 in gvoice inside gdaemon, ffmpeg through
+      S13, and OpenAI-compatible endpoints. Nothing of speech-to-text moves into `gobby-voice`.
+    - This supersedes D107's text-to-speech half and its CP-FINAL-CUT default, option and key
+      items. CP-FINAL-CUT keeps `voice.tts_device`, which the local engine reads. Sources:
+      session-23088/josh-decisions-dec5.md and session-22918/VOICE/amendment-dec5-own-binary.md,
+      amendment-dec5-remove-chatterbox.md.
+
+49. Family checkpoint cuts (Josh, 2026-12-14, over Telegram to the port coordinator
+    gobby#23332): At 1:23 PM Central, asked whether the coordinator should run each family's
+    cutover once its proof was green and its backup was restore-tested, Josh answered
+    "1. You do it. As long as we have a valid pgdump and a push before we are good." At about
+    4:34 PM Central, he said "1. Yes. We should be doing this with strangler fig pattern. The more
+    code we port to rust the less problems we have with python. Everything runs faster." At about
+    4:35 PM Central, he said "Not just port, make live." At 4:41 PM Central, the coordinator asked
+    "1. Should each ready family be its own checkpoint, with me approving and running its cut
+    after a restore-tested dump and a push? Checkpoint cuts are yours today; until you answer, I
+    run only the runner cutover." and "2. Should the one Compare day before each native cut stay?
+    If you say drop it, families go live the day they are ready." At about 4:43 PM Central, Josh
+    answered "1. Yes" and "2. No."
+
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Each ready family is its own checkpoint. The port coordinator approves and runs its cut
+      once the dormant code has landed, its activation dependencies are met and its proof is
+      green. Before each cut, the coordinator takes and restore-tests a full PostgreSQL hub dump
+      per [backup.md](backup.md) and pushes `0.9.0` with verification enabled.
+    - Drop the required live Compare day before a family's native cut. The family goes live
+      when ready. The parity proof, corpus replay and forward rehearsal still apply.
+    - Non-family checkpoint cuts, daemon restarts outside a cut, guard toggles and restores into
+      the live hub remain under Josh's authority.
+    - For ready-family cuts, this supersedes ruling 14's separate go/no-go review pause with Josh
+      and the corresponding reference to ruling 14 in ruling 20. The family cut is still a
+      checkpoint cutover for binary promotion and schema steps. It supersedes D13's live Compare
+      day and the provision that retained it in ruling 36. Ruling 36 already superseded ruling
+      14's rollback provisions and continues to govern fix-forward, backups and recovery.

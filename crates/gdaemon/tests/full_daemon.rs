@@ -24,6 +24,8 @@ use gobby_test_support::http_sender::{
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url, operator_home};
 use serde_json::{Value, json};
 
+use super::common::rust_serve;
+
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
@@ -579,6 +581,48 @@ fn start_serves_auth_status_and_tears_down() {
     assert!(!report.processes_alive_at_drop);
 }
 
+/// How long a Rust-mode serve may take to open its first generation.
+const ADMISSION_WAIT: Duration = Duration::from_secs(60);
+
+fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + ADMISSION_WAIT;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
+fn admission_open(daemon: &FullDaemon) -> bool {
+    agent()
+        .get(&format!("{}/api/health", daemon.front_door()))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .call()
+        .ok()
+        .and_then(|response| response.into_json::<Value>().ok())
+        .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
+}
+
+/// The gdaemon binary itself, at its compiled default, serves the Rust runner: its worker shakes
+/// hands and the generation's admission opens.
+#[test]
+fn the_default_serve_opens_admission() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start_daemon().expect("the full daemon starts");
+    assert!(
+        wait_for(|| admission_open(&daemon)),
+        "the default serve opened its generation's admission"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
 /// `GET /api/auth/status` with `key` as the bearer: the status and the `authenticated` field.
 fn auth_status_with(daemon: &FullDaemon, key: &str) -> (u16, Value) {
     let url = format!("{}/api/auth/status", daemon.front_door());
@@ -617,7 +661,7 @@ fn resource_trackers_in(groups: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// A hard-killed daemon (default gdaemon, Python mode) relaunches on the same home and run
+/// A hard-killed daemon (default gdaemon, Rust mode) relaunches on the same home and run
 /// database: the operator key minted before the kill still authenticates, and the worker is new.
 /// Before any derivation the daemon owns no resource tracker, so the kill leaks no semaphore.
 #[test]
@@ -851,6 +895,11 @@ fn start_sweeps_dead_pid_database() {
 fn dormancy_v2_13_cases_replay_unchanged() {
     let Some(_url) = test_hub() else { return };
     let daemon = start_daemon().expect("the full daemon starts");
+    // The grant handshake is a POST, which the front door refuses until admission opens.
+    assert!(
+        wait_for(|| admission_open(&daemon)),
+        "the generation's admission never opened"
+    );
     let manifest = load_manifest();
     let cases = load_all_cases(&manifest);
     let credentials = Credentials {
@@ -859,16 +908,41 @@ fn dormancy_v2_13_cases_replay_unchanged() {
     };
     let client = agent();
     let mut replayed: Vec<&str> = Vec::new();
+    let mut differences: Vec<String> = Vec::new();
     for case in &cases {
         let name = case["name"].as_str().expect("case name");
         if !DORMANCY_CASES.contains(&name) {
             continue;
         }
-        let captured = send_case(&client, &daemon.front_door(), case, &credentials)
+        let mut captured = send_case(&client, &daemon.front_door(), case, &credentials)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        classify_response(case, captured).unwrap_or_else(|diff| panic!("{diff}"));
+        if name == "health_ok" {
+            // Rust mode adds this object to the recorded health body
+            // (docs/contracts/worker-protocol.md, the admission report).
+            let added = captured["response"]["body"]
+                .as_object_mut()
+                .and_then(|body| body.remove("gdaemon"));
+            assert_eq!(
+                added,
+                Some(json!({
+                    "admission": {
+                        "generation": 1,
+                        "state": "open",
+                        "failing_slot": null,
+                        "incomplete_generations": 0,
+                        "opened_worker_live": true,
+                    },
+                    "degraded": [],
+                })),
+                "the object Rust mode adds to the health body"
+            );
+        }
+        if let Err(difference) = classify_response(case, captured) {
+            differences.push(difference);
+        }
         replayed.push(name);
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
     assert_eq!(
         replayed, DORMANCY_CASES,
         "the 13 cases replay in manifest order"
@@ -882,7 +956,6 @@ mod rust_runner_periodic {
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_daemon::periodic::{SegmentSpec, steps};
 
-    const WAIT: Duration = Duration::from_secs(60);
     const CRON_STEP: &str = "cron_startup_reconcile";
     const AGED: &str = "gobby_test_0_1_aged_38be174d";
     const OBSERVER: &str = r#"
@@ -914,33 +987,14 @@ main()
         test_hub().expect("DATABASE_URL is required for the periodic full-daemon tests")
     }
 
-    fn rust_fixture() -> PathBuf {
-        Path::new(GDAEMON)
-            .parent()
-            .expect("gdaemon target directory")
-            .join("examples/rust_runner_serve_fixture")
-    }
-
-    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + WAIT;
-        while !condition() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        true
-    }
-
     fn start_periodic(
-        rust: bool,
         seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
     ) -> (FullDaemon, tempfile::TempDir) {
         let hub = isolated_hub();
         let script_dir = tempfile::tempdir().expect("observer directory");
         let script = script_dir.path().join("periodic_observer.py");
         fs::write(&script, OBSERVER).expect("write the periodic observer");
-        let serve = if rust { rust_fixture() } else { GDAEMON.into() };
+        let serve = rust_serve();
         let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
             .environment(move |key| {
                 if key == "DATABASE_URL" {
@@ -952,7 +1006,7 @@ main()
             .serve_binary(&serve)
             .backend_script(script.to_str().expect("UTF-8 test path"))
             .ready_on_file("recovery-booted")
-            .ready_ceiling(WAIT)
+            .ready_ceiling(ADMISSION_WAIT)
             .seed(move |context| {
                 let operator = python_seed(context)?;
                 fs::write(context.home.join("periodic-test-dsn"), context.database_url)
@@ -972,19 +1026,6 @@ main()
     fn test_db(daemon: &FullDaemon) -> postgres::Client {
         let url = fs::read_to_string(worker_home(daemon).join("periodic-test-dsn")).unwrap();
         connect_readwrite_without_grant(&url).expect("connect to the per-run test database")
-    }
-
-    fn admission_open(daemon: &FullDaemon) -> bool {
-        agent()
-            .get(&format!("{}/api/health", daemon.front_door()))
-            .set(
-                "Authorization",
-                &format!("Bearer {}", daemon.operator_key()),
-            )
-            .call()
-            .ok()
-            .and_then(|response| response.into_json::<Value>().ok())
-            .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
     }
 
     fn sweep_seed(context: &SeedContext<'_>, fresh: &str) -> Result<(), String> {
@@ -1042,7 +1083,7 @@ main()
 
     #[test]
     fn rust_runner_periodic_admits_and_finishes_the_monitor_pass() {
-        let (daemon, _observer) = start_periodic(true, |_| Ok(()));
+        let (daemon, _observer) = start_periodic(|_| Ok(()));
         assert!(
             wait_for(|| admission_open(&daemon)),
             "the Rust generation opened"
@@ -1072,8 +1113,7 @@ main()
             .unwrap();
         let fresh = format!("gobby_test_{}_1_fresh_38be174d", epoch.as_secs());
         let seed_name = fresh.clone();
-        let (daemon, _observer) =
-            start_periodic(true, move |context| sweep_seed(context, &seed_name));
+        let (daemon, _observer) = start_periodic(move |context| sweep_seed(context, &seed_name));
         assert!(
             wait_for(|| admission_open(&daemon)),
             "the generation opened for the sweep"
@@ -1135,7 +1175,7 @@ main()
 
     #[test]
     fn rust_runner_periodic_cron_links_a_spawn_and_opens_manual_admission() {
-        let (daemon, _observer) = start_periodic(true, |context| {
+        let (daemon, _observer) = start_periodic(|context| {
             let directives = json!({"hold": {"step": CRON_STEP}});
             fs::write(
                 context.home.join("service-lifecycle.json"),
@@ -1191,29 +1231,6 @@ main()
             "startup linked the verified spawn"
         );
         drop(db);
-        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
-    }
-
-    #[test]
-    fn rust_runner_periodic_default_runner_never_dispatches_a_segment() {
-        // test-quality: allow SLEEP_IN_TEST -- an absence over the monitor's first-run window
-        // has no event to wait on, so the test checks it for that wall-clock window
-        let (daemon, _observer) = start_periodic(false, |_| Ok(()));
-        let auth_status = format!("{}/api/auth/status", daemon.front_door());
-        assert!(
-            wait_for(|| get_status(&auth_status).ok() == Some(200)),
-            "the default runner serves requests"
-        );
-        // The monitor starts five seconds after admission when the Rust driver is present.
-        let results = worker_home(&daemon).join("periodic-results.jsonl");
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            assert!(
-                !results.exists(),
-                "the default runner dispatched a periodic segment"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
         assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
     }
 }

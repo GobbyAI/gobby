@@ -1,4 +1,4 @@
-version: "3.0.0"
+version: "3.0.1"
 tags: [tool-hygiene, runbook, enforcement, gobby]
 
 rules:
@@ -11,7 +11,7 @@ rules:
       - type: block
         tools: [Bash]
         command_pattern: >-
-          (^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:uv\s+run\s+)?gobby(?:\s+--config(?:=|\s+)(?:'[^']*'|"[^"]*"|[^\s;&|]+))*(?:\s+--)?\s+comms(?:\s+--)?\s+attach(?=$|[\s;&|<>()`])
+          (?:^|[;&|(`\n])[\s\x1c-\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s\x1c-\x1f]*[\s\x1c-\x1f]+)*(?:sudo[\s\x1c-\x1f]+|command[\s\x1c-\x1f]+|do[\s\x1c-\x1f]+|then[\s\x1c-\x1f]+|else[\s\x1c-\x1f]+)*(?:[^\s\x1c-\x1f;\&|]*/)?(?:uv[\s\x1c-\x1f]+run[\s\x1c-\x1f]+)?gobby(?:[\s\x1c-\x1f]+--config(?:=|[\s\x1c-\x1f]+)(?:'[^']*'|"[^"]*"|[^\s\x1c-\x1f;\&|]+))*(?:[\s\x1c-\x1f]+--)?[\s\x1c-\x1f]+comms(?:[\s\x1c-\x1f]+--)?[\s\x1c-\x1f]+attach(?:(?:\n?$)|[\s\x1c-\x1f;\&|<>()`])
         reason: >-
           Use gobby-communications:send_operator_attachment for whole files and plans.
           Send operator reports that need attachments to the Assistant through
