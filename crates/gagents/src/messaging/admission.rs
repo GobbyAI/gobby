@@ -495,6 +495,14 @@ pub async fn acknowledge_in(
         .collect()
 }
 
+pub async fn lock_represented_messages_in(
+    _tx: &Transaction<'_>,
+    _recipient_session_id: Uuid,
+    represented_ids: &[Uuid],
+) -> Result<bool, TransactionError> {
+    Ok(represented_ids.is_empty())
+}
+
 /// Installed definitions by seat role (Python `resolve_agent_with_row`). `Ok(None)` when the
 /// role does not resolve or its definition is disabled; `Err` is a storage failure only.
 pub trait DefinitionSource: Send + Sync {
