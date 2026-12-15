@@ -71,9 +71,6 @@ pub enum WriteError {
     ClaimUnresolved(String),
     /// The task is already escalated (`TaskAlreadyEscalatedError`, HTTP 400).
     AlreadyEscalated(String),
-    /// The claimant's seat lineage reaches a pipeline session, so team claim rules would
-    /// apply; they are not ported (task 26195). Nothing is written.
-    TeamScopeUnported { session_id: String },
     /// The claimant has unclaimed edits a claim would adopt; adoption is not ported (S8).
     /// Nothing is written.
     UnadoptedEdits { session_id: String },
@@ -136,11 +133,6 @@ impl fmt::Display for WriteError {
             Self::AlreadyEscalated(task_id) => write!(
                 f,
                 "Cannot escalate task {task_id}: task is already escalated."
-            ),
-            Self::TeamScopeUnported { session_id } => write!(
-                f,
-                "Session {session_id} runs under a pipeline team; native claims for team \
-                 seats wait on task 26195"
             ),
             Self::UnadoptedEdits { session_id } => write!(
                 f,
