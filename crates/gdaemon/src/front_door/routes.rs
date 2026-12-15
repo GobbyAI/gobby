@@ -591,6 +591,18 @@ mod tests {
     }
 
     #[test]
+    fn terminal_ws_defaults_to_native_with_a_proxy_host() -> Result<(), RouteModeError> {
+        let routes = BTreeMap::new();
+        assert_eq!(terminal_host_route(&routes), RouteBackend::Proxy);
+        assert_eq!(
+            terminal_route_latch(&routes)?.mode(),
+            gobby_terminals::family::SupervisorMode::Observer
+        );
+        assert_eq!(TerminalFamily.default_backend(), RouteBackend::Native);
+        Ok(())
+    }
+
+    #[test]
     fn reports_native_routes_for_families_gdaemon_lacks() {
         let routes = BTreeMap::from([
             ("health".to_owned(), RouteBackend::Native),
@@ -726,11 +738,11 @@ mod tests {
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // The two rows that follow the Rust runner default are native. Every other shipped
-        // family stays proxied until bootstrap opts it in.
+        // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
                 "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };
             assert_eq!(family.default_backend(), expected, "{}", family.name());
