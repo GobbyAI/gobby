@@ -17,6 +17,16 @@ pub mod text;
 
 pub use gobby_core::voice::VoiceError;
 
+/// Active Voice switches exposed by the runtime status snapshot.
+pub struct VoiceStatusSnapshot {
+    /// Whether Voice is enabled.
+    pub enabled: bool,
+    /// Whether speech-to-text is enabled in the active configuration.
+    pub stt_enabled: bool,
+    /// Whether text-to-speech is enabled in the active configuration.
+    pub tts_enabled: bool,
+}
+
 /// The dormant voice route family.
 pub struct VoiceFamily;
 

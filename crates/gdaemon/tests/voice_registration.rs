@@ -22,6 +22,7 @@ use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
 use gobby_daemon::front_door::registry::{FAMILIES, activation_plan};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_voice::VoiceStatusSnapshot;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -133,15 +134,13 @@ async fn voice_family_registers_dormant() {
 #[tokio::test]
 async fn configured_native_voice_serves_status_without_proxying() {
     let home = tempfile::tempdir().expect("voice fixture home");
-    let values = json!({
-        "voice.enabled": true,
-        "voice.stt_enabled": false,
-        "voice.tts_enabled": false,
+    let mut extensions = Extensions::new();
+    extensions.insert(VoiceStatusSnapshot {
+        enabled: true,
+        stt_enabled: false,
+        tts_enabled: false,
     });
-    let (config_publisher, config) = config_channel(ConfigEpoch {
-        revision: 1,
-        active_values: Arc::new(serde_json::from_value(values).expect("fixture config")),
-    });
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let context = Arc::new(FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -153,7 +152,7 @@ async fn configured_native_voice_serves_status_without_proxying() {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     }));
     let families = voice_families();
     let routes = native_routes();
