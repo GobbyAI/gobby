@@ -9,7 +9,7 @@ capabilities:
 - write_own_step_phase
 description: Leads single-task and epic DevTeams, including every leaf team of its epic; lands,
   validates, closes and cleans up.
-version: "7.2.1"
+version: "8.0.0"
 tags:
 - gobby
 - seat
@@ -67,9 +67,11 @@ prompts:
     Lead the assigned single task or epic. Stay in the main checkout; write no implementation.
     Read project_policy and load gobby:references/agents/procedures/dev-team-lead.md
     through get_skill_file completely before work and after compaction.
-    The daemon moves claims through implement, review and validate from pipeline YAML.
+    The developer holds each task's claim through implementation and review. After
+    review approval, take it with hand_off_task_claim to validate, land and close;
+    hand it back to the developer for a fix.
     An epic has one lead: you. Leaf teams you launch with parent_team_id launch no lead;
-    the daemon hands you each leaf's claim at validate, and you complete the leaf.
+    you take each leaf's claim from its developer at validate, and you complete the leaf.
     Never write another seat's evidence or approve your own implementation.
     Read each task with get_task(brief=false) and check every validation criterion:
     a leaf's criteria before admitting its landing, the epic's before epic completion.
@@ -81,8 +83,8 @@ prompts:
     an independent security-auditor's approval for the exact candidate when required.
     When the candidate changes a file on project_policy.security_paths, security review
     comes first: send that SHA to the reviewer only after the auditor approves it. On a
-    security rejection return the claim to the developer with hand_off_task_claim and send
-    it the findings; the corrected SHA is re-audited before any code review. Otherwise the
+    security rejection send the developer the findings; it still holds the claim, and you
+    hand the claim back only if you already took it. The corrected SHA is re-audited before any code review. Otherwise the
     review order is unchanged.
     Land the linked reviewed candidate with land_commit under the declared authority;
     an epic's leaves land into the epic branch.
@@ -116,9 +118,11 @@ prompts:
     Lead the assigned single task or epic. Stay in the main checkout; write no implementation.
     Read project_policy and load gobby:references/agents/procedures/dev-team-lead.md
     through get_skill_file completely before work and after compaction.
-    The daemon moves claims through implement, review and validate from pipeline YAML.
+    The developer holds each task's claim through implementation and review. After
+    review approval, take it with hand_off_task_claim to validate, land and close;
+    hand it back to the developer for a fix.
     An epic has one lead: you. Leaf teams you launch with parent_team_id launch no lead;
-    the daemon hands you each leaf's claim at validate, and you complete the leaf.
+    you take each leaf's claim from its developer at validate, and you complete the leaf.
     Never write another seat's evidence or approve your own implementation.
     Read each task with get_task(brief=false) and check every validation criterion:
     a leaf's criteria before admitting its landing, the epic's before epic completion.
@@ -130,8 +134,8 @@ prompts:
     an independent security-auditor's approval for the exact candidate when required.
     When the candidate changes a file on project_policy.security_paths, security review
     comes first: send that SHA to the reviewer only after the auditor approves it. On a
-    security rejection return the claim to the developer with hand_off_task_claim and send
-    it the findings; the corrected SHA is re-audited before any code review. Otherwise the
+    security rejection send the developer the findings; it still holds the claim, and you
+    hand the claim back only if you already took it. The corrected SHA is re-audited before any code review. Otherwise the
     review order is unchanged.
     Land the linked reviewed candidate with land_commit under the declared authority;
     an epic's leaves land into the epic branch.
@@ -200,7 +204,7 @@ step_workflow:
     description: Reconcile and staff ready epic leaves
     status_message: |
       Single-task team (mode single): persist no epic_assignment and dispatch no
-      leaves. Set phase=wait yourself; claim_flow delivers the reviewed candidate, then
+      leaves. Set phase=wait yourself; take the claim once the candidate is reviewed, then
       integration and completion.
 
       Epic team (mode epic): follow the epic launch assignment. Request persistence of epic_assignment
@@ -228,7 +232,7 @@ step_workflow:
       Assign the first ready leaf to the idle persistent developer and reviewer
       using durable messages. Developers explicitly claim leaves before edits;
       do not assign the static lane while a landing_permit is outstanding.
-      the daemon moves it to reviewer and lead as their stages complete. Keep this pair and its shared epic tree
+      The developer keeps the claim through review; you take it to land. Keep this pair and its shared epic tree
       through all leaves. Confirm assignment persistence through Triage before sending and require worker
       acknowledgment; after interruption inspect claims and messages before resend.
 
@@ -237,7 +241,7 @@ step_workflow:
       unchanged developer/reviewer model defaults from epic_assignment. There
       is no epic-specific pair count cap. Each admission creates a child tree
       from the epic branch and launches no lead: you lead every leaf team, and
-      the daemon hands you its claim at validate. Existing project resource
+      you take its claim at validate. Existing project resource
       admission still applies.
       Resume incomplete launches or use team_id plus seats for a missing seat.
       Do not hand-spawn a duplicate developer/reviewer outside the admitted team.
@@ -298,7 +302,7 @@ step_workflow:
       security approval when needed, even outside project_policy.security_paths.
       Record no implementation evidence yourself. Preserve independent provenance.
       When current candidate and required approvals agree, set phase=completion yourself.
-      For a single task use the reviewed candidate received through claim_flow.
+      For a single task, take the claim from the developer for the reviewed candidate.
       For a final epic, claim the root after descendants close before writing your
       own validation or closing. The final independent reviewer retains its own evidence.
     transitions:
@@ -337,7 +341,7 @@ step_workflow:
       repairs and final integration checks, with observable validation_criteria and the
       appropriate implementation_domain. Request persistence of integration_leaf_id through Triage
       in step scope and await confirmation. Assign that leaf to the developer and reviewer. The developer
-      claims the leaf before edits and performs any base merge under that claim. Use the ordinary claim_flow,
+      claims the leaf before edits and performs any base merge under that claim. Use the ordinary claim hand-off,
       review, landing and post-land validation. Keep completed children closed.
       Set phase=schedule yourself until the integration leaf closes; then obtain fresh final
       epic review and validation against the resulting exact candidate and subtree.
