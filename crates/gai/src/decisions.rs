@@ -395,11 +395,12 @@ async fn dial(
     let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let path = match endpoint.wire {
-        DecisionWire::SystemOne => "/v1/systemone",
-        DecisionWire::OpenRouter => "/alpha/decisions",
+    let base = endpoint.base.trim_end_matches('/');
+    let url = match endpoint.wire {
+        DecisionWire::SystemOne => format!("{base}/v1/systemone"),
+        DecisionWire::OpenRouter => format!("{base}/alpha/decisions"),
+        DecisionWire::Workers => format!("{base}/ai/run/@cf/cloudflare/{}", endpoint.model),
     };
-    let url = format!("{}{path}", endpoint.base.trim_end_matches('/'));
     let body = Bytes::from(body);
     let request = || HostRequest {
         method: Method::POST,

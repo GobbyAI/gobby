@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use super::{Failure, Group};
+use super::{DecisionWire, Failure, Group};
 
 const SUM_TOLERANCE: f64 = 1e-3;
 const TIE_TOLERANCE: f64 = 1e-6;
@@ -8,6 +8,17 @@ const TIE_TOLERANCE: f64 = 1e-6;
 pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value)>, Failure> {
     let reply: Value = serde_json::from_slice(body)
         .map_err(|_| Failure::new("parse_error", "response is not JSON"))?;
+    let reply = if group.endpoint.wire == DecisionWire::Workers {
+        if reply["success"].as_bool() != Some(true) || !reply["result"].is_object() {
+            return Err(Failure::new(
+                "parse_error",
+                "Workers AI response must indicate success and include a result object",
+            ));
+        }
+        &reply["result"]
+    } else {
+        &reply
+    };
     let model = reply["model"]
         .as_str()
         .filter(|model| !model.is_empty())

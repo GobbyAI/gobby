@@ -345,6 +345,7 @@ pub(super) fn decision_route(decisions: &Json, kind: DecisionKind) -> DecisionRo
 pub(crate) enum DecisionWire {
     SystemOne,
     OpenRouter,
+    Workers,
 }
 
 pub(crate) struct DecisionEndpoint<'a> {
@@ -387,18 +388,20 @@ impl AiConfigSnapshot {
         {
             return None;
         }
+        let model = text(field(settings, "model"))?;
         let wire = match (wire_api, kind) {
             ("systemone", _) => DecisionWire::SystemOne,
             ("openrouter-decisions", DecisionKind::Choice | DecisionKind::Box) => {
                 DecisionWire::OpenRouter
             }
+            ("workers-ai", _) if matches!(model, "clef" | "clef-flash") => DecisionWire::Workers,
             _ => return None,
         };
         Some(DecisionEndpoint {
             settings,
             wire,
             base: text(field(settings, "api_base"))?,
-            model: text(field(settings, "model"))?,
+            model,
             timeout: std::time::Duration::try_from_secs_f64(seconds(field(
                 settings,
                 "timeout_seconds",
@@ -409,13 +412,13 @@ impl AiConfigSnapshot {
             max_request_bytes: unsigned(field(settings, "max_request_bytes")),
             max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")).or(
                 match wire {
-                    DecisionWire::SystemOne => None,
+                    DecisionWire::SystemOne | DecisionWire::Workers => None,
                     DecisionWire::OpenRouter => Some(32000),
                 },
             ),
             max_state_tokens: unsigned(field(settings, "backend_max_state_tokens")).unwrap_or(
                 match wire {
-                    DecisionWire::SystemOne => 65536,
+                    DecisionWire::SystemOne | DecisionWire::Workers => 65536,
                     DecisionWire::OpenRouter => 64000,
                 },
             ),

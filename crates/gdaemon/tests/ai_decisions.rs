@@ -32,6 +32,8 @@ const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json")
 
 #[path = "ai_decisions/openrouter_bounds.rs"]
 mod openrouter_bounds;
+#[path = "ai_decisions/workers.rs"]
+mod workers;
 
 struct LoopbackHost {
     client: Client<HttpConnector, Full<Bytes>>,
