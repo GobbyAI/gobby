@@ -495,3 +495,115 @@ fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
         assert_eq!(child_status(pool, run_id(1)).await, "active");
     });
 }
+
+/// The stored terminal intent in full: action, reason and request time.
+async fn stored_intent(pool: &Pool, run: Uuid) -> (Option<String>, Option<String>, Option<String>) {
+    let client = pool.get().await.expect("read connection");
+    let row = client
+        .query_one(
+            "SELECT pending_terminal_action, pending_terminal_reason,
+                    termination_requested_at::text
+             FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await
+        .expect("stored intent");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[test]
+fn a_run_with_an_intent_already_pending_is_not_stopped_and_keeps_that_intent() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let client = pool.get().await.expect("change connection");
+        client
+            .batch_execute(&format!(
+                "UPDATE agent_runs
+                   SET pending_terminal_action = 'cancel',
+                       pending_terminal_reason = 'synthetic prior reason',
+                       termination_requested_at = now() - interval '5 seconds'
+                 WHERE id = '{}'",
+                run_id(1)
+            ))
+            .await
+            .expect("prior intent");
+        let prior = stored_intent(pool, run_id(1)).await;
+        let pane = Pane::live();
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert!(pane.effects().is_empty());
+        assert_eq!(stored_intent(pool, run_id(1)).await, prior);
+        assert_eq!(prior.0.as_deref(), Some("cancel"));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+#[test]
+fn a_superseded_run_whose_intent_was_rewritten_keeps_the_rewritten_intent() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let replacement = Uuid::from_u128(run_id(1).as_u128() + 3_000);
+        let pane = Pane::meanwhile(
+            "capture",
+            pool,
+            format!(
+                "INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status,
+                    agent_run_id, created_at, updated_at, last_activity)
+                 VALUES ('{replacement}', '{replacement}', '{MACHINE}', 'codex', '{PROJECT}',
+                    600, 'active', '{run}', now() - interval '150 seconds',
+                    now() - interval '150 seconds', now() - interval '150 seconds');
+                 UPDATE agent_runs
+                   SET child_session_id = '{replacement}',
+                       pending_terminal_reason = 'synthetic rival reason',
+                       termination_requested_at = termination_requested_at + interval '1 second'
+                 WHERE id = '{run}'",
+                run = run_id(1)
+            ),
+        );
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert_eq!(pane.effects(), ["capture"]);
+        let (action, reason, requested) = stored_intent(pool, run_id(1)).await;
+        assert_eq!(action.as_deref(), Some("fail"));
+        assert_eq!(reason.as_deref(), Some("synthetic rival reason"));
+        assert!(requested.is_some());
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+#[test]
+fn a_capture_conflict_on_the_same_run_is_reported_as_a_conflict_and_keeps_the_intent() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::meanwhile(
+            "capture",
+            pool,
+            format!(
+                "UPDATE agent_runs SET capture_revision = capture_revision + 1
+                 WHERE id = '{}'",
+                run_id(1)
+            ),
+        );
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{outcome:?}"
+        );
+        assert_eq!(pane.effects(), ["capture"]);
+        assert_eq!(
+            intent(pool, run_id(1)).await,
+            (Some("fail".to_owned()), true)
+        );
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
