@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 #[cfg(unix)]
-use gobby_voice::stt::whisper_engine;
+use gobby_voice::stt::{SttError, TranscribeRequest, TranscriptionTask, whisper_engine};
 
 #[cfg(unix)]
 #[test]
@@ -39,4 +39,37 @@ fn probe_only_checks_runtime_dependency() {
         "readiness must not launch FFmpeg"
     );
     assert!(!home.exists(), "readiness must not create model state");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_short_audio_before_engine_work() {
+    let fixture = tempfile::tempdir().expect("Whisper fixture directory");
+    let home = fixture.path().join("gobby-home");
+    let engine = whisper_engine(&home, &[]).expect("construct Whisper without FFmpeg");
+    let audio = [0; 500];
+
+    for (mime_type, minimum) in [
+        ("audio/wav", 500),
+        (" audio/x-wav ; codec=pcm", 500),
+        ("audio/webm", 200),
+        ("audio/ogg", 200),
+    ] {
+        for (length, expected) in [
+            (minimum - 1, SttError::InvalidAudio),
+            (minimum, SttError::Unavailable),
+        ] {
+            let result = engine
+                .transcribe(TranscribeRequest {
+                    audio: &audio[..length],
+                    mime_type,
+                    task: TranscriptionTask::Transcribe,
+                    language: None,
+                    prompt: None,
+                })
+                .await;
+            assert_eq!(result.err(), Some(expected), "{mime_type}, {length} bytes");
+        }
+    }
+    assert!(!home.exists(), "these requests must not create model state");
 }
