@@ -2,9 +2,40 @@
 //! no request, so the front door proxies every request under them to Python. AI-1B and AI-2
 //! mount their rows when they bind admission.
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::http::request::Parts;
 use gobby_core::route_family::RouteFamily;
+
+use crate::AiState;
+
+/// The native AI family adapter for daemon composition.
+pub struct AiFamily;
+
+impl AiFamily {
+    pub fn new(_state: Arc<AiState>) -> Self {
+        Self
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
+    fn name(&self) -> &'static str {
+        AI.name
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        AI.prefixes
+    }
+
+    fn router(&self) -> Router<S> {
+        Router::new()
+    }
+
+    fn claims(&self, _parts: &Parts) -> bool {
+        false
+    }
+}
 
 /// A route family that owns `prefixes` and serves nothing yet.
 pub struct DormantFamily {
