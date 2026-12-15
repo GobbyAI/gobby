@@ -11,7 +11,8 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     extract::State,
-    http::{Method, Request, StatusCode},
+    http::{HeaderMap, Method, Request, StatusCode},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post as route_post, put},
 };
 use gobby_core::{
@@ -70,6 +71,8 @@ const SEED: &str = "
             'A live memory awaiting its vector', 'Original rationale');";
 const BUDGET: Duration = Duration::from_secs(20);
 const JOB_STATUS: &str = "/api/memories/graph/rebuild/status";
+const SCROLL_FIXTURE_KEY: &str = "test-scroll-key";
+const SCROLL_REDIRECT: &str = "/fixture/empty-scroll";
 
 struct NoPublisher;
 
@@ -128,13 +131,16 @@ async fn fixture_with_graph(
             .await
             .expect("read isolated generation");
         let api_base = format!("{}/v1", vectors.base);
-        let settings = json!({
+        let mut settings = json!({
             "databases.qdrant.url": vectors.base,
             "databases.falkordb.graph_search": false,
             "ai.embeddings.api_base": api_base,
             "ai.embeddings.model": "fixture-model",
             "ai.embeddings.dim": 3,
         });
+        if vectors.state.lock().expect("mock state").redirect_scroll {
+            settings["databases.qdrant.api_key"] = json!(SCROLL_FIXTURE_KEY);
+        }
         epoch = ConfigEpoch {
             revision: snapshot.revision,
             active_values: Arc::new(settings.as_object().expect("fixture values").clone()),
@@ -241,6 +247,8 @@ async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Op
 
 #[derive(Default)]
 struct VectorState {
+    redirect_scroll: bool,
+    authenticated_scrolls: usize,
     points: BTreeSet<String>,
     scrolls: Vec<Value>,
     mutations: Vec<&'static str>,
@@ -322,6 +330,12 @@ impl Vectors {
                 "/collections/{collection}/points/scroll",
                 route_post(vector_scroll),
             )
+            .route(
+                SCROLL_REDIRECT,
+                route_post(|| async {
+                    Json(json!({"result": {"points": [], "next_page_offset": null}}))
+                }),
+            )
             .route("/collections/{collection}/points", put(vector_upsert))
             .route(
                 "/collections/{collection}/points/delete",
@@ -353,10 +367,17 @@ impl Drop for Vectors {
 
 async fn vector_scroll(
     State(state): State<Arc<Mutex<VectorState>>>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let mut state = state.lock().expect("mock state");
     state.scrolls.push(payload.clone());
+    if state.redirect_scroll {
+        if headers.get("api-key").and_then(|key| key.to_str().ok()) == Some(SCROLL_FIXTURE_KEY) {
+            state.authenticated_scrolls += 1;
+        }
+        return Redirect::temporary(SCROLL_REDIRECT).into_response();
+    }
     let mut ids = state.points.iter();
     let point = match payload["offset"].as_str() {
         None => ids.next(),
@@ -367,6 +388,7 @@ async fn vector_scroll(
         .into_iter()
         .collect::<Vec<_>>();
     Json(json!({"result": {"points": points, "next_page_offset": ids.next()}, "status": "ok"}))
+        .into_response()
 }
 
 async fn vector_upsert(
@@ -778,4 +800,19 @@ async fn invalidate_requeue_failure_restores_previous_job() {
         prior_mutations
     );
     graph.abort();
+}
+
+#[tokio::test]
+async fn authenticated_scroll_refuses_redirects() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    vectors.state.lock().expect("mock state").redirect_scroll = true;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+
+    let report = successful_report(&router, "/api/memories/reconcile?dry_run=true").await;
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.authenticated_scrolls, 1);
+    assert_eq!(state.scrolls.len(), 1);
+    assert_eq!(report["qdrant"]["error"], "Vector reconciliation failed");
+    assert_eq!(report["qdrant"]["errors"], 1);
 }
