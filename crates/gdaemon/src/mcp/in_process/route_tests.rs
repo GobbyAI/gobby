@@ -700,8 +700,7 @@ async fn decisions_refuse_invalid_caller_timeouts_before_transport() {
     assert!(host.requests.lock().expect("observed requests").is_empty());
 }
 
-#[tokio::test]
-async fn decisions_replay_unconfigured_without_dialing() {
+async fn unconfigured_decision_replay() -> (Gateway, Arc<DecisionReplay>, Value) {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/catalog_ai_decisions_unconfigured.json"
@@ -714,6 +713,12 @@ async fn decisions_replay_unconfigured_without_dialing() {
     });
     let ai = decision_replay_state(None, &host);
     let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+    (gateway, host, recording)
+}
+
+#[tokio::test]
+async fn decisions_replay_unconfigured_without_dialing() {
+    let (gateway, host, recording) = unconfigured_decision_replay().await;
 
     let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
     let result = decision_mcp_result(&reply);
@@ -733,6 +738,25 @@ async fn decisions_replay_unconfigured_without_dialing() {
             .expect("observed decision requests")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn decisions_validate_nested_questions_before_configuration() {
+    let (gateway, host, mut recording) = unconfigured_decision_replay().await;
+    recording["invocation"]["arguments"]["questions"] = json!({
+        "fixture": {"type": "noul", "instructions": "  "},
+    });
+
+    let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    assert_eq!(
+        decision_mcp_result(&reply),
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "Error: invalid_request: instructions must be non-empty text"}],
+        }),
+        "{reply}"
+    );
+    assert!(host.requests.lock().expect("observed requests").is_empty());
 }
 
 #[tokio::test]
