@@ -1,0 +1,338 @@
+//! Project updates through the native route family and an isolated hub database.
+
+use std::convert::Infallible;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{Method, StatusCode, header};
+use futures_util::stream;
+use gobby_core::admission::{Caller, ObjectScope};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::project_metadata;
+use gobby_core::route_family::RouteFamily;
+use gobby_projects::ProjectsFamily;
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Value, json};
+
+use super::attachment_upload::{
+    Fixture, MACHINE, PROJECT, configured_limits, confined_caller, database, json_response, request,
+};
+
+struct Updates {
+    routes: ProjectsFamily,
+    pool: Arc<Pool>,
+    root: PathBuf,
+    _checkout: tempfile::TempDir,
+    _home: Fixture,
+    _database: RunDatabase,
+}
+
+impl Updates {
+    async fn new() -> Option<Self> {
+        let (database, pool) = database().await?;
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path().canonicalize().unwrap();
+        let metadata = root.join(".gobby");
+        fs::create_dir(&metadata).unwrap();
+        fs::write(
+            metadata.join("project.json"),
+            serde_json::to_vec(&json!({
+                "id": PROJECT,
+                "name": "Fixture",
+                "tool_approvals": {"allow": ["mcp__fixture__read"]},
+                "custom": "preserved"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let connection = pool.get().await.unwrap();
+        connection
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[&MACHINE, &PROJECT, &root.to_str().unwrap()],
+            )
+            .await
+            .unwrap();
+        drop(connection);
+
+        let home = Fixture::new();
+        let routes = home
+            .start(None, configured_limits(), Some(Arc::clone(&pool)))
+            .await;
+        Some(Self {
+            routes,
+            pool,
+            root,
+            _checkout: checkout,
+            _home: home,
+            _database: database,
+        })
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.root.join(".gobby/project.json")
+    }
+
+    async fn row(&self) -> Value {
+        let connection = self.pool.get().await.unwrap();
+        let row = connection
+            .query_one(
+                "SELECT to_jsonb(p)::text FROM projects AS p WHERE id = $1::text::uuid",
+                &[&PROJECT],
+            )
+            .await
+            .unwrap();
+        serde_json::from_str(row.get::<_, &str>(0)).unwrap()
+    }
+
+    async fn snapshot(&self) -> (Value, Vec<u8>) {
+        (self.row().await, fs::read(self.marker()).unwrap())
+    }
+
+    async fn checkout_count(&self) -> i64 {
+        let connection = self.pool.get().await.unwrap();
+        connection
+            .query_one(
+                "SELECT count(*) FROM project_checkouts WHERE project_id = $1::text::uuid",
+                &[&PROJECT],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn send(&self, method: Method, body: Value) -> (StatusCode, Value) {
+        let path = format!("/api/projects/{PROJECT}");
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(serde_json::to_vec(&body).unwrap())
+        };
+        let mut request = request(method, &path, body, Caller::BreakGlass);
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let routes: &dyn RouteFamily<()> = &self.routes;
+        assert!(
+            routes.route_claims().iter().any(|claim| claim.matches(
+                request.method(),
+                request.uri().path(),
+                false
+            )),
+            "native Projects must claim {} {path}",
+            request.method()
+        );
+        let response = routes
+            .serve_claim(&(), SocketAddr::from(([127, 0, 0, 1], 0)), request)
+            .await
+            .expect_err("Projects must answer its update route");
+        json_response(response).await
+    }
+}
+
+#[tokio::test]
+async fn put_matches_python() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    let before = project.snapshot().await;
+
+    for body in [
+        json!({}),
+        json!({"approval_rules": null, "validation_detection": null}),
+    ] {
+        let (status, payload) = project.send(Method::PUT, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["id"], PROJECT);
+        assert_eq!(payload["approval_rules"], json!(["mcp__fixture__read"]));
+        assert_eq!(project.snapshot().await, before);
+    }
+
+    let (status, payload) = project
+        .send(Method::PUT, json!({"approval_rules": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["id"], PROJECT);
+    assert_eq!(payload["approval_rules"], json!([]));
+    assert_eq!(payload["validation_detection"], Value::Null);
+    let (row, bytes) = project.snapshot().await;
+    assert_eq!(row, before.0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"id": PROJECT, "name": "Fixture", "custom": "preserved"})
+    );
+}
+
+#[tokio::test]
+async fn patch_matches_python() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    let malformed = b"{incomplete\n";
+    fs::write(project.marker(), malformed).unwrap();
+
+    let (status, payload) = project
+        .send(Method::PATCH, json!({"name": "Renamed fixture"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["name"], "Renamed fixture");
+    assert_eq!(payload["display_name"], "Renamed fixture");
+    assert_eq!(payload["approval_rules"], json!([]));
+    let (row, bytes) = project.snapshot().await;
+    assert_eq!(row["name"], "Renamed fixture");
+    assert_eq!(bytes, malformed);
+}
+
+#[tokio::test]
+async fn soft_delete_matches_python() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    let before = project.snapshot().await;
+    assert_eq!(project.checkout_count().await, 1);
+    let recovery = project.root.join(".gobby/.project-update-recovery");
+    fs::create_dir(&recovery).unwrap();
+    let pending = recovery.join("pending.json");
+    let evidence = br#"{"fixture":"pending recovery"}"#;
+    fs::write(&pending, evidence).unwrap();
+
+    assert_eq!(
+        project.send(Method::DELETE, Value::Null).await,
+        (StatusCode::OK, json!({"status": "deleted", "id": PROJECT}))
+    );
+    let (row, bytes) = project.snapshot().await;
+    assert!(row["deleted_at"].is_string());
+    assert_eq!(row["name"], before.0["name"]);
+    assert_eq!(project.checkout_count().await, 0);
+    assert_eq!(bytes, before.1);
+    assert_eq!(fs::read(pending).unwrap(), evidence);
+    assert_eq!(
+        project.send(Method::DELETE, Value::Null).await,
+        (
+            StatusCode::NOT_FOUND,
+            json!({"detail": "Project not found"})
+        )
+    );
+}
+
+#[tokio::test]
+async fn d64_invalid_metadata_never_changes_state() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    for invalid in [b"[\"not an object\"]\n".as_slice(), b"{incomplete\n"] {
+        fs::write(project.marker(), invalid).unwrap();
+        let before = project.snapshot().await;
+
+        assert_eq!(
+            project
+                .send(Method::PUT, json!({"approval_rules": []}))
+                .await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"detail": "Project metadata is invalid"})
+            )
+        );
+        assert_eq!(project.snapshot().await, before);
+    }
+}
+
+#[tokio::test]
+async fn all_metadata_writers_share_serialization() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    let guard = project_metadata::lock(&project.root, Duration::ZERO).unwrap();
+    let before = project.snapshot().await;
+
+    for (method, body) in [
+        (Method::PUT, json!({"approval_rules": []})),
+        (
+            Method::PATCH,
+            json!({"validation_detection": {"enabled": false}}),
+        ),
+    ] {
+        assert_eq!(
+            project.send(method, body).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail": "Project metadata is unavailable"})
+            )
+        );
+        assert_eq!(project.snapshot().await, before);
+    }
+    drop(guard);
+
+    let (status, payload) = project
+        .send(
+            Method::PATCH,
+            json!({"validation_detection": {"enabled": false}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["validation_detection"]["enabled"], false);
+    assert_eq!(payload["approval_rules"], json!(["mcp__fixture__read"]));
+}
+
+#[tokio::test]
+async fn confined_non_get_refuses_before_mutation() {
+    let family = ProjectsFamily::new();
+    let routes: &dyn RouteFamily<()> = &family;
+    let scope = routes.browser_scope().unwrap();
+    let path = format!("/api/projects/{PROJECT}");
+    for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+        assert_eq!(
+            scope.object_scope(&method, &path),
+            Some(ObjectScope::Refuse)
+        );
+        let polls = Arc::new(AtomicUsize::new(0));
+        let body_polls = Arc::clone(&polls);
+        let body = Body::from_stream(stream::once(async move {
+            body_polls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        }));
+        let request = request(method.clone(), &path, body, confined_caller());
+        let response = gobby_projects::projects::serve(None, request)
+            .await
+            .expect_err("the native handler must refuse before accessing mutation services");
+
+        assert_eq!(
+            json_response(*response).await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"code": "browser_route_forbidden", "error": "Request rejected"})
+            )
+        );
+        assert_eq!(polls.load(Ordering::Relaxed), 0, "{method} polled its body");
+    }
+}
+
+#[tokio::test]
+async fn d64_refusal_rolls_back_project_row() {
+    let Some(project) = Updates::new().await else {
+        return;
+    };
+    fs::write(project.marker(), b"{incomplete\n").unwrap();
+    let before = project.snapshot().await;
+
+    assert_eq!(
+        project
+            .send(
+                Method::PATCH,
+                json!({"name": "Rename must roll back", "approval_rules": []})
+            )
+            .await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"detail": "Project metadata is invalid"})
+        )
+    );
+    assert_eq!(project.snapshot().await, before);
+}
