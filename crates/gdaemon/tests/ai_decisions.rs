@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -169,6 +170,14 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
             (key.clone(), value)
         })
         .collect();
+    let host = LoopbackHost {
+        client: Client::builder(TokioExecutor::new()).build_http(),
+        authorities: authorities.into_values().collect(),
+    };
+    (decision_state(active_values, Arc::new(host)), requests)
+}
+
+fn decision_state(active_values: Map<String, Value>, host: Arc<dyn AiHost>) -> Arc<AiState> {
     let document = serde_json::from_value(json!({
         "active_values": active_values,
         "active_bindings": {},
@@ -188,14 +197,7 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
     )
     .expect("recorded decision configuration");
     let (_, config) = watch::channel(Some(Arc::new(snapshot)));
-    let host = LoopbackHost {
-        client: Client::builder(TokioExecutor::new()).build_http(),
-        authorities: authorities.into_values().collect(),
-    };
-    (
-        AiState::new(config, Arc::new(NoSecrets), Arc::new(host)),
-        requests,
-    )
+    AiState::new(config, Arc::new(NoSecrets), host)
 }
 
 fn questions(recording: &Value, names: &[&str]) -> Vec<(String, Value)> {
@@ -436,4 +438,102 @@ async fn decision_does_not_retry_http_413() {
     .expect("v3 HTTP 413 non-retry recording");
     let result = replay_tool(&recording, &["selection"]).await;
     assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_cooldown_refuses_the_next_request_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_cooldown.json"
+    ))
+    .expect("v3 cooldown recording");
+    let (ai, mut requests) = fixture(&recording).await;
+    let state = &recording["invocation"]["arguments"]["state"];
+    let questions = questions(&recording, &["selection"]);
+
+    let first = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(first["reason"], "http_status");
+    assert_eq!(first["detail"], "HTTP 413");
+    assert_eq!(
+        requests
+            .try_recv()
+            .expect("the seed reaches the endpoint")
+            .0,
+        "decision"
+    );
+
+    let cooled = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(cooled, recording["response"]);
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::resume();
+    let reopened = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(reopened["reason"], "http_status");
+    assert_eq!(
+        requests
+            .try_recv()
+            .expect("the expired window allows another dial")
+            .0,
+        "decision"
+    );
+}
+
+struct DelayedRetryHost {
+    attempts: AtomicUsize,
+}
+
+impl AiHost for DelayedRetryHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            assert_eq!(request.url, "http://decision.test/v1/systemone");
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(HostResponse {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        Box::pin(async { Err(CommandError::NotFound) })
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn decision_deadline_includes_requests_and_retry_backoff() {
+    let host = Arc::new(DelayedRetryHost {
+        attempts: AtomicUsize::new(0),
+    });
+    let values: Map<String, Value> = serde_json::from_value(json!({
+        "ai.decisions.api_base": "http://decision.test",
+        "ai.decisions.model": "synthetic-decision-model",
+        "ai.decisions.timeout_seconds": 0.3,
+    }))
+    .expect("synthetic endpoint values");
+    let ai = decision_state(values, host.clone());
+    let questions = [(
+        "ready".to_owned(),
+        json!({"type": "noul", "instructions": "Check readiness."}),
+    )];
+
+    let result = gobby_ai::decisions::evaluate_tool(&ai, &json!({}), &questions).await;
+
+    // 120 ms + 100 ms backoff + 120 ms would exceed one 300 ms budget.
+    assert_eq!(result["reason"], "timeout");
+    assert_eq!(result["detail"], "no answer within 0.3s");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 2);
 }
