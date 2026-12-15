@@ -468,12 +468,12 @@ fn tool_event(event_type: HookEventType) -> HookEvent {
     hook
 }
 
-/// One node delivery of `hook` with the world's reads supplied or not: the delivery's error, if
-/// any, and every path the node was asked about.
+/// One node delivery of `hook` with the world's reads supplied for `project_path`, or not
+/// supplied: the delivery's error, if any, and every path the node was asked about.
 async fn node_delivery(
     mut hook: HookEvent,
     session: Option<Uuid>,
-    supplied: bool,
+    project_path: Option<&str>,
 ) -> (Option<DriverError>, Vec<String>) {
     let probe = Arc::new(Probe::default());
     let node = RecordingNode::default();
@@ -494,9 +494,9 @@ async fn node_delivery(
         .evaluate(DriverInput {
             project: PassProject::Project(Uuid::from_u128(45)),
             checkout_origin: EpochScope::Remote(NODE),
-            ownership: supplied.then(|| DeliveryOwnership {
+            ownership: project_path.map(|project_path| DeliveryOwnership {
                 reads: &world,
-                project_path: NODE_ROOT.into(),
+                project_path: project_path.into(),
             }),
             ..input(&mut hook, session, &classes, &mut admission)
         })
@@ -511,14 +511,16 @@ async fn node_delivery(
 #[tokio::test]
 async fn gated_out_node_delivery_leaves_the_tool_directory_unresolved() {
     let caller = Uuid::from_u128(0x0c0_0105);
-    for (event_type, session) in [
-        (HookEventType::Stop, Some(caller)),
-        (HookEventType::BeforeTool, None),
+    for (event_type, session, project_path) in [
+        (HookEventType::Stop, Some(caller), NODE_ROOT),
+        (HookEventType::BeforeTool, None, NODE_ROOT),
+        (HookEventType::BeforeTool, Some(caller), ""),
     ] {
-        let absent = node_delivery(tool_event(event_type), session, false).await;
-        let supplied = node_delivery(tool_event(event_type), session, true).await;
-        assert_eq!(absent.0, None, "{event_type:?} with session {session:?}");
-        assert_eq!(supplied, absent, "{event_type:?} with session {session:?}");
+        let case = format!("{event_type:?}, session {session:?}, project path {project_path:?}");
+        let absent = node_delivery(tool_event(event_type), session, None).await;
+        let supplied = node_delivery(tool_event(event_type), session, Some(project_path)).await;
+        assert_eq!(absent.0, None, "{case}");
+        assert_eq!(supplied, absent, "{case}");
     }
 }
 
@@ -527,8 +529,13 @@ async fn gated_out_node_delivery_leaves_the_tool_directory_unresolved() {
 #[tokio::test]
 async fn gated_in_node_delivery_resolves_the_tool_directory() {
     let caller = Some(Uuid::from_u128(0x0c0_0106));
-    let absent = node_delivery(tool_event(HookEventType::BeforeTool), caller, false).await;
-    let supplied = node_delivery(tool_event(HookEventType::BeforeTool), caller, true).await;
+    let absent = node_delivery(tool_event(HookEventType::BeforeTool), caller, None).await;
+    let supplied = node_delivery(
+        tool_event(HookEventType::BeforeTool),
+        caller,
+        Some(NODE_ROOT),
+    )
+    .await;
     assert_eq!(absent.0, None);
     assert_eq!(supplied.0, None);
     assert!(!absent.1.iter().any(|path| path == TOOL_DIR));

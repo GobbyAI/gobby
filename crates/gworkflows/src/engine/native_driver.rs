@@ -406,8 +406,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             resolved_path,
         )?;
-        let ownership =
-            ownership.map(|given| ownership::LentOwnership::new(given, &mut checkout, &prepared));
+        let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
@@ -613,7 +612,8 @@ struct Runner<'d, S, T> {
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
     fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
-        let host = self.ownership.as_ref().map(ownership::LentOwnership::host);
+        let checkout = &mut self.checkout;
+        let host = self.ownership.as_ref().map(|lent| lent.host(checkout));
         Box::pin(async move { host })
     }
 
