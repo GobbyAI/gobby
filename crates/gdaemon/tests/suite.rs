@@ -227,6 +227,9 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 
+#[cfg(unix)]
+mod config_patch_authorization;
+
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
