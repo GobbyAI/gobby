@@ -8236,6 +8236,12 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   - The model metadata aliases (`ai.model_metadata_aliases`) for token cost windows are read once per lease, when the step is built.
   - `updated_at` and `last_failed_at` take the database's `now()`.
   - Ruling 1e3ff273's message-row first-start proof moves to pairs 17b/18b: this path writes no message rows, in Python or here (coordinator ruling 467cdfba).
+- Built, dormant: the scoped end-status write of an accepted session end, for HOOK-2 pair 6. `end_session_status_in` (`crates/gsessions/src/end_status.rs`) ports the status step of Python's session end (`src/gobby/hooks/event_handlers/_session_end.py:86-99` and `:242-261`). Inside the caller's transaction it locks the row `FOR UPDATE` and picks the status from the disposition: a compact goes to `awaiting_handoff`, an idle web chat keeps `paused` or `interrupted` and otherwise goes idle, and every other end expires. It answers `AlreadyTerminal` for an expired or deleted row and `AwaitingHandoff` for an ordinary or idle end of a row awaiting handoff. The status change and the session event are sent after the caller commits. Like Python's `update_status_if_non_terminal` (`src/gobby/storage/sessions/_field_update.py:82`), it leaves the expiry marker as it is (coordinator ruling 9d762262). Red 47a78b3c57543e9d2e819d93f70b1f6a3f45a245; green b1a6d1354464b1f1bc5a9a70a6147edd19209f38, landed as ea73827965b2afcfb31f7df94659bb7e04bb9cbd. Run orders 3088 and 3096. Proof: cargo nextest run -p gobby-sessions --test end_status.
+- Declared deviations from Python in the end-status write:
+  - Scope: a row on another machine or project answers `NotFoundInScope` and is not changed. Python checks neither.
+  - The decision is made on the locked row. Python reads the row first and writes later.
+  - A row with a null status answers `NotFoundInScope`. Python's `status != ALL(...)` filter matches no null row either, and it reports nothing.
+- Activation condition: the caller must take the scope and the session UUID from trusted admission, never from the request, because the row lock is taken before the scope filter. Security read 4f11bb7d.
 <!-- gport:end found:SES-3B -->
 
 ### AG-4
