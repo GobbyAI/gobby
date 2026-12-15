@@ -13,6 +13,9 @@ use serde_json::{Map, Value};
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::completion::CompletionInput;
 
+#[cfg(test)]
+mod installed_scope;
+
 /// The caller context seeded before the policy pass: the resolved caller
 /// session and that session's project, the authority the call carries, and the
 /// cells the policy pass fills once for this call.
