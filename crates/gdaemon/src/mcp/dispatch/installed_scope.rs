@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use gobby_core::postgres_pool::Pool;
 use gobby_templates::{AgentDefinitionIdentity, EffectiveAgentDefinition};
 use gobby_workflows::condition::rule_queries::RuleSelection;
 use gobby_workflows::engine::compiled::RevisionVector;
@@ -78,6 +81,13 @@ async fn resolve_installed_scope(
     let definition = read_effective_definition(session).await?;
     let after = read_revision().await?;
     project_installed_scope(session, definition, before, after)
+}
+
+async fn resolve_installed_scope_from_hub(
+    _pool: Arc<Pool>,
+    _session: AdmittedScopeSession,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    Err(PolicyError::Unavailable)
 }
 
 fn fixture(
@@ -223,4 +233,113 @@ async fn admitted_installed_scope_resolution_brackets_the_effective_definition_r
         reads.into_inner(),
         ["revision", "effective definition", "revision"]
     );
+}
+
+#[tokio::test]
+async fn admitted_spawned_session_resolves_the_project_definition() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_core::postgres_pool::PoolSettings;
+    use gobby_core::schema::{SchemaRunner, schema_identity};
+    use gobby_test_support::database::start_migrated_run_database;
+    use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+    const USER: Uuid = Uuid::from_u128(801);
+    const MACHINE: Uuid = Uuid::from_u128(802);
+    const PROJECT: Uuid = Uuid::from_u128(803);
+    const PARENT: Uuid = Uuid::from_u128(804);
+    const CHILD: Uuid = Uuid::from_u128(805);
+    const RUN: Uuid = Uuid::from_u128(806);
+    const GLOBAL_DEFINITION: Uuid = Uuid::from_u128(807);
+    const PROJECT_DEFINITION: Uuid = Uuid::from_u128(808);
+    const DEFINITION_NAME: &str = "fixture-run-definition";
+
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = tokio::task::spawn_blocking(move || {
+        let identity = schema_identity();
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-installed-scope-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('{USER}', 'installed-scope@example.test', 'Fixture', 'fixture');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{MACHINE}', 'installed-scope-fixture', '{USER}');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{PARENT}', 'fixture-parent', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active'),
+                        ('{CHILD}', 'fixture-child', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, prompt, status, started_at, agent_name)
+                 VALUES ('{RUN}', '{MACHINE}', '{PARENT}', '{CHILD}', 'codex', 'Fixture prompt',
+                         'running', now(), '{DEFINITION_NAME}');
+             UPDATE sessions SET agent_run_id = '{RUN}', parent_session_id = '{PARENT}'
+                 WHERE id = '{CHILD}';"
+        ))
+        .await?;
+
+    for (id, project, audience) in [
+        (GLOBAL_DEFINITION, None, "fixture-global-audience"),
+        (
+            PROJECT_DEFINITION,
+            Some(PROJECT),
+            "fixture-project-audience",
+        ),
+    ] {
+        let body = json!({
+            "name": DEFINITION_NAME,
+            "prompts": {"agent": "Fixture prompt"},
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"_audience": audience}
+            }
+        });
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+                 VALUES ($1, $2, $3, $4, true, 'installed')",
+                &[&id, &project, &DEFINITION_NAME, &body],
+            )
+            .await?;
+    }
+    drop(client);
+
+    let session = AdmittedScopeSession {
+        session_id: CHILD,
+        project_id: PROJECT,
+        is_spawned_agent: true,
+    };
+    let snapshot = resolve_installed_scope_from_hub(pool, session)
+        .await
+        .expect("the admitted spawned session resolves its run's installed definition");
+
+    assert_eq!(snapshot.session, session);
+    assert_eq!(snapshot.definition.id, PROJECT_DEFINITION.to_string());
+    assert_eq!(snapshot.selection.name, DEFINITION_NAME);
+    assert_eq!(
+        snapshot.audience.as_deref(),
+        Some("fixture-project-audience")
+    );
+    Ok(())
 }
