@@ -1,12 +1,15 @@
 //! The owned session expiry steps as native steps: their fence, their settings, the real
-//! terminal read and the driver's failure rules.
+//! terminal read and the driver's failure rules; the transcript processing step's placement,
+//! cadence and cursor.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::process_birth_identity;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
@@ -16,9 +19,11 @@ use gobby_daemon::periodic::{
     NativeStop, Registry, SegmentSpec, steps,
 };
 use gobby_daemon::sessions_jobs::expiry_steps;
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::jobs::ExpiryStep;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::transcript_service::TranscriptHost;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::{Client, NoTls};
@@ -607,4 +612,189 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
             .collect();
         assert_eq!(completed(&client).await, recorded, "{case}");
     }
+}
+
+const PROCESS_GROUP: &str = "session-process";
+const PROCESS_STEP: &str = "transcript-processing";
+
+fn process_interval(minutes: i64) -> ConfigEpoch {
+    config(json!({"session_lifecycle.transcript_processing_interval_minutes": minutes}))
+}
+
+#[test]
+fn processing_adapter_preserves_config_and_single_owner() {
+    // The Proxy inventory still leaves transcript processing with Python.
+    let groups = steps::groups();
+    let process = groups
+        .iter()
+        .find(|group| group.group == PROCESS_GROUP)
+        .expect("the processing group");
+    let Some(SegmentSpec::Python { steps: python }) = process.segments.first() else {
+        panic!("Python owns the first segment");
+    };
+    assert!(python.iter().any(|held| held == PROCESS_STEP));
+
+    let mut entries = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.step == PROCESS_STEP);
+    let entry = entries
+        .next()
+        .unwrap_or_else(|| panic!("missing native entry for {PROCESS_STEP}"));
+    assert!(
+        entries.next().is_none(),
+        "duplicate native entry for {PROCESS_STEP}"
+    );
+    assert_eq!(entry.group, PROCESS_GROUP);
+    assert_eq!(entry.family, Some("sessions"));
+    assert_eq!(entry.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE2-CUT"));
+    assert!(entry.hub_only, "{PROCESS_STEP} must be hub-only");
+
+    // Each attempt sleeps the interval its own epoch names; Python's default is five minutes.
+    let cadence = entry
+        .cadence
+        .expect("the interval follows each attempt's config");
+    assert_eq!(
+        cadence(&ConfigEpoch::unpublished()),
+        (Duration::from_secs(300), None)
+    );
+    assert_eq!(
+        [cadence(&process_interval(3)), cadence(&process_interval(2))],
+        [
+            (Duration::from_secs(180), None),
+            (Duration::from_secs(120), None)
+        ]
+    );
+}
+
+/// A transcript whose second record is not JSON.
+fn write_corrupt_transcript(path: &Path) {
+    let tail = json!({"type": "user", "uuid": "synthetic-2",
+                      "timestamp": "2026-01-01T00:00:02Z",
+                      "message": {"role": "user", "content": "A record after the corrupt one."}});
+    fs::write(
+        path,
+        format!("{{\"type\":\"summary\",\"pad\":\"xxxxxxxx\"}}\nnot json\n{tail}\n"),
+    )
+    .unwrap();
+}
+
+/// An expired human session on this machine whose transcript is corrupt, created
+/// `minutes_ago`.
+async fn seed_corrupt(client: &Client, folder: &Path, name: &str, minutes_ago: f64) {
+    let transcript = folder.join(format!("{name}.jsonl"));
+    write_corrupt_transcript(&transcript);
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, project_id, status, source,
+                 transcript_path, turn_count, created_at)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4::text::uuid, 'expired', 'claude',
+                 $5, 5, now() - $6::float8 * interval '1 minute')",
+            &[
+                &Uuid::new_v4().to_string(),
+                &name,
+                &MACHINE.to_string(),
+                &PROJECT.to_string(),
+                &transcript.to_str(),
+                &minutes_ago,
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// Every session's processing failure count by external ID.
+async fn failures(client: &Client) -> BTreeMap<String, i32> {
+    client
+        .query(
+            "SELECT external_id, transcript_processing_failure_count FROM sessions",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// The family context a lease hands the step, with `values` as its config.
+fn processing_family(home: &Path, pool: &Arc<Pool>, values: Value) -> FamilyContext {
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values).extend(values.as_object().unwrap().clone());
+    let (config_publisher, config) = config_channel(epoch);
+    let mut extensions = Extensions::new();
+    extensions.insert(
+        TranscriptHost::new(Arc::clone(pool), home.to_path_buf())
+            .with_user_home(home.to_path_buf()),
+    );
+    FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(pool)),
+        config,
+        home: home.to_path_buf(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+}
+
+/// The periodic corpus's `process-keeps-its-cursor`: with a page of one, the bound step
+/// keeps its cursor between passes, so the second pass reaches the second session.
+#[tokio::test]
+async fn processing_keeps_its_cursor_across_passes() {
+    let entry = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == PROCESS_STEP)
+        .unwrap_or_else(|| panic!("missing native entry for {PROCESS_STEP}"));
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let folder = home.path().join(".claude/projects");
+    fs::create_dir_all(&folder).unwrap();
+    seed_corrupt(&client, &folder, "f1", 2.0).await;
+    seed_corrupt(&client, &folder, "f2", 1.0).await;
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-processing-cursor-test".into(),
+                acquire_timeout: PATIENCE,
+            },
+        )
+        .unwrap(),
+    );
+    let family = processing_family(
+        home.path(),
+        &pool,
+        json!({"session_lifecycle.transcript_processing_batch_size": 1}),
+    );
+    let fence = WriteFence::new(DEPLOYMENT, EPOCH);
+    let native = (entry.construct)(&NativeContext {
+        database_url: database.url(),
+        home: home.path(),
+        fence: Some(&fence),
+        family: Some(&family),
+        clock: None,
+    })
+    .expect("construct the processing step");
+    let counts =
+        |first, second| BTreeMap::from([("f1".to_owned(), first), ("f2".to_owned(), second)]);
+
+    // A corrupt transcript counts once and stays queued.
+    let outcome = run(&native).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(failures(&client).await, counts(1, 0));
+
+    // A pass that restarted at the first page would count f1 twice.
+    let outcome = run(&native).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(failures(&client).await, counts(1, 1));
 }

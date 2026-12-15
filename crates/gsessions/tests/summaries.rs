@@ -17,12 +17,13 @@ use gobby_core::family::{
     config_channel,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::analyzer::{HandoffContext, extract_handoff_context};
 use gobby_sessions::analyzer_turns::analyzer_turns;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::hook_summary::HookSummaryOutcome;
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::owner::{
     OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
     OwnerUnavailable, owner_unavailable_message,
@@ -31,6 +32,11 @@ use gobby_sessions::ports::{
     DefinitionCapabilities, SummaryJoinObserver, SummaryJoinPort, SummaryModel,
     SummaryModelFailure, SummaryModelPort, SummaryModelRequest,
 };
+use gobby_sessions::processing::{
+    self, Artifacts, FailureCause, PageCursor, ProcessingHost, pending_transcript_sessions,
+};
+use gobby_sessions::processing_host::{ProcessingParts, ProcessingServices};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::summary_context::{
     SummaryInput, SummarySource, build_summary_context, first_user_goal, source_context_hash,
     transcript_sections,
@@ -41,6 +47,7 @@ use gobby_sessions::summary_format::{
 };
 use gobby_sessions::summary_git::enrich_git_context;
 use gobby_sessions::summary_validity::summary_markdown_validation_error;
+use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
@@ -1045,6 +1052,17 @@ fn route_services(
     model: Option<Arc<ModelDouble>>,
     attached: Option<Arc<Notify>>,
 ) -> RouteHost {
+    RouteHost(SessionServices::from_context(&route_context(
+        pool, home, model, attached,
+    )))
+}
+
+fn route_context(
+    pool: &Arc<Pool>,
+    home: &RouteHome,
+    model: Option<Arc<ModelDouble>>,
+    attached: Option<Arc<Notify>>,
+) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     extensions.insert(home.transcripts(pool));
@@ -1054,7 +1072,7 @@ fn route_services(
     if let Some(attached) = attached {
         extensions.insert(SummaryJoinPort(Arc::new(JoinProbe(attached))));
     }
-    let context = FamilyContext::new(ContextParts {
+    FamilyContext::new(ContextParts {
         publisher: Arc::new(SilentPublisher),
         backend: None,
         lease: None,
@@ -1066,8 +1084,7 @@ fn route_services(
         config_publisher,
         startup: None,
         extensions,
-    });
-    RouteHost(SessionServices::from_context(&context))
+    })
 }
 
 fn route(host: RouteHost) -> Router {
@@ -2732,4 +2749,332 @@ fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
         );
         Ok(())
     })
+}
+
+// The transcript-processing cycle's summary step through the real core
+// (`gobby_sessions::processing_host`). Python's `_deterministic_summary_failure` decides by the
+// error text; the native step answers the cause, because the native texts are masked (D84).
+
+const PROCESS_VALID_SESSION: &str = "58100000-0000-4000-9000-000000000101";
+const PROCESS_MISSING_SESSION: &str = "58100000-0000-4000-9000-000000000102";
+const PROCESS_CORRUPT_SESSION: &str = "58100000-0000-4000-9000-000000000103";
+const PROCESS_UNSUPPORTED_SESSION: &str = "58100000-0000-4000-9000-000000000104";
+const PROCESS_PROVIDER_SESSION: &str = "58100000-0000-4000-9000-000000000105";
+const PROCESS_HUMAN_SESSION: &str = "58100000-0000-4000-9000-000000000106";
+const PROCESS_SHORT_SESSION: &str = "58100000-0000-4000-9000-000000000107";
+
+/// No model has a known window.
+struct NoWindows;
+
+impl ModelWindows for NoWindows {
+    fn context_window<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Option<i32>> {
+        Box::pin(async { None })
+    }
+}
+
+fn processing_services(
+    pool: &Arc<Pool>,
+    home: &RouteHome,
+    model: Option<Arc<ModelDouble>>,
+) -> ProcessingServices {
+    ProcessingServices::from_context(
+        &route_context(pool, home, model, None),
+        ProcessingParts {
+            pool: Arc::clone(pool),
+            windows: Arc::new(NoWindows),
+            index_cache: home.0.join("index-cache"),
+        },
+    )
+}
+
+/// An expired session of `source` on this machine, with `turns` turns.
+async fn seed_expired(
+    pool: &Pool,
+    id: &str,
+    seq: i32,
+    source: &str,
+    transcript: Option<&Path>,
+    turns: i32,
+) -> Result<SessionRow> {
+    seed_route_session(pool, id, seq, source, "expired", transcript).await?;
+    let id = Uuid::parse_str(id)?;
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET turn_count = $2 WHERE id = $1",
+            &[&id, &turns],
+        )
+        .await?;
+    stored_row(pool, id).await
+}
+
+async fn stored_row(pool: &Pool, id: Uuid) -> Result<SessionRow> {
+    let rows = pool
+        .transaction(
+            None,
+            async |tx| -> Result<Vec<SessionRow>, TransactionError> {
+                session_rows(tx, SessionSelector::SessionIds(&[id]), RowLock::None).await
+            },
+        )
+        .await?;
+    rows.into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("session {id} is seeded"))
+}
+
+async fn processed(pool: &Pool, id: &str) -> Result<bool> {
+    let row = stored_row(pool, Uuid::parse_str(id)?).await?;
+    Ok(row.transcript_processed == Some(true))
+}
+
+fn cause(artifacts: &Artifacts) -> Option<FailureCause> {
+    match artifacts {
+        Artifacts::Valid { .. } => None,
+        Artifacts::Failed { cause, .. } => *cause,
+    }
+}
+
+#[test]
+fn processing_artifacts_answer_each_failure_cause() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let valid_path = home.transcript("process-valid.jsonl");
+        write_transcript(&valid_path)?;
+        let valid = seed_expired(
+            &pool,
+            PROCESS_VALID_SESSION,
+            81,
+            "claude",
+            Some(&valid_path),
+            5,
+        )
+        .await?;
+        let absent_path = home.transcript("process-absent.jsonl");
+        let missing = seed_expired(
+            &pool,
+            PROCESS_MISSING_SESSION,
+            82,
+            "claude",
+            Some(&absent_path),
+            5,
+        )
+        .await?;
+        let corrupt_path = home.transcript("process-corrupt.jsonl");
+        write_corrupt_transcript(&corrupt_path)?;
+        let corrupt = seed_expired(
+            &pool,
+            PROCESS_CORRUPT_SESSION,
+            83,
+            "claude",
+            Some(&corrupt_path),
+            5,
+        )
+        .await?;
+        let unsupported_path = home.transcript("process-unsupported.jsonl");
+        write_transcript(&unsupported_path)?;
+        let unsupported = seed_expired(
+            &pool,
+            PROCESS_UNSUPPORTED_SESSION,
+            84,
+            "synthetic",
+            Some(&unsupported_path),
+            5,
+        )
+        .await?;
+        let provider_path = home.transcript("process-provider.jsonl");
+        write_transcript(&provider_path)?;
+        let provider = seed_expired(
+            &pool,
+            PROCESS_PROVIDER_SESSION,
+            85,
+            "claude",
+            Some(&provider_path),
+            5,
+        )
+        .await?;
+
+        let model = open_model(&markdown);
+        let services = processing_services(&pool, &home, Some(Arc::clone(&model)));
+        let stored = services
+            .artifacts(&valid, true)
+            .await
+            .map_err(|_| anyhow::anyhow!("the valid summary step fails"))?;
+        let Artifacts::Valid { source_hash } = &stored else {
+            anyhow::bail!("a valid transcript answers {stored:?}");
+        };
+        assert!(
+            source_hash.is_some(),
+            "a valid summary carries its source hash"
+        );
+        assert_eq!(
+            summary_state(&pool, PROCESS_VALID_SESSION).await?["summary_markdown"],
+            json!(markdown)
+        );
+
+        let answered = services
+            .artifacts(&missing, true)
+            .await
+            .map_err(|_| anyhow::anyhow!("the missing summary step fails"))?;
+        assert_eq!(
+            answered,
+            Artifacts::Failed {
+                cause: Some(FailureCause::MissingSource),
+                error: "Transcript file not found".to_owned(),
+            }
+        );
+
+        for (row, expected, label) in [
+            (&corrupt, FailureCause::CorruptSource, "corrupt"),
+            (&unsupported, FailureCause::UnsupportedSource, "unsupported"),
+        ] {
+            let answered = services
+                .artifacts(row, true)
+                .await
+                .map_err(|_| anyhow::anyhow!("the {label} summary step fails"))?;
+            assert_eq!(cause(&answered), Some(expected), "{label}");
+            let Artifacts::Failed { error, .. } = &answered else {
+                anyhow::bail!("{label} answers {answered:?}");
+            };
+            assert!(!error.contains(".jsonl"), "{label} names no file: {error}");
+        }
+
+        // A failed provider is transient: it defers and spends no attempt.
+        let failing = ModelDouble::new(Script::Fail);
+        let services = processing_services(&pool, &home, Some(Arc::clone(&failing)));
+        let answered = services
+            .artifacts(&provider, true)
+            .await
+            .map_err(|_| anyhow::anyhow!("the provider summary step fails"))?;
+        assert!(
+            matches!(answered, Artifacts::Failed { cause: None, .. }),
+            "a provider failure defers: {answered:?}"
+        );
+        assert_eq!(failing.calls().len(), 1, "the provider was asked once");
+        Ok(())
+    })
+}
+
+#[test]
+fn processing_without_a_model_pins_both_outcomes() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let human_path = home.transcript("process-human.jsonl");
+        write_transcript(&human_path)?;
+        let human = seed_expired(
+            &pool,
+            PROCESS_HUMAN_SESSION,
+            86,
+            "claude",
+            Some(&human_path),
+            5,
+        )
+        .await?;
+        let short_path = home.transcript("process-short.jsonl");
+        write_transcript(&short_path)?;
+        let short = seed_expired(
+            &pool,
+            PROCESS_SHORT_SESSION,
+            87,
+            "claude",
+            Some(&short_path),
+            1,
+        )
+        .await?;
+        assert!(processing::allows_model(&human), "five turns ask a model");
+        assert!(!processing::allows_model(&short), "one turn asks none");
+
+        // No summary model port: a human session defers, and one the cycle asks no model for
+        // has only the sources that need none, so its invalid summary spends an attempt.
+        let services = processing_services(&pool, &home, None);
+        let answered = services
+            .artifacts(&human, true)
+            .await
+            .map_err(|_| anyhow::anyhow!("the human summary step fails"))?;
+        assert!(
+            matches!(answered, Artifacts::Failed { cause: None, .. }),
+            "a human session with no provider defers: {answered:?}"
+        );
+        let answered = services
+            .artifacts(&short, false)
+            .await
+            .map_err(|_| anyhow::anyhow!("the short summary step fails"))?;
+        assert_eq!(cause(&answered), Some(FailureCause::InvalidSummary));
+
+        // A wired model is never asked when the cycle allows none.
+        let model = open_model(&markdown);
+        let wired = processing_services(&pool, &home, Some(Arc::clone(&model)));
+        let answered = wired
+            .artifacts(&short, false)
+            .await
+            .map_err(|_| anyhow::anyhow!("the short summary step fails"))?;
+        assert_eq!(cause(&answered), Some(FailureCause::InvalidSummary));
+        assert!(
+            model.calls().is_empty(),
+            "no model call without allow_model"
+        );
+
+        // Through a whole cycle with no model: the human session keeps its attempts and its
+        // place in the page, and the short session spends one.
+        let mut cursor = None;
+        let marked = processing::run_processing_cycle(&services, &mut cursor, 10)
+            .await
+            .map_err(|_| anyhow::anyhow!("the cycle fails"))?;
+        assert_eq!(marked, 0);
+        assert_eq!(failure_count(&pool, PROCESS_HUMAN_SESSION).await?, 0);
+        assert_eq!(failure_count(&pool, PROCESS_SHORT_SESSION).await?, 1);
+        let pending = pending_transcript_sessions(&pool, MACHINE, None, 10).await?;
+        let pending: Vec<Uuid> = pending.iter().map(|session| session.id).collect();
+        assert!(
+            pending.contains(&human.id),
+            "the deferred session stays pending"
+        );
+        assert!(pending.contains(&short.id), "one attempt spent leaves two");
+        assert_eq!(cursor.map(|cursor| cursor.id), Some(short.id));
+        Ok(())
+    })
+}
+
+#[test]
+fn processing_cycle_marks_with_real_collaborators() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let path = home.transcript("process-cycle.jsonl");
+        write_transcript(&path)?;
+        let valid =
+            seed_expired(&pool, PROCESS_VALID_SESSION, 88, "claude", Some(&path), 5).await?;
+        let model = open_model(&markdown);
+        let services = processing_services(&pool, &home, Some(Arc::clone(&model)));
+        assert_eq!(services.batch_size(), 10, "Python's default page size");
+
+        let mut cursor = None;
+        let marked =
+            processing::run_processing_cycle(&services, &mut cursor, services.batch_size())
+                .await
+                .map_err(|_| anyhow::anyhow!("the cycle fails"))?;
+        assert_eq!(marked, 1);
+        assert!(processed(&pool, PROCESS_VALID_SESSION).await?);
+        assert_eq!(failure_count(&pool, PROCESS_VALID_SESSION).await?, 0);
+        assert_eq!(cursor, Some(valid_cursor(&valid)));
+        assert_eq!(model.calls().len(), 1);
+        assert!(
+            pending_transcript_sessions(&pool, MACHINE, None, 10)
+                .await?
+                .is_empty(),
+            "a processed transcript leaves the page"
+        );
+        Ok(())
+    })
+}
+
+fn valid_cursor(row: &SessionRow) -> PageCursor {
+    PageCursor {
+        created_at: row.created_at,
+        id: row.id,
+    }
 }
