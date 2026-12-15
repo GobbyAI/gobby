@@ -1,0 +1,1527 @@
+{
+  "agent": {
+    "api_base": null,
+    "api_token": null,
+    "base_branch": "inherit",
+    "blocked_mcp_tools": [],
+    "blocked_tools": [],
+    "capabilities": [
+      "land_tasks",
+      "direct_integration_commit"
+    ],
+    "checkout_mode": "inherit",
+    "communications_admin": false,
+    "description": null,
+    "direct_integration_commit_paths": [
+      "synthetic/*"
+    ],
+    "enabled": true,
+    "execution_mode": "one_shot",
+    "fallback_agent": null,
+    "fallbacks": [],
+    "idle_ttl_seconds": null,
+    "implementation_domains": [],
+    "message_sender_capabilities": [],
+    "model": null,
+    "monitor_report_recipients": [],
+    "name": "synthetic-closer",
+    "network": "none",
+    "operator_messaging": false,
+    "persistent_workspace": false,
+    "prewarm_pre_commit_store": true,
+    "prompts": {
+      "agent": "Synthetic seat.",
+      "persona": null
+    },
+    "provider": "inherit",
+    "read_all_agent_workspaces": false,
+    "reasoning_effort": null,
+    "reasoning_required": null,
+    "respect_task_protections": false,
+    "resumable_team_agents": [],
+    "reviews": [],
+    "send_message_targets": [
+      "parent"
+    ],
+    "sources": null,
+    "spawnable_agents": [],
+    "spawner_capabilities": [],
+    "step_workflow": null,
+    "supplemental_review": false,
+    "surfaces": [
+      "spawn"
+    ],
+    "task_attestation_kinds": {
+      "synthetic-implementation": {
+        "allowed_results": [
+          "approved",
+          "rejected"
+        ],
+        "guidance": "Record the observed result."
+      },
+      "synthetic-review": {
+        "allowed_results": [
+          "approved",
+          "rejected"
+        ],
+        "guidance": "Record the observed result."
+      }
+    },
+    "task_attestation_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_attestation_writes": [
+      "synthetic-implementation",
+      "synthetic-review"
+    ],
+    "task_categories": [],
+    "task_claim_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_close_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_land_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "timeout": 0.0,
+    "version": null,
+    "workflows": {
+      "pipeline": null,
+      "rule_selectors": {
+        "exclude": [],
+        "include": [
+          "name:synthetic-closure-*"
+        ]
+      },
+      "rules": [],
+      "skill_format": null,
+      "skill_selectors": null,
+      "variable_selectors": null,
+      "variables": {}
+    }
+  },
+  "case_id": "closure_helper_int_blocked",
+  "expected": {
+    "allowed": false,
+    "blockers": [
+      "synthetic-closure-helper_int"
+    ],
+    "policy_revision": "b950046684ab775f292bcd62fea43cc3ab777dc50bdf66de55fd02774c49485d",
+    "snapshot_revision": "a617395967eee86c644996238f4b24207402c1773e3443ffa1b823065503cacd"
+  },
+  "rules": [
+    {
+      "created_at": "2000-01-01T00:00:01.479267+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-attribution_complete",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-attribution_complete' in (task.get('labels') or []) and not facts.get('attribution_complete')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "synthetic-closure-attribution_complete",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.479267+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.566372+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-block_effect",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-block_effect' in (task.get('labels') or []) and task.get('priority') == 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000002",
+      "name": "synthetic-closure-block_effect",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.566372+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.474609+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-candidate_commit_sha",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-candidate_commit_sha' in (task.get('labels') or []) and facts.get('candidate_commit_sha') is not None"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000003",
+      "name": "synthetic-closure-candidate_commit_sha",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.474609+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.525015+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-candidate_contains_integration_base",
+            "type": "block"
+          }
+        ],
+        "event": "task_land",
+        "when": "'synthetic-candidate_contains_integration_base' in (task.get('labels') or []) and not facts.get('candidate_contains_integration_base')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000004",
+      "name": "synthetic-closure-candidate_contains_integration_base",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.525015+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.476848+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-candidate_covers_linked_commits",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-candidate_covers_linked_commits' in (task.get('labels') or []) and not facts.get('candidate_covers_linked_commits')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000005",
+      "name": "synthetic-closure-candidate_covers_linked_commits",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.476848+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.491840+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-candidate_paths",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-candidate_paths' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000006",
+      "name": "synthetic-closure-candidate_paths",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.491840+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.496296+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-children",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000007",
+      "name": "synthetic-closure-children",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.496296+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.498270+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-children_closed",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-children_closed' in (task.get('labels') or []) and not facts.get('children_closed', True)"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000008",
+      "name": "synthetic-closure-children_closed",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.498270+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.508563+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-claimants",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-claimants' in (task.get('labels') or []) and len(facts.get('claimants') or []) > 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000009",
+      "name": "synthetic-closure-claimants",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.508563+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.459438+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-closure_intent",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-closure_intent' in (task.get('labels') or []) and facts.get('closure_intent') == 'explicit'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000a",
+      "name": "synthetic-closure-closure_intent",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.459438+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.568511+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-closure_intent-other",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-closure_intent-other' in (task.get('labels') or []) and facts.get('closure_intent') != 'explicit'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "name": "synthetic-closure-closure_intent-other",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.568511+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.471973+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-commit_shas",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-commit_shas' in (task.get('labels') or []) and len(facts.get('commit_shas') or []) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000c",
+      "name": "synthetic-closure-commit_shas",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.471973+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.500536+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-descendants",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-descendants' in (task.get('labels') or []) and len(facts.get('descendants') or []) > 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000d",
+      "name": "synthetic-closure-descendants",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.500536+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.502499+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-descendants_closed",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-descendants_closed' in (task.get('labels') or []) and not facts.get('descendants_closed', True)"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000e",
+      "name": "synthetic-closure-descendants_closed",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.502499+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.484639+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-dirty_checkouts",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-dirty_checkouts' in (task.get('labels') or []) and len(facts.get('dirty_checkouts') or {}) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000000f",
+      "name": "synthetic-closure-dirty_checkouts",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.484639+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.549043+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_all",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_all' in (task.get('labels') or []) and all(c.get('closed') for c in facts.get('children') or [])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000010",
+      "name": "synthetic-closure-helper_all",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.549043+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.547036+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_any",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_any' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000011",
+      "name": "synthetic-closure-helper_any",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.547036+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.557597+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_bool",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_bool' in (task.get('labels') or []) and bool(task.get('description'))"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000012",
+      "name": "synthetic-closure-helper_bool",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.557597+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.562299+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_holds_capability",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_holds_capability' in (task.get('labels') or []) and holds_capability(caller.get('capabilities') or [], 'land_tasks')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000013",
+      "name": "synthetic-closure-helper_holds_capability",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.562299+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.555577+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_int",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_int' in (task.get('labels') or []) and int(task.get('priority') or 0) == 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000014",
+      "name": "synthetic-closure-helper_int",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.555577+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.544846+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_latest",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_latest' in (task.get('labels') or []) and latest_attestation('synthetic-review').get('result') == 'rejected'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000015",
+      "name": "synthetic-closure-helper_latest",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.544846+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.551307+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_len",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_len' in (task.get('labels') or []) and len(task.get('labels') or []) > 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000016",
+      "name": "synthetic-closure-helper_len",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.551307+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.560248+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_paths_match",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_paths_match' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000017",
+      "name": "synthetic-closure-helper_paths_match",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.560248+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.553536+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_str",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_str' in (task.get('labels') or []) and str(task.get('priority')) == '1'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000018",
+      "name": "synthetic-closure-helper_str",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.553536+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.564500+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-helper_timestamp",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-helper_timestamp' in (task.get('labels') or []) and timestamp(task.get('created_at') or '1970-01-01T00:00:00+00:00') > timestamp('2026-06-01T00:00:00+00:00')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000019",
+      "name": "synthetic-closure-helper_timestamp",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.564500+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.489541+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-integration_ancestry",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-integration_ancestry' in (task.get('labels') or []) and not facts.get('integration_ancestry')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001a",
+      "name": "synthetic-closure-integration_ancestry",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.489541+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.522878+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-integration_base",
+            "type": "block"
+          }
+        ],
+        "event": "task_land",
+        "when": "'synthetic-integration_base' in (task.get('labels') or []) and facts.get('integration_base') == '527d658c5b45519cd202a99f9a9fdce5ba5a8ca0'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001b",
+      "name": "synthetic-closure-integration_base",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.522878+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.518883+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-integration_branch",
+            "type": "block"
+          }
+        ],
+        "event": "task_land",
+        "when": "'synthetic-integration_branch' in (task.get('labels') or []) and facts.get('integration_branch') == 'trunk'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001c",
+      "name": "synthetic-closure-integration_branch",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.518883+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.527151+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-integration_path_grant",
+            "type": "block"
+          }
+        ],
+        "event": "task_land",
+        "when": "'synthetic-integration_path_grant' in (task.get('labels') or []) and not facts.get('integration_path_grant')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001d",
+      "name": "synthetic-closure-integration_path_grant",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.527151+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.529171+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-land_candidate_paths",
+            "type": "block"
+          }
+        ],
+        "event": "task_land",
+        "when": "'synthetic-land_candidate_paths' in (task.get('labels') or []) and paths_match(facts.get('candidate_paths') or [], ['synthetic/'])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001e",
+      "name": "synthetic-closure-land_candidate_paths",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.529171+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.516620+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-landing_receipts",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-landing_receipts' in (task.get('labels') or []) and len(facts.get('landing_receipts') or []) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000001f",
+      "name": "synthetic-closure-landing_receipts",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.516620+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.494078+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-paths_available",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-paths_available' in (task.get('labels') or []) and not facts.get('candidate_paths_available')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000020",
+      "name": "synthetic-closure-paths_available",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.494078+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.512384+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-project_policy",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-project_policy' in (task.get('labels') or []) and 'synthetic_paths' in (facts.get('project_policy') or {})"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000021",
+      "name": "synthetic-closure-project_policy",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.512384+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.514491+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-project_policy_available",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-project_policy_available' in (task.get('labels') or []) and not facts.get('project_policy_available')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000022",
+      "name": "synthetic-closure-project_policy_available",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.514491+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.466841+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-repository_available",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-repository_available' in (task.get('labels') or []) and not facts.get('repository_available')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000023",
+      "name": "synthetic-closure-repository_available",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.466841+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.542782+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_all_attestations",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_all_attestations' in (task.get('labels') or []) and len(all_attestations) > len(attestations)"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000024",
+      "name": "synthetic-closure-root_all_attestations",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.542782+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.540480+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_attestations",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_attestations' in (task.get('labels') or []) and len(attestations) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000025",
+      "name": "synthetic-closure-root_attestations",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.540480+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.536077+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_caller",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_caller' in (task.get('labels') or []) and not holds_capability(caller.get('capabilities') or [], 'land_tasks')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000026",
+      "name": "synthetic-closure-root_caller",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.536077+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.531436+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_event",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_event' in (task.get('labels') or []) and event == 'task_close'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000027",
+      "name": "synthetic-closure-root_event",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.531436+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.572838+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_event-other",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_event-other' in (task.get('labels') or []) and event != 'task_close'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000028",
+      "name": "synthetic-closure-root_event-other",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.572838+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.538295+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_reason",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_reason' in (task.get('labels') or []) and reason == 'wont_fix'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000029",
+      "name": "synthetic-closure-root_reason",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.538295+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.533971+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-root_task",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-root_task' in (task.get('labels') or []) and task.get('task_type') == 'bug'"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002a",
+      "name": "synthetic-closure-root_task",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.533971+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.504558+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-subtree_revision",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-subtree_revision' in (task.get('labels') or []) and len(str(facts.get('subtree_revision') or '')) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002b",
+      "name": "synthetic-closure-subtree_revision",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.504558+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.570476+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-subtree_revision-other",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-subtree_revision-other' in (task.get('labels') or []) and not facts.get('subtree_revision')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002c",
+      "name": "synthetic-closure-subtree_revision-other",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.570476+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.464015+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-superseded_by",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-superseded_by' in (task.get('labels') or []) and facts.get('superseded_by') is not None"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002d",
+      "name": "synthetic-closure-superseded_by",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.464015+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.482118+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-task_files_clean",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-task_files_clean' in (task.get('labels') or []) and not facts.get('task_files_clean')"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002e",
+      "name": "synthetic-closure-task_files_clean",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.482118+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.487206+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-unavailable_checkouts",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-unavailable_checkouts' in (task.get('labels') or []) and len(facts.get('unavailable_checkouts') or []) > 0"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-00000000002f",
+      "name": "synthetic-closure-unavailable_checkouts",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.487206+00:00"
+    },
+    {
+      "created_at": "2000-01-01T00:00:01.575189+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-raises-when",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "facts['missing_key'] == 1"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000030",
+      "name": "synthetic-raises-when",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.575189+00:00"
+    }
+  ],
+  "snapshot": {
+    "attestations": [],
+    "caller": {
+      "capabilities": [
+        "land_tasks",
+        "direct_integration_commit"
+      ],
+      "definition": "synthetic-closer",
+      "definition_hash": "e614c120ee88bec6f4e09d7c487728612c797ddf8d83b252cec3fa4ec81f0a74",
+      "machine_id": "00000000-0000-4000-8000-000000000031",
+      "project_id": "715b9f1c-57fd-5a36-89b9-03bf2f2aead5",
+      "session_id": "00000000-0000-4000-8000-000000000032"
+    },
+    "event": "task_close",
+    "facts": {
+      "attribution_complete": true,
+      "candidate_commit_sha": null,
+      "candidate_covers_linked_commits": false,
+      "candidate_paths": [],
+      "candidate_paths_available": false,
+      "children": [],
+      "children_closed": true,
+      "claimants": [],
+      "closure_intent": "explicit",
+      "commit_shas": [],
+      "descendants": [],
+      "descendants_closed": true,
+      "dirty_checkouts": {},
+      "integration_ancestry": false,
+      "landing_receipts": [],
+      "project_policy": {},
+      "project_policy_available": true,
+      "repository_available": true,
+      "subtree_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "superseded_by": null,
+      "task_files_clean": true,
+      "unavailable_checkouts": []
+    },
+    "reason": "done",
+    "task": {
+      "additional_skills": null,
+      "assigned_agent": null,
+      "blocked_by_merge": false,
+      "category": "code",
+      "claimed_by_session_id": null,
+      "closed_at": null,
+      "closed_commit_sha": null,
+      "closed_in_session_id": null,
+      "closed_reason": null,
+      "commits": null,
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "created_in_session_id": null,
+      "delegated_at": null,
+      "delegated_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegation_reason": null,
+      "description": null,
+      "due_date": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b00a8",
+      "implementation_domain": null,
+      "is_escalated": false,
+      "labels": [
+        "synthetic-helper_int"
+      ],
+      "merge_in_progress": false,
+      "parent_task_id": null,
+      "path_cache": "1",
+      "priority": 1,
+      "project_id": "715b9f1c-57fd-5a36-89b9-03bf2f2aead5",
+      "ref": "#1",
+      "review_epoch": 1,
+      "review_fail_count": 0,
+      "review_feedback": null,
+      "review_status": "pending",
+      "seq_num": 1,
+      "start_date": null,
+      "state": {
+        "additional_skills": null,
+        "assigned_agent": null,
+        "closed_at": null,
+        "closed_commit_sha": null,
+        "closed_in_session_id": null,
+        "closed_reason": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "follow_up_at": null,
+        "hold_state": null,
+        "implementation_domain": null,
+        "is_blocked": false,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": false,
+        "name": "open",
+        "owner_session_id": null
+      },
+      "task_type": "task",
+      "title": "Synthetic closure vector task",
+      "updated_at": "2026-01-01T00:00:00+00:00",
+      "validation_criteria": null,
+      "validation_override_reason": null
+    }
+  }
+}

@@ -997,12 +997,28 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
             )?);
             seed(&pool).await?;
             let message = Uuid::new_v4();
+            let unacknowledged = Uuid::new_v4();
+            let foreign_message = Uuid::new_v4();
+            let already_delivered = Uuid::new_v4();
             pool.transaction(None, async |tx| {
                 tx.execute(
                     "INSERT INTO inter_session_messages
-                         (id, from_session, to_session, content, priority, sent_at, message_type)
-                     VALUES ($1, $2, $3, 'fixture message', 'normal', now(), 'message')",
-                    &[&message, &FOREIGN_SESSION, &LOCAL_SESSION],
+                         (id, from_session, to_session, content, priority, sent_at, message_type,
+                          delivered_at)
+                     VALUES
+                         ($1, $5, $6, 'fixture message', 'normal', now(), 'message', NULL),
+                         ($2, $5, $6, 'unacknowledged', 'normal', now(), 'message', NULL),
+                         ($3, $6, $5, 'foreign recipient', 'normal', now(), 'message', NULL),
+                         ($4, $5, $6, 'already delivered', 'normal', now(), 'message',
+                          TIMESTAMPTZ '2026-01-01 00:00:00+00')",
+                    &[
+                        &message,
+                        &unacknowledged,
+                        &foreign_message,
+                        &already_delivered,
+                        &FOREIGN_SESSION,
+                        &LOCAL_SESSION,
+                    ],
                 )
                 .await?;
                 Ok::<_, anyhow::Error>(())
@@ -1076,6 +1092,41 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 }),
             )
             .await?;
+            let partial = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_partial_message_receipt": true},
+                    "pending_message_ids": [unacknowledged, foreign_message],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
+            let malformed = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_malformed_message_receipt": true},
+                    "pending_message_ids": [unacknowledged, "not-a-uuid"],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
+            let prior = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "pending_message_ids": [already_delivered],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
 
             let fixture = Arc::new(Fixture::default());
             let driver = NativeRuleDriver::new(
@@ -1127,20 +1178,42 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                     .unwrap()
                     .contains(&Seen::ReceiptVariable(Some(json!("committed"))))
             );
-            for receipt in [stale, foreign, cross_session, cross_startup, mixed] {
+            assert_eq!(receipt_state(&pool, prior).await?.0, "acknowledged");
+            for receipt in [
+                stale,
+                foreign,
+                cross_session,
+                cross_startup,
+                mixed,
+                partial,
+                malformed,
+            ] {
                 assert_eq!(receipt_state(&pool, receipt).await?.0, "prepared");
             }
             let client = pool.get().await?;
-            let delivered: bool = client
+            let message_marks = client
                 .query_one(
-                    "SELECT delivered_at IS NOT NULL FROM inter_session_messages WHERE id = $1",
-                    &[&message],
+                    "SELECT
+                         EXISTS (SELECT 1 FROM inter_session_messages
+                                 WHERE id = $1 AND delivered_at IS NOT NULL),
+                         EXISTS (SELECT 1 FROM inter_session_messages
+                                 WHERE id = $2 AND delivered_at = TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+                         NOT EXISTS (SELECT 1 FROM inter_session_messages
+                                     WHERE id IN ($3, $4) AND delivered_at IS NOT NULL)",
+                    &[&message, &already_delivered, &unacknowledged, &foreign_message],
                 )
-                .await?
-                .try_get(0)?;
+                .await?;
             assert!(
-                delivered,
+                message_marks.try_get::<_, bool>(0)?,
                 "the represented message should settle with its receipt"
+            );
+            assert!(
+                message_marks.try_get::<_, bool>(1)?,
+                "an earlier delivery timestamp should be preserved"
+            );
+            assert!(
+                message_marks.try_get::<_, bool>(2)?,
+                "neither message in a refused receipt should be acknowledged"
             );
             let no_refused_effects: bool = client
                 .query_one(
@@ -1150,7 +1223,8 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                            AND variables ?| ARRAY[
                                'fixture_stale_receipt', 'fixture_foreign_receipt',
                                'fixture_cross_session_receipt', 'fixture_partial_receipt',
-                               'fixture_mixed_receipt'
+                               'fixture_mixed_receipt', 'fixture_partial_message_receipt',
+                               'fixture_malformed_message_receipt'
                            ])",
                     &[&LOCAL_SESSION, &FOREIGN_SESSION],
                 )
