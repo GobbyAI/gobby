@@ -71,7 +71,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         match effect {
-            PreparationEffect::BackfillTerminal | PreparationEffect::ReviveExpired => {
+            PreparationEffect::BackfillTerminal
+            | PreparationEffect::ReviveExpired
+            | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
             }
             _ => self.remaining.effect(event, scope, session, effect),
@@ -182,7 +184,6 @@ mod tests {
             self.0.lock().unwrap().push(effect);
             Box::pin(async move {
                 match effect {
-                    PreparationEffect::EnrichTaskContext => Ok(None),
                     PreparationEffect::SettleReceipts => Err(DispatchError::CallerScopeRefused),
                     _ => Err(DispatchError::SeamUnavailable),
                 }
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn dormant_preparation_routes_scoped_effects_after_terminal_and_managed_gates()
     -> anyhow::Result<()> {
-        use PreparationEffect::{EnrichTaskContext, SettleReceipts};
+        use PreparationEffect::SettleReceipts;
 
         let database = database()?;
         tokio::runtime::Builder::new_current_thread()
@@ -415,7 +416,7 @@ mod tests {
                 let stale = prepare(&pool, STALE, HookEventType::Stop).await?;
                 for blocked in [live, stale] {
                     assert!(matches!(blocked.result, Ok(Some(_))));
-                    assert_eq!(blocked.delegated, [EnrichTaskContext]);
+                    assert!(blocked.delegated.is_empty());
                     assert_eq!(blocked.session.status.as_deref(), Some("expired"));
                     assert_eq!(
                         blocked.session.terminal_context,
@@ -437,7 +438,7 @@ mod tests {
                     observations,
                     ["active", "expired"].map(|status| (
                         Some(DispatchError::CallerScopeRefused),
-                        vec![EnrichTaskContext, SettleReceipts],
+                        vec![SettleReceipts],
                         Some(status.to_owned()),
                         Some(json!({"cwd": "/fixture/new"})),
                     ))
