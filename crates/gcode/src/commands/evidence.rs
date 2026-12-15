@@ -289,9 +289,10 @@ fn cli_error(error: EvidenceError) -> CliError {
         EvidenceError::ContinuationMismatch => {
             "reuse a continuation only with the canonical request that produced it"
         }
-        EvidenceError::InvalidSelector { .. } | EvidenceError::UnsafePath { .. } => {
-            "correct or narrow the request selector and retry"
+        EvidenceError::InvalidSelector { .. } => {
+            "correct or narrow the request selector and retry; a path added since the last index is citable only after the owning checkout runs `gcode index` (evidence never refreshes it)"
         }
+        EvidenceError::UnsafePath { .. } => "correct or narrow the request selector and retry",
         EvidenceError::StaleRange { .. } => {
             "the working tree moved past the index: the owning checkout runs `gcode index` (evidence never refreshes it), then retry; otherwise correct the selector"
         }

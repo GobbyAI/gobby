@@ -655,7 +655,7 @@ mod serial_db {
             );
             output
         };
-        let assert_stale = |output: &Output| {
+        let assert_typed = |output: &Output, code: &str| {
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -664,16 +664,23 @@ mod serial_db {
                 .rev()
                 .find_map(|line| serde_json::from_str(line).ok())
                 .expect("typed evidence error on stderr");
-            assert_eq!(error["error"], "stale_range", "{error}");
+            assert_eq!(error["error"], code, "{error}");
             assert!(
                 error["recovery"]
                     .as_str()
                     .is_some_and(|recovery| recovery.contains("`gcode index`")),
-                "a stale path must name the owner's recovery command: {error}"
+                "a stale or new path must name the owner's recovery command: {error}"
             );
         };
 
-        assert_stale(&read("src/free.rs", None));
+        assert_typed(&read("src/free.rs", None), "stale_range");
+        // A file added since the last index is not cited and names the same recovery.
+        std::fs::write(
+            fixture.checkout.path().join("src/added.rs"),
+            "pub fn added() {}\n",
+        )
+        .expect("write unindexed file");
+        assert_typed(&read("src/added.rs", None), "invalid_selector");
 
         let unchanged = read("src/held.rs", None);
         assert!(unchanged.status.success(), "{unchanged:?}");
@@ -700,16 +707,20 @@ mod serial_db {
             "commit_oid": rev_parse("HEAD"),
             "tree_oid": rev_parse("HEAD^{tree}"),
         });
-        let bound = read("src/held.rs", Some(&binding));
-        assert!(bound.status.success(), "{bound:?}");
-        let response: Value = serde_json::from_slice(&bound.stdout).expect("bound evidence JSON");
-        assert!(
-            response.to_string().contains("1| pub fn held()"),
-            "{response}"
-        );
+        // A commit-bound read answers from the blob, a stale path included.
+        for (path, line) in [
+            ("src/held.rs", "1| pub fn held()"),
+            ("src/free.rs", "1| pub fn free()"),
+        ] {
+            let bound = read(path, Some(&binding));
+            assert!(bound.status.success(), "{bound:?}");
+            let response: Value =
+                serde_json::from_slice(&bound.stdout).expect("bound evidence JSON");
+            assert!(response.to_string().contains(line), "{response}");
+        }
 
         // No read reindexed the stale path: it still fails the same typed way.
-        assert_stale(&read("src/free.rs", None));
+        assert_typed(&read("src/free.rs", None), "stale_range");
     }
 
     #[test]
