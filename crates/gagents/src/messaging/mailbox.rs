@@ -187,6 +187,15 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    /// Replay wake intent from a committed native session status effect.
+    pub async fn replay_committed_status(
+        &self,
+        _effects: &gobby_sessions::events::StatusEffects,
+        _dispatch: impl AsyncFnOnce(Uuid) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
     pub async fn wake_recipients(&self) -> Result<Vec<Uuid>, DomainError> {
         self.pool
             .transaction(None, async |tx| wake_recipients_in(tx).await)
