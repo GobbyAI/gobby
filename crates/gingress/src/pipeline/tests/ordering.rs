@@ -519,6 +519,7 @@ fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, Disp
         &script.ports(),
         AdmittedDelivery {
             event,
+            receipt_delivery_id: None,
             scope: EpochScope::Local,
             caller: Some(HookCallerScope::Operator),
             received_at: OffsetDateTime::UNIX_EPOCH,
@@ -1258,6 +1259,7 @@ fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
             &ports,
             AdmittedDelivery {
                 event: &mut delivery,
+                receipt_delivery_id: None,
                 scope: EpochScope::Local,
                 caller: Some(HookCallerScope::Operator),
                 received_at: OffsetDateTime::UNIX_EPOCH,

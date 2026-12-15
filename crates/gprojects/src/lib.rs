@@ -54,8 +54,8 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
 /// The Projects family and the service state its start hook builds.
 ///
 /// It claims the node-admission row, which sits outside the family's prefixes, the
-/// USER.md and attachment rows, project reads, and checkout file and Git rows. Every other
-/// request under its prefixes is proxied unchanged whatever its backend. Its default backend
+/// USER.md and attachment rows, project reads and mutations, and checkout file and Git rows.
+/// Other requests under its prefixes are proxied unchanged whatever its backend. Its default backend
 /// is Proxy, under which no row is consulted. Its browser scope governs only claimed
 /// requests, so the scope changes no other traffic.
 pub struct ProjectsFamily {

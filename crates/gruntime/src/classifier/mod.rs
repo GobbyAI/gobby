@@ -10,7 +10,6 @@
 //!
 //! Deserializing a configuration accepts, normalizes and refuses what Python's models do.
 
-mod config;
 mod matchers;
 mod pystr;
 pub mod shlex;
@@ -20,8 +19,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use config::default_delimiter;
-pub use config::{
+use gobby_core::validation_detection::default_delimiter;
+pub use gobby_core::validation_detection::{
     ValidationCommandMatcher, ValidationCommandWrapper, ValidationDetectionConfig, WrapperKind,
 };
 use matchers::{ArgumentGrammar, CommandGrammar, LAUNCHERS};

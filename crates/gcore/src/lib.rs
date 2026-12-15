@@ -147,6 +147,8 @@ pub mod route_family;
 #[cfg(feature = "route-family")]
 pub mod session_ref;
 #[cfg(feature = "route-family")]
+pub mod validation_detection;
+#[cfg(feature = "route-family")]
 pub mod voice;
 
 #[cfg(any(test, feature = "vite-process"))]
