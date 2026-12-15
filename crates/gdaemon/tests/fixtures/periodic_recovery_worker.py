@@ -155,10 +155,10 @@ PERIODIC_OPS = {
 }
 
 
-def main() -> None:
+def main(worker_type: type[base._Worker] = PeriodicWorker) -> None:
     # The base worker serves its module's op table, so the periodic ops join it there.
     base.SYNTHETIC_OPS.update(PERIODIC_OPS)
-    base.main(PeriodicWorker)
+    base.main(worker_type)
 
 
 if __name__ == "__main__":
