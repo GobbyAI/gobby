@@ -1,0 +1,216 @@
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::store::{MemoryStore, StoreError};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PromptError {
+    #[error("Unsupported prompt template syntax")]
+    Syntax { path: String },
+    #[error("Prompt template not found: {0}")]
+    Missing(String),
+    #[error("Undefined prompt variable: {0}")]
+    Undefined(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+pub(crate) struct Prompt {
+    parts: Vec<Part>,
+    defaults: Map<String, Value>,
+}
+
+enum Part {
+    Text(String),
+    Variable {
+        name: String,
+        fallback: Option<String>,
+    },
+}
+
+impl Prompt {
+    pub(crate) async fn load(
+        store: &MemoryStore,
+        path: &str,
+        project: Option<Uuid>,
+    ) -> Result<Self, PromptError> {
+        let connection = store.pool().get().await.map_err(StoreError::from)?;
+        let row = connection
+            .query_opt(
+                "SELECT content, variables FROM prompts WHERE name = $1 AND enabled AND
+                   ((scope = 'project' AND project_id = $2) OR
+                    (scope IN ('global', 'bundled') AND project_id IS NULL))
+                 ORDER BY CASE scope WHEN 'project' THEN 1 WHEN 'global' THEN 2 ELSE 3 END
+                 LIMIT 1",
+                &[&path, &project],
+            )
+            .await
+            .map_err(StoreError::from)?
+            .ok_or_else(|| PromptError::Missing(path.to_owned()))?;
+        let body: String = row.try_get(0).map_err(StoreError::from)?;
+        let variables: Option<Value> = row.try_get(1).map_err(StoreError::from)?;
+        let defaults = variables
+            .as_ref()
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, spec)| {
+                (
+                    name.clone(),
+                    spec.get("default").cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        let parts = parse(&body).ok_or_else(|| PromptError::Syntax {
+            path: path.to_owned(),
+        })?;
+        Ok(Self { parts, defaults })
+    }
+
+    pub(crate) fn render(&self, context: &Map<String, Value>) -> Result<String, PromptError> {
+        let mut rendered = String::new();
+        for part in &self.parts {
+            match part {
+                Part::Text(text) => rendered.push_str(text),
+                Part::Variable { name, fallback } => {
+                    if let Some(value) = context.get(name).or_else(|| self.defaults.get(name)) {
+                        match value {
+                            Value::String(text) => rendered.push_str(text),
+                            value => rendered.push_str(&python_repr(value)),
+                        }
+                    } else if let Some(text) = fallback {
+                        rendered.push_str(text);
+                    } else {
+                        return Err(PromptError::Undefined(name.clone()));
+                    }
+                }
+            }
+        }
+        Ok(rendered)
+    }
+}
+
+fn parse(body: &str) -> Option<Vec<Part>> {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut remaining = body.strip_suffix('\n').unwrap_or(&body);
+    let mut parts = Vec::new();
+    while let Some(index) = remaining.find('{') {
+        let (text, tail) = remaining.split_at(index);
+        if !text.is_empty() {
+            parts.push(Part::Text(text.to_owned()));
+        }
+        if let Some(expression) = tail.strip_prefix("{{") {
+            let (expression, rest) = expression.split_once("}}")?;
+            let (name, filter) = expression.split_once('|').unwrap_or((expression, ""));
+            let name = name.trim();
+            let mut characters = name.chars();
+            if !characters
+                .next()
+                .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+                || !characters.all(|ch| ch == '_' || ch.is_alphanumeric())
+                || matches!(name, "true" | "false" | "none" | "True" | "False" | "None")
+            {
+                return None;
+            }
+            let fallback = if expression.contains('|') {
+                let argument = filter.trim().strip_prefix("default")?.trim_start();
+                let literal = argument.strip_prefix('(')?.strip_suffix(')')?.trim();
+                Some(string_literal(literal)?)
+            } else {
+                None
+            };
+            parts.push(Part::Variable {
+                name: name.to_owned(),
+                fallback,
+            });
+            remaining = rest;
+        } else if tail.starts_with("{%") || tail.starts_with("{#") {
+            return None;
+        } else {
+            parts.push(Part::Text("{".to_owned()));
+            remaining = &tail[1..];
+        }
+    }
+    parts.push(Part::Text(remaining.to_owned()));
+    Some(parts)
+}
+
+fn string_literal(source: &str) -> Option<String> {
+    let quote = source.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let mut input = source.strip_prefix(quote)?.strip_suffix(quote)?.chars();
+    let mut literal = String::new();
+    while let Some(ch) = input.next() {
+        match ch {
+            '\\' => match input.next()? {
+                'n' => literal.push('\n'),
+                'r' => literal.push('\r'),
+                't' => literal.push('\t'),
+                '\\' => literal.push('\\'),
+                '\'' => literal.push('\''),
+                '"' => literal.push('"'),
+                _ => return None,
+            },
+            ch if ch == quote => return None,
+            ch => literal.push(ch),
+        }
+    }
+    Some(literal)
+}
+
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => python_quote(value),
+        Value::Array(items) => {
+            let items = items.iter().map(python_repr).collect::<Vec<_>>().join(", ");
+            format!("[{items}]")
+        }
+        Value::Object(items) => {
+            let items = items
+                .iter()
+                .map(|(key, value)| format!("{}: {}", python_quote(key), python_repr(value)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{{items}}}")
+        }
+    }
+}
+
+fn python_quote(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut quoted = String::from(quote);
+    for ch in value.chars() {
+        match ch {
+            ch if ch == quote || ch == '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            ch if ch.is_control() || (ch.is_whitespace() && ch != ' ') => {
+                let code = u32::from(ch);
+                if code <= 0xff {
+                    let _ = write!(quoted, "\\x{code:02x}");
+                } else {
+                    let _ = write!(quoted, "\\u{code:04x}");
+                }
+            }
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push(quote);
+    quoted
+}
