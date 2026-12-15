@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::http::header::CONTENT_TYPE;
@@ -6,6 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use bytes::Bytes;
 use gobby_runtime::json::{Json, dumps};
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::AiState;
 use crate::config::{DecisionKind, SystemOneEndpoint};
@@ -15,6 +17,86 @@ mod systemone;
 
 const MAX_QUESTIONS: usize = 64;
 const RETRY_DELAY_SECONDS: f64 = 0.1;
+
+#[derive(Default)]
+pub(crate) struct Cooldowns(Mutex<Vec<Cooldown>>);
+
+struct Cooldown {
+    base: String,
+    model: String,
+    settings: EndpointSettings,
+    opened: Instant,
+}
+
+// Only ordinary SystemOne endpoints reach this path. Wire, credential,
+// identity mode and long-context settings are fixed by endpoint selection.
+#[derive(PartialEq)]
+struct EndpointSettings {
+    timeout: Duration,
+    max_input_tokens: u32,
+    max_request_bytes: Option<u32>,
+    max_question_tokens: Option<u32>,
+    max_state_tokens: u32,
+    cooldown_seconds: f64,
+}
+
+impl From<&SystemOneEndpoint<'_>> for EndpointSettings {
+    fn from(endpoint: &SystemOneEndpoint<'_>) -> Self {
+        Self {
+            timeout: endpoint.timeout,
+            max_input_tokens: endpoint.max_input_tokens,
+            max_request_bytes: endpoint.max_request_bytes,
+            max_question_tokens: endpoint.max_question_tokens,
+            max_state_tokens: endpoint.max_state_tokens,
+            cooldown_seconds: endpoint.failure_cooldown_seconds,
+        }
+    }
+}
+
+impl Cooldown {
+    fn matches(&self, endpoint: &SystemOneEndpoint<'_>, settings: &EndpointSettings) -> bool {
+        self.base == endpoint.base && self.model == endpoint.model && &self.settings == settings
+    }
+}
+
+impl Cooldowns {
+    fn active(&self, endpoint: &SystemOneEndpoint<'_>) -> bool {
+        let settings = EndpointSettings::from(endpoint);
+        self.live()
+            .iter()
+            .any(|entry| entry.matches(endpoint, &settings))
+    }
+
+    fn open(&self, endpoint: &SystemOneEndpoint<'_>) -> bool {
+        let settings = EndpointSettings::from(endpoint);
+        if settings.cooldown_seconds <= 0.0 {
+            return false;
+        }
+        let mut entries = self.live();
+        if entries
+            .iter()
+            .any(|entry| entry.matches(endpoint, &settings))
+        {
+            return false;
+        }
+        entries.push(Cooldown {
+            base: endpoint.base.to_owned(),
+            model: endpoint.model.to_owned(),
+            settings,
+            opened: Instant::now(),
+        });
+        true
+    }
+
+    fn live(&self) -> MutexGuard<'_, Vec<Cooldown>> {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        entries.retain(|entry| {
+            now.duration_since(entry.opened).as_secs_f64() < entry.settings.cooldown_seconds
+        });
+        entries
+    }
+}
 
 struct Question<'a> {
     index: usize,
@@ -258,6 +340,32 @@ async fn request(
             format!("{} bytes exceeds {limit}", body.len()),
         ));
     }
+    if ai.decision_cooldowns.active(endpoint) {
+        return Err(Failure::new(
+            "cooldown",
+            "a recent decision failure is cooling down",
+        ));
+    }
+    let result = dial(ai, group, body).await;
+    if let Err(failure) = &result
+        && failure.reason != "truncated"
+        && ai.decision_cooldowns.open(endpoint)
+    {
+        tracing::warn!(
+            reason = failure.reason,
+            seconds = endpoint.failure_cooldown_seconds,
+            "decision endpoint cooldown opened"
+        );
+    }
+    result
+}
+
+async fn dial(
+    ai: &AiState,
+    group: &Group<'_>,
+    body: Vec<u8>,
+) -> Result<Vec<(usize, Value)>, Failure> {
+    let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let url = format!("{}/v1/systemone", endpoint.base.trim_end_matches('/'));

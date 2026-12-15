@@ -23,6 +23,7 @@ use crate::commits::authority::{
     AuthorizedAutoLink, AuthorizedTask, ClaimActor, TASK_CLAIM_CONFLICT,
 };
 use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
+use crate::diff::net_patch::{NetCommitPaths, collect_net_commit_paths};
 
 const FENCE: &str = "commit-service-fixture";
 const UNLINK_ACTOR: &str = "40000000-0000-4000-8000-000000000001";
@@ -556,6 +557,38 @@ fn link_binding_declares_an_unlanded_candidate_after_its_ancestor() -> Result<()
 }
 
 #[test]
+fn link_binding_stores_an_explicit_merge_after_its_linked_feature() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        repo.commit("base", "2026-01-01T00:00:00Z")?;
+        repo.git(&["checkout", "-qb", "feature"], None)?;
+        std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+        repo.git(&["add", "--", "feature.txt"], None)?;
+        let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+        repo.git(&["checkout", "-q", "trunk"], None)?;
+        repo.git(
+            &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+            Some("2026-01-03T00:00:00Z"),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+        let task = admitted_task(&repo);
+        let git = repo.backend();
+        link_authorized(&pool, &task, MACHINE, &feature, false, &git).await?;
+        let result = link_authorized(&pool, &task, MACHINE, &merge, false, &git).await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({
+                "task_id": ROOT, "commits": [&feature, &merge],
+                "declared_candidate": null,
+            }))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&feature, &merge]));
+        Ok(())
+    })
+}
+
+#[test]
 fn link_binding_refuses_an_unresolved_sha_and_stores_nothing() -> Result<()> {
     with_service(async |client, pool| {
         let repo = Repo::new()?;
@@ -573,6 +606,187 @@ fn link_binding_refuses_an_unresolved_sha_and_stores_nothing() -> Result<()> {
         assert_eq!(links(&client, ROOT).await?, json!([]));
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn net_patch_replays_in_topological_order_and_omits_undelivered_links() -> Result<()> {
+    let repo = Repo::new()?;
+    std::fs::write(repo.cwd.join("restored.txt"), "base\n")?;
+    std::fs::write(repo.cwd.join("removed.txt"), "base\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+
+    repo.git(&["checkout", "-qb", "original"], None)?;
+    std::fs::write(repo.cwd.join("undelivered.txt"), "original\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let original = repo.commit("original", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("restored.txt"), "temporary\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let change = repo.commit("change", "2026-01-02T00:00:00Z")?;
+    std::fs::write(repo.cwd.join("restored.txt"), "base\n")?;
+    std::fs::remove_file(repo.cwd.join("removed.txt"))?;
+    repo.git(&["add", "--all"], None)?;
+    let candidate = repo.commit("restore and delete", "2026-01-02T00:00:00Z")?;
+
+    let links = [candidate.clone(), original.clone(), change];
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &links, Some(&candidate))
+        .await
+        .expect("linked commits and candidate are locally available");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["removed.txt".into()]),
+            deleted: BTreeSet::from(["removed.txt".into()]),
+            undelivered: vec![original],
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn net_patch_excludes_clean_sync_changes_against_the_full_linked_set() -> Result<()> {
+    let repo = Repo::new()?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+    repo.git(&["checkout", "-qb", "feature"], None)?;
+    std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("foreign.txt"), "integration\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("integration", "2026-01-03T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "feature"], None)?;
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "sync trunk", "trunk"],
+        Some("2026-01-04T00:00:00Z"),
+    )?;
+    let sync = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &[feature, sync], None)
+        .await
+        .expect("clean sync merge has an empty authored patch");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["feature.txt".into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn net_patch_landing_merge_includes_its_second_parent_delivery_once() -> Result<()> {
+    let repo = Repo::new()?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+    repo.git(&["checkout", "-qb", "feature"], None)?;
+    std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("foreign.txt"), "integration\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("integration", "2026-01-03T00:00:00Z")?;
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "land feature", "feature"],
+        Some("2026-01-04T00:00:00Z"),
+    )?;
+    let landing = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &[feature, landing], None)
+        .await
+        .expect("landing merge delivers the linked feature");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["feature.txt".into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn commit_tree_with_raw_paths(repo: &Repo, parent: &str, paths: &[&[u8]]) -> Result<String> {
+    use gobby_core::daemon_git::{GitOutcome, GitRequest};
+
+    // The worktree volume need not accept the filenames that a Git object can hold.
+    let blob = repo.git(&["hash-object", "-w", "/dev/null"], None)?;
+    let header = format!("100644 blob {blob}\t");
+    let mut entries = Vec::new();
+    for path in paths {
+        entries.extend_from_slice(header.as_bytes());
+        entries.extend_from_slice(path);
+        entries.push(0);
+    }
+    let request =
+        GitRequest::new(&repo.cwd, ["mktree", "-z"], Duration::from_secs(5)).with_stdin(entries);
+    let GitOutcome::Exited {
+        code: 0, stdout, ..
+    } = repo.backend().run(request).await
+    else {
+        anyhow::bail!("could not create a Git tree with literal fixture paths");
+    };
+    let tree = String::from_utf8(stdout)?;
+    repo.git(
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent,
+            "-m",
+            "literal path fixture",
+        ],
+        Some("2026-01-02T00:00:00Z"),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn net_patch_unix_distinguishes_a_deleted_path_from_a_raw_tree_entry() -> Result<()> {
+    let repo = Repo::new()?;
+    let root = repo.commit("root", "2026-01-01T00:00:00Z")?;
+    let deleted = "name-\u{fffd}";
+    let unrelated = b"name-\xff";
+    let base = commit_tree_with_raw_paths(&repo, &root, &[deleted.as_bytes(), unrelated]).await?;
+    let candidate = commit_tree_with_raw_paths(&repo, &base, &[unrelated]).await?;
+
+    let net = collect_net_commit_paths(
+        &repo.backend(),
+        &repo.cwd,
+        std::slice::from_ref(&candidate),
+        Some(&candidate),
+    )
+    .await
+    .expect("an unrelated non-UTF-8 path does not prevent proving the deletion");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from([deleted.into()]),
+            deleted: BTreeSet::from([deleted.into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn net_patch_unix_refuses_an_unrepresentable_changed_path() -> Result<()> {
+    let repo = Repo::new()?;
+    let base = repo.commit("base", "2026-01-01T00:00:00Z")?;
+    let candidate = commit_tree_with_raw_paths(&repo, &base, &[b"raw-\xff"]).await?;
+
+    let net = collect_net_commit_paths(
+        &repo.backend(),
+        &repo.cwd,
+        std::slice::from_ref(&candidate),
+        Some(&candidate),
+    )
+    .await;
+    assert!(net.is_err(), "required path must be representable: {net:?}");
+    Ok(())
 }
 
 #[test]

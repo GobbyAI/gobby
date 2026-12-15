@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:6bddcf08804876696c6ca84f616afde1755a99b3"
+    "head:713cc51adee8cbdc5e8453d9c668be3711b7da43"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -6493,6 +6493,16 @@
           "machineExport": false,
           "default": 10,
           "description": "Pong timeout in seconds before considering connection dead"
+        },
+        "workflow.checkout_root_cache_max_entries": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1024,
+          "description": "Maximum worktree roots the rule driver caches; least recently used evicted"
         },
         "workflow.debug_echo_context": {
           "type": "boolean",

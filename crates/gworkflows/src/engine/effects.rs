@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value as Json};
 
-use crate::definitions::{EffectType, RuleEffect};
+use crate::definitions::{EffectType, RuleEffect, ToolScope};
 use crate::seams::NodeCheckoutBackend;
 
 use super::PassError;
@@ -122,6 +122,15 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                     rule_name: rule.name.clone(),
                     effect: effect.clone(),
                 });
+                Ok(true)
+            }
+            EffectType::SetToolScope => {
+                let Some(scope) = effect.scope else {
+                    return Ok(false);
+                };
+                if self.tool_scope != Some(ToolScope::Restrict) {
+                    self.tool_scope = Some(scope);
+                }
                 Ok(true)
             }
             // Blocks become gates in the pass; inline external effects are pair 3.

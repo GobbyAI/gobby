@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import gobby
+from gobby.events.wake_batch import in_notice_dispatch
 from gobby.hub.caller_scope import require_machine_owned
 from gobby.storage.terminals import Terminal
 from gobby.terminals.write_coordinator import WriteRequest
@@ -255,8 +256,10 @@ def _wake_op(owner: _WakeOwner, name: str, **params: object) -> dict[str, object
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice", [False, True])
 async def test_mailbox_wake_ops_return_while_dispatch_is_blocked(
     monkeypatch: pytest.MonkeyPatch,
+    notice: bool,
 ) -> None:
     monkeypatch.setattr(mailbox, "_MAX_JOBS", 1)
     started = asyncio.Event()
@@ -268,6 +271,7 @@ async def test_mailbox_wake_ops_return_while_dispatch_is_blocked(
     ]
 
     async def dispatch(_session_ids: list[str]) -> list[dict[str, object]]:
+        assert in_notice_dispatch() is notice
         started.set()
         await release.wait()
         finished.set()
@@ -277,7 +281,8 @@ async def test_mailbox_wake_ops_return_while_dispatch_is_blocked(
     owner = _WakeOwner(SimpleNamespace(dispatch_live_wakes=batch))
     try:
         async with asyncio.timeout(2):
-            receipt = _wake_op(owner, "submit_live_wakes", session_ids=["first", "second"])
+            submit = "submit_notice_wakes" if notice else "submit_live_wakes"
+            receipt = _wake_op(owner, submit, session_ids=["first", "second"])
             assert receipt["status"] == "submitted"
             ticket = receipt["job_id"]
             await started.wait()

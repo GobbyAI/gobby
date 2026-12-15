@@ -115,3 +115,17 @@ fn rejects_invalid_effect_and_closure_shapes() {
         assert!(RuleDefinitionBody::parse(&invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn parses_explicit_tool_scope_restriction() {
+    let effect = json!({"type": "set_tool_scope", "scope": "restrict"});
+    let body = json!({
+        "event": "before_tool",
+        "effects": [effect.clone()],
+    });
+
+    let rule = RuleDefinitionBody::parse(&body).expect("explicit tool scope restriction");
+
+    assert_eq!(rule.effects[0].effect_type.as_str(), "set_tool_scope");
+    assert_eq!(rule.effects[0].to_value()["scope"], effect["scope"]);
+}

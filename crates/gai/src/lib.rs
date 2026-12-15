@@ -47,6 +47,7 @@ pub struct AiState {
     local_context: Option<Arc<LocalContextService>>,
     pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
     pub(crate) recovery: llm::readiness::Cooldowns,
+    decision_cooldowns: decisions::Cooldowns,
 }
 
 impl AiState {
@@ -77,6 +78,7 @@ impl AiState {
             local_context,
             embedding_cache: llm::embed_cache::EmbeddingCache::default(),
             recovery: llm::readiness::Cooldowns::default(),
+            decision_cooldowns: decisions::Cooldowns::default(),
         })
     }
 

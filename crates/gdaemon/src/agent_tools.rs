@@ -22,6 +22,8 @@ mod assignment;
 mod attachment_facts;
 mod attachment_wakes;
 mod attachments;
+#[cfg(unix)]
+pub(crate) mod daemon_notices;
 
 pub use assignment::assignment_notifier;
 
@@ -37,6 +39,8 @@ pub(crate) fn family(
         pool: Arc::clone(&pool),
         #[cfg(unix)]
         worker_ops,
+        #[cfg(unix)]
+        notice: false,
     });
     Box::new(AgentTools {
         pool,

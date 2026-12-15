@@ -813,6 +813,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "code_index",
             "health",
             "projects",
+            "providers",
             "rules",
             "sessions",
             "source_control",

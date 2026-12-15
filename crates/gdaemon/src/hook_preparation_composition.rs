@@ -11,6 +11,7 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
+use gobby_sessions::processor::Processor;
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
@@ -36,6 +37,12 @@ impl<'a> ComposedPreparationOwner<'a> {
 
     pub(crate) fn with_receipt_inbox(mut self, inbox: Option<&'a Path>) -> Self {
         self.receipt_inbox = inbox;
+        self
+    }
+
+    /// Bind the shared transcript processor for verified local associations.
+    pub fn with_processor(mut self, processor: &'a Processor) -> Self {
+        self.sessions.attach_processor(processor);
         self
     }
 }
@@ -91,6 +98,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
             }
+            PreparationEffect::RecheckTranscript if self.sessions.has_processor() => {
+                self.sessions.effect(event, scope, session, effect)
+            }
             _ => self.remaining.effect(event, scope, session, effect),
         }
     }
@@ -108,13 +118,19 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_processor;
+
+#[cfg(test)]
 mod tests {
     use std::{
+        path::PathBuf,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
+    use chrono::{DateTime, Utc};
     use gobby_core::{
+        domain_error::DomainError,
         postgres::connect_readwrite_without_grant,
         postgres_pool::{Pool, PoolSettings},
         schema::{SchemaRunner, schema_identity},
@@ -128,7 +144,12 @@ mod tests {
             preparation::CoordinatedPreparation,
         },
     };
-    use gobby_sessions::{hook_rows::HookRows, model::SessionRow, mutate::StatusSink};
+    use gobby_sessions::{
+        hook_rows::HookRows,
+        model::SessionRow,
+        mutate::StatusSink,
+        processor::{LiveLedger, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal},
+    };
     use gobby_test_support::{
         database::{RunDatabase, start_migrated_run_database},
         hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -152,7 +173,10 @@ mod tests {
     const END: Uuid = Uuid::from_u128(108);
 
     #[derive(Default)]
-    struct RemainingEffects(Mutex<Vec<PreparationEffect>>);
+    struct RemainingEffects {
+        calls: Mutex<Vec<PreparationEffect>>,
+        allow: bool,
+    }
 
     impl StartupRegistration for RemainingEffects {
         fn read_mark<'a>(
@@ -196,8 +220,11 @@ mod tests {
             _session: Option<&'a BoundSession>,
             effect: PreparationEffect,
         ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-            self.0.lock().unwrap().push(effect);
+            self.calls.lock().unwrap().push(effect);
             Box::pin(async move {
+                if self.allow {
+                    return Ok(None);
+                }
                 match effect {
                     PreparationEffect::SettleReceipts => Err(DispatchError::CallerScopeRefused),
                     _ => Err(DispatchError::SeamUnavailable),
@@ -363,10 +390,15 @@ mod tests {
         prepare_event(pool, id, event(id, kind)).await
     }
 
-    async fn prepare_event(
+    async fn prepare_event(pool: &Pool, id: Uuid, event: HookEvent) -> anyhow::Result<Observation> {
+        observe_preparation(pool, id, event, None).await
+    }
+
+    async fn observe_preparation(
         pool: &Pool,
         id: Uuid,
         mut event: HookEvent,
+        processor: Option<&Processor>,
     ) -> anyhow::Result<Observation> {
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
@@ -378,8 +410,14 @@ mod tests {
             MACHINE,
             PassProject::Project(PROJECT),
         );
-        let remaining = RemainingEffects::default();
-        let owner = ComposedPreparationOwner::new(sessions, &remaining);
+        let remaining = RemainingEffects {
+            allow: processor.is_some(),
+            ..Default::default()
+        };
+        let mut owner = ComposedPreparationOwner::new(sessions, &remaining);
+        if let Some(processor) = processor {
+            owner = owner.with_processor(processor);
+        }
         let machine = MACHINE.to_string();
         let preparation = CoordinatedPreparation {
             coordinator: &coordinator,
@@ -389,22 +427,159 @@ mod tests {
             managed: &GateChecks,
             refs: None,
         };
-        let result = preparation
+        let mut result = preparation
             .prepare(
                 &mut event,
                 EpochScope::Local,
                 Instant::now() + Duration::from_secs(5),
             )
             .await;
+        if processor.is_some() && matches!(result, Ok(None)) {
+            result = preparation
+                .post_activation(&mut event, EpochScope::Local)
+                .await;
+        }
         let session = rows.get(id).await?.expect("fixture session exists");
         assert_eq!(event.metadata["_platform_session_id"], json!(id));
-        let delegated = remaining.0.into_inner().unwrap();
+        let delegated = remaining.calls.into_inner().unwrap();
         Ok(Observation {
             result,
             session,
             delegated,
             event,
         })
+    }
+
+    struct ProcessorFixture {
+        root: PathBuf,
+        machine: Uuid,
+        sessions: Vec<Uuid>,
+    }
+
+    impl ProcessorHost for ProcessorFixture {
+        fn ledger(&self) -> Option<LiveLedger<'_>> {
+            None
+        }
+
+        fn wall_clock(&self) -> DateTime<Utc> {
+            DateTime::UNIX_EPOCH
+        }
+
+        fn reads_quota(&self, _: &str, _: &QuotaSignal) -> bool {
+            false
+        }
+
+        fn turn_generation(&self, _: Uuid) -> BoxFut<'_, Result<i64, DomainError>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn observe_quota<'a>(
+            &'a self,
+            _: &'a str,
+            _: String,
+            _: Vec<QuotaSignal>,
+        ) -> BoxFut<'a, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn local_machine(&self) -> Uuid {
+            self.machine
+        }
+
+        fn transcript_roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+
+        fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {
+            Box::pin(async move {
+                Ok(self.sessions.contains(&id).then(|| ProcessorSession {
+                    machine_id: self.machine,
+                    source: "claude".into(),
+                    transcript_path: Some(self.root.join(format!("{id}.jsonl"))),
+                }))
+            })
+        }
+
+        fn observe(&self, _: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn sleep(&self, delay: Duration) -> BoxFut<'_, ()> {
+            Box::pin(tokio::time::sleep(delay))
+        }
+    }
+
+    pub(crate) fn test_processor(root: PathBuf, machine: Uuid, sessions: Vec<Uuid>) -> Processor {
+        let cache = root.join("cache");
+        Processor::new(
+            Arc::new(ProcessorFixture {
+                root,
+                machine,
+                sessions,
+            }),
+            cache,
+        )
+    }
+
+    #[test]
+    fn dormant_preparation_binds_processor_to_verified_transcript() -> anyhow::Result<()> {
+        let database = database()?;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let associated = root.join(format!("{STOP}.jsonl"));
+        let reported = root.join("unverified.jsonl");
+        let live_path = root.join(format!("{LIVE}.jsonl"));
+        std::fs::write(&associated, b"{}\n")?;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let pool = Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-processor-lifecycle-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?;
+                seed(&pool).await?;
+                pool.get()
+                    .await?
+                    .execute(
+                        "UPDATE sessions SET transcript_path = $1 WHERE id = $2",
+                        &[&associated.to_str().expect("UTF-8 fixture path"), &STOP],
+                    )
+                    .await?;
+
+                let processor = test_processor(root, MACHINE, vec![STOP, LIVE]);
+                processor.register(LIVE, &live_path, "claude").await?;
+                assert!(processor.state(LIVE).is_some());
+
+                let mut tool = event(STOP, HookEventType::BeforeTool);
+                tool.data.insert("transcript_path".into(), json!(reported));
+                let checked = observe_preparation(&pool, STOP, tool, Some(&processor)).await?;
+                assert!(matches!(checked.result, Ok(None)), "{:?}", checked.result);
+                let blocked = observe_preparation(
+                    &pool,
+                    LIVE,
+                    event(LIVE, HookEventType::SessionEnd),
+                    Some(&processor),
+                )
+                .await?;
+                assert!(matches!(blocked.result, Ok(Some(_))));
+                assert!(processor.state(LIVE).is_some());
+
+                let registration = processor
+                    .state(STOP)
+                    .map(|state| (state.transcript_path, state.source));
+                assert_eq!(registration, Some((associated, "claude".to_owned())));
+                Ok(())
+            })
     }
 
     #[test]
