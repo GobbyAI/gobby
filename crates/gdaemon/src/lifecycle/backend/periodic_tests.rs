@@ -9,6 +9,9 @@
 //! group whose step counts its runs, and op groups named for the slot that gates them. The
 //! startup row is the process's shared row; nextest runs each test in its own process.
 
+#[path = "periodic_tests/cron_ownership.rs"]
+mod cron_ownership;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

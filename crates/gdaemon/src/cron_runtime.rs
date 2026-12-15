@@ -1,6 +1,11 @@
 mod actions;
 mod binding;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+pub(crate) mod test_support;
+
 use std::future::Future;
 
 use chrono::{DateTime, Utc};

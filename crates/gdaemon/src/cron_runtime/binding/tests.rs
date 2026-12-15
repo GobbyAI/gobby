@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::cron_runtime::test_support as cron_fixture;
 use crate::lifecycle::worker_channel::{WorkerSpawn, attach, read_frame};
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, LEASE_LOSS_BOUND, Retire};
 use crate::lifecycle::worker_handshake::{
@@ -22,10 +23,6 @@ use crate::lifecycle::worker_handshake::{
 };
 
 use super::{CronBinding, CronLease, CronRuntime, CronSettings};
-
-#[allow(dead_code)]
-#[path = "../../../../gcron/tests/support/mod.rs"]
-mod cron_fixture;
 
 #[tokio::test]
 async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
