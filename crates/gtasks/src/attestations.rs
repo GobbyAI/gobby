@@ -69,14 +69,109 @@ async fn attestation_history(
     crate::detail::attestations_in(tx, task_id).await
 }
 
+/// The session and installed definition an appended record is attributed to.
+struct Author<'a> {
+    session_id: &'a str,
+    definition: &'a str,
+    definition_hash: &'a str,
+    capabilities: &'a [String],
+}
+
+/// Why an append wrote nothing.
+#[derive(Debug)]
+enum AppendError {
+    /// Test-only seam until the append lands.
+    Unimplemented,
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unimplemented => formatter.write_str("attestation append is not implemented"),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+/// Append `submission` to `task_id`'s evidence in the caller's transaction, holding the task
+/// row lock across the history read, the keyed replay decision, sequence assignment and the
+/// insert. Returns the stored record and whether this call created it.
+async fn append_attestation(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    author: &Author<'_>,
+    submission: Map<String, Value>,
+    recorded_at: DateTime<Utc>,
+) -> Result<(Value, bool), AppendError> {
+    let Author {
+        session_id,
+        definition,
+        definition_hash,
+        capabilities,
+    } = author;
+    let _ = (
+        tx,
+        task_id,
+        session_id,
+        definition,
+        definition_hash,
+        capabilities,
+        submission,
+        recorded_at,
+    );
+    Err(AppendError::Unimplemented)
+}
+
 mod tests {
-    use anyhow::Result;
+    use std::time::Duration;
+
+    use anyhow::{Context, Result};
     use chrono::{DateTime, SecondsFormat, Utc};
     use serde_json::{Map, Value, json};
+    use tokio_postgres::{Client, NoTls};
     use uuid::Uuid;
 
-    use super::{AttestationRow, attestation_history, persist_attestation};
-    use crate::commits::test_support::{ROOT, with_database};
+    use super::{
+        AttestationRow, Author, append_attestation, attestation_history, persist_attestation,
+    };
+    use crate::commits::test_support::{ROOT, with_database, with_database_url};
+
+    const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
+    const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000012";
+    const MISSING_TASK: &str = "20000000-0000-4000-8000-0000000000ff";
+
+    fn author(session_id: &'static str) -> Author<'static> {
+        Author {
+            session_id,
+            definition: "fixture-author",
+            definition_hash: "fixture-digest",
+            capabilities: &[],
+        }
+    }
+
+    fn submission(evidence: Value, idempotency_key: Option<&str>) -> Result<Map<String, Value>> {
+        Ok(serde_json::from_value(json!({
+            "kind": "evidence-kind",
+            "result": "evidence-result",
+            "summary": "Appended evidence fixture",
+            "evidence": evidence,
+            "reference": null,
+            "supersedes_id": null,
+            "idempotency_key": idempotency_key,
+        }))?)
+    }
+
+    fn at(instant: &str) -> Result<DateTime<Utc>> {
+        Ok(instant.parse()?)
+    }
+
+    async fn task_updated_at(client: &Client, task_id: Uuid) -> Result<DateTime<Utc>> {
+        Ok(client
+            .query_one("SELECT updated_at FROM tasks WHERE id = $1", &[&task_id])
+            .await?
+            .try_get(0)?)
+    }
 
     fn attestation() -> Result<AttestationRow<'static>> {
         let id: Uuid = "20000000-0000-4000-8000-000000000099".parse()?;
@@ -242,6 +337,260 @@ mod tests {
 
             tx.rollback().await?;
             assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_numbers_records_after_the_history() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let tx = client.transaction().await?;
+            let (first, first_created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            let (second, second_created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": false}), None)?,
+                at("2026-02-01T12:00:01Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            assert_eq!(
+                (&first["sequence"], &second["sequence"]),
+                (&json!(1), &json!(2))
+            );
+            assert!(first_created && second_created);
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![first, second]
+            );
+            assert_eq!(
+                task_updated_at(&client, task).await?,
+                at("2026-02-01T12:00:01Z")?
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_replays_identical_keyed_evidence_without_writing() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let tx = client.transaction().await?;
+            let (original, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true, "count": 1}), Some("replay-key"))?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            let before = task_updated_at(&client, task).await?;
+
+            let tx = client.transaction().await?;
+            let (replayed, created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"count": 1, "checked": true}), Some("replay-key"))?,
+                at("2026-02-01T13:00:00Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            assert!(!created, "a replay creates nothing");
+            assert_eq!(replayed, original, "a replay returns the original record");
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![original]
+            );
+            assert_eq!(task_updated_at(&client, task).await?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_refuses_a_key_naming_different_evidence() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let tx = client.transaction().await?;
+            let (original, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), Some("refusal-key"))?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            let before = task_updated_at(&client, task).await?;
+
+            let tx = client.transaction().await?;
+            // JSON types are preserved: `1` is different evidence from `true`.
+            let refused = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": 1}), Some("refusal-key"))?,
+                at("2026-02-01T13:00:00Z")?,
+            )
+            .await;
+            tx.commit().await?;
+            assert_eq!(
+                refused.map_err(|error| error.to_string()),
+                Err("idempotency key already names different evidence".to_owned())
+            );
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![original]
+            );
+            assert_eq!(task_updated_at(&client, task).await?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_scopes_idempotency_keys_to_the_author_session() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let tx = client.transaction().await?;
+            let (first, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), Some("shared-key"))?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            let (second, created) = append_attestation(
+                &tx,
+                task,
+                &author(OTHER_SESSION),
+                submission(json!({"checked": false}), Some("shared-key"))?,
+                at("2026-02-01T12:00:01Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            assert!(created, "another session's key names its own evidence");
+            assert_eq!(
+                (&second["sequence"], &second["session_id"]),
+                (&json!(2), &json!(OTHER_SESSION))
+            );
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![first, second]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_refuses_a_missing_task() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = MISSING_TASK.parse()?;
+            let tx = client.transaction().await?;
+            let refused = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await;
+            tx.commit().await?;
+            assert_eq!(
+                refused.map_err(|error| error.to_string()),
+                Err("attestation task does not exist".to_owned())
+            );
+            let written: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM task_comments WHERE task_id = $1",
+                    &[&task],
+                )
+                .await?
+                .try_get(0)?;
+            assert_eq!(written, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_serializes_on_the_task_row_lock() -> Result<()> {
+        with_database_url(async |mut client, url| {
+            let task: Uuid = ROOT.parse()?;
+            let (waiter, connection) = tokio_postgres::connect(&url, NoTls).await?;
+            let connection = tokio::spawn(connection);
+            let waiter_pid: i32 = waiter
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .try_get(0)?;
+
+            let tx = client.transaction().await?;
+            let (first, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            let concurrent = tokio::spawn(async move {
+                let mut waiter = waiter;
+                let tx = waiter.transaction().await?;
+                let appended = append_attestation(
+                    &tx,
+                    task,
+                    &author(OTHER_SESSION),
+                    submission(json!({"checked": false}), None)?,
+                    at("2026-02-01T12:00:01Z")?,
+                )
+                .await;
+                // One flat result: the append's refusal and the commit's failure alike.
+                let appended = appended.map_err(anyhow::Error::from);
+                let committed = tx.commit().await.map_err(anyhow::Error::from);
+                appended.and_then(|record| committed.map(|()| record))
+            });
+            // The waiter must be blocked by this holder specifically, read from the live
+            // lock table on each poll.
+            let blocked = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let held: bool = tx
+                        .query_one(
+                            "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                            &[&waiter_pid],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if held {
+                        return Ok::<_, tokio_postgres::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            tx.commit().await?;
+            let joined = concurrent.await;
+            let closed = connection.await;
+
+            blocked.context("the second append must wait on the holder's task row lock")??;
+            let (second, created) = joined
+                .context("join the waiting append")?
+                .context("the waiting append")?;
+            closed.context("join the waiter connection")??;
+            assert!(created);
+            assert_eq!(second["sequence"], 2);
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![first, second]
+            );
             Ok(())
         })
     }
