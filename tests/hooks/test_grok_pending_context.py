@@ -882,3 +882,48 @@ def test_queued_plan_directives_follow_current_mode_without_losing_other_receipt
     final = variables.get_variables(grok_session_id)
     assert final["other_0"] is True and final["other_1"] is True
     assert final["plan_skill_directive_delivered"] is (delivered or bool(count))
+
+
+def test_staged_plan_directive_round_trips_to_flush(
+    manager_with_mocks: HookManager,
+    session_manager: SessionManager,
+    grok_session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directive = "Load the fixture plan guide."
+    monkeypatch.setattr(
+        "gobby.hooks.grok_pending_context.skill_fetch_directive", lambda _identity: directive
+    )
+    variables = _configure_manager(manager_with_mocks, session_manager)
+    variables.merge_variables(
+        grok_session_id, {"plan_mode": True, "plan_skill_directive_delivered": False}
+    )
+    staged = {
+        "session_id": grok_session_id,
+        "session_variables": {"plan_skill_directive_delivered": True, "other": "kept"},
+    }
+    passive = HookResponse(metadata={STAGED_EFFECTS_FIELD: staged})
+    passive.add_context(("skill:fixture-plan-guide", directive), ("notes", "Keep the notes."))
+    with worker_staging_scope():
+        manager_with_mocks._complete_response(
+            _event(HookEventType.BEFORE_AGENT, grok_session_id, envelope_id="fixture-plan-prompt"),
+            passive,
+            workflow_context=None,
+        )
+    briefing = variables.get_variables(grok_session_id)["grok_pending_briefing"]
+    assert briefing[0].get("plan_directive") == directive
+    assert briefing[0]["staged_effects"] == staged
+
+    variables.merge_variables(grok_session_id, {"plan_mode": False})
+    with worker_staging_scope():
+        response = manager_with_mocks._complete_response(
+            _event(HookEventType.BEFORE_TOOL, grok_session_id, envelope_id="fixture-plan-gate"),
+            HookResponse(decision="allow"),
+            workflow_context=None,
+        )
+    wire = json.dumps(
+        GrokAdapter().translate_from_hook_response(response, hook_type="pre_tool_use")
+    )
+    assert directive not in wire
+    assert "Keep the notes." in wire
+    assert response.metadata[STAGED_EFFECTS_FIELD]["session_variables"] == {"other": "kept"}

@@ -9,18 +9,21 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Literal
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, Literal, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
 import gobby
+from gobby.events.wake_batch import in_notice_dispatch
 from gobby.hub.caller_scope import require_machine_owned
 from gobby.storage.terminals import Terminal
 from gobby.terminals.write_coordinator import WriteRequest
 from gobby.utils.session_context import is_daemon_execution
-from gobby.worker import decode, ops
+from gobby.worker import decode, mailbox, ops
 from gobby.worker.decode import DecodeError
+from gobby.worker.gate import owner_scope
 from gobby.worker.ops import DomainOp, OpRegistrationError, resolve
 
 NOT_CALLABLE_CONSTANT = 3
@@ -240,16 +243,105 @@ def test_dataclass_string_target_resolves_lazily() -> None:
     assert spec.decode({"name": "lazy"}) == Strict(name="lazy", count=0)
 
 
+class _WakeOwner:
+    def __init__(self, dispatcher: SimpleNamespace) -> None:
+        self.wake_dispatcher = dispatcher
+
+
+def _wake_op(owner: _WakeOwner, name: str, **params: object) -> dict[str, object]:
+    op = ops.OPS[name]
+    decoded = {key: spec.decode(params[key]) for key, spec in op.params.items()}
+    with owner_scope(owner):
+        return cast(dict[str, object], resolve(op)(**decoded))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice", [False, True])
+async def test_mailbox_wake_ops_return_while_dispatch_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    notice: bool,
+) -> None:
+    monkeypatch.setattr(mailbox, "_MAX_JOBS", 1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    outcomes: list[dict[str, object]] = [
+        {"session_id": "first", "delivered": True},
+        {"session_id": "second", "delivered": False},
+    ]
+
+    async def dispatch(_session_ids: list[str]) -> list[dict[str, object]]:
+        assert in_notice_dispatch() is notice
+        started.set()
+        await release.wait()
+        finished.set()
+        return outcomes
+
+    batch = AsyncMock(side_effect=dispatch)
+    owner = _WakeOwner(SimpleNamespace(dispatch_live_wakes=batch))
+    try:
+        async with asyncio.timeout(2):
+            submit = "submit_notice_wakes" if notice else "submit_live_wakes"
+            receipt = _wake_op(owner, submit, session_ids=["first", "second"])
+            assert receipt["status"] == "submitted"
+            ticket = receipt["job_id"]
+            await started.wait()
+            assert _wake_op(owner, "poll_live_wakes", job_id=ticket) == {"status": "pending"}
+            assert _wake_op(owner, "submit_live_wakes", session_ids=["third"]) == {
+                "status": "capacity"
+            }
+            release.set()
+            await finished.wait()
+            assert _wake_op(owner, "poll_live_wakes", job_id=ticket) == {
+                "status": "complete",
+                "outcomes": outcomes,
+            }
+            assert _wake_op(owner, "poll_live_wakes", job_id=ticket) == {"status": "unknown"}
+        batch.assert_awaited_once_with(["first", "second"])
+    finally:
+        await mailbox.close_wake_jobs(owner)
+
+
+@pytest.mark.asyncio
+async def test_mailbox_wake_ops_join_dispatch_on_owner_close() -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def dispatch(_session_id: str) -> dict[str, object]:
+        started.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            stopped.set()
+        return {}
+
+    single = AsyncMock(side_effect=dispatch)
+    owner = _WakeOwner(SimpleNamespace(dispatch_live_wake=single))
+    async with asyncio.timeout(2):
+        try:
+            receipt = _wake_op(owner, "submit_live_wakes", session_ids=["first"])
+            await started.wait()
+        finally:
+            await mailbox.close_wake_jobs(owner)
+        assert stopped.is_set()
+        assert _wake_op(owner, "poll_live_wakes", job_id=receipt["job_id"]) == {"status": "unknown"}
+    single.assert_awaited_once_with("first")
+
+
 def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
     assert set(ops.OPS) == {
         "mcp_tool_policy",
+        "release_composer",
+        "finalize_resume_handoff",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
         "recovery.restart_session_reconciliation",
         "recovery.dead_handoff_resume",
         "recovery.wake_replay_open",
+        "submit_live_wakes",
+        "poll_live_wakes",
         "recovery.feedback_orphan_mark",
         "recovery.memory_dream_reconcile",
         "recovery.worktree_delete_recovery",
@@ -295,11 +387,43 @@ def test_op_table_at_this_head() -> None:
         # The communications slot of the recovery order and its inbound open.
         "services.communications_start",
         "services.communications_inbound_open",
+        # The communications domain ops.
+        "communications.session_status_transition",
+        "communications.mirror_session_message",
+        "communications.retry_transcript_deliveries",
+        "communications.transcript_mirror_start_offset",
+        "communications.hold_transcript_message",
+        "communications.get_transcript_delivery",
         # The lifecycle ops: DAEMON BACK, the restart start proof and managed activation.
         "restart_notice",
         "restart_start_proof",
         "admit_managed_activation",
+        # The terminal lifecycle ops of the native terminal WebSocket family.
+        "spawn_web_terminal",
+        "terminate_terminal",
+        "resize_terminal",
+        "terminal_inventory_processes",
+        "terminal_operator_write",
+        "send_keys_target_refusal",
+        "recipient_policy",
+        "capture_terminal",
+        "write_terminal",
+        # The native completion deliverer's two delivery ops.
+        "agents.deliver_existing_terminal_run",
+        "agents.deliver_composed_terminal_run",
     }
+
+
+def test_provisional_resume_finalization_op_accepts_only_handoff_ids() -> None:
+    registration = ops.OPS.get("finalize_resume_handoff")
+
+    assert registration is not None
+    assert set(registration.params) == {
+        "original_run_id",
+        "successor_run_id",
+        "child_session_id",
+    }
+    assert inspect.iscoroutinefunction(resolve(registration))
 
 
 def test_a_var_keyword_op_is_refused_at_registration() -> None:

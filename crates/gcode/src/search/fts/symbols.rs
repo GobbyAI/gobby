@@ -166,6 +166,35 @@ pub fn search_symbols_by_name_visible(
     )
 }
 
+/// The HTTP graph fallback preserves the original query, including empty and blank values.
+pub(crate) fn search_graph_symbols_by_name(
+    conn: &mut Client,
+    query: &str,
+    ctx: &Context,
+    limit: usize,
+) -> anyhow::Result<Vec<Symbol>> {
+    let escaped = escape_like(query);
+    let mut params = Vec::new();
+    let contains = push_param(&mut params, format!("%{escaped}%"));
+    let exact = push_param(&mut params, query.to_owned());
+    let prefix = push_param(&mut params, format!("{escaped}%"));
+    query_visible_symbols_by_conditions(
+        conn,
+        ctx,
+        vec![format!(
+            "(cs.name LIKE {contains} ESCAPE '\\' OR cs.qualified_name LIKE {contains} ESCAPE '\\')"
+        )],
+        params,
+        SymbolFilters {
+            kind: None,
+            language: None,
+            paths: &[],
+        },
+        limit,
+        SymbolOrder::GraphName { exact, prefix },
+    )
+}
+
 pub fn search_symbols_exact_first_visible(
     conn: &mut Client,
     query: &str,

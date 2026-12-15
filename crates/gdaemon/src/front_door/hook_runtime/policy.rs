@@ -1,0 +1,201 @@
+//! The dormant native rule pass, composed from the hub's services and the caller's policy seams.
+
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use gobby_core::family::FamilyContext;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_sessions::SessionServices;
+use gobby_sessions::mutate::StatusSink;
+use gobby_workflows::engine::compiled::HubRuleSource;
+use gobby_workflows::engine::driver::{DriverError, RuleDriver};
+use gobby_workflows::engine::eval_context::RuleConfig;
+use gobby_workflows::engine::hub_enforcement::{
+    HubToolEnforcement, RunTermination, ToolRegistrations,
+};
+use gobby_workflows::engine::lifecycle::{
+    HubActiveStepRead, NativeLifecycle, ProcessIdentity, ProxyHooks,
+};
+use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverStore};
+use gobby_workflows::engine::observers::NativeObservers;
+use gobby_workflows::engine::pass::HelperHost;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::super::hook_execution::{HookExecution, RulePass};
+use super::gateway::GatewayPolicy;
+use super::observer_host::{ComposedObserverReads, ObserverHost};
+use crate::mcp::dispatch::PreDispatch;
+
+/// Inputs supplied by the caller when building the dormant rule pass.
+pub struct PolicySeams {
+    pub proxies: Arc<dyn ProxyHooks>,
+    pub observer_host: ObserverHost,
+    pub registrations: Arc<dyn ToolRegistrations>,
+    pub helpers: Arc<dyn HelperHost>,
+    pub runs: Arc<dyn RunTermination>,
+    pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
+    pub activation: Arc<dyn SessionActivation>,
+}
+
+/// The repair of a session's durable activation state that runs ahead of its rule pass
+/// (`reconcile_session_activation`, hooks/session_activation.py:112-129). It fails open: an
+/// error is logged and the pass runs as if it had not been called.
+pub trait SessionActivation: Send + Sync {
+    /// Reconcile session `session_id` in `project` for `event`.
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), DriverError>>;
+}
+
+/// The reconcile with no owner bound: it changes nothing.
+pub struct UnboundActivation;
+
+impl SessionActivation for UnboundActivation {
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session_id: Uuid,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The share of a pass's remaining budget the reconcile may spend: one part in this many.
+/// The pass keeps its own deadline, so a stalled reconcile cannot starve its decision.
+const RECONCILE_SHARE: u32 = 4;
+
+/// Reconcile session `session_id` ahead of the rule pass over `event`, on the events Python
+/// reconciles (hook_manager.py:586, :628; result_handling.py:141). It fails open: an error,
+/// an overrun of its share of the budget left before `deadline`, or no budget at all leaves
+/// the pass as it was.
+pub(crate) async fn reconcile_ahead(
+    activation: &dyn SessionActivation,
+    event: &HookEvent,
+    session_id: Uuid,
+    project: Option<Uuid>,
+    deadline: Instant,
+) {
+    if !matches!(
+        event.event_type,
+        HookEventType::SessionStart | HookEventType::BeforeAgent | HookEventType::BeforeTool
+    ) {
+        return;
+    }
+    let budget = deadline.saturating_duration_since(Instant::now()) / RECONCILE_SHARE;
+    if budget.is_zero() {
+        return;
+    }
+    match tokio::time::timeout(budget, activation.reconcile(event, session_id, project)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(?error, "Session activation reconcile failed open"),
+        Err(_) => tracing::warn!("Session activation reconcile overran its budget and failed open"),
+    }
+}
+
+/// Whether a hook already holds a pending tool context for a gateway call
+/// (`has_pending_tool_context`, workflows/tool_context.py:225-241).
+pub trait PendingToolContexts: Send + Sync {
+    /// Whether session `session_id` of `source` holds a pending context for the call `data`.
+    fn has_pending<'a>(
+        &'a self,
+        source: SessionSource,
+        session_id: Uuid,
+        data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>>;
+}
+
+/// The hook door's rule pass and the MCP gateway's pre-dispatch policy, over one driver.
+pub struct RulePasses {
+    pub hook: RulePass,
+    pub gateway: Arc<dyn PreDispatch>,
+}
+
+/// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
+/// them and the rule config from the observer host's config epoch. Build them once: the
+/// driver orders each session's passes.
+pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+    let PolicySeams {
+        proxies,
+        observer_host,
+        registrations,
+        helpers,
+        runs,
+        pending_tool_contexts,
+        activation,
+    } = seams;
+    let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
+    let enforcement = HubToolEnforcement::new(
+        Arc::clone(&pool),
+        helpers,
+        registrations,
+        Arc::clone(&definitions),
+        runs,
+    );
+    let config = observer_host.config.clone();
+    let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
+    let lifecycle = NativeLifecycle::new(
+        Arc::new(NativeObservers::new(Arc::new(observer_reads))),
+        Arc::new(enforcement),
+        proxies,
+        Arc::new(EngineProcess),
+    )
+    .with_active_step_read(Arc::new(HubActiveStepRead::new(Arc::clone(&pool))));
+    let driver = NativeRuleDriver::new(
+        HubRuleSource::new(Arc::clone(&pool)),
+        OwnedHubDriverStore::new(Arc::clone(&pool), hub),
+        definitions,
+        Arc::new(lifecycle),
+    )
+    // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
+    // defaults apply.
+    .with_rule_config(move || RuleConfig::from_values(&config.borrow().active_values));
+    let driver: Arc<dyn RuleDriver> = Arc::new(driver);
+    let tool_classes = ToolClassPolicy::default();
+    RulePasses {
+        gateway: Arc::new(GatewayPolicy {
+            driver: Arc::clone(&driver),
+            tool_classes: tool_classes.clone(),
+            pending: pending_tool_contexts,
+            activation: Arc::clone(&activation),
+            pool,
+            hub,
+        }),
+        hook: RulePass {
+            driver,
+            tool_classes,
+            activation,
+        },
+    }
+}
+
+/// The hook door's adapter execution over `context`.
+pub fn adapter_execution(context: FamilyContext) -> AdapterExecutionPort {
+    AdapterExecutionPort(Arc::new(HookExecution::new(context)))
+}
+
+/// The session status sink the hook door writes through: `None` without a hub pool.
+pub fn status_sink(context: &FamilyContext) -> Option<StatusSink> {
+    SessionServices::from_context(context).map(|services| services.sink())
+}
+
+/// This engine process's token for the edit and write marks it records
+/// (`ENGINE_PROCESS_TOKEN`, workflows/engine/event_utils.py:159).
+struct EngineProcess;
+
+static ENGINE_PROCESS_TOKEN: LazyLock<String> =
+    LazyLock::new(|| Uuid::new_v4().simple().to_string());
+
+impl ProcessIdentity for EngineProcess {
+    fn token(&self) -> String {
+        ENGINE_PROCESS_TOKEN.clone()
+    }
+}

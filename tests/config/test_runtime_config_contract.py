@@ -68,6 +68,53 @@ def test_spawn_cap_default_and_minimum() -> None:
         DaemonConfig(max_active_agents=0)
 
 
+def test_workflow_tdd_skill_default_matches_native_contract() -> None:
+    default = DaemonConfig().workflow.model_dump().get("tdd_skill")
+    assert isinstance(default, str) and default
+    entries = [entry for entry in _entries(_contract()) if entry.get("key") == "workflow.tdd_skill"]
+    assert [entry["default"] for entry in entries] == [default]
+
+
+@pytest.mark.parametrize("declaration", ["fixture-check", None], ids=["override", "null"])
+def test_workflow_tdd_skill_accepts_override_and_null(declaration: str | None) -> None:
+    config = DaemonConfig.model_validate({"workflow": {"tdd_skill": declaration}})
+    values = config.workflow.model_dump()
+    assert "tdd_skill" in values
+    assert values["tdd_skill"] == declaration
+
+
+@pytest.mark.parametrize(
+    ("field", "default"),
+    [
+        pytest.param("ownership_release_lock_timeout_ms", 1000, id="lock"),
+        pytest.param("ownership_release_statement_timeout_ms", 5000, id="statement"),
+    ],
+)
+def test_workflow_ownership_release_timeout_contract(field: str, default: int) -> None:
+    assert DaemonConfig().workflow.model_dump().get(field) == default
+    entries = [entry for entry in _entries(_contract()) if entry.get("key") == f"workflow.{field}"]
+    assert [(entry["type"], entry["default"]) for entry in entries] == [("integer", default)]
+
+    configured = DaemonConfig.model_validate({"workflow": {field: 250}})
+    assert configured.workflow.model_dump()[field] == 250
+    for invalid in (0, -1, 2.5, "250", None, True):
+        with pytest.raises(ValidationError, match=field):
+            DaemonConfig.model_validate({"workflow": {field: invalid}})
+
+
+def test_workflow_checkout_root_cache_contract() -> None:
+    field = "checkout_root_cache_max_entries"
+    assert DaemonConfig().workflow.model_dump().get(field) == 1024
+    entries = [entry for entry in _entries(_contract()) if entry.get("key") == f"workflow.{field}"]
+    assert [(entry["type"], entry["default"]) for entry in entries] == [("integer", 1024)]
+
+    configured = DaemonConfig.model_validate({"workflow": {field: 3}})
+    assert configured.workflow.model_dump()[field] == 3
+    for invalid in (0, -1, 2.5, "3", None, True):
+        with pytest.raises(ValidationError, match=field):
+            DaemonConfig.model_validate({"workflow": {field: invalid}})
+
+
 def test_checked_in_web_codec_vectors_match_registry() -> None:
     """The generated web codec-vector fixture must equal fresh registry output."""
     assert _generated("--stdout-web") == WEB_VECTORS.read_bytes()

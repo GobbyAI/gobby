@@ -2,12 +2,14 @@
 //! gdaemon from Python's published state, with Python as the proxy target.
 
 pub mod active_credentials;
+mod active_reads;
 pub mod capabilities;
 mod challenge;
 pub mod classifier;
 pub mod config;
 pub mod config_write;
 mod conninfo;
+pub mod embedding_switch;
 mod grant;
 mod handshake;
 pub mod json;
@@ -19,6 +21,7 @@ pub mod probe;
 mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
+pub mod pyyaml;
 mod secret_routes;
 pub mod secret_write;
 pub mod secrets;
@@ -55,6 +58,30 @@ pub struct NativeRoute {
 
 /// Every route the family serves; requests matching no row reach Python.
 pub const NATIVE_ROUTES: &[NativeRoute] = &[
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/schema",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/values",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/ui-settings",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/tool-approvals/global",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
     NativeRoute {
         method: Method::GET,
         path: "/api/config/effective",
@@ -130,6 +157,13 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
 /// The prompt, secret and preview rows serve the operator: an API key or an unconfined
 /// browser session. Every other class, agents included, is forwarded to Python.
 const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
+
+/// The public config reads (R23). Confined browsers join with their project selector (row 14).
+const CONFIG_READ_CALLERS: &[CallerClass] = &[
+    CallerClass::ApiKey,
+    CallerClass::BreakGlass,
+    CallerClass::Browser,
+];
 
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const CONFIG_PATH: &str = "/api/runtime/config";
@@ -217,6 +251,12 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
     let filter = MethodFilter::try_from(row.method.clone())
         .expect("native routes use standard HTTP methods");
     match (&row.method, row.path) {
+        (&Method::GET, "/api/config/schema") => on(filter, config::schema),
+        (&Method::GET, "/api/config/values") => on(filter, active_reads::values),
+        (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
+        (&Method::GET, "/api/config/tool-approvals/global") => {
+            on(filter, active_reads::global_approvals)
+        }
         (_, "/api/config/effective") => on(filter, config::effective),
         (_, CONFIG_PATH) => on(filter, grant::runtime_config),
         (_, HANDSHAKE_PATH) => on(filter, handshake::handshake),

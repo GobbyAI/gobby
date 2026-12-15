@@ -5,6 +5,290 @@ use super::*;
 use gobby_core::family::Extensions;
 use tokio::net::TcpStream;
 
+mod serving_owner {
+    use std::{sync::Arc, time::Duration};
+
+    use gobby_core::{
+        config::EmbeddingConfig,
+        embedding_generation::{
+            EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
+            ProjectionSourceKind::Memory, ServingGeneration,
+        },
+        postgres::connect_readwrite_without_grant,
+        postgres_pool::{Pool, PoolSettings},
+        route_family::BoxFut,
+        schema::SchemaRunner,
+        write_fence::WriteFence,
+    };
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    };
+    use uuid::Uuid;
+
+    use crate::{
+        family_start::FAMILY_STOP_BUDGET,
+        lifecycle::worker_handshake::RunnerMode,
+        periodic::{self, AdmissionDeps, Registry},
+        serve::embedding_generation::{
+            ServingConsumer, ServingOwner, ServingRegistration, ServingSource, bind, group,
+        },
+    };
+
+    #[test]
+    fn serving_registration_requires_supervisor_fence() {
+        let _: fn(
+            &ServingRegistration,
+            &Registry,
+            &WriteFence,
+        ) -> Result<(), crate::periodic::registry::BindRefused> = ServingRegistration::bind;
+    }
+
+    struct NativeConsumer;
+
+    impl ServingSource for NativeConsumer {
+        fn capture(&self) -> BoxFut<'_, Result<EmbeddingServingBinding, Error>> {
+            Box::pin(async {
+                Ok(EmbeddingServingBinding {
+                    config: EmbeddingConfig {
+                        api_base: "http://127.0.0.1:1/v1".into(),
+                        model: "serving-owner-fixture".into(),
+                        api_key: None,
+                        query_prefix: None,
+                        timeout_seconds: FAMILY_STOP_BUDGET.as_secs(),
+                    },
+                    dim: 3,
+                    physical_names: Some([(Memory, "memories@owner-fixture".into())].into()),
+                    generation: "owner-fixture".into(),
+                    revision: 1,
+                    caught_up_watermark: 0,
+                })
+            })
+        }
+
+        fn rebuild<'a>(
+            &'a self,
+            _binding: &'a EmbeddingServingBinding,
+        ) -> BoxFut<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+        let url = match database_url_for_tests() {
+            Ok(url) => url,
+            Err(DbUrlError::Unset) => {
+                tracing::debug!("skipped serving owner test: DATABASE_URL is not set");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("DATABASE_URL names the isolated test hub");
+        let run = start_run_database(&guard).expect("start an isolated run database");
+        let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
+        SchemaRunner::new(&mut client, "public")
+            .and_then(|mut runner| runner.apply())
+            .expect("apply the schema");
+        let pool = Arc::new(
+            Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-test-embedding-serving-owner".into(),
+                    acquire_timeout: FAMILY_STOP_BUDGET,
+                },
+            )
+            .unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test(pool, Uuid::new_v4()));
+    }
+
+    const DEPLOYMENT: &str = "daemon-serving-fixture";
+
+    async fn arm_fence(pool: &Pool, epoch: i64) -> WriteFence {
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, $2, 'fixture') ON CONFLICT (deployment_token) DO UPDATE
+                 SET fencing_epoch = EXCLUDED.fencing_epoch",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .await
+            .unwrap();
+        let fence = WriteFence::new(DEPLOYMENT, epoch);
+        pool.rebind_fence(fence.clone());
+        fence
+    }
+
+    async fn owner(pool: &Arc<Pool>, id: Uuid) -> Arc<ServingOwner> {
+        let fence = arm_fence(pool, 1).await;
+        Arc::new(ServingOwner::new(
+            EmbeddingGenerationState::new(Arc::clone(pool)),
+            id,
+            FAMILY_STOP_BUDGET,
+            Arc::new(NativeConsumer),
+            pool.capture_fence_for(&fence).unwrap(),
+        ))
+    }
+
+    fn registry() -> Arc<Registry> {
+        Arc::new(Registry::new(vec![group(FAMILY_STOP_BUDGET / 3)]))
+    }
+
+    async fn await_serving(
+        current: impl Fn() -> Option<Arc<ServingGeneration>>,
+    ) -> Option<Arc<ServingGeneration>> {
+        tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+            loop {
+                if let Some(serving) = current() {
+                    break serving;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn acknowledged_at(pool: &Pool, id: Uuid) -> Option<f64> {
+        pool.transaction::<_, Error, _>(None, async |transaction| {
+            Ok(transaction
+                .query_opt(
+                    "SELECT EXTRACT(EPOCH FROM updated_at)::float8
+                     FROM embedding_generation_acks
+                     WHERE daemon_instance_id = $1 AND acknowledged IS TRUE",
+                    &[&id],
+                )
+                .await?
+                .map(|row| row.get(0)))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn daemon_serving_owner_starts_once_and_stops_with_generation() {
+        with_hub(async |pool, id| {
+            let owner = owner(&pool, id).await;
+            let registry = registry();
+            bind(&registry, Some(Arc::clone(&owner))).unwrap();
+            assert_eq!(registry.bound_natives().len(), 1);
+            assert!(bind(&registry, Some(Arc::clone(&owner))).is_err());
+
+            let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+                .expect("start the R4 driver");
+            let serving = await_serving(|| owner.current())
+                .await
+                .expect("lease activated");
+            let acknowledged = acknowledged_at(&pool, id).await.expect("initial ack");
+            let renewal = tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+                loop {
+                    let renewed = acknowledged_at(&pool, id).await.expect("live ack");
+                    if renewed > acknowledged {
+                        break renewed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            let same_lease = owner
+                .current()
+                .is_some_and(|current| Arc::ptr_eq(&serving, &current));
+            driver.lease_lost().await;
+
+            renewal.expect("the single owner renewed its acknowledgement");
+            assert!(same_lease, "renewal kept the original serving generation");
+            assert!(serving.lease.assert_serving().is_err());
+            assert!(owner.current().is_none());
+            let stopped = acknowledged_at(&pool, id).await;
+            assert!(matches!(owner.retarget().await, Err(Error::StaleRetarget)));
+            assert_eq!(acknowledged_at(&pool, id).await, stopped);
+        });
+    }
+
+    #[test]
+    fn native_serving_owner_can_run_without_switch_seams() {
+        with_hub(async |pool, id| {
+            let default_registry = registry();
+            bind(&default_registry, None).unwrap();
+            assert!(default_registry.bound_natives().is_empty());
+            let dormant = periodic::start(
+                RunnerMode::Rust,
+                default_registry,
+                AdmissionDeps { hub: true },
+            )
+            .expect("start R4 with the dormant default");
+            dormant.lease_lost().await;
+            assert!(acknowledged_at(&pool, id).await.is_none());
+
+            let owner = owner(&pool, id).await;
+            let enabled_registry = registry();
+            bind(&enabled_registry, Some(Arc::clone(&owner))).unwrap();
+            let active = periodic::start(
+                RunnerMode::Rust,
+                enabled_registry,
+                AdmissionDeps { hub: true },
+            )
+            .expect("start R4 with just the consumer");
+            let serving = await_serving(|| owner.current()).await;
+            active.lease_lost().await;
+            let serving = serving.expect("native consumer acquires a lease without switch seams");
+            assert_eq!(serving.binding.config.model, "serving-owner-fixture");
+            assert_eq!(
+                serving.binding.collection(Memory, "memories").unwrap(),
+                "memories@owner-fixture"
+            );
+            assert!(acknowledged_at(&pool, id).await.is_some());
+        });
+    }
+
+    #[test]
+    fn successive_daemon_serving_leases_share_one_acknowledgement() {
+        with_hub(async |pool, id| {
+            for epoch in [1_i64, 2] {
+                let fence = arm_fence(&pool, epoch).await;
+                let consumer = Arc::new(ServingConsumer::new(Arc::new(NativeConsumer)));
+                let registration =
+                    ServingRegistration::new(Arc::clone(&pool), Arc::clone(&consumer), id);
+                let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
+                registration
+                    .bind(&registry, &WriteFence::new(DEPLOYMENT, epoch + 1))
+                    .unwrap();
+                assert!(registry.bound_natives().is_empty());
+                registration.bind(&registry, &fence).unwrap();
+                let driver =
+                    periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+                        .expect("start the R4 driver");
+                let active = await_serving(|| consumer.current()).await;
+                driver.lease_lost().await;
+                assert!(active.is_some(), "the daemon lease activated");
+            }
+
+            let acknowledgements: i64 = pool
+                .transaction::<_, Error, _>(None, async |transaction| {
+                    Ok(transaction
+                        .query_one("SELECT COUNT(*) FROM embedding_generation_acks", &[])
+                        .await?
+                        .get(0))
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                acknowledgements, 1,
+                "the next lease reused the daemon's ack"
+            );
+            assert!(acknowledged_at(&pool, id).await.is_some());
+        });
+    }
+}
+
 #[test]
 fn disabled_front_door_refuses_with_typed_message() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -27,6 +311,79 @@ async fn bind_host_family_matches_the_python_backend() -> Result<()> {
     assert_eq!(localhost, SocketAddr::from(([127, 0, 0, 1], 60887)));
     assert!(ipv6.is_ipv6());
     Ok(())
+}
+
+/// Bind `host` on a free port in each way a start does: the hub start's HTTP and WebSocket
+/// listeners through [`bind`], and both of the node start's through [`bind_listeners`].
+async fn bind_each_way(host: &str, tls_mode: TlsMode) -> [(&'static str, Result<()>); 3] {
+    let http = bind(host, 0, tls_mode, 1, false).await.map(drop);
+    let ws = bind(host, 0, tls_mode, 1, true).await.map(drop);
+    let node = bind_listeners(host, 0, tls_mode).await.map(drop);
+    [("hub HTTP", http), ("hub WebSocket", ws), ("node", node)]
+}
+
+/// With TLS off, the address that would be bound decides, not the text of the host: a
+/// `bind_host` such as `localhost` is accepted by name, and a resolver can answer it with any
+/// address. `0x0` stands in for such a name. It is the old numeric spelling of `0.0.0.0`,
+/// which the system resolver reads without DNS or the hosts file.
+///
+/// The refusal names the host and the address. It comes before the bind, so no operating
+/// system error is in it, also for `192.0.2.1`, a documentation address.
+///
+/// Python has no such check: it passes `bind_host` on to the bind
+/// (`src/gobby/runner_lifecycle.py:236-239`, `src/gobby/servers/websocket/server.py:721-724`).
+#[tokio::test]
+async fn plaintext_bind_refuses_an_address_that_is_not_loopback() {
+    let mut wrong = Vec::new();
+    for (host, address) in [
+        ("0x0", "0.0.0.0"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("::", "::"),
+        ("::ffff:0.0.0.0", "::ffff:0.0.0.0"),
+        ("192.0.2.1", "192.0.2.1"),
+    ] {
+        for (way, bound) in bind_each_way(host, TlsMode::Off).await {
+            let Err(error) = bound else {
+                wrong.push(format!("{way}: {host} was bound"));
+                continue;
+            };
+            let message = format!("{error:#}");
+            let bind_tried = error.chain().any(|cause| cause.is::<std::io::Error>());
+            if bind_tried || !message.contains(host) || !message.contains(address) {
+                wrong.push(format!("{way}: {host} failed with: {message}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused before the bind with host and address: {wrong:#?}"
+    );
+}
+
+/// What a plaintext front door goes on binding, and that TLS lifts the restriction. Passes
+/// without the refusal. It fails if the refusal forgets IPv4-mapped loopback or ignores the
+/// TLS mode.
+#[tokio::test]
+async fn loopback_binds_in_plaintext_and_any_address_with_tls() {
+    for (host, tls_mode) in [
+        ("127.0.0.1", TlsMode::Off),
+        ("::1", TlsMode::Off),
+        ("::ffff:127.0.0.1", TlsMode::Off),
+        ("0.0.0.0", TlsMode::SelfSigned),
+        ("0.0.0.0", TlsMode::Files),
+    ] {
+        // `::ffff:127.0.0.1` also gets a companion listener on `::1`.
+        if host.contains(':')
+            && (TcpListener::bind((host, 0)).await.is_err()
+                || TcpListener::bind(("::1", 0)).await.is_err())
+        {
+            println!("{host} or its companion is unavailable here; skipping it");
+            continue;
+        }
+        for (way, bound) in bind_each_way(host, tls_mode).await {
+            assert!(bound.is_ok(), "{way}: {host} with {tls_mode:?}: {bound:?}");
+        }
+    }
 }
 
 #[test]

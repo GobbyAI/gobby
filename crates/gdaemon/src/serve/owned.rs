@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::rustls::ServerConfig;
 
 use super::{ListenerShared, PublicListener, serve_with_runtime};
+use crate::completion_delivery::DeliveryStop;
 use crate::family_start::ProcessFamilies;
 use crate::front_door::auth::AuthState;
 use crate::lifecycle::backend::BackendSupervisor;
@@ -31,6 +32,8 @@ pub(super) struct Owner {
     pub(super) home: PathBuf,
     /// The admitted start's families, or the refusal already published on the supervisor.
     pub(super) started: std::result::Result<ProcessFamilies, String>,
+    /// The completion deliverer for a Rust-runner worker, stopped once the owner ends.
+    pub(super) delivery: Option<DeliveryStop>,
 }
 
 /// What the public listeners serve.
@@ -59,19 +62,27 @@ pub(super) async fn serve_owned(
         terminals,
         home,
         started,
+        delivery,
     } = owner;
     let stop_control = supervisor.stop_control();
     let (stop, shutdown) = watch::channel(false);
     let runtime = Some(Arc::clone(&state));
     let native_ws = doors.shared.native_ws.clone();
     let owned_ws = native_ws.clone();
+    let native_routes = doors.shared.native.clone();
     let (context, mut lifecycle) = match started {
         Ok(families) => (
             Some(Arc::new(families.ctx.clone())),
             tokio::spawn(async move {
                 state
                     .run(
-                        supervisor, shutdown, bootstrap, terminals, home, families, owned_ws,
+                        supervisor,
+                        shutdown,
+                        bootstrap,
+                        terminals,
+                        home,
+                        (families, native_routes),
+                        owned_ws,
                     )
                     .await
             }),
@@ -114,6 +125,9 @@ pub(super) async fn serve_owned(
         Some(finished) => finished,
         None => lifecycle.await,
     };
+    if let Some(delivery) = delivery {
+        delivery.stop().await;
+    }
     // An owner that held no services, failed or ran out of time leaves the sockets to this call,
     // under the owner's own cut. Past it, its one poll retires what is left and waits on no
     // hook or drain; the runtime's end takes what still runs.

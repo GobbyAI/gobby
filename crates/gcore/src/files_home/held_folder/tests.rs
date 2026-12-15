@@ -1,0 +1,323 @@
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use super::HeldFolder;
+use crate::files_home::FilesHomeError;
+
+/// A fresh temp dir by its canonical path (`/var` is a symlink on macOS), and its guard.
+fn scratch() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().expect("a temp dir");
+    let path = fs::canonicalize(temp.path()).expect("canonicalize the temp dir");
+    (temp, path)
+}
+
+fn hold(path: &Path) -> HeldFolder {
+    HeldFolder::hold(path).expect("hold the folder")
+}
+
+/// The text of `name` in `folder`, or the refusal as text.
+fn text(folder: &HeldFolder, name: &str) -> Result<String, String> {
+    let mut file = folder
+        .open(OsStr::new(name))
+        .map_err(|error| format!("{error:?}"))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| error.to_string())?;
+    Ok(text)
+}
+
+#[test]
+fn each_open_reads_the_file_from_its_start() {
+    let (_temp, base) = scratch();
+    fs::write(base.join("one.txt"), "one").expect("write the file");
+    let folder = hold(&base);
+    assert_eq!(text(&folder, "one.txt"), Ok("one".to_owned()));
+    assert_eq!(text(&folder, "one.txt"), Ok("one".to_owned()));
+}
+
+#[test]
+fn an_absent_name_is_not_found() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    let opened = folder.open(OsStr::new("absent"));
+    assert!(
+        matches!(&opened, Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound),
+        "{opened:?}"
+    );
+    let held = folder.folder(OsStr::new("absent"));
+    assert!(
+        matches!(&held, Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound),
+        "{held:?}"
+    );
+}
+
+#[test]
+fn names_lists_the_folder_each_time() {
+    let (_temp, base) = scratch();
+    fs::write(base.join("one.txt"), "one").expect("write the file");
+    fs::create_dir(base.join("inner")).expect("create the inner folder");
+    let folder = hold(&base);
+    for _ in 0..2 {
+        let mut names = folder.names().expect("list the folder");
+        names.sort();
+        assert_eq!(names, ["inner", "one.txt"].map(OsString::from));
+    }
+}
+
+#[test]
+fn an_inner_folder_is_held_by_name() {
+    let (_temp, base) = scratch();
+    fs::create_dir(base.join("inner")).expect("create the inner folder");
+    fs::write(base.join("inner/two.txt"), "two").expect("write the file");
+    let inner = hold(&base)
+        .folder(OsStr::new("inner"))
+        .expect("hold the inner folder");
+    assert_eq!(text(&inner, "two.txt"), Ok("two".to_owned()));
+}
+
+#[test]
+fn only_a_single_component_is_a_name() {
+    let (_temp, base) = scratch();
+    fs::create_dir(base.join("inner")).expect("create the inner folder");
+    fs::write(base.join("inner/two.txt"), "two").expect("write the file");
+    let folder = hold(&base);
+    for name in ["", ".", "..", "inner/two.txt", "/"] {
+        let opened = folder.open(OsStr::new(name));
+        assert!(
+            matches!(opened, Err(FilesHomeError::InvalidPath)),
+            "{name:?}: {opened:?}"
+        );
+        let held = folder.folder(OsStr::new(name));
+        assert!(
+            matches!(held, Err(FilesHomeError::InvalidPath)),
+            "{name:?}: {held:?}"
+        );
+    }
+    for path in [Path::new("inner"), &base.join("inner/..")] {
+        let held = HeldFolder::hold(path);
+        assert!(
+            matches!(held, Err(FilesHomeError::InvalidPath)),
+            "{path:?}: {held:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_folder_outlives_its_name() {
+    let (_temp, base) = scratch();
+    let path = base.join("folder");
+    fs::create_dir(&path).expect("create the folder");
+    fs::write(path.join("one.txt"), "one").expect("write the file");
+    let folder = hold(&path);
+    fs::rename(&path, base.join("moved")).expect("move the folder");
+    fs::create_dir(&path).expect("create another folder");
+    fs::write(path.join("one.txt"), "other").expect("write the other file");
+    assert_eq!(text(&folder, "one.txt"), Ok("one".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_regular_file_with_one_link_opens() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    fs::write(base.join("one.txt"), "one").expect("write the file");
+    symlink("one.txt", base.join("link")).expect("link to the file");
+    fs::write(base.join("pair"), "pair").expect("write the paired file");
+    fs::hard_link(base.join("pair"), base.join("pair-2")).expect("pair the file");
+    fs::create_dir(base.join("inner")).expect("create the inner folder");
+    let folder = hold(&base);
+
+    let link = folder.open(OsStr::new("link"));
+    assert!(matches!(link, Err(FilesHomeError::Symlink)), "{link:?}");
+    let pair = folder.open(OsStr::new("pair"));
+    assert!(matches!(pair, Err(FilesHomeError::HardLinked)), "{pair:?}");
+    let inner = folder.open(OsStr::new("inner"));
+    assert!(
+        matches!(inner, Err(FilesHomeError::NotRegular)),
+        "{inner:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_is_reached_without_links() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    fs::create_dir_all(base.join("folder/inner")).expect("create the folders");
+    symlink("folder", base.join("link")).expect("link to the folder");
+
+    for path in ["link", "link/inner"] {
+        let held = HeldFolder::hold(&base.join(path));
+        assert!(
+            matches!(held, Err(FilesHomeError::Symlink)),
+            "{path}: {held:?}"
+        );
+    }
+    let held = hold(&base).folder(OsStr::new("link"));
+    assert!(matches!(held, Err(FilesHomeError::Symlink)), "{held:?}");
+}
+
+fn create(folder: &HeldFolder, name: &str, text: &str) {
+    folder
+        .create(OsStr::new(name))
+        .expect("create the file")
+        .write_all(text.as_bytes())
+        .expect("write the file");
+}
+
+/// The kind of I/O error in `result`, or the result as text.
+fn io_kind<T: std::fmt::Debug>(result: Result<T, FilesHomeError>) -> Result<ErrorKind, String> {
+    match result {
+        Err(FilesHomeError::Io(error)) => Ok(error.kind()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn a_created_file_never_replaces_an_entry() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    create(&folder, "new.txt", "new");
+    assert_eq!(
+        io_kind(folder.create(OsStr::new("new.txt"))),
+        Ok(ErrorKind::AlreadyExists)
+    );
+    assert_eq!(text(&folder, "new.txt"), Ok("new".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_created_file_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temp, base) = scratch();
+    create(&hold(&base), "new.txt", "new");
+    let mode = fs::metadata(base.join("new.txt"))
+        .expect("stat the file")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_rename_never_replaces_an_entry() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    create(&folder, "staged", "staged");
+    create(&folder, "taken", "taken");
+    let rename = |to: &str| folder.rename_new(OsStr::new("staged"), OsStr::new(to));
+    assert_eq!(io_kind(rename("taken")), Ok(ErrorKind::AlreadyExists));
+    rename("free").expect("rename to a free name");
+    assert_eq!(text(&folder, "taken"), Ok("taken".to_owned()));
+    assert_eq!(text(&folder, "free"), Ok("staged".to_owned()));
+    assert!(!base.join("staged").exists());
+}
+
+#[test]
+fn a_removed_file_is_gone() {
+    let (_temp, base) = scratch();
+    fs::write(base.join("one.txt"), "one").expect("write the file");
+    let folder = hold(&base);
+    folder.remove(OsStr::new("one.txt")).expect("remove it");
+    assert!(!base.join("one.txt").exists());
+    assert_eq!(
+        io_kind(folder.remove(OsStr::new("one.txt"))),
+        Ok(ErrorKind::NotFound)
+    );
+}
+
+#[test]
+fn an_inner_folder_is_created_once() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    for name in ["one.txt", "two.txt"] {
+        let inner = folder
+            .create_folder(OsStr::new("inner"))
+            .expect("create or hold the inner folder");
+        create(&inner, name, name);
+    }
+    assert_eq!(
+        ["one.txt", "two.txt"].map(|name| fs::read_to_string(base.join("inner").join(name)).ok()),
+        ["one.txt", "two.txt"].map(|name| Some(name.to_owned()))
+    );
+}
+
+#[test]
+fn only_a_single_component_is_written() {
+    let (_temp, base) = scratch();
+    fs::write(base.join("one.txt"), "one").expect("write the file");
+    let folder = hold(&base);
+    let one = OsStr::new("one.txt");
+    for name in ["", ".", "..", "inner/two.txt", "/"] {
+        let bad = OsStr::new(name);
+        let refused = [
+            folder.create(bad).map(drop),
+            folder.create_folder(bad).map(drop),
+            folder.rename_new(one, bad),
+            folder.rename_new(bad, one),
+            folder.remove(bad),
+        ];
+        for (index, result) in refused.into_iter().enumerate() {
+            assert!(
+                matches!(result, Err(FilesHomeError::InvalidPath)),
+                "{name:?} {index}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(text(&folder, "one.txt"), Ok("one".to_owned()));
+}
+
+/// A link to another folder takes the held folder's name. Every write still reaches the held
+/// one.
+#[cfg(unix)]
+#[test]
+fn writes_stay_in_the_held_folder() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    let [path, moved, other] = ["folder", "moved", "other"].map(|name| base.join(name));
+    fs::create_dir(&path).expect("create the folder");
+    fs::create_dir(&other).expect("create another folder");
+    let folder = hold(&path);
+    fs::rename(&path, &moved).expect("move the folder");
+    symlink(&other, &path).expect("link its old name to the other folder");
+
+    create(&folder, "staged", "staged");
+    folder
+        .rename_new(OsStr::new("staged"), OsStr::new("final"))
+        .expect("rename the file");
+    folder
+        .create_folder(OsStr::new("inner"))
+        .expect("create the inner folder");
+    let names = |path: &Path| {
+        let mut names = hold(path).names().expect("list the folder");
+        names.sort();
+        names
+    };
+    assert_eq!(names(&moved), ["final", "inner"].map(OsString::from));
+    assert_eq!(names(&other), Vec::<OsString>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_name_is_not_written_through() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    fs::create_dir(base.join("other")).expect("create another folder");
+    symlink("other", base.join("inner")).expect("link to the other folder");
+    symlink("other/absent", base.join("file")).expect("link to an absent file");
+    let folder = hold(&base);
+    let inner = folder.create_folder(OsStr::new("inner"));
+    assert!(matches!(inner, Err(FilesHomeError::Symlink)), "{inner:?}");
+    assert_eq!(
+        io_kind(folder.create(OsStr::new("file"))),
+        Ok(ErrorKind::AlreadyExists)
+    );
+    assert!(!base.join("other/absent").exists());
+}

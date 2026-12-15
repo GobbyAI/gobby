@@ -222,6 +222,11 @@ struct NormalizedSegment {
 /// A wrapper rule in force for one classification, with its command grammar.
 type Rule<'a> = (&'a ValidationCommandWrapper, CommandGrammar);
 
+/// Return the classifier defaults for callers applying project overrides.
+pub fn default_validation_detection_config() -> ValidationDetectionConfig {
+    default_config().clone()
+}
+
 fn default_config() -> &'static ValidationDetectionConfig {
     static CONFIG: OnceLock<ValidationDetectionConfig> = OnceLock::new();
     CONFIG.get_or_init(|| ValidationDetectionConfig {
@@ -399,6 +404,17 @@ fn normalize_segments(
         .collect()
 }
 
+/// The head word of every validation launcher, in the launcher table's order.
+pub const VALIDATION_LAUNCHER_HEADS: [&str; LAUNCHERS.len()] = {
+    let mut heads = [""; LAUNCHERS.len()];
+    let mut index = 0;
+    while index < LAUNCHERS.len() {
+        heads[index] = LAUNCHERS[index].head;
+        index += 1;
+    }
+    heads
+};
+
 type Unwrapped = (Vec<Vec<String>>, Vec<String>);
 
 fn apply_wrapper_rule(
@@ -503,7 +519,7 @@ fn unwrap_matched_rule(
 }
 
 /// The command `nice` runs, with or without its `--` separator.
-fn unwrap_nice_tokens(tokens: &[String]) -> Option<Vec<String>> {
+pub fn unwrap_nice_tokens(tokens: &[String]) -> Option<Vec<String>> {
     if !matches_command_token(tokens.first()?, "nice") {
         return None;
     }

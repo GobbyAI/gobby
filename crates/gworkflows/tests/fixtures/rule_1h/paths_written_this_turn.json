@@ -1,0 +1,459 @@
+[
+  {
+    "label": "scalar hit",
+    "variables": {
+      "requested_paths": "src/a.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "scalar miss",
+    "variables": {
+      "requested_paths": "src/a.rs",
+      "turn_written_paths": [
+        "src/b.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "all present with surplus",
+    "variables": {
+      "requested_paths": [
+        "a.rs",
+        "b.rs"
+      ],
+      "turn_written_paths": [
+        "b.rs",
+        "a.rs",
+        "c.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "one missing",
+    "variables": {
+      "requested_paths": [
+        "a.rs",
+        "b.rs"
+      ],
+      "turn_written_paths": [
+        "a.rs",
+        "c.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "duplicates",
+    "variables": {
+      "requested_paths": [
+        "a.rs",
+        "a.rs"
+      ],
+      "turn_written_paths": [
+        "a.rs",
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "requested backslashes",
+    "variables": {
+      "requested_paths": "src\\a.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "ledger backslashes",
+    "variables": {
+      "requested_paths": "src/a.rs",
+      "turn_written_paths": [
+        "src\\a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "case stays exact",
+    "variables": {
+      "requested_paths": "src/A.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "leading dot stays",
+    "variables": {
+      "requested_paths": "./src/a.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "parent segment stays",
+    "variables": {
+      "requested_paths": "src/tmp/../a.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "repeated slashes stay",
+    "variables": {
+      "requested_paths": "src//a.rs",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "trailing slash stays",
+    "variables": {
+      "requested_paths": "src/",
+      "turn_written_paths": [
+        "src"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "outer whitespace stays",
+    "variables": {
+      "requested_paths": " src/a.rs ",
+      "turn_written_paths": [
+        "src/a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "whitespace-only path is nonempty",
+    "variables": {
+      "requested_paths": " ",
+      "turn_written_paths": [
+        " "
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "empty scalar request",
+    "variables": {
+      "requested_paths": "",
+      "turn_written_paths": [
+        "",
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "null request",
+    "variables": {
+      "requested_paths": null,
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "empty list request",
+    "variables": {
+      "requested_paths": [],
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "numeric request",
+    "variables": {
+      "requested_paths": 1,
+      "turn_written_paths": [
+        "1"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "false request",
+    "variables": {
+      "requested_paths": false,
+      "turn_written_paths": [
+        "False"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "mapping request is ignored",
+    "variables": {
+      "requested_paths": {
+        "a.rs": true
+      },
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "mixed request",
+    "variables": {
+      "requested_paths": [
+        null,
+        1,
+        "",
+        [
+          "b.rs"
+        ],
+        "a.rs"
+      ],
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "all request entries filtered",
+    "variables": {
+      "requested_paths": [
+        null,
+        1,
+        "",
+        [
+          "a.rs"
+        ]
+      ],
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "mixed ledger",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": [
+        null,
+        1,
+        "",
+        [
+          "b.rs"
+        ],
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "nested ledger item is ignored",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": [
+        [
+          "a.rs"
+        ]
+      ]
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "missing ledger",
+    "variables": {
+      "requested_paths": "a.rs"
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "null ledger",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": null
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "empty list ledger",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": []
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "empty scalar ledger",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": ""
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "numeric ledger",
+    "variables": {
+      "requested_paths": "1",
+      "turn_written_paths": 1
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "mapping ledger is ignored",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": {
+        "a.rs": true
+      }
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "scalar ledger hit",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": "a.rs"
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": true
+  },
+  {
+    "label": "scalar ledger is one whole path",
+    "variables": {
+      "requested_paths": "a.rs",
+      "turn_written_paths": "src/a.rs"
+    },
+    "expression": "paths_written_this_turn(variables.requested_paths)",
+    "python": false
+  },
+  {
+    "label": "tuple request",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs",
+        "b.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(('a.rs', 'b.rs'))",
+    "python": true
+  },
+  {
+    "label": "mixed tuple request",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(('a.rs', None, 1))",
+    "python": true
+  },
+  {
+    "label": "keyword request",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(paths='a.rs')",
+    "python": true
+  },
+  {
+    "label": "missing argument",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn()",
+    "python": "TypeError"
+  },
+  {
+    "label": "extra argument",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn('a.rs', ['a.rs'])",
+    "python": "TypeError"
+  },
+  {
+    "label": "ledger keyword is rejected",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn('a.rs', turn_written_paths=['a.rs'])",
+    "python": "TypeError"
+  },
+  {
+    "label": "unknown argument",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn(path='a.rs')",
+    "python": "TypeError"
+  },
+  {
+    "label": "duplicate argument",
+    "variables": {
+      "turn_written_paths": [
+        "a.rs"
+      ]
+    },
+    "expression": "paths_written_this_turn('a.rs', paths='a.rs')",
+    "python": "TypeError"
+  }
+]

@@ -713,7 +713,6 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
         }),
         park: json!({"step": CLASSIFICATION, "action": "raise", "once": true}),
         seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
-        ..Case::default()
     });
     let home = home_of(&daemon);
     let stored = |daemon: &FullDaemon| {

@@ -273,7 +273,17 @@ def _write_bootstrap(home: Path, url: str | None) -> None:
     (home / "bootstrap.yaml").write_text(f"daemon_port: 1\n{database_line}", encoding="utf-8")
 
 
-@pytest.mark.parametrize("url", [TEST_HUB_URL, LOCALHOST_HUB_URL, ISOLATED_HUB_URL])
+@pytest.mark.parametrize(
+    "url",
+    [
+        TEST_HUB_URL,
+        LOCALHOST_HUB_URL,
+        ISOLATED_HUB_URL,
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60895/gobby_test",
+    ],
+)
 def test_test_hub_dsn_accepts_loopback_forms(url: str) -> None:
     """The CI DSN names localhost, and the e2e bootstrap names an isolated database (R57)."""
     assert database_url_is_test_hub(url)
@@ -286,6 +296,8 @@ def test_test_hub_dsn_accepts_loopback_forms(url: str) -> None:
         "",
         "postgresql://other/daemon",
         "postgresql://gobby_test:gobby_test@127.0.0.1:5432/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60891/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60896/gobby_test",
         "postgresql://gobby_test:gobby_test@db.example.com:60892/gobby_test",
         "postgresql://gobby:gobby_test@127.0.0.1:60892/gobby_test",
         "postgresql://gobby_test:other@127.0.0.1:60892/gobby_test",

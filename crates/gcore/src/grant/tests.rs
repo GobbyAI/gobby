@@ -3820,3 +3820,78 @@ fn grant_deployment_token_is_the_python_faithful_derivation() {
         crate::deployment::deployment_token(&looping)
     );
 }
+
+/// Answers one request. Sends the listener's name and how many credential and identity
+/// headers it was sent before answering, and never the header values.
+fn answer_once(
+    name: &'static str,
+    status: &'static str,
+    headers: String,
+    sender: std::sync::mpsc::Sender<(&'static str, usize)>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let url = format!("http://{}/", listener.local_addr().expect("local addr"));
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept a request");
+        let request = read_http(&mut stream);
+        let sent = [
+            AUTHORIZATION_HEADER,
+            GRANT_HEADER,
+            MACHINE_HEADER,
+            CALLER_PROJECT_HEADER,
+            SESSION_HEADER,
+        ]
+        .iter()
+        .filter(|header| has_header(&request, header))
+        .count();
+        sender.send((name, sent)).expect("record the request");
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n"
+        )
+        .expect("answer the request");
+    });
+    url
+}
+
+/// ureq keeps custom headers on a redirect to another origin. It follows a 302 for both
+/// methods, but a 307 or 308 only for the GET.
+#[test]
+fn http_json_does_not_follow_redirects() {
+    let grant = fixture_grant(PrincipalKind::Interactive);
+    let outcomes = [("GET", None), ("POST", Some("{}".to_string()))].map(|(method, body)| {
+        let (sender, requests) = std::sync::mpsc::channel();
+        let target = answer_once("target", "200 OK", String::new(), sender.clone());
+        let daemon = answer_once(
+            "daemon",
+            "302 Found",
+            format!("location: {target}\r\n"),
+            sender,
+        );
+        let status = super::handshake::http_json(
+            method,
+            &daemon,
+            body,
+            Some("synthetic-token"),
+            Some(&grant),
+            &[
+                (MACHINE_HEADER, MACHINE),
+                (CALLER_PROJECT_HEADER, PROJECT),
+                (SESSION_HEADER, "session-test"),
+            ],
+            Duration::from_secs(2),
+        )
+        .map(|response| response.status)
+        .ok();
+        (method, status, requests.try_iter().collect::<Vec<_>>())
+    });
+
+    assert_eq!(
+        outcomes,
+        [
+            ("GET", Some(302), vec![("daemon", 5)]),
+            ("POST", Some(302), vec![("daemon", 5)]),
+        ],
+        "(method, status returned, credential and identity headers each listener was sent)"
+    );
+}

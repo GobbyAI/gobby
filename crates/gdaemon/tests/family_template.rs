@@ -111,8 +111,8 @@ fn configuration_guide_states_compiled_defaults() {
 }
 
 /// The first activation's procedure, which every later family repeats: its dormant carrier,
-/// how a harness selects each backend, the two cuts, the compare smoke, the backend-kill
-/// evidence and the way back to Proxy.
+/// how a harness selects each backend, the ready-family cut with its isolated compare proof,
+/// the backend-kill evidence and the way back to Proxy.
 #[test]
 fn configuration_guide_states_the_first_family_procedure() {
     let text = section(
@@ -127,8 +127,9 @@ fn configuration_guide_states_the_first_family_procedure() {
                 "crates/gruntime/src/lib.rs",
                 "default_backend",
                 "front_door.routes.runtime",
-                "CP-TEMPLATE-CUT",
-                "CP-TEMPLATE-CLOSE-CUT",
+                "ruling 49",
+                "gobby cutover",
+                "isolated proof",
                 "gdaemon compare-report",
                 "tests/e2e/test_runtime_family.py",
                 "a1_native_replay.rs",

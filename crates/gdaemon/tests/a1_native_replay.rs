@@ -29,7 +29,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::AgentClaims;
 use gobby_core::admission::CallerClass;
-use gobby_core::admission::grant::{BrokerOperation, GrantRequirement, RequiredCapability};
+use gobby_core::admission::grant::{GrantRequirement, RequiredCapability};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
@@ -110,48 +110,27 @@ const TOOL_TTL_SECONDS: i64 = 300;
 /// `recorder_v3_credentials.EXPIRED_GRANT_MARGIN_SECONDS`.
 const EXPIRED_GRANT_MARGIN_SECONDS: i64 = 60;
 
-/// Every `_GRANT_ROUTES` row (grant_auth.py:85-163) with Python's requirement, for the test
-/// claimant that binds the runtime-grant class on the grant routes (R38.6).
-static GRANT_ROWS: [GrantRequirement; 11] = [
+/// The `_GRANT_ROUTES` rows (grant_auth.py:85-163) with Python's requirement that no live family
+/// binds yet, for the test claimant that binds the runtime-grant class on them (R38.6). The
+/// three code-index rows are left out: the live code-index family declares them itself, and
+/// the replay sends those routes to it.
+static GRANT_ROWS: [GrantRequirement; 8] = [
     grant_row(
         Method::POST,
         "/api/embeddings",
         true,
         "embed",
         Some("daemon"),
-        None,
     ),
-    grant_row(
-        Method::GET,
-        "/api/embeddings/status",
-        false,
-        "embed",
-        None,
-        None,
-    ),
-    grant_row(
-        Method::GET,
-        "/api/embeddings/doctor",
-        false,
-        "embed",
-        None,
-        None,
-    ),
-    grant_row(
-        Method::GET,
-        "/api/llm/status",
-        false,
-        "text_generate",
-        None,
-        None,
-    ),
+    grant_row(Method::GET, "/api/embeddings/status", false, "embed", None),
+    grant_row(Method::GET, "/api/embeddings/doctor", false, "embed", None),
+    grant_row(Method::GET, "/api/llm/status", false, "text_generate", None),
     grant_row(
         Method::POST,
         "/api/llm/generate",
         true,
         "text_generate",
         Some("daemon"),
-        None,
     ),
     grant_row(
         Method::POST,
@@ -159,14 +138,12 @@ static GRANT_ROWS: [GrantRequirement; 11] = [
         true,
         "tool_chat",
         Some("daemon"),
-        None,
     ),
     grant_row(
         Method::GET,
         "/api/voice/status",
         false,
         "audio_transcribe",
-        None,
         None,
     ),
     grant_row(
@@ -175,51 +152,17 @@ static GRANT_ROWS: [GrantRequirement; 11] = [
         true,
         "audio_transcribe",
         Some("daemon"),
-        None,
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/graph/clear",
-        true,
-        "falkordb",
-        None,
-        Some(("clear_projection", "POST")),
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/graph/rebuild",
-        true,
-        "falkordb",
-        None,
-        Some(("rebuild_projection", "POST")),
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/invalidate",
-        true,
-        "qdrant",
-        None,
-        Some(("invalidate_projection", "POST")),
     ),
 ];
 
-/// One grant row; a broker operation (its kind and method) names the row's own path.
+/// One grant row with no broker operation.
 const fn grant_row(
     method: Method,
     path: &'static str,
     effectful: bool,
     name: &'static str,
     mode: Option<&'static str>,
-    operation: Option<(&'static str, &'static str)>,
 ) -> GrantRequirement {
-    let operation = match operation {
-        Some((kind, operation_method)) => Some(BrokerOperation {
-            kind,
-            method: operation_method,
-            path,
-        }),
-        None => None,
-    };
     GrantRequirement {
         method,
         path,
@@ -227,22 +170,18 @@ const fn grant_row(
         required: RequiredCapability {
             name,
             mode,
-            operation,
+            operation: None,
         },
     }
 }
 
 /// A fresh test claimant binding [`GRANT_ROWS`], so its record holds one replay run's admissions
-/// only. No production family binds the runtime-grant class.
+/// only. It stands in for the families that do not bind their grant routes yet; the code-index
+/// routes are the live code-index family's.
 fn grant_claimant() -> &'static GrantClaimant {
     GrantClaimant::leak_with(
         "grant_claimant",
-        &[
-            "/api/embeddings",
-            "/api/llm",
-            "/api/voice",
-            "/api/code-index",
-        ],
+        &["/api/embeddings", "/api/llm", "/api/voice"],
         &GRANT_ROWS,
         &[],
     )
@@ -330,17 +269,27 @@ enum Group {
     Renewal,
     Maintenance,
     Config,
+    ConfigSchema,
+    ConfigReads,
+    ConfigExport,
+    ConfigPatch,
+    ConfigDocuments,
     GrantRoutes,
     Nonce,
 }
 
 /// Every group, in the order the case map pins them.
-const GROUPS: [Group; 7] = [
+const GROUPS: [Group; 12] = [
     Group::Challenge,
     Group::HandshakeManaged,
     Group::Renewal,
     Group::Maintenance,
     Group::Config,
+    Group::ConfigSchema,
+    Group::ConfigReads,
+    Group::ConfigExport,
+    Group::ConfigPatch,
+    Group::ConfigDocuments,
     Group::GrantRoutes,
     Group::Nonce,
 ];
@@ -349,6 +298,7 @@ const GROUPS: [Group; 7] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     In(Group),
+    Deferred(&'static str),
     Excluded(&'static str),
 }
 
@@ -362,9 +312,12 @@ fn owned_cases() -> Vec<Case> {
     corpus::load_manifest(&v3_manifest())
         .expect("v3 manifest")
         .into_iter()
-        .filter(|case| case.kind == Kind::Http)
         .filter(|case| {
-            case.family == "a1_runtime" || (case.family == "callers" && callers_owned(case))
+            case.family == "a1_config"
+                || case.name == "config_values_patch"
+                || (case.kind == Kind::Http
+                    && (case.family == "a1_runtime"
+                        || (case.family == "callers" && callers_owned(case))))
         })
         .collect()
 }
@@ -398,13 +351,65 @@ fn signed_credential(case: &Case) -> bool {
     credential.starts_with("signed:") || credential.starts_with("invalid:signed_")
 }
 
+fn config_placement(case: &Case) -> Placement {
+    use Group::*;
+    use Placement::{Deferred, Excluded, In};
+
+    if case.name == "a1_config_build_root_refused" {
+        return Deferred("build-root refusal");
+    }
+    match case.ledger_key.as_deref() {
+        Some("HTTP GET /api/config/schema") => In(ConfigSchema),
+        Some(
+            "HTTP GET /api/config/values"
+            | "HTTP GET /api/config/ui-settings"
+            | "HTTP GET /api/config/tool-approvals/global"
+            | "HTTP GET /api/config/effective",
+        ) => In(ConfigReads),
+        Some("HTTP GET /api/config/template" | "HTTP POST /api/config/export") => In(ConfigExport),
+        Some("HTTP PATCH /api/config/values") => In(ConfigPatch),
+        Some("HTTP PUT /api/config/template" | "HTTP POST /api/config/import") => {
+            In(ConfigDocuments)
+        }
+        Some(
+            "HTTP GET /api/config/prompts"
+            | "HTTP GET /api/config/prompts/{path:path}"
+            | "HTTP PUT /api/config/prompts/{path:path}"
+            | "HTTP DELETE /api/config/prompts/{path:path}",
+        ) => Excluded("prompt routes belong to their own family"),
+        Some(
+            "HTTP GET /api/config/secrets"
+            | "HTTP POST /api/config/secrets"
+            | "HTTP DELETE /api/config/secrets/{name}",
+        ) => Excluded("secret routes belong to their own family"),
+        Some("HTTP POST /api/config/validation-detection/preview") => {
+            Excluded("validation preview belongs to its own family")
+        }
+        Some("HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate") => {
+            Excluded("generation routes belong to their own family")
+        }
+        Some(
+            "MCP gobby-config:get_config_schema"
+            | "MCP gobby-config:get_config_values"
+            | "MCP gobby-hub:get_machine_id",
+        ) => Excluded("MCP config and hub tools belong to the tool port"),
+        _ => panic!("{} has no config group: {:?}", case.name, case.ledger_key),
+    }
+}
+
 fn placement(case: &Case) -> Placement {
     if case.target == "backend" {
         return Placement::Excluded(
             "sent to the Python listener directly, never through the front door",
         );
     }
+    if case.family == "a1_config" || case.name == "config_values_patch" {
+        return config_placement(case);
+    }
     let (method, path) = method_and_path(case);
+    if path.starts_with("/api/config/") {
+        return config_placement(case);
+    }
     let group = match path.as_str() {
         "/api/runtime/handshake/challenge" => Group::Challenge,
         HANDSHAKE_PATH if case.name.starts_with(RENEWAL_PREFIX) => Group::Renewal,
@@ -1131,6 +1136,7 @@ fn compare(
     observed: &Value,
     db_delta: &[Value],
     side_effects: &[Value],
+    run_url: &str,
     bodiless: bool,
 ) -> Result<Option<String>, String> {
     let window = open_window();
@@ -1143,6 +1149,20 @@ fn compare(
     let mut recorded: Value =
         serde_json::from_str(&recorded.to_string().replace(VECTORS_TOKEN, VECTORS_URL))
             .map_err(|error| error.to_string())?;
+    // The recorded hub port follows the isolated database selected for this run.
+    // Preserve the rest of the recorded DSN, including its redaction placeholders.
+    if let Some(dsn) = recorded.pointer_mut("/body/grant/capabilities/postgres/dsn")
+        && let Some((prefix, suffix)) = dsn.as_str().and_then(|dsn| dsn.split_once(" port=60892"))
+        && (suffix.is_empty() || suffix.starts_with(" "))
+    {
+        let config = run_url
+            .parse::<tokio_postgres::Config>()
+            .map_err(|_| "invalid PostgreSQL replay URL")?;
+        let [port] = config.get_ports() else {
+            return Err("PostgreSQL replay URL must specify one hub port".into());
+        };
+        *dsn = Value::String(format!("{prefix} port={port}{suffix}"));
+    }
     // A grant's schema identity is build-derived: the build that answers decides it, as the v2
     // replay's `REPLAY_BUILD_MASKS` says (tests/contracts/http_corpus.py). The recorded identity
     // is the recording head's, so the expected one is this build's.
@@ -1315,7 +1335,14 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
         .map_err(|error| format!("{error:?}"))?;
     let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
     Ok(
-        match compare(case, &observed, &db_delta, &side_effects, bodiless)? {
+        match compare(
+            case,
+            &observed,
+            &db_delta,
+            &side_effects,
+            run.run_url,
+            bodiless,
+        )? {
             None => Outcome::Match,
             Some(difference) => Outcome::Diff(difference),
         },
@@ -1407,8 +1434,9 @@ pub(super) fn hub_door(
     door(pool, home, extra, backend, runtime, None, None)
 }
 
-/// [`hub_door`], with `grants` and the grant table of its families in the family context when
-/// `grants` is given, and class B cookies decided natively by `class_b` when it is given.
+/// [`hub_door`], with `grants` and the grant table of its families in the family context and the
+/// code-index family routed Native when `grants` is given, and class B cookies decided natively
+/// by `class_b` when it is given.
 fn door(
     pool: &Arc<Pool>,
     home: &Path,
@@ -1442,13 +1470,19 @@ fn door(
         state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
     }
     let mut families = selectable(Some(pool), home);
+    if grants.is_some() {
+        // The claimant fixture owns the same roots as the dormant AI and voice families.
+        families.retain(|family| !matches!(family.name(), "ai" | "voice"));
+    }
     families.extend_from_slice(extra);
+    let mut routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     if let Some(grants) = grants {
         let table = GrantTable::build(&families, &surfaces())
             .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
         state.context = Arc::new(grant_context(table, grants));
+        // The live code-index family answers its own grant routes, so it is routed Native.
+        routes.insert("code_index".to_owned(), RouteBackend::Native);
     }
-    let routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
 }
@@ -1659,6 +1693,7 @@ fn case_map_places_every_case_once() {
         );
         let key = match placement(case) {
             Placement::In(group) => format!("{group:?}"),
+            Placement::Deferred(reason) => format!("deferred: {reason}"),
             Placement::Excluded(reason) => format!("excluded: {reason}"),
         };
         *counts.entry(key).or_default() += 1;
@@ -1669,7 +1704,7 @@ fn case_map_places_every_case_once() {
         .sum();
     let placed_elsewhere = counts
         .iter()
-        .filter(|(key, _)| key.starts_with("excluded"))
+        .filter(|(key, _)| key.starts_with("excluded:") || key.starts_with("deferred:"))
         .map(|(_, count)| count)
         .sum::<usize>();
     assert_eq!(
@@ -1680,11 +1715,25 @@ fn case_map_places_every_case_once() {
     let expected: BTreeMap<String, usize> = [
         ("Challenge", 3),
         ("Config", 13),
+        ("ConfigSchema", 1),
+        ("ConfigReads", 4),
+        ("ConfigExport", 3),
+        ("ConfigPatch", 9),
+        ("ConfigDocuments", 10),
         ("GrantRoutes", 70),
         ("HandshakeManaged", 10),
         ("Maintenance", 1),
         ("Nonce", 10),
         ("Renewal", 6),
+        ("deferred: build-root refusal", 1),
+        ("excluded: prompt routes belong to their own family", 5),
+        ("excluded: secret routes belong to their own family", 5),
+        ("excluded: validation preview belongs to its own family", 4),
+        ("excluded: generation routes belong to their own family", 3),
+        (
+            "excluded: MCP config and hub tools belong to the tool port",
+            3,
+        ),
         (
             "excluded: sent to the Python listener directly, never through the front door",
             6,
@@ -1694,6 +1743,52 @@ fn case_map_places_every_case_once() {
     .map(|(key, count)| (key.to_owned(), count))
     .collect();
     assert_eq!(counts, expected, "the pinned case map");
+}
+
+#[test]
+fn config_waivers_and_known_bad_rows_parse() {
+    use gobby_daemon::front_door::waivers::WaiverManifest;
+
+    let source = include_str!("../../../tests/contracts/a1_config_parity_waivers.json");
+    let waivers = WaiverManifest::parse(source).expect("config waiver manifest");
+    let raw: Value = serde_json::from_str(source).expect("config waiver JSON");
+    let entries = raw["waivers"].as_array().expect("waiver entries");
+    assert_eq!(entries.len(), 24);
+    let surfaces: BTreeSet<String> = owned_cases()
+        .into_iter()
+        .filter_map(|case| case.ledger_key)
+        .collect();
+    for entry in entries {
+        let id = entry["id"].as_str().expect("waiver id");
+        let waiver = waivers.get(id).expect("parsed waiver");
+        assert!(surfaces.contains(&waiver.surface), "{}", waiver.surface);
+        assert_eq!(waiver.decision, "#25968");
+    }
+
+    let known_bad: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/config_known_bad.json"
+    ))
+    .expect("config known-bad JSON");
+    let rows = known_bad["rows"].as_array().expect("known-bad rows");
+    assert_eq!(known_bad["schema_version"], 1);
+    assert_eq!(rows.len(), 28);
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let id = row["id"].as_str().expect("known-bad id");
+        assert!(ids.insert(id), "duplicate known-bad row {id}");
+        assert_eq!(row["ref"], "#25968");
+        assert_eq!(row["entry"], "yaml.safe_load");
+        assert_eq!(row["field"], "result");
+        assert!(row["input"].is_string(), "{id}");
+        assert!(row["dependent_paths"].is_array(), "{id}");
+        assert!(row["control"]["input"].is_string(), "{id}");
+        assert!(row["control"].get("python_observed").is_some(), "{id}");
+        assert!(
+            row.get("python_observed").is_some() && row.get("correct").is_some(),
+            "{id}"
+        );
+        assert_ne!(row["python_observed"], row["correct"], "{id}");
+    }
 }
 
 /// The handshake challenge: the managed proof is answered by gruntime once the challenge
@@ -1843,6 +1938,68 @@ fn native_leg_config() {
         Group::Config,
         &outcomes,
         "non-operator callers are still proxied",
+    );
+}
+
+/// The registry's public schema is served without consulting the worker.
+#[test]
+fn native_leg_config_schema() {
+    let outcomes = replay_group(Group::ConfigSchema, None);
+    assert_native(
+        Group::ConfigSchema,
+        &outcomes,
+        "the public config schema is still proxied",
+    );
+}
+
+/// Values, UI settings, global approvals, and effective config use the published epoch.
+#[test]
+fn native_leg_config_reads() {
+    let outcomes = replay_group(Group::ConfigReads, None);
+    assert_native(
+        Group::ConfigReads,
+        &outcomes,
+        "active configuration reads are still proxied",
+    );
+}
+
+#[test]
+fn config_read_replay_seeds_the_recorder_inputs() {
+    let (values, approvals) = in_fresh_run(None, async |run| {
+        let token = gobby_core::grant::deployment_token(run.home);
+        let mut states = Vec::new();
+        for name in ["a1_config_values_ok", "a1_config_tool_approvals_ok"] {
+            let raw = recording(name);
+            let steps = raw["seed"].as_array().ok_or("missing recorder seed list")?;
+            seed::seed_case(run.db, run.home, run.run_url, name, steps).await?;
+            let row = run
+                .db
+                .query_one(
+                    "SELECT state::text FROM config_active_state WHERE deployment_token = $1",
+                    &[&token],
+                )
+                .await
+                .map_err(|error| format!("read the seeded config state: {error}"))?;
+            let state: Value = serde_json::from_str(row.get::<_, &str>(0))
+                .map_err(|error| format!("parse the seeded config state: {error}"))?;
+            states.push(state);
+        }
+        let [values, approvals] = states.try_into().expect("one state per recorder case");
+        Ok((values, approvals))
+    });
+
+    let sockets = ["desired_values", "active_values"].map(|side| {
+        values[side]["terminal_host.socket_dir"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+    });
+    assert_eq!(
+        (
+            sockets[0].is_some() && sockets[0] == sockets[1],
+            approvals["active_values"].get("tool_approvals.global_rules"),
+        ),
+        (true, Some(&json!([]))),
+        "recorder inputs require matching socket directories ({sockets:?}) and an empty approval list"
     );
 }
 
@@ -1998,4 +2155,52 @@ async fn dormant_leg_replays_unchanged() {
         replayed += 1;
     }
     assert!(replayed > 0, "the dormant leg replays the v3 cases");
+}
+
+#[test]
+fn compare_handshake_dsn_uses_the_run_hub_port() {
+    let response = |host, port| {
+        json!({
+            "status": 200,
+            "headers": {},
+            "body": {"grant": {"capabilities": {"postgres": {
+                "dsn": format!("user=fixture password=fixture-only dbname=fixture host={host} port={port}")
+            }}}},
+        })
+    };
+    let case = corpus::parse_case(&json!({
+        "schema_version": 3,
+        "name": "synthetic_handshake_dsn",
+        "kind": "http",
+        "family": "a1_runtime",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "HTTP POST /api/runtime/handshake",
+        "request": {"method": "POST", "path": HANDSHAKE_PATH},
+        "response": response("127.0.0.1", 60892),
+        "db_delta": [],
+        "mask": [],
+    }))
+    .expect("a synthetic handshake recording");
+    let run_url = "postgresql://gobby_test@127.0.0.1:60895/gobby_test";
+    for (host, port) in [("127.0.0.1", 60894), ("localhost", 60895)] {
+        let difference = compare(&case, &response(host, port), &[], &[], run_url, false)
+            .expect("compare a synthetic handshake");
+        assert!(difference.is_some_and(|diff| {
+            diff.starts_with("/response/body/grant/capabilities/postgres/dsn:")
+        }));
+    }
+    let difference = compare(
+        &case,
+        &response("127.0.0.1", 60895),
+        &[],
+        &[],
+        run_url,
+        false,
+    )
+    .expect("compare a synthetic handshake");
+    assert!(
+        difference.is_none(),
+        "the independently selected hub must match"
+    );
 }

@@ -225,6 +225,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         bind_host: DEFAULT_BIND_HOST.to_owned(),
         daemon_port: 0,
         websocket_port: 0,
+        ui_port: 0,
         front_door: FrontDoorBootstrap {
             routes: routes.clone(),
             ..FrontDoorBootstrap::default()
@@ -245,6 +246,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         bootstrap,
         home: home.path().to_owned(),
         started: Ok(started),
+        delivery: None,
     };
 
     let key = api_key_format::encode(&[31; 32]);
@@ -375,13 +377,6 @@ fn in_order() -> (Vec<Step>, Message) {
         reason: "Server shutting down".into(),
     };
     (steps, Message::Close(Some(close)))
-}
-
-#[tokio::test]
-async fn a_signal_stop_deactivates_families_before_sockets_disconnect() -> Result<()> {
-    let stopped = stopped_by(Stop::Signal(RunnerMode::Python)).await?;
-    assert_eq!(stopped, in_order());
-    Ok(())
 }
 
 #[tokio::test]

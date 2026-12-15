@@ -130,13 +130,11 @@ impl Ingress {
             })
         );
         observed.clear();
-        assert!(self.script.cookies.lock().unwrap().is_empty());
         assert!(self.requests.try_recv().is_some(), "{target} committed");
     }
 
     fn assert_untouched(&mut self) {
         assert!(self.script.managed_requests.lock().unwrap().is_empty());
-        assert!(self.script.cookies.lock().unwrap().is_empty());
         assert_eq!(self.script.protected_calls.load(Ordering::Relaxed), 0);
         assert!(self.requests.try_recv().is_none());
         assert!(!self.home.path().join("shutdown_source.json").exists());

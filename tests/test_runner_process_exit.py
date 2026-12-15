@@ -31,6 +31,7 @@ def test_standalone_shutdown_exits_without_module_finalization(
         from unittest.mock import patch
 
         import gobby.runner as runner
+        from gobby.worker.channel import WorkerBoot
         # Import the existing exit backstop before starting the exit deadline.
         runner._force_exit_after_expired_settlement()
 
@@ -65,6 +66,7 @@ def test_standalone_shutdown_exits_without_module_finalization(
         with (
             patch('gobby.utils.spawn.seal_inherited_descriptors'),
             patch('gobby.utils.dev.worktree_daemon_refusal', return_value=None),
+            patch('gobby.worker.channel.take_worker_boot', return_value=WorkerBoot(3, 1, 'test-worker')),
             patch.object(runner, 'run_gobby', completed_daemon),
         ):
             try:
@@ -136,6 +138,7 @@ def test_standalone_exit_stops_joining_executor_workers_at_shutdown_deadline(
 
         import gobby.runner as runner
         import gobby.runner_lifecycle_shutdown as shutdown
+        from gobby.worker.channel import WorkerBoot
 
         ready = Path({str(ready)!r})
         finished = Path({str(finished)!r})
@@ -159,6 +162,7 @@ def test_standalone_exit_stops_joining_executor_workers_at_shutdown_deadline(
         with (
             patch('gobby.utils.spawn.seal_inherited_descriptors'),
             patch('gobby.utils.dev.worktree_daemon_refusal', return_value=None),
+            patch('gobby.worker.channel.take_worker_boot', return_value=WorkerBoot(3, 1, 'test-worker')),
             patch.object(runner, 'run_gobby', daemon_with_wedged_worker),
         ):
             runner._standalone_main()

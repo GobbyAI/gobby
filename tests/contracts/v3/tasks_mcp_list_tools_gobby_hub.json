@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_tools_gobby_hub",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fd1cc9cacd0d9bf6ce358ba8975d7049b4727f28"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-hub",
+      "project_id": "93944853-0975-508d-9a9b-ead1c5221554"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"get_machine_id\",\n      \"brief\": \"Get the daemon's machine identifier.\"\n    },\n    {\n      \"name\": \"list_all_projects\",\n      \"brief\": \"List all initialized gobby projects with names.\"\n    },\n    {\n      \"name\": \"list_cross_project_tasks\",\n      \"brief\": \"Query tasks across all projects in the hub database.\"\n    },\n    {\n      \"name\": \"list_cross_project_sessions\",\n      \"brief\": \"List recent sessions across all projects in the hub database.\"\n    },\n    {\n      \"name\": \"hub_stats\",\n      \"brief\": \"Get aggregate statistics from the hub database.\"\n    }\n  ],\n  \"tool_count\": 5\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "get_machine_id",
+            "brief": "Get the daemon's machine identifier."
+          },
+          {
+            "name": "list_all_projects",
+            "brief": "List all initialized gobby projects with names."
+          },
+          {
+            "name": "list_cross_project_tasks",
+            "brief": "Query tasks across all projects in the hub database."
+          },
+          {
+            "name": "list_cross_project_sessions",
+            "brief": "List recent sessions across all projects in the hub database."
+          },
+          {
+            "name": "hub_stats",
+            "brief": "Get aggregate statistics from the hub database."
+          }
+        ],
+        "tool_count": 5
+      }
+    }
+  },
+  "mask": []
+}

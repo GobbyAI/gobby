@@ -240,6 +240,10 @@ fn large_success() -> Json {
     json!({"success": true, "body": "x".repeat(LARGE)})
 }
 
+fn normalized_large_success() -> Json {
+    json!({"body": "x".repeat(LARGE)})
+}
+
 /// The large failure `failing_tool` answers.
 fn large_failure() -> Json {
     json!({"success": false, "error": "y".repeat(LARGE)})
@@ -671,7 +675,7 @@ fn a_native_call_runs_the_op_first_then_after_then_offload_in_the_dispatch_proje
                 after["dispatch_project_id"].clone(),
                 after["authority"].clone(),
                 after["result_type"].clone(),
-                after["result"] == large_success(),
+                after["result"] == normalized_large_success(),
             ),
             offloaded(&result),
             hub.stored(),
@@ -779,7 +783,7 @@ fn an_in_process_call_carries_a_daemon_owned_scope_takes_no_op_and_never_offload
             gateway.script.leases.load(Ordering::SeqCst),
         ),
         (
-            large_success(),
+            normalized_large_success(),
             Vec::<String>::new(),
             vec![Seen {
                 served: Served::InProcess,
@@ -806,11 +810,11 @@ fn an_in_process_call_gives_its_handler_the_launcher_scope() {
     let (principals, callers) = hub.runtime.block_on(async {
         let worker = Worker::new([]);
         let gateway = Gateway::new(&worker, &hub.pool, None);
-        assert_eq!(gateway.in_process("large_tool").await, large_success());
-        for launcher in [
-            LauncherScope::Unbound,
-            LauncherScope::Bound { user_id: None },
-        ] {
+        assert_eq!(
+            gateway.in_process("large_tool").await,
+            normalized_large_success(),
+        );
+        for launcher in [LauncherScope::unbound(), LauncherScope::bound(None)] {
             let authority = DaemonOwnedAuthority::from_caller(&Caller::DaemonOwned {
                 pipeline_execution_id: Some("pipeline-in-process".into()),
                 launcher,
@@ -818,7 +822,7 @@ fn an_in_process_call_gives_its_handler_the_launcher_scope() {
             .expect("daemon-owned authority");
             assert_eq!(
                 gateway.in_process_as("large_tool", authority).await,
-                large_success(),
+                normalized_large_success(),
             );
         }
         (gateway.script.principals(), gateway.script.callers())
@@ -828,15 +832,13 @@ fn an_in_process_call_gives_its_handler_the_launcher_scope() {
         callers,
         [
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound {
-                    user_id: Some("4e000000-0000-4000-8000-000000000001".into()),
-                },
+                launcher: LauncherScope::bound(Some("4e000000-0000-4000-8000-000000000001".into())),
             }),
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             }),
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id: None },
+                launcher: LauncherScope::bound(None),
             }),
         ],
     );
