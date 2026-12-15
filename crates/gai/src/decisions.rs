@@ -143,6 +143,15 @@ pub async fn evaluate(
     state: &Value,
     questions: &[(String, Value)],
 ) -> Vec<(String, Value)> {
+    evaluate_with_timeout(ai, state, questions, None).await
+}
+
+async fn evaluate_with_timeout(
+    ai: &AiState,
+    state: &Value,
+    questions: &[(String, Value)],
+    caller_timeout: Option<Duration>,
+) -> Vec<(String, Value)> {
     let mut names = HashSet::new();
     if !state.is_object()
         || !(1..=MAX_QUESTIONS).contains(&questions.len())
@@ -206,10 +215,10 @@ pub async fn evaluate(
     // Each decision kind selects one endpoint, shared by kinds with equal settings.
     let mut groups = groups.into_iter();
     let (first, second, third, fourth) = tokio::join!(
-        settle(ai, state, groups.next()),
-        settle(ai, state, groups.next()),
-        settle(ai, state, groups.next()),
-        settle(ai, state, groups.next()),
+        settle(ai, state, groups.next(), caller_timeout),
+        settle(ai, state, groups.next(), caller_timeout),
+        settle(ai, state, groups.next(), caller_timeout),
+        settle(ai, state, groups.next(), caller_timeout),
     );
     for (index, outcome) in first.into_iter().chain(second).chain(third).chain(fourth) {
         outcomes[index] = outcome;
@@ -224,7 +233,17 @@ pub async fn evaluate(
 
 /// Assemble the tool result from the per-question outcomes.
 pub async fn evaluate_tool(ai: &AiState, state: &Value, questions: &[(String, Value)]) -> Value {
-    let outcomes = evaluate(ai, state, questions).await;
+    evaluate_tool_with_timeout(ai, state, questions, None).await
+}
+
+/// Apply a caller timeout independently to each configured endpoint's decision budget.
+pub async fn evaluate_tool_with_timeout(
+    ai: &AiState,
+    state: &Value,
+    questions: &[(String, Value)],
+    caller_timeout: Option<Duration>,
+) -> Value {
+    let outcomes = evaluate_with_timeout(ai, state, questions, caller_timeout).await;
     let success = outcomes
         .iter()
         .any(|(_, outcome)| outcome["success"].as_bool() == Some(true));
@@ -291,11 +310,16 @@ fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> 
     Some((kind, payload))
 }
 
-async fn settle(ai: &AiState, state: &Value, group: Option<Group<'_>>) -> Vec<(usize, Value)> {
+async fn settle(
+    ai: &AiState,
+    state: &Value,
+    group: Option<Group<'_>>,
+    caller_timeout: Option<Duration>,
+) -> Vec<(usize, Value)> {
     let Some(group) = group else {
         return Vec::new();
     };
-    match request(ai, state, &group).await {
+    match request(ai, state, &group, caller_timeout).await {
         Ok(answers) => answers,
         Err(failure) => group
             .questions
@@ -309,6 +333,7 @@ async fn request(
     ai: &AiState,
     state: &Value,
     group: &Group<'_>,
+    caller_timeout: Option<Duration>,
 ) -> Result<Vec<(usize, Value)>, Failure> {
     let endpoint = &group.endpoint;
     let questions: Map<String, Value> = group
@@ -375,9 +400,12 @@ async fn request(
             "a recent decision failure is cooling down",
         ));
     }
-    let result = dial(ai, group, body).await;
+    let budget = caller_timeout.map_or(endpoint.timeout, |timeout| timeout.min(endpoint.timeout));
+    let local_timeout = budget < endpoint.timeout;
+    let result = dial(ai, group, body, budget).await;
     if let Err(failure) = &result
         && failure.reason != "truncated"
+        && !(local_timeout && failure.reason == "timeout")
         && ai.decision_cooldowns.open(endpoint)
     {
         tracing::warn!(
@@ -393,6 +421,7 @@ async fn dial(
     ai: &AiState,
     group: &Group<'_>,
     body: Vec<u8>,
+    budget: Duration,
 ) -> Result<Vec<(usize, Value)>, Failure> {
     let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
@@ -416,18 +445,18 @@ async fn dial(
         headers: headers.clone(),
         body: body.clone(),
         timeouts: HostTimeouts {
-            connect: endpoint.timeout,
-            read: endpoint.timeout,
+            connect: budget,
+            read: budget,
         },
     };
     let timeout = || {
         Failure::new(
             "timeout",
-            format!("no answer within {}s", endpoint.timeout.as_secs_f64()),
+            format!("no answer within {}s", budget.as_secs_f64()),
         )
     };
     let host = ai.host();
-    let response = tokio::time::timeout(endpoint.timeout, async {
+    let response = tokio::time::timeout(budget, async {
         for backoff in [RETRY_DELAY_SECONDS, 2.0 * RETRY_DELAY_SECONDS] {
             let response = host.send(request()).await?;
             if response.status != StatusCode::TOO_MANY_REQUESTS && response.status.as_u16() < 500 {
