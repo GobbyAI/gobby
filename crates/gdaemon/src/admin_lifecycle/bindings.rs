@@ -359,6 +359,11 @@ impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
 /// DAEMON BACK, sent through the worker's mailbox.
 pub struct WorkerNotices<C = WorkerLink>(WorkerOps<C>);
 
+#[cfg(unix)]
+pub use crate::agent_tools::daemon_notices::{
+    DaemonNoticeEvent, DaemonNoticeMode, DaemonNoticeRoute, select_daemon_notice,
+};
+
 /// Bind both lifecycle notices to the daemon-owned native mailbox.
 #[cfg(unix)]
 pub fn mailbox_notices(
