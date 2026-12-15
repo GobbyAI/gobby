@@ -67,7 +67,7 @@ or correction can revoke approval for a subsequent landing or close attempt.
 These are YAML policies, not task-engine assumptions about all tasks.
 
 Default can supply its own required evidence, land through its path grant and
-close without a manager or a general independent reviewer. The DevTeam lead owns landing, post-land validation, closure and cleanup; developers and reviewers hand completion to it through the pipeline claim_flow. A definition's `task_close_scope` and
+close without a manager or a general independent reviewer. The DevTeam lead owns landing, post-land validation, closure and cleanup; after review approval it takes the claim from the developer with `hand_off_task_claim`. A definition's `task_close_scope` and
 `task_land_scope` constrain task access. `respect_task_protections` preserves the
 project's protected labels, subtrees and foreign claims. Preview applies the
 same access checks as final close and changes nothing.
@@ -77,7 +77,7 @@ same access checks as final close and changes nothing.
 `gobby-tasks-ops:land_commit` requires an enabled definition with `land_tasks`,
 local ownership and the declared task scope. It evaluates selected `task_land`
 rules and preserves Git path, conflict, freeze, schema-carrier and receipt
-integrity. A task-bound team manager or a particular definition name is not
+integrity. A particular definition name is not
 required. Default's integration-path grant covers its self-delivery workflow.
 Raw checkout-changing Git merges remain guarded.
 
@@ -106,9 +106,9 @@ policy reads the active set. Developers never land, merge into the integration
 branch, close or delete trees; a base merge into their own tree, when the lead
 asks, is theirs under their claim.
 Security paths force approval at land even without a label. Filers label obvious
-trust-boundary work; leads inspect the diff and add security-review when needed.
+trust-boundary work; leads inspect the diff and ask Triage to add security-review when needed.
 Only the operator or authorized policy owner removes that label.
 
-_Version: 5.0.0_
+_Version: 6.0.0_
 
 _Last verified: 2026-11-05_

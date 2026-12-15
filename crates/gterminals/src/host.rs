@@ -4,7 +4,7 @@ mod epochs;
 mod process;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -465,7 +465,8 @@ impl HostSupervisor {
                 }
             }
         };
-        if await_host_exit(pid, grace).await? {
+        let socket_dir = &self.inner.options.socket_dir;
+        if await_host_exit(pid, socket_dir, grace).await? {
             return Ok(Some(pid));
         }
         for signal in ["-TERM", "-KILL"] {
@@ -478,7 +479,7 @@ impl HostSupervisor {
             if let Err(error) = identity {
                 // The host unlinks its identity before its final process grace.
                 // Prove exit even if the pidfile vanished during verification.
-                return if await_host_exit(pid, READY_DEADLINE).await? {
+                return if await_host_exit(pid, socket_dir, READY_DEADLINE).await? {
                     Ok(Some(pid))
                 } else {
                     Err(post_adoption_failure(error))
@@ -494,11 +495,13 @@ impl HostSupervisor {
             .map_err(|_| HostFailure::PostAdoptionIo("drain signal deadline exceeded".into()))?
             .map_err(|error| HostFailure::PostAdoptionIo(error.to_string()))?;
             if !result.status.success()
-                && !process_is_host(pid).await.map_err(post_adoption_failure)?
+                && !process_is_host(pid, socket_dir)
+                    .await
+                    .map_err(post_adoption_failure)?
             {
                 return Ok(Some(pid));
             }
-            if await_host_exit(pid, grace.max(Duration::from_millis(100))).await? {
+            if await_host_exit(pid, socket_dir, grace.max(Duration::from_millis(100))).await? {
                 return Ok(Some(pid));
             }
         }
@@ -509,10 +512,14 @@ impl HostSupervisor {
     }
 }
 
-async fn await_host_exit(pid: u32, grace: Duration) -> Result<bool, HostFailure> {
+async fn await_host_exit(
+    pid: u32,
+    socket_dir: &Path,
+    grace: Duration,
+) -> Result<bool, HostFailure> {
     let deadline = tokio::time::Instant::now() + grace;
     loop {
-        let alive = timeout(READY_DEADLINE, process_is_host(pid))
+        let alive = timeout(READY_DEADLINE, process_is_host(pid, socket_dir))
             .await
             .map_err(|_| {
                 HostFailure::PostAdoptionIo("host exit identity deadline exceeded".into())

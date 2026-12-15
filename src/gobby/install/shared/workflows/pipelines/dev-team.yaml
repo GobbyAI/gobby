@@ -1,11 +1,13 @@
 name: dev-team
 type: pipeline
-version: 9.0.0
+version: 10.0.1
 description: |
   Development runbook for a task or epic: launches the requested seats among a developer, an
   independent code reviewer and a dev-team-lead into one 'Dev Team - <task ref>' tab.
-  The developer and reviewer work in the admitted team's tree; the lead stays in the main
-  checkout and edits no implementation. A leaf run under a parent team launches no lead.
+  The developer and reviewer work in the task's worktree: the run reuses the worktree linked to
+  the task, or creates branch task-<seq> with a worktree linked to the task. The lead stays in
+  project_path and edits no implementation. The developer holds the task's claim; the lead takes
+  it with hand_off_task_claim to validate, land and close, and hands it back for a fix.
   Every session ref comes from this run's own launches. A run launches every requested seat and
   never adopts a seat already live, so request only the missing seats. A seat from an earlier run
   learns about seats launched later from report_to. For a leaf under an epic, omit dev-team-lead
@@ -16,12 +18,6 @@ tags:
 resume_on_restart: true
 strict_inputs: true
 inputs:
-  parent_team_id:
-    type: string
-    default: null
-  team_id:
-    type: string
-    default: null
   seats:
     type: string
     default: developer,code-reviewer,dev-team-lead
@@ -31,6 +27,10 @@ inputs:
   workspace:
     type: string
     required: true
+  project_path:
+    type: string
+    required: true
+    description: Main project checkout; the lead works here and the task's worktree is cut from it.
   report_to:
     type: string
     required: true
@@ -85,15 +85,24 @@ steps:
     arguments:
       task_id: ${{ inputs.task }}
       label: epic-devteam
-- id: admit
+# The developer and reviewer share the task's worktree: the one linked to the task, or a new one.
+- id: task-tree
   mcp:
-    server: gobby-agents
-    tool: admit_team
+    server: gobby-worktrees
+    tool: get_worktree_by_task
     arguments:
-      task: ${{ inputs.task }}
-      tab_title: ${{ 'Dev Team - ' + steps['inspect-task'].output.ref }}
-      parent_team_id: ${{ inputs.parent_team_id }}
-      team_id: ${{ inputs.team_id }}
+      task_id: ${{ inputs.task }}
+- id: new-tree
+  condition: >-
+    ${{ not steps['task-tree'].output.worktree
+    and any(s in [r.strip() for r in inputs.seats.split(',')] for s in ['developer', 'code-reviewer']) }}
+  mcp:
+    server: gobby-worktrees
+    tool: create_worktree
+    arguments:
+      branch_name: ${{ 'task-' + steps['inspect-task'].output.ref.lstrip('#') }}
+      task_id: ${{ inputs.task }}
+      project_path: ${{ inputs.project_path }}
 - id: developer
   condition: ${{ 'developer' in [s.strip() for s in inputs.seats.split(',')] }}
   mcp:
@@ -106,16 +115,17 @@ steps:
       reasoning_effort: ${{ inputs.developer_reasoning_effort }}
       execution_mode: interactive
       checkout_mode: none
-      project_path: ${{ steps.admit.output.project_path }}
-      task_id: ${{ steps.admit.output.task_id }}
+      project_path: >-
+        ${{ steps['task-tree'].output.worktree.worktree_path if steps['task-tree'].output.worktree else steps['new-tree'].output.worktree_path }}
+      task_id: ${{ inputs.task }}
       reserved_run_id: ${{ invocation_id }}
       prompt: |
-        Implement ${{ inputs.task }} in ${{ steps.admit.output.project_path }}.
-        Team ${{ steps.admit.output.team.team_id }}, tree ${{ steps.admit.output.worktree }}.
-        ${{ 'For this epic, retain this shared tree and wait for the lead to assign a ready leaf; claim that leaf before edits.' if steps.admit.output.team.mode == 'epic' else 'Claim this task before editing.' }}
-        Own TDD and implementation; record test-before, implementation and test-after. The daemon
-        moves the claim through claim_flow to an independent reviewer, who records review and
-        validation. Developers never land, merge into the integration branch, close
+        Implement ${{ inputs.task }} in ${{ steps['task-tree'].output.worktree.worktree_path if steps['task-tree'].output.worktree else steps['new-tree'].output.worktree_path }}.
+        ${{ 'For this epic, retain this shared tree and wait for the lead to assign a ready leaf; claim that leaf before edits.' if steps['inspect-task'].output.task_type == 'epic' else 'Claim this task before editing.' }}
+        Own TDD and implementation; record test-before, implementation and test-after, then send
+        the exact candidate to the independent reviewer, who records review and validation. Keep
+        the claim; the lead takes it to land and hands it back for a fix. Developers never land,
+        merge into the integration branch, close
         or delete worktrees; when the lead asks, merge the base into your own tree under your claim.
         The lead owns completion and cleanup; report readiness to ${{ inputs.report_to }}
         until the pipeline connects your seats. Follow installed definitions and evidence guidance.
@@ -134,22 +144,22 @@ steps:
     tool: spawn_agent
     arguments:
       agent: code-reviewer
-      task_id: ${{ steps.admit.output.task_id }}
+      task_id: ${{ inputs.task }}
       claim: false
       provider: ${{ inputs.reviewer_provider }}
       model: ${{ inputs.reviewer_model }}
       reasoning_effort: ${{ inputs.reviewer_reasoning_effort }}
       execution_mode: interactive
       checkout_mode: none
-      project_path: ${{ steps.admit.output.project_path }}
+      project_path: >-
+        ${{ steps['task-tree'].output.worktree.worktree_path if steps['task-tree'].output.worktree else steps['new-tree'].output.worktree_path }}
       reserved_run_id: ${{ invocation_id }}
       prompt: |
-        Independently review ${{ inputs.task }} in ${{ steps.admit.output.project_path }}.
+        Independently review ${{ inputs.task }} in ${{ steps['task-tree'].output.worktree.worktree_path if steps['task-tree'].output.worktree else steps['new-tree'].output.worktree_path }}.
         ${{ ('Developer: ' ~ steps.developer.output.child_session_id ~ '.') if steps.developer.output else 'This run launched no developer; its candidates reach you through report_to.' }}
-        The daemon delivers the claim after implement completes. Record independent-review
-        and validation for each exact candidate and criterion. Rejection returns the claim;
-        approval plus review validation moves it to the lead. Never land, merge, close or
-        delete worktrees. Retain a persistent epic seat for later leaves and final review.
+        Record independent-review and validation for each exact candidate and criterion; you
+        need no claim. Send a rejection's findings to the developer, and an approval to the
+        lead. Never land, merge, close or delete worktrees. Retain a persistent epic seat for later leaves and final review.
         Report readiness to ${{ inputs.report_to }} until the lead connects.
         Report 'activation needs restart' to the lead/report target when needed;
         never run gobby restart or cutover yourself.
@@ -166,14 +176,14 @@ steps:
     tool: spawn_agent
     arguments:
       agent: dev-team-lead
-      task_id: ${{ steps.admit.output.task_id }}
+      task_id: ${{ inputs.task }}
       claim: false
       provider: ${{ inputs.lead_provider }}
       model: ${{ inputs.lead_model }}
       reasoning_effort: ${{ inputs.lead_reasoning_effort }}
       execution_mode: interactive
       checkout_mode: none
-      project_path: ${{ steps.admit.output.main_project_path }}
+      project_path: ${{ inputs.project_path }}
       reserved_run_id: ${{ invocation_id }}
       placement: >-
         ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Dev Team - ' + steps['inspect-task'].output.ref,
@@ -182,15 +192,18 @@ steps:
         or steps.developer.output is not None or steps.reviewer.output is not None
         else {'tab': {'workspace': inputs.workspace, 'title': 'Dev Team - ' + steps['inspect-task'].output.ref}} }}
       prompt: |
-        Lead ${{ inputs.task }} as team ${{ steps.admit.output.team.team_id }}.
-        Stay in main at ${{ steps.admit.output.main_project_path }}; edit no implementation.
-        Tree: ${{ steps.admit.output.project_path }}, mode: ${{ steps.admit.output.team.mode }}.
+        Lead ${{ inputs.task }}.
+        Stay in main at ${{ inputs.project_path }}; edit no implementation.
+        Tree: ${{ steps['task-tree'].output.worktree.worktree_path if steps['task-tree'].output.worktree else (steps['new-tree'].output.worktree_path if steps['new-tree'].output else 'none linked yet') }}, type: ${{ steps['inspect-task'].output.task_type }}.
         ${{ ('Developer: ' ~ steps.developer.output.child_session_id ~ '.') if steps.developer.output else 'This run launched no developer; relay its candidates through report_to.' }}
         ${{ ('Reviewer: ' ~ steps.reviewer.output.child_session_id ~ '.') if steps.reviewer.output else 'This run launched no reviewer; relay its findings through report_to.' }}
         Workspace: ${{ inputs.workspace }}; report_to: ${{ inputs.report_to }}.
-        Use claim_flow, check attestations/security, land, validate the integrated SHA,
-        close and clean up after seats finish. For epics, schedule persistent and parallel
-        leaf teams; name an integration leaf before developer implementation repairs.
+        After review approval, take the claim from the developer with hand_off_task_claim,
+        check attestations/security, land, validate the integrated SHA, close and clean up
+        after seats finish; hand the claim back to the developer for a fix. For epics, staff leaves one at a time through
+        the persistent pair; for parallel leaves ask report_to, which may run a per-leaf team
+        whose new tree is cut from the main checkout, not the epic branch. Name an integration
+        leaf before developer implementation repairs.
         Preserve developer/reviewer/lead provider, model and reasoning defaults from this launch.
 # Each seat this run launched learns the other seats this run launched; a seat absent from the run
 # is reached through report_to.
@@ -205,8 +218,8 @@ steps:
       content: |
         ${{ ('Reviewer: ' ~ steps.reviewer.output.child_session_id ~ '.') if steps.reviewer.output else 'This run launched no reviewer; send candidates to report_to.' }}
         ${{ ('Lead: ' ~ steps.lead.output.child_session_id ~ '.') if steps.lead.output else 'This run launched no lead; report to report_to.' }}
-        The daemon moves claims from evidence; send the exact candidate and findings to
-        the next seat. The lead owns landing, post-land validation, closure and cleanup.
+        Keep the claim and send the exact candidate to the reviewer; the lead takes the claim
+        to land. The lead owns landing, post-land validation, closure and cleanup.
 - id: arrange
   condition: ${{ any(steps[s].output is not None for s in ['developer', 'reviewer', 'lead']) }}
   mcp:
@@ -233,44 +246,3 @@ steps:
       target: session
       target_id: ${{ steps.reviewer.output.child_session_id }}
       content: 'Lead: ${{ steps.lead.output.child_session_id }}. Send findings and completed review evidence there; the lead owns completion.'
-claim_flow:
-  implement:
-    seat: developer
-    done_when:
-    - test-before
-    - implementation
-    - test-after
-    # Docs-category tasks take the docs reviewer; every other task takes the code reviewer.
-    next:
-    - review-docs
-    - review
-  review:
-    seat: reviewer
-    done_when:
-    - independent-review
-    - validation
-    next: validate
-    on_rejected: implement
-  validate:
-    seat: lead
-    done_when:
-    - validation
-    - closing
-  implement-docs:
-    agent: docs-writer
-    done_when:
-    - test-before
-    - implementation
-    - test-after
-    next: review-docs
-  review-docs:
-    agent: docs-reviewer
-    categories:
-    - docs
-    done_when:
-    - independent-review
-    next: validate
-    # The lane that produced the candidate takes a rejection back.
-    on_rejected:
-    - implement-docs
-    - implement

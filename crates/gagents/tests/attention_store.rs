@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::attention::{
     AttentionEpisodeResult, AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
+    turn_started_at,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -46,7 +47,18 @@ struct Fixture {
     client: Arc<Client>,
     seconds: Arc<AtomicU64>,
     events: Arc<Mutex<Vec<Published>>>,
-    _database: RunDatabase,
+    database: RunDatabase,
+}
+
+fn fixture_pool(url: &str) -> Result<Pool> {
+    Ok(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-attention-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
 }
 
 impl Fixture {
@@ -74,14 +86,7 @@ impl Fixture {
         let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
         tokio::spawn(connection);
         let client = Arc::new(client);
-        let pool = Pool::build(
-            database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-attention-test".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?;
+        let pool = fixture_pool(database.url())?;
         let seconds = Arc::new(AtomicU64::new(0));
         let events = Arc::new(Mutex::new(Vec::new()));
         let origin = Instant::now();
@@ -121,7 +126,7 @@ impl Fixture {
             client,
             seconds,
             events,
-            _database: database,
+            database,
         })
     }
 
@@ -164,6 +169,98 @@ impl Fixture {
 
 fn wall_time(offset: u64) -> DateTime<Utc> {
     DateTime::from_timestamp(CORPUS_EPOCH_SECONDS + i64::try_from(offset).unwrap(), 0).unwrap()
+}
+
+#[tokio::test]
+async fn turn_start_reads_the_current_exact_session_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = Uuid::new_v4();
+    let entry = format!("session:{session}");
+    fixture
+        .seed(&json!({
+            "entry": entry,
+            "payload": {"turn_lifecycle": {"started_at": "2026-01-02T04:04:05.123456+01:00"}}
+        }))
+        .await?;
+    fixture
+        .seed(&json!({
+            "entry": format!("run:{session}"),
+            "payload": {"turn_lifecycle": {"started_at": "2026-01-01T00:00:00Z"}}
+        }))
+        .await?;
+    let expected = "2026-01-02T03:04:05.123456Z".parse::<DateTime<Utc>>()?;
+    assert_eq!(
+        turn_started_at(&pool, session).await?,
+        Some(expected),
+        "the session row wins even without a visible attention state"
+    );
+
+    let replacement = json!({"turn_lifecycle": {"started_at": "2026-01-02T03:06:07Z"}});
+    fixture
+        .client
+        .execute(
+            "UPDATE attention_states SET payload = $1 WHERE entry_id = $2",
+            &[&replacement, &entry],
+        )
+        .await?;
+    let expected = "2026-01-02T03:06:07Z".parse::<DateTime<Utc>>()?;
+    assert_eq!(turn_started_at(&pool, session).await?, Some(expected));
+    let stored: Value = fixture
+        .client
+        .query_one(
+            "SELECT payload FROM attention_states WHERE entry_id = $1",
+            &[&entry],
+        )
+        .await?
+        .try_get(0)?;
+    assert_eq!(stored, replacement);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_start_treats_the_legacy_naive_timestamp_as_utc() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = Uuid::new_v4();
+    fixture
+        .seed(&json!({
+            "entry": format!("session:{session}"),
+            "payload": {"turn_lifecycle": {"started_at": "2026-01-02 03:04:05.123456"}}
+        }))
+        .await?;
+    let expected = "2026-01-02T03:04:05.123456Z".parse::<DateTime<Utc>>()?;
+    assert_eq!(turn_started_at(&pool, session).await?, Some(expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_start_ignores_missing_or_invalid_stored_values() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let missing = Uuid::new_v4();
+    fixture
+        .seed(&json!({
+            "entry": format!("run:{missing}"),
+            "payload": {"turn_lifecycle": {"started_at": "2026-01-02T03:04:05Z"}}
+        }))
+        .await?;
+    assert_eq!(turn_started_at(&pool, missing).await?, None);
+    for payload in [
+        json!({}),
+        json!({"turn_lifecycle": []}),
+        json!({"turn_lifecycle": {"started_at": null}}),
+        json!({"turn_lifecycle": {"started_at": 123}}),
+        json!({"turn_lifecycle": {"started_at": "invalid timestamp"}}),
+    ] {
+        let session = Uuid::new_v4();
+        fixture
+            .seed(&json!({"entry": format!("session:{session}"), "payload": payload}))
+            .await?;
+        assert_eq!(turn_started_at(&pool, session).await?, None);
+    }
+    Ok(())
 }
 
 fn entry_id(alias: &str) -> String {

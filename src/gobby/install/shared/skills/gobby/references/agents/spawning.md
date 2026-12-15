@@ -39,34 +39,15 @@ indeterminate response; avoid duplicate workers for the same task.
 Use `wait_for_agent` once for a live run and yield; read final evidence on wake.
 The lifecycle reference covers output and cancellation.
 
-A runbook's first step is `check_runbook_seats(workspace, requested, catalogue)`,
-called from its pipeline `mcp` step. It is read-only. It refuses only when the
-same runbook is still launching for the same project in the same workspace on
-the same machine, or when a seat's agent definition is missing or disabled.
-Runbooks are fire and forget and enforce no agent slots. Seats are told apart by
-`project#session_ref`, so placement never refuses a pane title already in use.
+Runbooks are fire and forget and enforce no agent slots. A runbook launches the
+seats its caller requests and derives every later reference from its own step
+outputs. Seats are told apart by `project#session_ref`, so placement never
+refuses a pane title already in use.
 
-A team runbook's `admit` step calls `admit_team(task, team_id=None)`. Under the
-project landing lock it creates the task's branch and worktree from the
-integration branch, both named `task-<seq>-<title-slug>`; it accepts no branch
-or tree name. A re-run of the same execution returns the same team. A
-replacement execution passes `team_id`, the admitting execution's id, and names
-the same task. It refuses `team_exists` while the task has a live team tree. The
-runbook's seat spawns join that tree by worktree id or `project_path`, carry
-only the team's task, and request no new checkout, branch, base or clone.
-
-A fresh-reviewer execution passes `team_id`, `fresh_reviewer=true` and
-`exclude_reviewers`, the comma-separated refs of every session that reviewed in
-the current epoch. It joins only when the epoch has exactly two rejected review
-rounds and the claim has passed to one of those reviewers. The team's `admit`
-output then records it under `fresh_reviewers` for that epoch, and any other
-execution's request for the same epoch is refused `fresh_reviewer_exists`.
-
-`gobby-tasks:team_progress` reads a team's claimed tasks: each stage's span in
-seconds, claim-to-close time and the flags `handoff_unacknowledged`,
-`handoff_pending`, `holder_not_live` and `idle_on_open_work`. Omit `team_id` to
-read the calling seat's team. An unknown team returns `team_not_found`; a caller
-outside any team returns `team_required`.
+A task runbook reads the task's registered tree with
+`gobby-worktrees:get_worktree_by_task` and creates one with
+`gobby-worktrees:create_worktree` when none is linked; its seat spawns pass that
+tree's path. Read a task's progress with `gobby-tasks:get_task`, `gobby-tasks:list_tasks(parent_task_id=<task>)` and `gobby-agents:list_running_agents(task_id=<task>)`.
 
 Runtime isolation accepts `none`, `worktree`, or `clone`; `inherit` belongs to
 agent definitions. Existing isolation IDs request reuse. Boot-failure cleanup is
@@ -82,6 +63,6 @@ unmanaged replacement for a denied managed spawn.
 
 Guide: [Runtime tools](../../../../../../../../docs/guides/agents.md#runtime-tools).
 
-_Version: 1.0.0_
+_Version: 2.0.0_
 
 _Last verified: 2026-10-23_

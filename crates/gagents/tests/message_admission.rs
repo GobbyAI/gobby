@@ -10,6 +10,7 @@ mod mailbox_support;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -19,7 +20,9 @@ use gobby_agents::messaging::admission::{
     durable_seats, withheld_recipients,
 };
 use gobby_agents::messaging::attachments::AttachmentDraft;
-use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome, acknowledge_in};
+use gobby_agents::messaging::{
+    Mailbox, Message, WakeDispatcher, WakeOutcome, acknowledge_in, lock_represented_messages_in,
+};
 use gobby_core::domain_error::DomainError;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
@@ -27,6 +30,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use mailbox_support::{Fixture, RecordingWake};
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -857,6 +861,122 @@ async fn acknowledge_in_rolls_back_with_its_transaction() -> Result<()> {
         None,
         "the rollback undoes the mark"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn represented_message_lock_accepts_duplicate_and_delivered_owned_ids() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (me, other) = (seat(None), seat(None));
+    let (to, from) = (me.session_id, other.session_id);
+    seed(&fixture.client, &[me, other]).await?;
+    let pending = stored(&fixture.client, from, to, false).await?;
+    let prior = stored(&fixture.client, from, to, true).await?;
+    let prior_delivery = delivered_at(&fixture.client, prior).await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            assert!(lock_represented_messages_in(tx, to, &[]).await?);
+            assert!(
+                lock_represented_messages_in(tx, to, &[prior, pending, prior]).await?,
+                "every distinct ID belongs to the recipient, including prior delivery"
+            );
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    assert_eq!(delivered_at(&fixture.client, pending).await?, None);
+    assert_eq!(delivered_at(&fixture.client, prior).await?, prior_delivery);
+    Ok(())
+}
+
+#[tokio::test]
+async fn represented_message_lock_refuses_missing_and_foreign_ids_without_writes() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (me, other) = (seat(None), seat(None));
+    let (to, from) = (me.session_id, other.session_id);
+    seed(&fixture.client, &[me, other]).await?;
+    let owned = stored(&fixture.client, from, to, false).await?;
+    let foreign = stored(&fixture.client, to, from, false).await?;
+    let missing = Uuid::new_v4();
+    for invalid in [foreign, missing] {
+        let valid = fixture
+            .pool
+            .transaction(None, async |tx| {
+                lock_represented_messages_in(tx, to, &[owned, invalid, owned]).await
+            })
+            .await?;
+        assert!(!valid, "every represented ID must belong to the recipient");
+    }
+    assert_eq!(delivered_at(&fixture.client, owned).await?, None);
+    assert_eq!(delivered_at(&fixture.client, foreign).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn represented_message_lock_blocks_reassignment_until_acknowledgment_commits() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (me, other) = (seat(None), seat(None));
+    let (to, from) = (me.session_id, other.session_id);
+    seed(&fixture.client, &[me, other]).await?;
+    let id = stored(&fixture.client, from, to, false).await?;
+    let contender_pid: i32 = fixture
+        .client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    let (locked_tx, locked_rx) = oneshot::channel::<i32>();
+    let (release_tx, release_rx) = oneshot::channel();
+    let holder = fixture.pool.transaction(None, async |tx| {
+        assert!(
+            lock_represented_messages_in(tx, to, &[id]).await?,
+            "the exact owned message must be locked"
+        );
+        let pid = tx
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .try_get(0)?;
+        locked_tx.send(pid).expect("lock observer is active");
+        release_rx.await.expect("observer releases the lock");
+        assert_eq!(acknowledge_in(tx, to, &[id]).await?, vec![id]);
+        Ok::<_, TransactionError>(())
+    });
+    tokio::pin!(holder);
+    let locker_pid = tokio::select! {
+        result = &mut holder => anyhow::bail!("holder ended before acquiring row lock: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), locked_rx) => result??,
+    };
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&from, &id];
+    let reassign = fixture.client.execute(
+        "UPDATE inter_session_messages SET to_session = $1 WHERE id = $2",
+        &params,
+    );
+    tokio::pin!(reassign);
+    let observe = fixture.pool.transaction(None, async |tx| {
+        loop {
+            let blocked: bool = tx
+                .query_one(
+                    "SELECT $1 = ANY(pg_blocking_pids($2))",
+                    &[&locker_pid, &contender_pid],
+                )
+                .await?
+                .try_get(0)?;
+            if blocked {
+                return Ok::<_, TransactionError>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = &mut reassign => anyhow::bail!("reassignment bypassed the row lock: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), observe) => result??,
+    }
+    release_tx.send(()).expect("holder is awaiting release");
+    tokio::time::timeout(Duration::from_secs(5), holder).await??;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reassign).await??,
+        1
+    );
+    assert!(delivered_at(&fixture.client, id).await?.is_some());
     Ok(())
 }
 
