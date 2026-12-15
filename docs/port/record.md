@@ -8208,6 +8208,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - Orders 2650, 2653, 2660 and 2651 proved formatting, Clippy and all 116 selected cases on the merge tree, including 88 Agents library tests, 11 daemon integration tests, 15 standalone Tasks tests and 2 Python worker tests. Generic behavior still makes sense with all example workflows, names and roles absent.
 - The dormant native daemon notice port persists HOLD and BACK as system-sender, machine-local global messages and uses bounded notice wake dispatch. Activation must preserve the pre-W5 HOLD wake across the R6 stop fence with one durable HOLD producer.
 - Order 2700 passed formatting, Clippy and both Rust persistence tests on isolated hub 60894. Order 2699 passed Python formatting, lint and all three worker tests, with zero test audit findings and 160 of 160 existing suppressions. The notice behavior applies with all example workflows, names and roles absent.
+- Plan drift for `docs/port/map-v2.md`, AG-3 daemon notices. The map schedules native production of HOLD and BACK at CP-WAVE2-CUT. Coordinator decision `88b2e081-acff-45a5-bee6-1a771f084489` moves native production of HOLD for a worker-present restart to CP-WAVE5-CUT. Before W5, Python graceful shutdown remains the sole HOLD producer when a worker is stopping and uses its existing wake path across the R6 stop fence. W2 uses the native mailbox for HOLD without a worker and for BACK after healthy admission. W5 uses the native mailbox and native wake for both.
 <!-- gport:end found:AG-3 -->
 
 ### ACP-CLIENTS
