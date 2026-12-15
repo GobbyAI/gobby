@@ -3231,17 +3231,19 @@ fn interrupted_stop_retries_to_one_terminal_and_delivery() {
 fn a_retry_hands_off_only_an_ending_it_stored() {
     let fixture = Fixture::new();
     let second = Uuid::from_u128(RUN.as_u128() + 1);
-    for run_id in [RUN, second] {
-        fixture.seed_run(run_id, "running", Some("fail"));
+    for (run_id, action) in [(RUN, "complete"), (second, "fail")] {
+        fixture.seed_run(run_id, "running", Some(action));
         fixture.seed_terminal(run_id, "live");
         fixture.change_binding(&format!(
             "UPDATE agent_runs SET pending_terminal_reason = '{TERMINATE_REASON}'
              WHERE id = '{run_id}'"
         ));
     }
+    // A completion with its result stored takes no capture, and an admitted stop holds the
+    // run row, so the rival ending lands at the presence check before the stop.
     let ended_elsewhere = FakeTerminal::live().meanwhile(
         &fixture,
-        "stop",
+        "present",
         format!(
             "UPDATE agent_runs SET status = 'success', pending_terminal_action = NULL,
                  completed_at = to_timestamp(42)
@@ -3260,7 +3262,7 @@ fn a_retry_hands_off_only_an_ending_it_stored() {
     let (lost, lost_deliveries) = retry(
         &fixture,
         &ended_elsewhere,
-        &interrupted(RUN, fail, Some(TERMINATE_REASON)),
+        &interrupted(RUN, Some(TerminalAction::Complete), Some(TERMINATE_REASON)),
         [1, 2],
         false,
     );
@@ -3273,6 +3275,7 @@ fn a_retry_hands_off_only_an_ending_it_stored() {
     );
     let run = stored_run(&fixture, second);
     fixture.teardown();
+    assert_eq!(ended_elsewhere.effects(), ["stop"]);
     assert_done(
         &lost,
         &Some(EndedRun {

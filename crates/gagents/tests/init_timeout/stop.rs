@@ -555,12 +555,13 @@ fn a_run_whose_child_moved_while_its_terminal_is_captured_is_not_stopped() {
 }
 
 #[test]
-fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
+fn a_run_restarted_while_its_terminal_is_captured_is_not_stopped() {
     fixture(async |pool| {
         seed_with_terminal(pool, run_id(1), "live").await;
         let run = selection_of(pool, run_id(1)).await;
+        // The stop holds the run row, so a restart lands no later than the capture.
         let pane = Pane::meanwhile(
-            "stop",
+            "capture",
             pool,
             format!(
                 "UPDATE agent_runs SET started_at = started_at + interval '1 second'
@@ -571,16 +572,8 @@ fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
 
         let outcome = stop(pool, &pane, &run).await;
 
-        let superseded = EndedRun {
-            status: RunStatus::Running,
-            ended_here: false,
-            effect: StopEffect::Killed,
-        };
-        assert!(
-            matches!(outcome, Ok(Some(ended)) if ended == superseded),
-            "{outcome:?}"
-        );
-        assert_eq!(pane.effects(), ["capture", "stop"]);
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert_eq!(pane.effects(), ["capture"]);
         assert_eq!(intent(pool, run_id(1)).await, (None, false));
         assert_eq!(status(pool, run_id(1)).await, "running");
         assert_eq!(child_status(pool, run_id(1)).await, "active");
