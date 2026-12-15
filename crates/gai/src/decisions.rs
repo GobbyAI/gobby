@@ -1,7 +1,9 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use bytes::Bytes;
 use gobby_runtime::json::{Json, dumps};
 use serde_json::{Map, Value, json};
 
@@ -12,6 +14,7 @@ use crate::host::{HostRequest, HostTimeouts, TransportError};
 mod systemone;
 
 const MAX_QUESTIONS: usize = 64;
+const RETRY_DELAY_SECONDS: f64 = 0.1;
 
 struct Question<'a> {
     index: usize,
@@ -257,11 +260,13 @@ async fn request(
     }
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let request = HostRequest {
+    let url = format!("{}/v1/systemone", endpoint.base.trim_end_matches('/'));
+    let body = Bytes::from(body);
+    let request = || HostRequest {
         method: Method::POST,
-        url: format!("{}/v1/systemone", endpoint.base.trim_end_matches('/')),
-        headers,
-        body: body.into(),
+        url: url.clone(),
+        headers: headers.clone(),
+        body: body.clone(),
         timeouts: HostTimeouts {
             connect: endpoint.timeout,
             read: endpoint.timeout,
@@ -273,13 +278,24 @@ async fn request(
             format!("no answer within {}s", endpoint.timeout.as_secs_f64()),
         )
     };
-    let response = tokio::time::timeout(endpoint.timeout, ai.host().send(request))
-        .await
-        .map_err(|_| timeout())?
-        .map_err(|error| match error {
-            TransportError::Timeout => timeout(),
-            _ => Failure::new("transport", "decision endpoint request failed"),
-        })?;
+    let host = ai.host();
+    let response = tokio::time::timeout(endpoint.timeout, async {
+        for backoff in [RETRY_DELAY_SECONDS, 2.0 * RETRY_DELAY_SECONDS] {
+            let response = host.send(request()).await?;
+            if response.status != StatusCode::TOO_MANY_REQUESTS && response.status.as_u16() < 500 {
+                return Ok(response);
+            }
+            let jitter = host.jitter(0.0, RETRY_DELAY_SECONDS * 0.5);
+            tokio::time::sleep(Duration::from_secs_f64(backoff + jitter)).await;
+        }
+        host.send(request()).await
+    })
+    .await
+    .map_err(|_| timeout())?
+    .map_err(|error| match error {
+        TransportError::Timeout => timeout(),
+        _ => Failure::new("transport", "decision endpoint request failed"),
+    })?;
     if !response.status.is_success() {
         return Err(Failure::new(
             "http_status",
