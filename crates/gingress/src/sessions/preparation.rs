@@ -8,6 +8,7 @@ use gobby_workflows::{
     event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::pipeline::{DispatchError, ordering::SessionPreparation};
 
@@ -430,6 +431,13 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 .await?
                 .map(|(binding, _)| binding);
             let session = binding.as_ref();
+            if matches!(scope, EpochScope::Local)
+                && event.event_type == HookEventType::SessionEnd
+                && let Some(session) = session
+                && let Ok(id) = Uuid::parse_str(&session.row().id)
+            {
+                self.coordinator.clear_transcript_rechecks(id);
+            }
             if event.event_type == HookEventType::SessionStart {
                 enrich_admitted_context(event, scope).await;
             }
@@ -455,7 +463,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     ..Default::default()
                 }));
             }
-            if session.is_none() {
+            if session.is_none() || event.event_type == HookEventType::SessionEnd {
                 return Ok(None);
             }
             let native_tool = event.source == SessionSource::Codex
@@ -479,8 +487,23 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         })
     }
 
-    fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
-        self.owner.reconcile(event)
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            if matches!(scope, EpochScope::Local)
+                && event.event_type == HookEventType::SessionStart
+                && let Some((session, _)) = self
+                    .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+                    .await?
+                && let Ok(id) = Uuid::parse_str(&session.row().id)
+            {
+                self.coordinator.clear_transcript_rechecks(id);
+            }
+            self.owner.reconcile(event).await
+        })
     }
 
     fn tool_classes<'a>(

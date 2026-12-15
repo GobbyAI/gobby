@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use gobby_core::json::{Json, PYTHON, dumps};
 use icu_casemap::CaseMapper;
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::CodePointMapData;
@@ -104,6 +105,38 @@ pub fn repr(value: &str) -> String {
     output
 }
 
+/// Python's `str()` of a value `json.loads` produced: a string is itself, and everything
+/// else is its `repr` (`None`, `True`, `[1, 'a']`, `{'k': 2.5}`).
+pub fn str_of(value: &Json) -> String {
+    match value {
+        Json::Str(text) => text.clone(),
+        other => repr_of(other),
+    }
+}
+
+fn repr_of(value: &Json) -> String {
+    match value {
+        Json::Null => "None".to_owned(),
+        Json::Bool(true) => "True".to_owned(),
+        Json::Bool(false) => "False".to_owned(),
+        Json::Int(digits) => digits.clone(),
+        // `json.dumps` writes a float with `float.__repr__`; a stored value is always finite.
+        Json::Float(_) => dumps(value, PYTHON).expect("a stored float is finite"),
+        Json::Str(text) => repr(text),
+        Json::Array(items) => {
+            let items: Vec<String> = items.iter().map(repr_of).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Json::Object(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, item)| format!("{}: {}", repr(key), repr_of(item)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+    }
+}
+
 /// Python's `str.isprintable` for one code point: the space, and every code point
 /// outside the categories `Cc`, `Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp` and `Zs`.
 fn is_printable(character: char) -> bool {
@@ -125,7 +158,28 @@ fn is_printable(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{isspace, lower, repr, strip};
+    use gobby_core::json::Json;
+    use serde_json::json;
+
+    use super::{isspace, lower, repr, str_of, strip};
+
+    #[test]
+    fn str_of_matches_python_str_of_json_values() {
+        // `str(json.loads(text))` under CPython 3.14.
+        for (text, python) in [
+            (json!("a b"), "a b"),
+            (json!(null), "None"),
+            (json!(false), "False"),
+            (json!(7), "7"),
+            (json!(1e-5), "1e-05"),
+            (json!(1e16), "1e+16"),
+            (json!(2.0), "2.0"),
+            (json!(["it's", null, true]), "[\"it's\", None, True]"),
+            (json!({"k": [1.5, "x"]}), "{'k': [1.5, 'x']}"),
+        ] {
+            assert_eq!(str_of(&Json::from(&text)), python, "{text}");
+        }
+    }
 
     #[test]
     fn isspace_matches_python_on_every_code_point() {

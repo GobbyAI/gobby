@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:7484bc7c21d135f3adb799b0b1df21241eed3356"
+    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -304,7 +304,7 @@
           }
         },
         "context_handoff": {
-          "block_tokens": 256000,
+          "block_tokens": 225000,
           "extended_block_tokens": 300000,
           "extended_warn_tokens": 250000,
           "extended_window_tokens": 500000,
@@ -887,7 +887,12 @@
         },
         "session_lifecycle": {
           "active_session_pause_minutes": 30,
+          "agy_transcript_dir": null,
+          "claude_transcript_dir": null,
+          "codex_transcript_dir": null,
+          "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
+          "grok_transcript_dir": null,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
@@ -1082,6 +1087,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -1151,6 +1158,7 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
         "hook_extensions": {
@@ -1458,7 +1466,7 @@
           }
         },
         "context_handoff": {
-          "block_tokens": 256000,
+          "block_tokens": 225000,
           "extended_block_tokens": 300000,
           "extended_warn_tokens": 250000,
           "extended_window_tokens": 500000,
@@ -2041,7 +2049,12 @@
         },
         "session_lifecycle": {
           "active_session_pause_minutes": 30,
+          "agy_transcript_dir": null,
+          "claude_transcript_dir": null,
+          "codex_transcript_dir": null,
+          "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
+          "grok_transcript_dir": null,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
@@ -2236,6 +2249,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -2305,6 +2320,7 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
         "hook_extensions": {

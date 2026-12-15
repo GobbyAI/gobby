@@ -123,7 +123,7 @@ pub(in crate::normalize) fn substitution_output_redirects(
     Ok(redirects)
 }
 
-pub(in crate::normalize) fn backtick_body(text: &str) -> String {
+pub(crate) fn backtick_body(text: &str) -> String {
     let mut body = String::new();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -169,7 +169,7 @@ fn plain_substitution_end(text: &ShellText<'_>, start: usize) -> Option<usize> {
     None
 }
 
-pub(in crate::normalize) fn substitution_end(
+pub(crate) fn substitution_end(
     text: &ShellText<'_>,
     start: usize,
     backtick: bool,

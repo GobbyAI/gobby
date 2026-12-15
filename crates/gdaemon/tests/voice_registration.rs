@@ -1,0 +1,262 @@
+//! Voice family registration and the external Crane speech contract.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Method, Request, Response, StatusCode};
+use base64::Engine;
+use bytes::Bytes;
+use futures_util::stream;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::start_families;
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
+use gobby_daemon::front_door::registry::{FAMILIES, activation_plan};
+use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+
+const VOICE: &str = "voice";
+const STATUS_PATH: &str = "/api/voice/status";
+const PROXY_RESPONSE: &str = "python voice status";
+type Seen = (Method, String);
+
+fn voice_families() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
+    FAMILIES
+        .iter()
+        .copied()
+        .filter(|family| family.name() == VOICE)
+        .collect()
+}
+
+fn native_routes() -> BTreeMap<String, RouteBackend> {
+    BTreeMap::from([(VOICE.to_owned(), RouteBackend::Native)])
+}
+
+struct Loopback {
+    address: SocketAddr,
+    server: JoinHandle<()>,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn listen(router: Router) -> Loopback {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture bind");
+    let address = listener.local_addr().expect("fixture address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("fixture server");
+    });
+    Loopback { address, server }
+}
+
+async fn proxy_response(
+    State(seen): State<UnboundedSender<Seen>>,
+    request: Request<Body>,
+) -> &'static str {
+    seen.send((request.method().clone(), request.uri().to_string()))
+        .expect("record proxy request");
+    PROXY_RESPONSE
+}
+
+async fn assert_status_proxies(
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    context: Arc<FamilyContext>,
+) {
+    let (seen, mut requests) = unbounded_channel();
+    let proxy = listen(Router::new().fallback(proxy_response).with_state(seen)).await;
+    let auth =
+        AuthState::new("fixture-voice".into(), None, Default::default()).expect("fixture auth");
+    let mut state = FrontDoorState::new(proxy.address, BackendState::Down, Arc::new(auth));
+    state.context = context;
+    let table = RouteTable::new(families, &native_routes(), &state);
+    assert!(!families[0].claim_enabled(&state));
+    let door = FrontDoor::new(state, table);
+    let reply = door
+        .handle(
+            Request::get(STATUS_PATH)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .expect("status request"),
+            SocketAddr::from(([127, 0, 0, 1], 49152)),
+            false,
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(!reply.headers().contains_key(SERVED_BY_HEADER));
+    let body = reply.into_body().collect().await.expect("status body");
+    assert_eq!(body.to_bytes().as_ref(), PROXY_RESPONSE.as_bytes());
+    assert_eq!(
+        requests.try_recv().expect("forwarded request"),
+        (Method::GET, STATUS_PATH.to_owned())
+    );
+    assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn voice_family_registers_dormant() {
+    let families = voice_families();
+    assert_eq!(families.len(), 1, "exactly one voice family must register");
+    let voice = families[0];
+    assert_eq!(voice.default_backend(), RouteBackend::Proxy);
+    assert_eq!(voice.prefixes(), &["/api/voice"]);
+    assert!(voice.route_claims().is_empty());
+    let (parts, _) = Request::post("/api/voice/transcribe")
+        .body(())
+        .expect("voice request")
+        .into_parts();
+    assert!(
+        !voice.claims(&parts),
+        "unbound voice must leave Python serving"
+    );
+    assert_status_proxies(&families, Arc::new(FamilyContext::unconfigured())).await;
+}
+
+// A complete, nonempty mono PCM16 WAV at 24 kHz, from three synthetic samples.
+const REFERENCE_WAV: &[u8] = b"RIFF\x2a\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x06\x00\x00\x00\x01\x00\x02\x00\x03\x00";
+const REFERENCE_TEXT: &str = "Reference transcript.";
+
+#[derive(Clone)]
+struct CraneFixture {
+    seen: UnboundedSender<Seen>,
+    expected: Value,
+}
+
+async fn crane_response(
+    State(fixture): State<CraneFixture>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    fixture
+        .seen
+        .send((parts.method.clone(), parts.uri.to_string()))
+        .expect("record Crane request");
+    let response = Response::builder();
+    match (parts.method, parts.uri.path()) {
+        (Method::GET, "/ready") => response
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"ready":true}"#)),
+        (Method::POST, "/v1/audio/speech") => {
+            let bytes = body
+                .collect()
+                .await
+                .expect("speech request body")
+                .to_bytes();
+            if serde_json::from_slice::<Value>(&bytes).ok().as_ref() != Some(&fixture.expected) {
+                response
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Body::from("unexpected speech request"))
+            } else {
+                let chunks = [b"\x01".as_slice(), b"\x00\x02", b"\x00", b"\x03\x00"];
+                response
+                    .header("content-type", "audio/pcm")
+                    .header("x-audio-channels", "1")
+                    .header("x-audio-format", "s16le")
+                    .header("x-sample-rate", "24000")
+                    .body(Body::from_stream(stream::iter(
+                        chunks.map(|chunk| Ok::<_, Infallible>(Bytes::from_static(chunk))),
+                    )))
+            }
+        }
+        _ => response.status(StatusCode::NOT_FOUND).body(Body::empty()),
+    }
+    .expect("fixture response")
+}
+
+async fn fake_crane() -> (Loopback, UnboundedReceiver<Seen>) {
+    let (seen, requests) = unbounded_channel();
+    let expected = json!({
+        "model": "Qwen3-TTS-12Hz-0.6B-Base",
+        "input": "Hello.",
+        "reference_audio": format!(
+            "data:audio/wav;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(REFERENCE_WAV)
+        ),
+        "reference_text": REFERENCE_TEXT,
+        "stream": true,
+        "response_format": "pcm",
+    });
+    let router = Router::new()
+        .fallback(crane_response)
+        .with_state(CraneFixture { seen, expected });
+    (listen(router).await, requests)
+}
+
+#[tokio::test]
+async fn crane_contract_runs_from_native_family() {
+    let (crane, mut requests) = fake_crane().await;
+    let home = tempfile::tempdir().expect("voice fixture home");
+    let reference = home.path().join("reference.wav");
+    std::fs::write(&reference, REFERENCE_WAV).expect("fixture reference WAV");
+    let values = json!({
+        "voice.enabled": true,
+        "voice.tts_provider": "crane",
+        "voice.tts_crane_url": format!("http://{}", crane.address),
+        "voice.tts_reference_audio": reference.to_str().expect("fixture path"),
+        "voice.tts_reference_text": REFERENCE_TEXT,
+    });
+    let (config_publisher, config) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::from_value(values).expect("fixture config")),
+    });
+    let context = Arc::new(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    }));
+    let families = voice_families();
+    let entries = activation_plan(&families, &native_routes());
+    let report = start_families(&entries, &context, Duration::from_secs(1))
+        .await
+        .expect("fixture family startup");
+    let started: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.backend == RouteBackend::Native)
+        .map(|entry| entry.family.name())
+        .filter(|name| {
+            !report
+                .ordinary
+                .iter()
+                .any(|failure| failure.family == *name)
+        })
+        .collect();
+    assert!(
+        started.contains(&VOICE),
+        "voice family must start when selected"
+    );
+
+    // The engine is intentionally unbound at this checkpoint. The typed Crane
+    // adapter tests later exercise the fixture's request and PCM contract.
+    assert_status_proxies(&families, context).await;
+    assert_eq!(
+        requests.try_recv(),
+        Err(TryRecvError::Empty),
+        "dormant family must not contact the configured Crane endpoint"
+    );
+}

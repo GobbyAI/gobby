@@ -1,0 +1,434 @@
+//! The session-activation reconcile runs ahead of the rule pass on session start, before
+//! agent and before tool, in the hook door and the MCP gateway
+//! (hooks/hook_manager.py:586, :628; mcp_proxy/services/result_handling.py:141), and fails
+//! open: its failure never decides a call.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, ensure};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_runtime::policy::{
+    PolicySeams, SessionActivation, adapter_execution, rule_pass,
+};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
+use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::event::{HookEvent, HookEventType};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::{
+    BLOCK_REASON, Frames, GATEWAY_TOOL, MCP_SERVER, context, run, seams, seed_rule, seed_rules,
+    session_variables, tool, unconfigured,
+};
+use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, NODE_PROJECT, PROJECT, SESSION, uuid};
+
+type Call = (HookEventType, Uuid, Option<Uuid>);
+
+/// What a recorded reconcile does once it has recorded its call.
+#[derive(Default)]
+enum Then {
+    #[default]
+    Succeed,
+    Fail,
+    /// Never finishes.
+    Stall,
+    /// Merges `fixture_reconciled: true` into the session's variables in the database at
+    /// this URL, as a real reconcile repairs variables the pass then reads.
+    Write(String),
+}
+
+/// Each reconcile it is asked for, in order, then what `then` says.
+#[derive(Default)]
+struct Recording {
+    calls: Mutex<Vec<Call>>,
+    then: Then,
+}
+
+impl Recording {
+    fn calls(&self) -> Result<Vec<Call>> {
+        Ok(self
+            .calls
+            .lock()
+            .map_err(|_| anyhow!("activation lock"))?
+            .clone())
+    }
+}
+
+impl SessionActivation for Recording {
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push((event.event_type, session_id, project));
+            }
+            match &self.then {
+                Then::Succeed => Ok(()),
+                Then::Fail => Err(DriverError::SeamUnavailable),
+                Then::Stall => std::future::pending().await,
+                Then::Write(url) => {
+                    let url = url.clone();
+                    let written = tokio::task::spawn_blocking(move || -> Result<()> {
+                        connect_readwrite_without_grant(&url)?.execute(
+                            "INSERT INTO session_variables (session_id, variables)
+                             VALUES ($1::text::uuid, '{\"fixture_reconciled\": true}'::jsonb)
+                             ON CONFLICT (session_id) DO UPDATE
+                             SET variables = session_variables.variables || EXCLUDED.variables",
+                            &[&session_id.to_string()],
+                        )?;
+                        Ok(())
+                    })
+                    .await;
+                    match written {
+                        Ok(Ok(())) => Ok(()),
+                        _ => Err(DriverError::SeamUnavailable),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The door and the gateway over a rule pass whose reconcile is `activation`.
+fn passes(
+    hub: &Hub,
+    activation: &Arc<Recording>,
+) -> Result<(AdapterExecutionPort, Arc<dyn PreDispatch>)> {
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        PolicySeams {
+            activation: Arc::clone(activation) as Arc<dyn SessionActivation>,
+            ..seams(hub)
+        },
+    );
+    let gateway = Arc::clone(&passes.gateway);
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let port = adapter_execution(context(hub, &frames, &worker, passes.hook)?);
+    Ok((port, gateway))
+}
+
+/// A Claude hook of `name` from the hub session, with `fields` added.
+fn hook(hub: &Hub, name: &str, fields: Value) -> Value {
+    let mut input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": name,
+    });
+    if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
+        input.extend(fields);
+    }
+    input
+}
+
+fn gateway_call(gateway: &Arc<dyn PreDispatch>) -> Result<bool> {
+    Ok(gateway_answer(gateway, SESSION, Some(PROJECT), None)?.is_none())
+}
+
+/// One gateway call of `session` in `project`, answered within `budget` when given: `None`
+/// when allowed, else the deny.
+fn gateway_answer(
+    gateway: &Arc<dyn PreDispatch>,
+    session: &str,
+    project: Option<&str>,
+    budget: Option<Duration>,
+) -> Result<Option<Value>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let call = CanonicalCall {
+        server: MCP_SERVER.to_owned(),
+        tool: GATEWAY_TOOL.to_owned(),
+        arguments: Map::new(),
+    };
+    let caller = CallContext::new(session, project.map(str::to_owned));
+    if let Some(budget) = budget {
+        caller
+            .policy_not_after
+            .set(tokio::time::Instant::now() + budget)
+            .map_err(|_| anyhow!("the policy deadline is unset"))?;
+    }
+    match runtime.block_on(gateway.before(&caller, &call)) {
+        Ok(PolicyOutcome::Allow) => Ok(None),
+        Ok(PolicyOutcome::Deny(deny)) => Ok(Some(deny)),
+        other => Err(anyhow!("the gateway call answered {other:?}")),
+    }
+}
+
+/// Session start, before agent and before tool reconcile their bound session ahead of the
+/// pass; an after-tool hook does not; the gateway reconciles its caller's session.
+#[test]
+fn activation_reconciles_ahead_of_each_activating_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let activation = Arc::new(Recording::default());
+    let (port, gateway) = passes(&hub, &activation)?;
+
+    let deliveries = [
+        (
+            "session-start",
+            hook(&hub, "SessionStart", json!({"source": "startup"})),
+        ),
+        (
+            "user-prompt-submit",
+            hook(&hub, "UserPromptSubmit", json!({"prompt": "hello"})),
+        ),
+        ("pre-tool-use", tool("Glob", &hub)),
+        (
+            "post-tool-use",
+            hook(
+                &hub,
+                "PostToolUse",
+                json!({"tool_name": "Glob", "tool_input": {"pattern": "*.md"},
+                       "tool_response": "README.md"}),
+            ),
+        ),
+    ];
+    for (hook_type, input) in deliveries {
+        run(
+            &port,
+            &Delivery::claude(hook_type, EpochScope::Local, input).header(SESSION),
+        )?
+        .map_err(|error| anyhow!("the {hook_type} delivery failed: {error:?}"))?;
+    }
+    ensure!(gateway_call(&gateway)?, "the gateway call is allowed");
+
+    let session = uuid(SESSION)?;
+    let project = Some(uuid(PROJECT)?);
+    assert_eq!(
+        activation.calls()?,
+        vec![
+            (HookEventType::SessionStart, session, project),
+            (HookEventType::BeforeAgent, session, project),
+            (HookEventType::BeforeTool, session, project),
+            (HookEventType::BeforeTool, session, project),
+        ],
+        "session start, before agent, before tool and the gateway call reconcile; after tool does not"
+    );
+    Ok(())
+}
+
+/// A failing reconcile is called and then passed over: the pass still allows, writes and
+/// blocks exactly as the rules say, in the door and the gateway.
+#[test]
+fn a_failed_activation_never_decides_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rules(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-block-gateway",
+        20,
+        json!({"event": "before_tool", "effects": [{
+            "type": "block",
+            "mcp_tools": [format!("{MCP_SERVER}:{GATEWAY_TOOL}")],
+            "reason": BLOCK_REASON,
+        }]}),
+    )?;
+    let activation = Arc::new(Recording {
+        then: Then::Fail,
+        ..Recording::default()
+    });
+    let (port, gateway) = passes(&hub, &activation)?;
+    let decide = |name: &str| -> Result<Option<Value>> {
+        let outcome = run(
+            &port,
+            &Delivery::claude("pre-tool-use", EpochScope::Local, tool(name, &hub)).header(SESSION),
+        )?
+        .map_err(|error| anyhow!("the {name} delivery failed: {error:?}"))?;
+        ensure!(outcome.evaluated, "the pass evaluated the {name} call");
+        Ok(outcome
+            .response
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("permissionDecision"))
+            .cloned())
+    };
+
+    let glob = decide("Glob")?;
+    ensure!(
+        glob != Some(json!("deny")),
+        "the Glob call is not denied: {glob:?}"
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_composed"),
+        Some(&json!(true)),
+        "the pass wrote its variables after the failed reconcile"
+    );
+    assert_eq!(
+        decide("Read")?,
+        Some(json!("deny")),
+        "the rule still blocks Read"
+    );
+    ensure!(
+        !gateway_call(&gateway)?,
+        "the rule still blocks the gateway call"
+    );
+    assert_eq!(
+        activation.calls()?.len(),
+        3,
+        "each of the three passes called the failing reconcile first"
+    );
+    Ok(())
+}
+
+/// The pass reads what the reconcile wrote, so the reconcile ran before evaluation: a rule
+/// that blocks only once the reconcile's variable is set blocks the first door call and the
+/// first gateway call.
+#[test]
+fn the_rule_pass_reads_what_the_reconcile_wrote() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let reconciled = |block: Value| {
+        json!({"event": "before_tool", "when": "variables.get('fixture_reconciled')",
+               "effects": [block]})
+    };
+    seed_rule(
+        &hub,
+        "fixture-policy-block-reconciled-tool",
+        20,
+        reconciled(json!({"type": "block", "tools": ["Glob"], "reason": BLOCK_REASON})),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-policy-block-reconciled-gateway",
+        20,
+        reconciled(json!({
+            "type": "block",
+            "mcp_tools": [format!("{MCP_SERVER}:{GATEWAY_TOOL}")],
+            "reason": BLOCK_REASON,
+        })),
+    )?;
+    let activation = Arc::new(Recording {
+        then: Then::Write(hub.database.url().to_owned()),
+        ..Recording::default()
+    });
+    let (port, gateway) = passes(&hub, &activation)?;
+
+    let outcome = run(
+        &port,
+        &Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub)).header(SESSION),
+    )?
+    .map_err(|error| anyhow!("the Glob delivery failed: {error:?}"))?;
+    assert_eq!(
+        outcome
+            .response
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("permissionDecision")),
+        Some(&json!("deny")),
+        "the door's pass saw the reconciled variable: {:?}",
+        outcome.response
+    );
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE session_variables SET variables = variables - 'fixture_reconciled'
+         WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    ensure!(
+        !gateway_call(&gateway)?,
+        "the gateway's pass saw the variable its reconcile wrote again"
+    );
+    assert_eq!(activation.calls()?.len(), 2);
+    Ok(())
+}
+
+/// A reconcile that never finishes spends only its share of the budget: the door and the
+/// gateway still deliver the rule's block well inside a short deadline.
+#[test]
+fn a_stalled_activation_cannot_starve_the_decision() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rules(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-block-gateway",
+        20,
+        json!({"event": "before_tool", "effects": [{
+            "type": "block",
+            "mcp_tools": [format!("{MCP_SERVER}:{GATEWAY_TOOL}")],
+            "reason": BLOCK_REASON,
+        }]}),
+    )?;
+    let activation = Arc::new(Recording {
+        then: Then::Stall,
+        ..Recording::default()
+    });
+    let (port, gateway) = passes(&hub, &activation)?;
+    let budget = Duration::from_secs(8);
+
+    let outcome = run(
+        &port,
+        &Delivery::claude("pre-tool-use", EpochScope::Local, tool("Read", &hub))
+            .header(SESSION)
+            .deadline(Instant::now() + budget),
+    )?
+    .map_err(|error| anyhow!("the Read delivery failed: {error:?}"))?;
+    let output = outcome
+        .response
+        .get("hookSpecificOutput")
+        .ok_or_else(|| anyhow!("the Read answer carries no hook output"))?;
+    assert_eq!(output["permissionDecision"], json!("deny"));
+    ensure!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(BLOCK_REASON)),
+        "the rule itself blocks Read, not a failed pass: {output}"
+    );
+    let deny = gateway_answer(&gateway, SESSION, Some(PROJECT), Some(budget))?
+        .ok_or_else(|| anyhow!("the gateway call was allowed"))?;
+    ensure!(
+        deny.to_string().contains(BLOCK_REASON),
+        "the rule itself blocks the gateway call, not a failed pass: {deny}"
+    );
+    assert_eq!(
+        activation.calls()?.len(),
+        2,
+        "both passes called the stalled reconcile first"
+    );
+    Ok(())
+}
+
+/// The reconcile writes, so it runs only for a stored session within its own project: a
+/// hook naming another project, a gateway caller naming another project and a gateway call
+/// of an unknown session are each still decided, with no reconcile.
+#[test]
+fn a_mismatched_binding_gets_no_reconcile() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let activation = Arc::new(Recording::default());
+    let (port, gateway) = passes(&hub, &activation)?;
+
+    let mut input = tool("Glob", &hub);
+    if let Some(input) = input.as_object_mut() {
+        input.insert("project_id".to_owned(), json!(NODE_PROJECT));
+    }
+    let outcome = run(
+        &port,
+        &Delivery::claude("pre-tool-use", EpochScope::Local, input).header(SESSION),
+    )?
+    .map_err(|error| anyhow!("the other-project delivery failed: {error:?}"))?;
+    ensure!(outcome.evaluated, "the other-project hook is still decided");
+    gateway_answer(&gateway, SESSION, Some(NODE_PROJECT), None)?;
+    gateway_answer(
+        &gateway,
+        "99999999-8888-4777-8666-555555555555",
+        Some(PROJECT),
+        None,
+    )?;
+    assert_eq!(
+        activation.calls()?,
+        Vec::new(),
+        "no reconcile runs without the stored session and project pair"
+    );
+    Ok(())
+}

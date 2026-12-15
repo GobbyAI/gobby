@@ -4,6 +4,7 @@
 
 - ``candidates``: ``ConfigRepository.runtime_candidate`` over flat values and secret
   bindings, with pydantic errors in ``ConfigMutations._validation_detail`` form;
+- ``floorRows``: candidates at and one below the default and provider context-limit floors;
 - ``laxOnly``: values only Python accepts here, with what strict validation answers in
   ``strict``;
 - ``mutations``: ``ConfigMutations._validate_candidate`` over a stored snapshot;
@@ -12,9 +13,7 @@
   account's home;
 - ``secretNames``: ``config_key_to_secret_name``.
 
-Running this file regenerates it from the product code with no edit. The context-limit
-floor, the repair timezone and the cron expression have their own commits, so no case
-here sets those keys.
+Running this file regenerates it from the product code with no edit.
 """
 
 from __future__ import annotations
@@ -33,6 +32,7 @@ from pydantic import ValidationError
 
 from gobby.config.agent_build import AGENT_BUILD_ROOT_KEY
 from gobby.config.app import DaemonConfig
+from gobby.llm.sdk_utils import minimum_additional_context_limit
 from gobby.storage.config_mutations import (
     ConfigMutations,
     ConfigPatch,
@@ -211,6 +211,26 @@ UNASSEMBLED: tuple[CandidateCase, ...] = (
 )
 
 CANDIDATES = (*TREES, *UNASSEMBLED)
+
+
+def _context_limit_floor_cases() -> tuple[CandidateCase, ...]:
+    minimum = minimum_additional_context_limit()
+    keys = {
+        "default": "hooks.additional_context_limit",
+        **{
+            provider: f"hooks.additional_context_limits.{provider}"
+            for provider in ("claude", "grok", "codex", "droid", "agy")
+        },
+    }
+    return tuple(
+        CandidateCase(f"context-limit-floor-{provider}-{boundary}", {key: value}, scope=("hooks",))
+        for provider, key in keys.items()
+        for boundary, value in (("minimum", minimum), ("below-minimum", minimum - 1))
+    )
+
+
+FLOOR_CASES = _context_limit_floor_cases()
+
 
 # D18 known-bad rows: Python converts these when it checks a whole config, and native refuses
 # them. ``_validate_value`` is strict, so no Python write stores one.
@@ -492,6 +512,7 @@ def _build_root_answers() -> list[object]:
 def build_corpus() -> dict[str, list[object]]:
     return {
         "candidates": [_candidate_answer(case) for case in CANDIDATES],
+        "floorRows": [_candidate_answer(case) for case in FLOOR_CASES],
         "laxOnly": [
             {**_candidate_answer(case), "strict": _strict_answer(case).get("invalid")}
             for case in LAX_ONLY
@@ -515,7 +536,7 @@ def test_checked_in_corpus_matches_python() -> None:
     assert CORPUS_PATH.read_bytes() == render_corpus(build_corpus())
 
 
-@pytest.mark.parametrize("case", TREES, ids=lambda case: case.name)
+@pytest.mark.parametrize("case", (*TREES, *FLOOR_CASES), ids=lambda case: case.name)
 def test_lax_and_strict_validation_agree(case: CandidateCase) -> None:
     answer = _candidate_answer(case)
     strict = _strict_answer(case)

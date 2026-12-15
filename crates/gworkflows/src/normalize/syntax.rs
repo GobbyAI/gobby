@@ -16,14 +16,14 @@ use std::sync::LazyLock;
 
 /// Source offsets throughout the lexer are Unicode code points. Keep byte offsets
 /// alongside them so slicing and regex matches use the original UTF-8 without copying.
-pub(super) struct ShellText<'a> {
+pub(crate) struct ShellText<'a> {
     source: &'a str,
     chars: Vec<char>,
     offsets: Vec<usize>,
 }
 
 impl<'a> ShellText<'a> {
-    pub(super) fn new(source: &'a str) -> Self {
+    pub(crate) fn new(source: &'a str) -> Self {
         let (mut offsets, chars) = source.char_indices().unzip::<_, _, Vec<_>, Vec<_>>();
         offsets.push(source.len());
         Self {
@@ -33,31 +33,31 @@ impl<'a> ShellText<'a> {
         }
     }
 
-    pub(super) fn chars(&self) -> &[char] {
+    pub(crate) fn chars(&self) -> &[char] {
         &self.chars
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.chars.len()
     }
-    pub(super) fn at(&self, index: usize) -> Option<char> {
+    pub(crate) fn at(&self, index: usize) -> Option<char> {
         self.chars.get(index).copied()
     }
 
     /// `source[start:end]` in code points, clamped as a Python slice is: an index past
     /// the end stops at the end, and `start >= end` gives the empty string.
-    pub(super) fn slice(&self, start: usize, end: usize) -> &'a str {
+    pub(crate) fn slice(&self, start: usize, end: usize) -> &'a str {
         let end = end.min(self.len());
         let start = start.min(end);
         &self.source[self.offsets[start]..self.offsets[end]]
     }
 
-    pub(super) fn starts(&self, index: usize, needle: &str) -> bool {
+    pub(crate) fn starts(&self, index: usize, needle: &str) -> bool {
         self.offsets
             .get(index)
             .is_some_and(|&byte| self.source[byte..].starts_with(needle))
     }
 
-    pub(super) fn find(&self, start: usize, end: usize, ch: char) -> Option<usize> {
+    pub(crate) fn find(&self, start: usize, end: usize, ch: char) -> Option<usize> {
         self.chars[start..end]
             .iter()
             .position(|&value| value == ch)
