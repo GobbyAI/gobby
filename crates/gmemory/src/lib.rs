@@ -137,7 +137,7 @@ impl MemoryFamily {
         })
     }
 
-    /// Invoke an isolated plain read using a pre-resolved project.
+    /// Invoke an isolated plain read with a project required for list and search.
     #[doc(hidden)]
     pub async fn read_tool_fixture(
         &self,
@@ -153,7 +153,7 @@ impl MemoryFamily {
             _ => return None,
         };
         let store = self.state().get().filter(|_| self.records_bound)?;
-        Some(mcp::reads::invoke(store, tool, project_id?, arguments).await)
+        mcp::reads::invoke(store, tool, project_id, arguments).await
     }
 
     /// Invoke an isolated write tool for a verified caller context.

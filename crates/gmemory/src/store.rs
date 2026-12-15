@@ -288,10 +288,10 @@ impl MemoryStore {
     }
 
     /// The MCP statistics contract materializes the same records as list before counting.
-    pub(crate) async fn stats_for_mcp(&self, project_id: &str) -> Result<Value> {
+    pub(crate) async fn stats_for_mcp(&self, project_id: Option<&str>) -> Result<Value> {
         let mut listed = self
             .list(ListFilter {
-                project_id: Some(project_id),
+                project_id,
                 memory_type: None,
                 limit: 10000,
                 offset: 0,
