@@ -287,7 +287,7 @@ class RuleEffect(BaseModel):
 
     @model_serializer(mode="wrap")
     def _serialize_effect(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data = handler(self)
+        data: dict[str, Any] = handler(self)
         if self.scope is None:
             data.pop("scope", None)
         return data
