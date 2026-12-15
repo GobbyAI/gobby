@@ -99,6 +99,22 @@
       "caller": "BrowserConfined",
       "python_answer": "The diff of any session's checkout is answered, including an isolated checkout of another project.",
       "native_answer": "A session or isolated checkout of another project is 404 Session working directory not found, before any file or Git access and with no fall-through to the primary checkout."
+    },
+    {
+      "id": "sessions.http-generate-summary.prompt-template-subset",
+      "surface": "HTTP POST /api/sessions/{session_id}/generate-summary",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "4.1 Session summaries",
+        "item": "Prompt",
+        "leaf": "4.1",
+        "waiver": "sessions.http-generate-summary.prompt-template-subset",
+        "decision": ".gobby/plans/sessions-family.md#41-session-summaries",
+        "text": "An override with any other Jinja syntax returns a typed validation error naming the template path and calls no model, under waiver sessions.http-generate-summary.prompt-template-subset."
+      },
+      "python_answer": "render_summary_prompt renders a template that has {{, {% or {# with a sandboxed Jinja2 environment, so conditionals, loops and filters work, and any other template with str.format, so format specs and conversions work.",
+      "native_answer": "render_summary_prompt accepts only plain names in {{ name }} and {name} templates and refuses any other template syntax with a typed validation error naming the template path, before any model call.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-generate-summary.prompt-template-subset"}
     }
   ]
 }

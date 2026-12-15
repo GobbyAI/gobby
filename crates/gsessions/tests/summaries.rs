@@ -1,13 +1,30 @@
+use std::convert::Infallible;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, Response, request::Parts};
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::domain_error::DomainError;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, Extensions, FamilyContext, FramePublisher, PublishRefused,
+    config_channel,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::analyzer::{HandoffContext, extract_handoff_context};
 use gobby_sessions::analyzer_turns::analyzer_turns;
+use gobby_sessions::ports::{
+    DefinitionCapabilities, SummaryJoinObserver, SummaryJoinPort, SummaryModel,
+    SummaryModelFailure, SummaryModelPort, SummaryModelRequest,
+};
 use gobby_sessions::summary_context::{
     SummaryInput, SummarySource, build_summary_context, first_user_goal, source_context_hash,
     transcript_sections,
@@ -17,16 +34,20 @@ use gobby_sessions::summary_format::{
     render_summary_prompt,
 };
 use gobby_sessions::summary_git::enrich_git_context;
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::parser::CliFormat;
+use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::sync::{Notify, watch};
+use uuid::Uuid;
 
 #[path = "support/git.rs"]
 mod git_support;
 mod support;
 
 use git_support::{git, git_environment};
-use support::{PROJECT, SESSION, with_fixture, with_session};
+use support::{MACHINE, PROJECT, SESSION, USER, with_fixture, with_session};
 
 const INPUTS: &str = include_str!("fixtures/summaries/inputs.json");
 // Captured from the Python 3.14.3 analyzer, formatter, renderer and source hash, except
@@ -806,6 +827,638 @@ fn unreadable_summary_rows_leave_their_sections_empty() -> Result<()> {
         rename(url, "session_variables").await?;
         let source = build(&pool, "claude", &records, None, folder.path()).await;
         assert!(source.is_err());
+        Ok(())
+    })
+}
+
+// ---- HTTP POST /api/sessions/{session_id}/generate-summary (plan 4.1.1) ----
+
+const CORPUS: &str = include_str!("../../../tests/contracts/sessions_3b/cases/public.json");
+const HANDOFF_SESSION: &str = "c1ede3b0-69d6-5f16-895c-ea578bfecd77";
+const JOIN_SESSION: &str = "58100000-0000-4000-9000-000000000010";
+const UNKNOWN_SESSION: &str = "1d537516-8921-57b7-8fc2-58838361b188";
+const PROVIDER_SESSION: &str = "58100000-0000-4000-9000-0000000000a1";
+const CORRUPT_SESSION: &str = "58100000-0000-4000-9000-0000000000a2";
+const UNSUPPORTED_SESSION: &str = "58100000-0000-4000-9000-0000000000a3";
+const UNREADABLE_SESSION: &str = "58100000-0000-4000-9000-0000000000a4";
+
+/// Declared divergence, held in this lane until activation (D84; ruling d7ea56dd): the waiver id
+/// and decision anchor are assigned in the activation commit.
+struct DeclaredDivergence {
+    case: &'static str,
+    python_status: u64,
+    candidate: &'static str,
+}
+
+const PROVIDER_FAILURE: DeclaredDivergence = DeclaredDivergence {
+    case: "generate_summary.provider_failure",
+    python_status: 422,
+    candidate: "candidate_response",
+};
+const SOURCE_EXCEPTION: DeclaredDivergence = DeclaredDivergence {
+    case: "generate_summary.source_exception",
+    python_status: 422,
+    candidate: "candidate_response",
+};
+const ROUTE_SOURCE_EXCEPTION: DeclaredDivergence = DeclaredDivergence {
+    case: "generate_summary.route_source_exception",
+    python_status: 422,
+    candidate: "candidate_response",
+};
+
+/// A daemon home that is also the user's home, so Claude transcripts live under
+/// `.claude/projects`. Its `machine_id` names the support machine, so seeded sessions are local.
+struct RouteHome(PathBuf);
+
+impl RouteHome {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("session-summaries-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let home = Self(root);
+        fs::write(home.0.join("machine_id"), MACHINE.to_string())?;
+        fs::create_dir_all(home.transcript(""))?;
+        Ok(home)
+    }
+
+    fn transcript(&self, name: &str) -> PathBuf {
+        self.0.join(".claude/projects").join(name)
+    }
+
+    fn transcripts(&self, pool: &Arc<Pool>) -> TranscriptHost {
+        TranscriptHost::new(Arc::clone(pool), self.0.clone()).with_user_home(self.0.clone())
+    }
+}
+
+impl Drop for RouteHome {
+    fn drop(&mut self) {
+        let locked = self.transcript("locked");
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone)]
+struct RouteHost(Option<SessionServices>);
+
+impl SessionsHost for RouteHost {
+    fn session_services(&self) -> Option<SessionServices> {
+        self.0.clone()
+    }
+
+    fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
+        None
+    }
+
+    fn presents_recovery_key(&self, _parts: &Parts) -> bool {
+        false
+    }
+}
+
+struct SilentPublisher;
+
+impl FramePublisher for SilentPublisher {
+    fn publish_frames(&self, _filter: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        Ok(())
+    }
+}
+
+/// What the doubled model does with each call.
+enum Script {
+    /// Answer `Failed`, as a provider error does.
+    Fail,
+    /// Signal `entered`, wait until `release` reads true, then answer `markdown`.
+    Answer {
+        markdown: String,
+        entered: Arc<Notify>,
+        release: watch::Receiver<bool>,
+    },
+}
+
+/// A synthetic text model that records every request it receives.
+struct ModelDouble {
+    calls: Mutex<Vec<SummaryModelRequest>>,
+    script: Script,
+}
+
+impl ModelDouble {
+    fn new(script: Script) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            script,
+        })
+    }
+
+    fn calls(&self) -> Vec<SummaryModelRequest> {
+        self.calls.lock().expect("model call log").clone()
+    }
+}
+
+impl SummaryModel for ModelDouble {
+    fn generate(
+        &self,
+        request: SummaryModelRequest,
+    ) -> BoxFut<'_, Result<String, SummaryModelFailure>> {
+        self.calls.lock().expect("model call log").push(request);
+        Box::pin(async move {
+            match &self.script {
+                Script::Fail => Err(SummaryModelFailure::Failed),
+                Script::Answer {
+                    markdown,
+                    entered,
+                    release,
+                } => {
+                    entered.notify_one();
+                    let mut release = release.clone();
+                    let _ = release.wait_for(|open| *open).await;
+                    Ok(markdown.clone())
+                }
+            }
+        })
+    }
+}
+
+/// Wakes the test when the route attaches a request to a running generation.
+struct JoinProbe(Arc<Notify>);
+
+impl SummaryJoinObserver for JoinProbe {
+    fn attached(&self, _session_id: &str) {
+        self.0.notify_one();
+    }
+}
+
+struct ModelForward(Arc<ModelDouble>);
+
+impl SummaryModel for ModelForward {
+    fn generate(
+        &self,
+        request: SummaryModelRequest,
+    ) -> BoxFut<'_, Result<String, SummaryModelFailure>> {
+        self.0.generate(request)
+    }
+}
+
+fn route_services(
+    pool: &Arc<Pool>,
+    home: &RouteHome,
+    model: Option<Arc<ModelDouble>>,
+    attached: Option<Arc<Notify>>,
+) -> RouteHost {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(home.transcripts(pool));
+    if let Some(model) = model {
+        extensions.insert(SummaryModelPort(Arc::new(ModelForward(model))));
+    }
+    if let Some(attached) = attached {
+        extensions.insert(SummaryJoinPort(Arc::new(JoinProbe(attached))));
+    }
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(SilentPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(pool)),
+        config,
+        home: home.0.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    RouteHost(SessionServices::from_context(&context))
+}
+
+fn route(host: RouteHost) -> Router {
+    let router: Router<RouteHost> = SESSIONS.router();
+    router.with_state(host)
+}
+
+fn route_caller() -> Caller {
+    Caller::ApiKey {
+        user_id: USER.to_string(),
+        machine_id: MACHINE.to_string(),
+        key_id: "synthetic-summary-caller".into(),
+    }
+}
+
+/// POST without a body, as the Python route takes. An empty response body reads as null.
+async fn post(router: &Router, id: &str) -> Result<(u16, Value)> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/generate-summary"))
+        .extension(Admission::Admitted(route_caller()))
+        .body(Body::empty())?;
+    invoke_route(router.clone(), request).await
+}
+
+async fn invoke_route<S>(mut service: S, request: Request<Body>) -> Result<(u16, Value)>
+where
+    S: axum::ServiceExt<Request<Body>, Response = Response<Body>, Error = Infallible>,
+{
+    let response = service.call(request).await?;
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok((status, body))
+}
+
+fn recorded(corpus: &Value, case: &str, field: &str) -> (u16, Value) {
+    let record = &corpus[case][field];
+    let status =
+        u16::try_from(record["status"].as_u64().expect("recorded status")).expect("HTTP status");
+    (status, record["body"].clone())
+}
+
+/// Python's elapsed time is masked in the corpus; a native answer must carry a number there.
+fn mask_elapsed(answer: &mut (u16, Value)) {
+    if answer.1["response_time_ms"].is_u64() {
+        answer.1["response_time_ms"] = json!("<elapsed>");
+    }
+}
+
+fn is_source_hash(value: &Value) -> bool {
+    value.as_str().is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn assert_divergence(corpus: &Value, divergence: &DeclaredDivergence, actual: &(u16, Value)) {
+    let case = &corpus[divergence.case];
+    assert_eq!(
+        case["response"]["status"].as_u64(),
+        Some(divergence.python_status)
+    );
+    let candidate = &case[divergence.candidate];
+    let expected = (
+        u16::try_from(candidate["status"].as_u64().expect("candidate status"))
+            .expect("HTTP status"),
+        candidate["body"].clone(),
+    );
+    assert_eq!(actual, &expected, "{}", divergence.case);
+}
+
+async fn seed_route_session(
+    pool: &Pool,
+    id: &str,
+    seq: i32,
+    source: &str,
+    status: &str,
+    transcript: Option<&Path>,
+) -> Result<()> {
+    let id = Uuid::parse_str(id)?;
+    let transcript = transcript.map(|path| path.to_str().expect("fixture path is UTF-8"));
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, transcript_path)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[&id, &id.to_string(), &MACHINE, &source, &PROJECT, &seq, &status, &transcript],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The delivered clear handoff and the summary columns `generate_summary.no_body` starts from.
+async fn seed_delivered_handoff(pool: &Pool, corpus: &Value) -> Result<()> {
+    let case = &corpus["generate_summary.no_body"];
+    let fixture = &case["fixture"]["delivered_handoff"];
+    let before = &case["effects"][0]["before"];
+    let after_markdown = case["effects"][0]["after"]["summary_markdown"]
+        .as_str()
+        .expect("recorded summary markdown");
+    // Python appends the evidence sections to the authored handoff's rendered markdown.
+    let (rendered, _) = after_markdown
+        .split_once("\n\n## Active Task")
+        .expect("recorded evidence sections");
+    let session = Uuid::parse_str(HANDOFF_SESSION)?;
+    let handoff = Uuid::parse_str(fixture["id"].as_str().expect("handoff id"))?;
+    let continuation = Uuid::parse_str(
+        fixture["continuation_session_id"]
+            .as_str()
+            .expect("continuation session"),
+    )?;
+    let text = |value: &Value| value.as_str().expect("fixture text").to_owned();
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET summary_path = $2, summary_markdown = $3,
+                 summary_generation_mode = $4, summary_source_context_hash = $5,
+                 summary_generated_at = '2026-01-01T00:00:00Z'
+             WHERE id = $1",
+            &[
+                &session,
+                &text(&before["summary_path"]),
+                &text(&before["summary_markdown"]),
+                &text(&before["summary_generation_mode"]),
+                &text(&before["summary_source_context_hash"]),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_handoffs (id, session_id, current_state, next_steps_json,
+                 key_decisions_json, rendered_markdown, content_sha256, authored_at)
+             VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb, $6, $7, now())",
+            &[
+                &handoff,
+                &session,
+                &text(&fixture["current_state"]),
+                &fixture["next_steps"].to_string(),
+                &fixture["key_decisions"].to_string(),
+                &rendered,
+                &text(&fixture["content_sha256"]),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_handoff_deliveries (handoff_id, attempt_id, boundary_kind,
+                 continuation_session_id)
+             VALUES ($1, $2, $3, $4)",
+            &[
+                &handoff,
+                &text(&fixture["attempt_id"]),
+                &text(&fixture["boundary_kind"]),
+                &continuation,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn summary_state(pool: &Pool, id: &str) -> Result<Value> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT summary_path, summary_markdown, summary_generation_mode,
+                 summary_source_context_hash, summary_generated_at IS NOT NULL
+             FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(id)?],
+        )
+        .await?;
+    Ok(json!({
+        "summary_path": row.get::<_, Option<String>>(0),
+        "summary_markdown": row.get::<_, Option<String>>(1),
+        "summary_generation_mode": row.get::<_, Option<String>>(2),
+        "summary_source_context_hash": row.get::<_, Option<String>>(3),
+        "has_generated_at": row.get::<_, bool>(4),
+    }))
+}
+
+fn claude_line(index: usize, role: &str, text: &str) -> Value {
+    let content = if role == "user" {
+        json!(text)
+    } else {
+        json!([{"type": "text", "text": text}])
+    };
+    json!({"type": role, "uuid": format!("synthetic-{}", index + 1),
+        "timestamp": format!("2026-01-01T00:00:0{index}Z"),
+        "message": {"role": role, "content": content}})
+}
+
+/// A complete Claude transcript whose first user message gives the initial goal.
+fn write_transcript(path: &Path) -> Result<()> {
+    let lines = [
+        claude_line(0, "user", "Record a summary from the same session route."),
+        claude_line(
+            1,
+            "assistant",
+            "Reviewed a synthetic transcript and recorded its outcome.",
+        ),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// A transcript whose second, newline-terminated record does not decode, at byte 36.
+/// Python raises `TranscriptReadError(path, 36)` for it (`decode_transcript_record`).
+fn write_corrupt_transcript(path: &Path) -> Result<()> {
+    let mut first = String::from(r#"{"type":"summary","pad":""#);
+    while first.len() < 33 {
+        first.push('x');
+    }
+    first.push_str("\"}\n");
+    ensure!(first.len() == 36, "the first record ends at byte 36");
+    let tail = claude_line(2, "user", "A record after the corrupt one.");
+    fs::write(path, format!("{first}not json\n{tail}\n"))?;
+    Ok(())
+}
+
+/// Every Python answer of the route, with the doubled model and Sessions' real pipeline.
+#[test]
+fn generate_summary_route_matches_python() -> Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+
+        // 503: no Sessions service at all.
+        let mut answer = post(&route(RouteHost(None)), JOIN_SESSION).await?;
+        mask_elapsed(&mut answer);
+        assert_eq!(
+            answer,
+            recorded(&corpus, "generate_summary.no_service", "response")
+        );
+
+        // 503 without a model. Not recorded in the corpus: the text is Python's
+        // `generate_session_summary` answer when `llm_service` is None (analytics.py).
+        let without_model = route(route_services(&pool, &home, None, None));
+        assert_eq!(
+            post(&without_model, JOIN_SESSION).await?,
+            (503, json!({"detail": "LLM service not available"}))
+        );
+
+        // 404 for a session that does not exist.
+        let idle = ModelDouble::new(Script::Fail);
+        let router = route(route_services(&pool, &home, Some(Arc::clone(&idle)), None));
+        assert_eq!(
+            post(&router, UNKNOWN_SESSION).await?,
+            recorded(&corpus, "generate_summary.unknown_session", "response")
+        );
+
+        // 200: an expired session with a delivered clear handoff summarizes the handoff
+        // without a model call and stores it.
+        seed_route_session(&pool, HANDOFF_SESSION, 20, "claude", "expired", None).await?;
+        seed_delivered_handoff(&pool, &corpus).await?;
+        let mut answer = post(&router, HANDOFF_SESSION).await?;
+        mask_elapsed(&mut answer);
+        assert_eq!(
+            answer,
+            recorded(&corpus, "generate_summary.no_body", "response")
+        );
+        assert_eq!(
+            summary_state(&pool, HANDOFF_SESSION).await?,
+            corpus["generate_summary.no_body"]["effects"][0]["after"]
+        );
+
+        // 422: the provider fails once.
+        let provider = home.transcript("provider.jsonl");
+        write_transcript(&provider)?;
+        seed_route_session(
+            &pool,
+            PROVIDER_SESSION,
+            21,
+            "claude",
+            "active",
+            Some(&provider),
+        )
+        .await?;
+        let failing = ModelDouble::new(Script::Fail);
+        let failing_router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            None,
+        ));
+        let answer = post(&failing_router, PROVIDER_SESSION).await?;
+        assert_divergence(&corpus, &PROVIDER_FAILURE, &answer);
+        assert_eq!(
+            failing.calls().len(),
+            1,
+            "one model call for the failed provider"
+        );
+
+        // 422: a corrupt transcript record.
+        let corrupt = home.transcript("corrupt.jsonl");
+        write_corrupt_transcript(&corrupt)?;
+        seed_route_session(
+            &pool,
+            CORRUPT_SESSION,
+            22,
+            "claude",
+            "active",
+            Some(&corrupt),
+        )
+        .await?;
+        let answer = post(&router, CORRUPT_SESSION).await?;
+        assert_divergence(&corpus, &SOURCE_EXCEPTION, &answer);
+
+        // 422: a source no transcript parser serves. Python's `get_parser` raises
+        // "Unsupported transcript source: 'synthetic'".
+        let unsupported = home.transcript("unsupported.jsonl");
+        write_transcript(&unsupported)?;
+        seed_route_session(
+            &pool,
+            UNSUPPORTED_SESSION,
+            23,
+            "synthetic",
+            "active",
+            Some(&unsupported),
+        )
+        .await?;
+        let answer = post(&router, UNSUPPORTED_SESSION).await?;
+        assert_divergence(&corpus, &ROUTE_SOURCE_EXCEPTION, &answer);
+
+        // 500: the transcript cannot be inspected. Python's `_summary_source_exists`
+        // propagates the PermissionError from `stat`, which the route masks as a 500.
+        let locked = home.transcript("locked");
+        fs::create_dir(&locked)?;
+        let unreadable = locked.join("unreadable.jsonl");
+        write_transcript(&unreadable)?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        seed_route_session(
+            &pool,
+            UNREADABLE_SESSION,
+            24,
+            "claude",
+            "active",
+            Some(&unreadable),
+        )
+        .await?;
+        let answer = post(&router, UNREADABLE_SESSION).await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(
+            answer?,
+            recorded(&corpus, "generate_summary.internal_error", "response")
+        );
+        assert!(
+            idle.calls().is_empty(),
+            "no model call before the source is read"
+        );
+
+        // 200 twice: a second request while the first is generating joins it.
+        let markdown =
+            corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+                .as_str()
+                .expect("recorded markdown")
+                .to_owned();
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let joined = ModelDouble::new(Script::Answer {
+            markdown: markdown.clone(),
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let join = home.transcript("join.jsonl");
+        write_transcript(&join)?;
+        seed_route_session(&pool, JOIN_SESSION, 25, "claude", "active", Some(&join)).await?;
+        let attached = Arc::new(Notify::new());
+        let join_router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&joined)),
+            Some(Arc::clone(&attached)),
+        ));
+        // Both waits are bounded so a missing signal fails the test instead of hanging it; the
+        // model is released either way so the first request can finish.
+        let (first, (model_entered, second, joined_in_flight)) =
+            tokio::join!(post(&join_router, JOIN_SESSION), async {
+                let model_entered =
+                    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                        .await
+                        .is_ok();
+                let (second, joined_in_flight) =
+                    tokio::join!(post(&join_router, JOIN_SESSION), async {
+                        let attached =
+                            tokio::time::timeout(Duration::from_secs(10), attached.notified())
+                                .await
+                                .is_ok();
+                        let _ = release.send(true);
+                        attached
+                    });
+                (model_entered, second, joined_in_flight)
+            });
+        assert!(model_entered, "the first request reaches the model");
+        assert!(
+            joined_in_flight,
+            "the second request attaches to the running generation"
+        );
+        let (first, second) = (first?, second?);
+        let hash_of = |answer: &(u16, Value)| answer.1["result"]["source_context_hash"].clone();
+        assert_eq!(
+            hash_of(&first),
+            hash_of(&second),
+            "both requests answer the same source hash"
+        );
+        let corpus_hash = &corpus["generate_summary.concurrent_join"]["response"]["body"]["result"]
+            ["source_context_hash"];
+        for (mut answer, field) in [(first, "response"), (second, "second_response")] {
+            mask_elapsed(&mut answer);
+            let hash = &mut answer.1["result"]["source_context_hash"];
+            if is_source_hash(hash) {
+                *hash = corpus_hash.clone();
+            }
+            assert_eq!(
+                answer,
+                recorded(&corpus, "generate_summary.concurrent_join", field)
+            );
+        }
+        let calls = joined.calls();
+        assert_eq!(calls.len(), 1, "the joined request shares one generation");
+        assert_eq!(
+            summary_state(&pool, JOIN_SESSION).await?["summary_markdown"],
+            json!(markdown)
+        );
+
+        for call in [idle.calls(), failing.calls(), calls].concat() {
+            assert_eq!(call.caller, "sessions.summary");
+        }
         Ok(())
     })
 }
