@@ -16,11 +16,11 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::isoformat;
-use crate::owner::internal;
+use crate::owner::{OwnerChannel, OwnerCommits, internal, owner_unavailable_message, remote_owned};
 use crate::ports::ProjectScope;
 use crate::store::session_row;
 
@@ -133,6 +133,8 @@ pub enum SessionCommits {
         #[serde(skip_serializing_if = "Option::is_none")]
         stderr: Option<String>,
     },
+    /// The owning machine's tool result, as it came.
+    Relayed(Value),
 }
 
 impl SessionCommits {
@@ -526,6 +528,7 @@ pub async fn detail_commit_count(
 
 /// Python's `get_session_commits`: the commits made on the session's primary checkout
 /// while it ran. Only a hub or owner fault is an error; every other miss is a reply.
+/// Without an owner channel, another machine's session reads as an unavailable owner.
 pub async fn get_session_commits(
     pool: &Pool,
     reference: &str,
@@ -533,6 +536,29 @@ pub async fn get_session_commits(
     serving_machine: Uuid,
     max_commits: i64,
     owner: &dyn CheckoutRead,
+) -> Result<SessionCommits, DomainError> {
+    session_commits(
+        pool,
+        reference,
+        project_id,
+        serving_machine,
+        max_commits,
+        owner,
+        None,
+    )
+    .await
+}
+
+/// [`get_session_commits`], with another machine's session answered by its owner through
+/// `channel`, after the reference resolved in the caller's project.
+pub(crate) async fn session_commits(
+    pool: &Pool,
+    reference: &str,
+    project_id: Option<Uuid>,
+    serving_machine: Uuid,
+    max_commits: i64,
+    owner: &dyn CheckoutRead,
+    channel: Option<&dyn OwnerChannel>,
 ) -> Result<SessionCommits, DomainError> {
     let project = project_id.map(|project| project.to_string());
     let resolved = {
@@ -558,6 +584,28 @@ pub async fn get_session_commits(
         let error = format!("Session {reference} not found");
         return Ok(SessionCommits::failed(None, error));
     };
+    if remote_owned(&row, Some(serving_machine)) {
+        // The caller's project is the authority the owner is asked under, and the resolver
+        // only defaults to it: a row outside it, or a caller with no project, is no session
+        // this caller may have answered elsewhere.
+        if project_id != Some(row.project_id) {
+            let error = format!("Session {reference} not found");
+            return Ok(SessionCommits::failed(None, error));
+        }
+        let request = OwnerCommits {
+            machine_id: row.machine_id,
+            session_id: id,
+            max_commits,
+        };
+        let reply = match channel {
+            Some(channel) => channel.session_commits(request).await.ok(),
+            None => None,
+        };
+        return Ok(reply.map_or_else(
+            || SessionCommits::failed(None, owner_unavailable_message(id, row.machine_id)),
+            SessionCommits::Relayed,
+        ));
+    }
     if row.machine_id != serving_machine {
         let error = format!(
             "Session {id} belongs to remote machine {}; local machine is {serving_machine}",

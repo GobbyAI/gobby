@@ -2,6 +2,7 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use gobby_core::{
+    degradation::redact_terminal_output,
     embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal, SwitchPhase},
     postgres_pool::Pool,
 };
@@ -17,7 +18,7 @@ use crate::{config::EmbeddingBinding, host::AiHost};
 const ABORT_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
 pub struct SwitchOperationStatus {
     pub run_id: Option<String>,
     pub status: String,
@@ -28,6 +29,10 @@ pub struct SwitchOperationStatus {
 pub enum CoordinatorError {
     Unavailable,
     Active(String),
+    PersistedConflict {
+        run_id: String,
+        phase: SwitchPhase,
+    },
     /// Target resolution failed before any journal was written.
     Stage(StageError),
 }
@@ -139,6 +144,15 @@ impl EmbeddingSwitchCoordinator {
         journal: SwitchJournal,
         binding: EmbeddingBinding,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
+        self.start_at_revision(journal, binding, None).await
+    }
+
+    async fn start_at_revision(
+        &self,
+        journal: SwitchJournal,
+        binding: EmbeddingBinding,
+        captured_revision: Option<i64>,
+    ) -> Result<SwitchOperationStatus, CoordinatorError> {
         let mut active = self.active.lock().await;
         reject_running(active.as_ref())?;
         if journal.phase != SwitchPhase::Staging {
@@ -146,10 +160,14 @@ impl EmbeddingSwitchCoordinator {
         }
         let (revision, previous) = self.read_journal().await?;
         let result = match previous {
-            Some(previous) => return Err(CoordinatorError::Active(previous.run_id)),
+            Some(previous) => return Err(persisted_conflict(previous)),
             None => {
                 self.writer()
-                    .compare_and_set_switch_journal(revision, None, Some(&journal))
+                    .compare_and_set_switch_journal(
+                        captured_revision.unwrap_or(revision),
+                        None,
+                        Some(&journal),
+                    )
                     .await
             }
         };
@@ -157,7 +175,7 @@ impl EmbeddingSwitchCoordinator {
             if matches!(error, EmbeddingSwitchError::SwitchJournalConflict)
                 && let (_, Some(winner)) = self.read_journal().await?
             {
-                return Err(CoordinatorError::Active(winner.run_id));
+                return Err(persisted_conflict(winner));
             }
             return Err(CoordinatorError::Unavailable);
         }
@@ -175,23 +193,55 @@ impl EmbeddingSwitchCoordinator {
         binding: EmbeddingBinding,
         host: &dyn AiHost,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
+        self.start_request_captured(request, host, |_| async { Ok(Some(binding)) })
+            .await
+    }
+
+    pub(super) async fn start_request_captured<F>(
+        &self,
+        request: StageRequest<'_>,
+        host: &dyn AiHost,
+        capture: impl FnOnce(i64) -> F,
+    ) -> Result<SwitchOperationStatus, CoordinatorError>
+    where
+        F: Future<Output = Result<Option<EmbeddingBinding>, CoordinatorError>> + Send,
+    {
         reject_running(self.active.lock().await.as_ref())?;
+        let (revision, previous) = self.read_journal().await?;
+        if let Some(previous) = previous {
+            return Err(persisted_conflict(previous));
+        }
+        let binding = capture(revision)
+            .await?
+            .ok_or(CoordinatorError::Unavailable)?;
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let journal = resolve_target(request, &binding, host, Utc::now(), &suffix[..8])
             .await
             .map_err(CoordinatorError::Stage)?;
-        self.start(journal, binding).await
+        self.start_at_revision(journal, binding, Some(revision))
+            .await
     }
 
     pub async fn resume(
         &self,
         binding: Option<EmbeddingBinding>,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
+        self.resume_with(|_, _| async { Ok(binding) }).await
+    }
+
+    pub(super) async fn resume_with<F>(
+        &self,
+        binding_for: impl FnOnce(SwitchPhase, i64) -> F,
+    ) -> Result<SwitchOperationStatus, CoordinatorError>
+    where
+        F: Future<Output = Result<Option<EmbeddingBinding>, CoordinatorError>> + Send,
+    {
         let mut active = self.active.lock().await;
         reject_running(active.as_ref())?;
-        let (_, Some(journal)) = self.read_journal().await? else {
+        let (revision, Some(journal)) = self.read_journal().await? else {
             return Ok(reply(None, "not_found", "No embedding switch to resume"));
         };
+        let binding = binding_for(journal.phase, revision).await?;
         let reply = reply(Some(&journal.run_id), "resumed", "Embedding switch resumed");
         *active = Some(self.launch(journal, binding));
         Ok(reply)
@@ -272,14 +322,7 @@ impl EmbeddingSwitchCoordinator {
         let (_, Some(journal)) = self.read_journal().await? else {
             return Ok(reply(None, "not_found", "No embedding switch exists"));
         };
-        let phase = match journal.phase {
-            SwitchPhase::Staging => "staging",
-            SwitchPhase::Building => "building",
-            SwitchPhase::Flipping => "flipping",
-            SwitchPhase::Active => "active",
-            SwitchPhase::Gc => "gc",
-            SwitchPhase::Aborted => "aborted",
-        };
+        let phase = phase_name(journal.phase);
         let mut message = "Embedding switch is persisted and idle".to_owned();
         if let Some(error) = journal.error.as_deref().filter(|error| !error.is_empty()) {
             message.push_str("; last error: ");
@@ -350,10 +393,28 @@ fn reject_running(active: Option<&ActiveSwitch>) -> Result<(), CoordinatorError>
     Ok(())
 }
 
+fn persisted_conflict(journal: SwitchJournal) -> CoordinatorError {
+    CoordinatorError::PersistedConflict {
+        run_id: journal.run_id,
+        phase: journal.phase,
+    }
+}
+
+pub(super) fn phase_name(phase: SwitchPhase) -> &'static str {
+    match phase {
+        SwitchPhase::Staging => "staging",
+        SwitchPhase::Building => "building",
+        SwitchPhase::Flipping => "flipping",
+        SwitchPhase::Active => "active",
+        SwitchPhase::Gc => "gc",
+        SwitchPhase::Aborted => "aborted",
+    }
+}
+
 fn reply(run_id: Option<&str>, status: &str, message: impl Into<String>) -> SwitchOperationStatus {
     SwitchOperationStatus {
         run_id: run_id.map(str::to_owned),
         status: status.to_owned(),
-        message: message.into(),
+        message: redact_terminal_output(&message.into()),
     }
 }

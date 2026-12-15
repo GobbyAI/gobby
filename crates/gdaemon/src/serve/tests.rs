@@ -6,6 +6,8 @@ use gobby_core::family::Extensions;
 use tokio::net::TcpStream;
 
 mod serving_owner {
+    mod switch_routes;
+
     use std::{sync::Arc, time::Duration};
 
     use gobby_core::{
@@ -34,15 +36,6 @@ mod serving_owner {
             ServingConsumer, ServingOwner, ServingRegistration, ServingSource, bind, group,
         },
     };
-
-    #[test]
-    fn serving_registration_requires_supervisor_fence() {
-        let _: fn(
-            &ServingRegistration,
-            &Registry,
-            &WriteFence,
-        ) -> Result<(), crate::periodic::registry::BindRefused> = ServingRegistration::bind;
-    }
 
     struct NativeConsumer;
 
@@ -129,13 +122,17 @@ mod serving_owner {
 
     async fn owner(pool: &Arc<Pool>, id: Uuid) -> Arc<ServingOwner> {
         let fence = arm_fence(pool, 1).await;
-        Arc::new(ServingOwner::new(
+        let owner = Arc::new(ServingOwner::new(
             EmbeddingGenerationState::new(Arc::clone(pool)),
             id,
             FAMILY_STOP_BUDGET,
             Arc::new(NativeConsumer),
             pool.capture_fence_for(&fence).unwrap(),
-        ))
+        ));
+        owner.attach(&Arc::new(
+            gobby_core::embedding_generation::EmbeddingServingSlot::shared(),
+        ));
+        owner
     }
 
     fn registry() -> Arc<Registry> {
@@ -189,12 +186,13 @@ mod serving_owner {
                 .expect("lease activated");
             let acknowledged = acknowledged_at(&pool, id).await.expect("initial ack");
             let renewal = tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+                let mut poll = tokio::time::interval(Duration::from_millis(100));
                 loop {
+                    poll.tick().await;
                     let renewed = acknowledged_at(&pool, id).await.expect("live ack");
                     if renewed > acknowledged {
                         break renewed;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             })
             .await;
@@ -252,11 +250,12 @@ mod serving_owner {
     #[test]
     fn successive_daemon_serving_leases_share_one_acknowledgement() {
         with_hub(async |pool, id| {
+            let consumer = Arc::new(ServingConsumer::new(Arc::new(NativeConsumer)));
+            let slot = consumer.slot();
+            let registration =
+                ServingRegistration::new(Arc::clone(&pool), Arc::clone(&consumer), id);
             for epoch in [1_i64, 2] {
                 let fence = arm_fence(&pool, epoch).await;
-                let consumer = Arc::new(ServingConsumer::new(Arc::new(NativeConsumer)));
-                let registration =
-                    ServingRegistration::new(Arc::clone(&pool), Arc::clone(&consumer), id);
                 let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
                 registration
                     .bind(&registry, &WriteFence::new(DEPLOYMENT, epoch + 1))
@@ -267,8 +266,13 @@ mod serving_owner {
                     periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
                         .expect("start the R4 driver");
                 let active = await_serving(|| consumer.current()).await;
+                let observed = slot.current();
                 driver.lease_lost().await;
-                assert!(active.is_some(), "the daemon lease activated");
+                assert!(Arc::ptr_eq(
+                    &active.expect("the daemon lease activated"),
+                    &observed.expect("the shared slot published the lease"),
+                ));
+                assert!(slot.current().is_none(), "lease loss retires the owner");
             }
 
             let acknowledgements: i64 = pool

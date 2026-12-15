@@ -8,9 +8,10 @@ use std::collections::HashSet;
 use std::fmt;
 
 use gobby_core::admission::py_strip;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::session_ref::{py_int, py_isdigit};
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, Error, Row};
+use tokio_postgres::{Client, Error, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::model::{task_projections, timestamp};
@@ -246,35 +247,72 @@ pub struct RuleTaskRecord {
     pub labels: Vec<String>,
 }
 
-async fn read_rule_task_projection(
-    client: &Client,
-    reference: &str,
-    project: Option<Uuid>,
-    projection: &str,
-) -> Result<Option<Row>, Error> {
-    let (id, sequence) = match reference
+/// Why [`read_rule_task_in`] produced no record.
+#[derive(Debug)]
+pub enum RuleTaskReadError {
+    Storage(TransactionError),
+    Read(ReadError),
+}
+
+impl fmt::Display for RuleTaskReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(error) => error.fmt(f),
+            Self::Read(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RuleTaskReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::Read(error) => Some(error),
+        }
+    }
+}
+
+/// The id or sequence a rule task reference names, or `None` when it names no task.
+fn rule_task_lookup(reference: &str) -> Option<(Option<Uuid>, Option<i32>)> {
+    match reference
         .strip_prefix('#')
         .or_else(|| py_isdigit(reference).then_some(reference))
     {
-        Some(text) => match python_int(text).and_then(|number| i32::try_from(number).ok()) {
-            Some(number) => (None, Some(number)),
-            None => return Ok(None),
-        },
-        None => match Uuid::parse_str(reference) {
-            Ok(id) => (Some(id), None),
-            Err(_) => return Ok(None),
-        },
-    };
-    // Count matches before applying scope so confinement cannot hide ambiguity.
-    let sql = format!(
+        Some(text) => python_int(text)
+            .and_then(|number| i32::try_from(number).ok())
+            .map(|number| (None, Some(number))),
+        None => Uuid::parse_str(reference).ok().map(|id| (Some(id), None)),
+    }
+}
+
+/// Count matches before applying scope so confinement cannot hide ambiguity.
+fn rule_task_sql(projection: &str) -> String {
+    format!(
         "WITH matches AS (
              SELECT id FROM tasks WHERE id = $1::uuid OR seq_num = $2::integer LIMIT 2
          )
          SELECT {projection} FROM tasks t JOIN matches m ON m.id = t.id
          WHERE (SELECT count(*) FROM matches) = 1
            AND ($3::uuid IS NULL OR t.project_id = $3)"
-    );
-    client.query_opt(&sql, &[&id, &sequence, &project]).await
+    )
+}
+
+fn rule_task_projection() -> String {
+    format!("t.*, {} AS projected_state", projected_state())
+}
+
+async fn read_rule_task_projection(
+    client: &Client,
+    reference: &str,
+    project: Option<Uuid>,
+    projection: &str,
+) -> Result<Option<Row>, Error> {
+    let Some((id, sequence)) = rule_task_lookup(reference) else {
+        return Ok(None);
+    };
+    client
+        .query_opt(&rule_task_sql(projection), &[&id, &sequence, &project])
+        .await
 }
 
 /// Resolve a globally unique task reference and apply the admitted project scope.
@@ -283,16 +321,40 @@ pub async fn read_rule_task(
     reference: &str,
     project: Option<Uuid>,
 ) -> Result<Option<RuleTaskRecord>, ReadError> {
-    let projection = format!("t.*, {} AS projected_state", projected_state());
+    let projection = rule_task_projection();
     let Some(row) = read_rule_task_projection(client, reference, project, &projection).await?
     else {
         return Ok(None);
     };
-    let (task, _) = task_projections(&row)?;
+    rule_task_record(&row).map(Some)
+}
+
+/// [`read_rule_task`] inside the caller's transaction.
+pub async fn read_rule_task_in(
+    txn: &Transaction<'_>,
+    reference: &str,
+    project: Option<Uuid>,
+) -> Result<Option<RuleTaskRecord>, RuleTaskReadError> {
+    let Some((id, sequence)) = rule_task_lookup(reference) else {
+        return Ok(None);
+    };
+    let sql = rule_task_sql(&rule_task_projection());
+    let row = txn
+        .query_opt(&sql, &[&id, &sequence, &project])
+        .await
+        .map_err(RuleTaskReadError::Storage)?;
+    row.as_ref()
+        .map(rule_task_record)
+        .transpose()
+        .map_err(RuleTaskReadError::Read)
+}
+
+fn rule_task_record(row: &Row) -> Result<RuleTaskRecord, ReadError> {
+    let (task, _) = task_projections(row)?;
     let projected_state = task["state"]["name"]
         .as_str()
         .ok_or_else(|| ReadError::Integrity("task projection has no state name".into()))?;
-    Ok(Some(RuleTaskRecord {
+    Ok(RuleTaskRecord {
         has_linked_commits: task["commits"]
             .as_array()
             .is_some_and(|items| !items.is_empty()),
@@ -305,7 +367,7 @@ pub async fn read_rule_task(
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect(),
-    }))
+    })
 }
 
 /// Read durable stop-wait evidence for a unique task in the admitted project.
@@ -531,6 +593,14 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
 /// (`tasks/attestations.py:73-202`). Bodies are stored `model_dump_json()` output, so each
 /// record is its stored body with absent defaults filled, in the model's field order.
 pub(crate) async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
+    attestations_in(client, task_id).await
+}
+
+/// Read attestation history through the supplied client or task transaction.
+pub(crate) async fn attestations_in(
+    client: &impl GenericClient,
+    task_id: &str,
+) -> Result<Vec<Value>, ReadError> {
     let rows = client
         .query(
             "SELECT id::text, task_id::text, author, body FROM task_comments

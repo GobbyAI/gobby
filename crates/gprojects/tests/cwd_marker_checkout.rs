@@ -26,6 +26,7 @@ struct Fixture {
     home: PathBuf,
     warnings: Mutex<Vec<String>>,
     links: Mutex<Vec<(PathBuf, String)>>,
+    marker_after_registration: Mutex<Option<Value>>,
 }
 
 impl Fixture {
@@ -47,6 +48,7 @@ impl Fixture {
             home,
             warnings: Mutex::new(Vec::new()),
             links: Mutex::new(Vec::new()),
+            marker_after_registration: Mutex::new(None),
         }
     }
 
@@ -83,6 +85,9 @@ impl RegistrationEffects for Fixture {
             .lock()
             .unwrap()
             .push((root.to_owned(), id.to_owned()));
+        if let Some(marker) = self.marker_after_registration.lock().unwrap().take() {
+            fs::write(root.join(".gobby/project.json"), marker.to_string()).unwrap();
+        }
     }
 
     fn warn(&self, message: &str) {
@@ -499,7 +504,12 @@ async fn root_taken_warns_without_index_admission() {
 #[tokio::test]
 async fn registered_checkout_refreshes_marker_and_links_target() {
     let (_db, pool) = database().await.expect("isolated test hub required");
-    let fixture = Fixture::new(&format!(" {PROJECT} "), "Old name");
+    let id = format!(" {PROJECT} ");
+    let details = json!({"labels": ["démo", "local"], "archived": false, "owner": null});
+    let fixture = Fixture::new(&id, "Old name");
+    *fixture.marker_after_registration.lock().unwrap() = Some(json!({
+        "id": id, "name": "Old name", "retained": true, "details": details
+    }));
     for name in ["Old name", "Fixture"] {
         assert_eq!(
             register_cwd_marker_checkout(
@@ -518,7 +528,7 @@ async fn registered_checkout_refreshes_marker_and_links_target() {
     let marker: Value = serde_json::from_slice(&fixture.marker()).unwrap();
     assert_eq!(
         marker,
-        json!({"id": format!(" {PROJECT} "), "name": "Fixture", "retained": true})
+        json!({"id": id, "name": "Fixture", "retained": true, "details": details})
     );
     assert_eq!(
         *fixture.links.lock().unwrap(),
@@ -528,6 +538,33 @@ async fn registered_checkout_refreshes_marker_and_links_target() {
         ]
     );
     assert!(fixture.warnings.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_marker_refresh_preserves_a_different_project() {
+    let fixture = Fixture::new(PROJECT, "Old name");
+    let replacement = json!({"id": NEW_PROJECT, "name": "Another project"});
+    *fixture.marker_after_registration.lock().unwrap() = Some(replacement.clone());
+
+    assert_eq!(
+        register_cwd_marker_checkout(
+            &Store::existing(),
+            &fixture.context(machine()),
+            fixture.request(PROJECT, Some("Old name")),
+            &fixture,
+        )
+        .await,
+        Ok(true)
+    );
+
+    assert_eq!(fixture.marker(), replacement.to_string().as_bytes());
+    assert_eq!(
+        *fixture.warnings.lock().unwrap(),
+        [format!(
+            "Refused stale marker refresh at {}",
+            fixture.root.display()
+        )]
+    );
 }
 
 // project_checkout_ingress.py:73-84; storage/projects.py:486-503.

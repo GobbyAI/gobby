@@ -158,6 +158,16 @@ impl DaemonGit {
         }
     }
 
+    /// Derive a runner for a caller-owned temporary Git index.
+    /// A request with an explicit environment still uses that environment.
+    pub fn with_index_file(&self, path: &Path) -> Self {
+        let mut git = self.clone();
+        git.base_env.retain(|(name, _)| name != "GIT_INDEX_FILE");
+        git.base_env
+            .push(("GIT_INDEX_FILE".into(), path.as_os_str().to_owned()));
+        git
+    }
+
     /// Run one command to completion and return its full stdout and stderr.
     pub async fn run(&self, request: GitRequest) -> GitOutcome {
         let GitRequest {

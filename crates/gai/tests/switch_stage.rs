@@ -122,6 +122,78 @@ fn now() -> DateTime<Utc> {
 }
 
 #[tokio::test]
+async fn provider_preflight_keeps_credentials_on_the_configured_origin() {
+    let alternate = "https://other.example.test/v1";
+    let configured = binding();
+    let unkeyed = EmbeddingBinding {
+        api_key: None,
+        ..binding()
+    };
+    for (base, captured, expect_authorization) in
+        [(BASE, &configured, true), (alternate, &unkeyed, false)]
+    {
+        let host = FixtureHost::new([ok(json!({"data": [{"id": MODEL}]})), embedding(DIM, 0)]);
+        let resolved = resolve_target(
+            StageRequest {
+                api_base: Some(base),
+                ..request(Some("vllm"), Some(MODEL))
+            },
+            captured,
+            &host,
+            now(),
+            SUFFIX,
+        )
+        .await
+        .expect("resolve the configured fixture target");
+
+        assert_eq!(resolved.target_api_base.as_deref(), Some(base));
+        host.assert_drained();
+        let requests = host.calls.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for call in requests.iter() {
+            assert_eq!(
+                call.headers.contains_key(axum::http::header::AUTHORIZATION),
+                expect_authorization,
+            );
+        }
+    }
+
+    let host = FixtureHost::new([]);
+    for provider in [Some("vllm"), None] {
+        assert_eq!(
+            resolve_target(
+                StageRequest {
+                    api_base: Some(alternate),
+                    ..request(provider, Some(MODEL))
+                },
+                &configured,
+                &host,
+                now(),
+                SUFFIX,
+            )
+            .await,
+            Err(StageError::CredentialOriginMismatch),
+        );
+    }
+    assert!(host.paths().is_empty());
+}
+
+#[tokio::test]
+async fn resumed_staging_refuses_a_persisted_origin_change_before_provider_work() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let mut saved = journal("lmstudio", 3);
+    saved.target_api_base = Some("https://other.example.test/v1".into());
+    let host = FixtureHost::new([]);
+    let result = stage(saved, &binding(), &host, &harness.control).await;
+    harness.finish();
+
+    assert!(matches!(result, Err(StageError::CredentialOriginMismatch)));
+    assert!(host.paths().is_empty());
+}
+
+#[tokio::test]
 async fn start_resolves_provider_and_live_model_like_python() {
     let captured = binding();
     let vllm = FixtureHost::new([
@@ -185,10 +257,13 @@ async fn start_resolves_provider_and_live_model_like_python() {
     one.assert_drained();
 
     for (payload, expected) in [
-        (json!({"models":[]}), StageError::NoLoadedModel),
+        (
+            json!({"models":[]}),
+            StageError::LmStudioLoadedModelCount(0),
+        ),
         (
             json!({"models":[{"type":"embedding","loaded_instances":[{"id":"one"},{"id":"two"}]}]}),
-            StageError::MultipleLoadedModels,
+            StageError::LmStudioLoadedModelCount(2),
         ),
         (json!({"models":false}), StageError::InvalidResponse),
     ] {
@@ -244,7 +319,8 @@ async fn start_resolves_provider_and_live_model_like_python() {
 }
 
 use gobby_ai::switch::coordinator::{
-    EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunInput, SwitchRunner,
+    CoordinatorError, EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunInput,
+    SwitchRunner,
 };
 use gobby_ai::switch::{StageOutcome, stage};
 use gobby_core::embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal};
@@ -252,8 +328,11 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_runtime::config::ActiveState;
+use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::embedding_switch::EmbeddingSwitchJournal;
+use gobby_runtime::json::Json;
 use gobby_runtime::secrets::{SecretError, SecretStore};
+use gobby_runtime::validation::candidate::ConfigPatch;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use std::sync::Arc;
@@ -872,6 +951,68 @@ impl SwitchRunner for BlockingRunner {
 }
 
 #[tokio::test]
+async fn start_refuses_a_config_revision_changed_during_provider_preflight() {
+    let Some(db) = tokio::task::spawn_blocking(StageDb::new).await.unwrap() else {
+        return;
+    };
+    let before = EmbeddingGenerationSnapshot::read(&db.pool).await.unwrap();
+    let host = Arc::new(BlockingHost {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let (launches, mut launched) = mpsc::unbounded_channel();
+    let coordinator = db.coordinator(Arc::new(ControlRunner(launches)));
+    let start = {
+        let coordinator = coordinator.clone();
+        let host = host.clone();
+        tokio::spawn(async move {
+            coordinator
+                .start_request(
+                    request(Some("lmstudio"), Some(MODEL)),
+                    binding(),
+                    host.as_ref(),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(WATCHDOG, host.entered.notified())
+        .await
+        .expect("start reaches the synthetic provider before admitting a journal");
+    let patch = ConfigPatch {
+        values: vec![(
+            "ai.embeddings.api_base".into(),
+            Json::from(&json!("https://new.example.test/v1")),
+        )],
+        unset: Default::default(),
+        secrets: Vec::new(),
+    };
+    let changed = commit(
+        &db.pool,
+        &db.secrets,
+        &ConfigWrite {
+            patch: &patch,
+            expected_revision: before.revision,
+            source: "fixture",
+            allow_internal: true,
+            namespace: None,
+        },
+    )
+    .await;
+    host.release.notify_one();
+    let result = tokio::time::timeout(WATCHDOG, start)
+        .await
+        .unwrap()
+        .unwrap();
+    let changed = changed.expect("config advances while no switch journal exists");
+
+    assert!(changed.revision > before.revision);
+    assert_eq!(result, Err(CoordinatorError::Unavailable));
+    assert_eq!(coordinator.status().await.unwrap().status, "not_found");
+    assert!(launched.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn abort_during_staging_matches_python() {
     let Some(db) = tokio::task::spawn_blocking(StageDb::new).await.unwrap() else {
         return;
@@ -993,7 +1134,11 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     let resolve_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
     let started = tokio::time::timeout(
         WATCHDOG,
-        coordinator.start_request(request(Some("vllm"), Some(MODEL)), captured, &resolve_host),
+        coordinator.start_request(
+            request(Some("vllm"), Some(MODEL)),
+            captured.clone(),
+            &resolve_host,
+        ),
     )
     .await
     .expect("start resolves within the watchdog")
@@ -1049,4 +1194,21 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     assert_eq!(document.phase, SwitchPhase::Staging);
     assert_eq!(document.error.as_deref(), Some("DimensionMismatch"));
     assert_eq!(document.target_model, MODEL);
+
+    let second_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
+    let refused = coordinator
+        .start_request(request(Some("vllm"), Some(MODEL)), captured, &second_host)
+        .await;
+    assert_eq!(
+        second_host.paths(),
+        Vec::<String>::new(),
+        "a persisted switch must be reported before a provider request",
+    );
+    assert_eq!(
+        refused,
+        Err(CoordinatorError::PersistedConflict {
+            run_id,
+            phase: SwitchPhase::Staging,
+        }),
+    );
 }

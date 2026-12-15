@@ -79,21 +79,26 @@ impl FreshnessStatus {
         let Self::Stale(paths) = self else {
             return None;
         };
-        let shown = paths
-            .iter()
-            .take(3)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = match paths.len().saturating_sub(3) {
-            0 => String::new(),
-            count => format!(", +{count} more"),
-        };
         Some(format!(
             "warning: gcode index is stale for {} path(s) this checkout cannot refresh \
-             ({shown}{more}); results for them may be out of date",
-            paths.len()
+             ({}); results for them may be out of date",
+            paths.len(),
+            summarize_paths(paths)
         ))
+    }
+}
+
+/// The first three stale paths and a count of the rest, for one warning line.
+pub(crate) fn summarize_paths(paths: &[String]) -> String {
+    let shown = paths
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().saturating_sub(3) {
+        0 => shown,
+        count => format!("{shown}, +{count} more"),
     }
 }
 

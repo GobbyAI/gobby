@@ -2,7 +2,7 @@
 //! generation (`POST /api/llm/generate`).
 
 mod adapters;
-mod candidates;
+pub(crate) mod candidates;
 mod cli_runner;
 pub(crate) mod embed;
 pub(crate) mod embed_cache;
@@ -10,7 +10,7 @@ pub(crate) mod embed_transport;
 mod endpoint;
 pub mod generate;
 pub mod generation;
-mod images;
+pub(crate) mod images;
 pub mod readiness;
 pub mod startup;
 pub(crate) mod status;

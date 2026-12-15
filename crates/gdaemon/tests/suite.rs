@@ -271,6 +271,10 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 
 #[cfg(unix)]
+#[path = "native_daemon_notices.rs"]
+mod native_daemon_notices;
+
+#[cfg(unix)]
 #[path = "mcp_rest.rs"]
 mod mcp_rest;
 
@@ -335,6 +339,9 @@ mod project_admission;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+#[cfg(unix)]
+#[path = "projects_routing.rs"]
+mod projects_routing;
 
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;

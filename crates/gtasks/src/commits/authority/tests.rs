@@ -22,7 +22,7 @@ pub(super) const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
 const OTHER_MACHINE: &str = "30000000-0000-4000-8000-000000000002";
 pub(super) const OWNER: &str = "40000000-0000-4000-8000-000000000001";
 pub(super) const CALLER: &str = "40000000-0000-4000-8000-000000000002";
-const ENDED: &str = "40000000-0000-4000-8000-000000000003";
+pub(super) const ENDED: &str = "40000000-0000-4000-8000-000000000003";
 const ELSEWHERE: &str = "40000000-0000-4000-8000-000000000004";
 const FOREIGN_SESSION: &str = "40000000-0000-4000-8000-000000000005";
 const FENCE: &str = "commit-authority-test";
@@ -1113,18 +1113,41 @@ impl CheckoutRepo {
     }
 
     pub(super) fn git(&self, args: &[&str], date: Option<&str>) -> Result<String> {
+        self.git_input(args, date, b"")
+    }
+
+    /// `git` with `input` on its standard input.
+    pub(super) fn git_input(
+        &self,
+        args: &[&str],
+        date: Option<&str>,
+        input: &[u8],
+    ) -> Result<String> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
         let mut command = std::process::Command::new("/usr/bin/git");
         command
             .args(args)
             .current_dir(&self.cwd)
             .env_clear()
-            .envs(self.environment());
+            .envs(self.environment())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(date) = date {
             command
                 .env("GIT_AUTHOR_DATE", date)
                 .env("GIT_COMMITTER_DATE", date);
         }
-        let output = command.output()?;
+        let mut child = command.spawn()?;
+        // Dropping the handle closes standard input.
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("fixture git has no standard input"))?
+            .write_all(input)?;
+        let output = child.wait_with_output()?;
         ensure!(
             output.status.success(),
             "fixture git failed: {}",
@@ -1152,7 +1175,7 @@ impl Drop for CheckoutRepo {
     }
 }
 
-async fn linked(client: &Client, task: &str) -> Result<Value> {
+pub(super) async fn linked(client: &Client, task: &str) -> Result<Value> {
     Ok(client
         .query_one(
             "SELECT COALESCE(commits, '[]'::jsonb) FROM tasks WHERE id = $1::text::uuid",

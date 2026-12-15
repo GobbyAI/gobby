@@ -12,6 +12,7 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::processor::Processor;
 use gobby_sessions::transcripts::paths::{
     TranscriptFolders, find_hook_transcript_replacement, usable_hook_transcript,
 };
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::hook_preparation_reads::read_preparation_selection;
+use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
 
 /// Binds the session-row preparation effects to the admitted project's Sessions owner.
@@ -34,6 +36,7 @@ pub struct HookPreparationOwner<'a> {
     coordinator: &'a SessionCoordinator,
     hub_machine: Uuid,
     project: PassProject,
+    processor: Option<&'a Processor>,
 }
 
 impl<'a> HookPreparationOwner<'a> {
@@ -51,7 +54,33 @@ impl<'a> HookPreparationOwner<'a> {
             coordinator,
             hub_machine,
             project,
+            processor: None,
         }
+    }
+
+    pub(crate) fn attach_processor(&mut self, processor: &'a Processor) {
+        self.processor = Some(processor);
+    }
+
+    pub(crate) fn has_processor(&self) -> bool {
+        self.processor.is_some()
+    }
+
+    pub(crate) async fn settle_receipts(
+        &self,
+        inbox: &Path,
+        scope: EpochScope,
+        session: &BoundSession,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let PassProject::Project(project_id) = self.project else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let admitted = HookMutationScope {
+            machine_id: scope.machine().unwrap_or(self.hub_machine),
+            project_id,
+        };
+        settle_session_receipts(self.pool, inbox, session, admitted).await?;
+        Ok(None)
     }
 
     async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {
@@ -115,11 +144,20 @@ impl<'a> HookPreparationOwner<'a> {
             .map_err(storage_unavailable)?
             .filter(|row| row.machine_id == scope.machine_id && row.project_id == scope.project_id)
             .ok_or(DispatchError::CallerScopeRefused)?;
-        if let Some(stored) = row.transcript_path.clone()
-            && tokio::task::spawn_blocking(move || usable_hook_transcript(Path::new(&stored)))
-                .await
-                .map_err(storage_unavailable)?
+        if let Some(stored) = row.transcript_path.as_deref()
+            && {
+                let path = Path::new(stored).to_owned();
+                tokio::task::spawn_blocking(move || usable_hook_transcript(&path))
+                    .await
+                    .map_err(storage_unavailable)?
+            }
         {
+            if let Some(processor) = self.processor {
+                processor
+                    .register(id, Path::new(stored), &row.source)
+                    .await
+                    .map_err(storage_unavailable)?;
+            }
             return Ok(());
         }
         if !self.coordinator.reserve_transcript_recheck(id) {
@@ -160,6 +198,12 @@ impl<'a> HookPreparationOwner<'a> {
                 .ok_or(DispatchError::CallerScopeRefused)?;
             if associated.transcript_path.as_deref() == Some(path) {
                 self.coordinator.clear_transcript_rechecks(id);
+                if let Some(processor) = self.processor {
+                    processor
+                        .register(id, Path::new(path), &associated.source)
+                        .await
+                        .map_err(storage_unavailable)?;
+                }
             }
         }
         Ok(())

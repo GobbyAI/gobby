@@ -1,26 +1,114 @@
 use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use bytes::Bytes;
 use gobby_runtime::json::{Json, dumps};
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::AiState;
-use crate::config::{DecisionKind, SystemOneEndpoint};
+use crate::config::{DecisionEndpoint, DecisionKind, DecisionWire};
 use crate::host::{HostRequest, HostTimeouts, TransportError};
 
+mod openrouter;
 mod systemone;
 
 const MAX_QUESTIONS: usize = 64;
+const RETRY_DELAY_SECONDS: f64 = 0.1;
+
+#[derive(Default)]
+pub(crate) struct Cooldowns(Mutex<Vec<Cooldown>>);
+
+struct Cooldown {
+    base: String,
+    model: String,
+    settings: EndpointSettings,
+    opened: Instant,
+}
+
+// Credential, identity and long-context settings are fixed by endpoint selection.
+#[derive(PartialEq)]
+struct EndpointSettings {
+    wire: DecisionWire,
+    timeout: Duration,
+    max_input_tokens: u32,
+    max_request_bytes: Option<u32>,
+    max_question_tokens: Option<u32>,
+    max_state_tokens: u32,
+    cooldown_seconds: f64,
+}
+
+impl From<&DecisionEndpoint<'_>> for EndpointSettings {
+    fn from(endpoint: &DecisionEndpoint<'_>) -> Self {
+        Self {
+            wire: endpoint.wire,
+            timeout: endpoint.timeout,
+            max_input_tokens: endpoint.max_input_tokens,
+            max_request_bytes: endpoint.max_request_bytes,
+            max_question_tokens: endpoint.max_question_tokens,
+            max_state_tokens: endpoint.max_state_tokens,
+            cooldown_seconds: endpoint.failure_cooldown_seconds,
+        }
+    }
+}
+
+impl Cooldown {
+    fn matches(&self, endpoint: &DecisionEndpoint<'_>, settings: &EndpointSettings) -> bool {
+        self.base == endpoint.base && self.model == endpoint.model && &self.settings == settings
+    }
+}
+
+impl Cooldowns {
+    fn active(&self, endpoint: &DecisionEndpoint<'_>) -> bool {
+        let settings = EndpointSettings::from(endpoint);
+        self.live()
+            .iter()
+            .any(|entry| entry.matches(endpoint, &settings))
+    }
+
+    fn open(&self, endpoint: &DecisionEndpoint<'_>) -> bool {
+        let settings = EndpointSettings::from(endpoint);
+        if settings.cooldown_seconds <= 0.0 {
+            return false;
+        }
+        let mut entries = self.live();
+        if entries
+            .iter()
+            .any(|entry| entry.matches(endpoint, &settings))
+        {
+            return false;
+        }
+        entries.push(Cooldown {
+            base: endpoint.base.to_owned(),
+            model: endpoint.model.to_owned(),
+            settings,
+            opened: Instant::now(),
+        });
+        true
+    }
+
+    fn live(&self) -> MutexGuard<'_, Vec<Cooldown>> {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        entries.retain(|entry| {
+            now.duration_since(entry.opened).as_secs_f64() < entry.settings.cooldown_seconds
+        });
+        entries
+    }
+}
 
 struct Question<'a> {
     index: usize,
     name: &'a str,
     payload: Value,
+    image_path: Option<&'a str>,
 }
 
 struct Group<'a> {
-    endpoint: SystemOneEndpoint<'a>,
+    endpoint: DecisionEndpoint<'a>,
     questions: Vec<Question<'a>>,
 }
 
@@ -78,7 +166,7 @@ pub async fn evaluate(
         };
         let Some(endpoint) = config
             .as_deref()
-            .and_then(|config| config.systemone_decision_endpoint(kind))
+            .and_then(|config| config.decision_endpoint(kind))
         else {
             let question_type = input["type"].as_str().unwrap_or_default();
             outcomes[index] = Failure::new(
@@ -88,10 +176,17 @@ pub async fn evaluate(
             .outcome(&input["type"]);
             continue;
         };
+        let image_path = input["image_path"].as_str().filter(|path| !path.is_empty());
+        if kind == DecisionKind::Box && image_path.is_none() {
+            outcomes[index] = Failure::new("invalid_request", "Box requires an image path")
+                .outcome(&input["type"]);
+            continue;
+        }
         let question = Question {
             index,
             name,
             payload,
+            image_path: image_path.filter(|_| kind == DecisionKind::Box),
         };
         if let Some(group) = groups
             .iter_mut()
@@ -106,14 +201,15 @@ pub async fn evaluate(
         }
     }
 
-    // Choice, noul and score select at most three distinct SystemOne endpoints.
+    // Each decision kind selects one endpoint, shared by kinds with equal settings.
     let mut groups = groups.into_iter();
-    let (first, second, third) = tokio::join!(
+    let (first, second, third, fourth) = tokio::join!(
+        settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
     );
-    for (index, outcome) in first.into_iter().chain(second).chain(third) {
+    for (index, outcome) in first.into_iter().chain(second).chain(third).chain(fourth) {
         outcomes[index] = outcome;
     }
 
@@ -218,7 +314,17 @@ async fn request(
         .iter()
         .map(|question| (question.name.to_owned(), question.payload.clone()))
         .collect();
-    let body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let mut body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let images = if endpoint.wire == DecisionWire::OpenRouter {
+        body["provider"] = json!({"zdr": true, "data_collection": "deny"});
+        let images = openrouter::prepare_box_images(group).await?;
+        for (name, image) in &images {
+            image.attach_envelope(&mut body["questions"][*name]);
+        }
+        images
+    } else {
+        Vec::new()
+    };
     let estimated = estimate_tokens(&body);
     if estimated > endpoint.max_input_tokens as usize {
         return Err(Failure::new(
@@ -231,11 +337,14 @@ async fn request(
         .filter(|&limit| estimated > limit as usize)
     {
         for question in &group.questions {
-            let branch = json!({
+            let mut branch = json!({
                 "model": endpoint.model,
                 "state": state,
-                "questions": {(question.name): question.payload},
+                "questions": {(question.name): body["questions"][question.name]},
             });
+            if endpoint.wire == DecisionWire::OpenRouter {
+                branch["provider"] = body["provider"].clone();
+            }
             if estimate_tokens(&branch) > limit as usize {
                 return Err(Failure::new(
                     "oversize",
@@ -243,6 +352,9 @@ async fn request(
                 ));
             }
         }
+    }
+    for (name, image) in images {
+        image.attach_data(&mut body["questions"][name]);
     }
     let body = serde_json::to_vec(&body)
         .map_err(|_| Failure::new("invalid_request", "cannot serialize decision input"))?;
@@ -255,13 +367,45 @@ async fn request(
             format!("{} bytes exceeds {limit}", body.len()),
         ));
     }
+    if ai.decision_cooldowns.active(endpoint) {
+        return Err(Failure::new(
+            "cooldown",
+            "a recent decision failure is cooling down",
+        ));
+    }
+    let result = dial(ai, group, body).await;
+    if let Err(failure) = &result
+        && failure.reason != "truncated"
+        && ai.decision_cooldowns.open(endpoint)
+    {
+        tracing::warn!(
+            reason = failure.reason,
+            seconds = endpoint.failure_cooldown_seconds,
+            "decision endpoint cooldown opened"
+        );
+    }
+    result
+}
+
+async fn dial(
+    ai: &AiState,
+    group: &Group<'_>,
+    body: Vec<u8>,
+) -> Result<Vec<(usize, Value)>, Failure> {
+    let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let request = HostRequest {
+    let path = match endpoint.wire {
+        DecisionWire::SystemOne => "/v1/systemone",
+        DecisionWire::OpenRouter => "/alpha/decisions",
+    };
+    let url = format!("{}{path}", endpoint.base.trim_end_matches('/'));
+    let body = Bytes::from(body);
+    let request = || HostRequest {
         method: Method::POST,
-        url: format!("{}/v1/systemone", endpoint.base.trim_end_matches('/')),
-        headers,
-        body: body.into(),
+        url: url.clone(),
+        headers: headers.clone(),
+        body: body.clone(),
         timeouts: HostTimeouts {
             connect: endpoint.timeout,
             read: endpoint.timeout,
@@ -273,13 +417,24 @@ async fn request(
             format!("no answer within {}s", endpoint.timeout.as_secs_f64()),
         )
     };
-    let response = tokio::time::timeout(endpoint.timeout, ai.host().send(request))
-        .await
-        .map_err(|_| timeout())?
-        .map_err(|error| match error {
-            TransportError::Timeout => timeout(),
-            _ => Failure::new("transport", "decision endpoint request failed"),
-        })?;
+    let host = ai.host();
+    let response = tokio::time::timeout(endpoint.timeout, async {
+        for backoff in [RETRY_DELAY_SECONDS, 2.0 * RETRY_DELAY_SECONDS] {
+            let response = host.send(request()).await?;
+            if response.status != StatusCode::TOO_MANY_REQUESTS && response.status.as_u16() < 500 {
+                return Ok(response);
+            }
+            let jitter = host.jitter(0.0, RETRY_DELAY_SECONDS * 0.5);
+            tokio::time::sleep(Duration::from_secs_f64(backoff + jitter)).await;
+        }
+        host.send(request()).await
+    })
+    .await
+    .map_err(|_| timeout())?
+    .map_err(|error| match error {
+        TransportError::Timeout => timeout(),
+        _ => Failure::new("transport", "decision endpoint request failed"),
+    })?;
     if !response.status.is_success() {
         return Err(Failure::new(
             "http_status",

@@ -236,6 +236,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<HostState>) {
                     json!({
                         "ok": true,
                         "host_epoch": state.host_epoch.as_str(),
+                        "connection_id": state.writer_id(conn_id),
                         "version": state.version.as_str(),
                         "protocol_version": PROTOCOL_VERSION,
                         "frame_protocol_version": crate::protocol::PROTOCOL_VERSION,
@@ -465,8 +466,8 @@ async fn dispatch(
         "spawn_commit" => state.spawn_commit(&request.extra).await,
         "kill" => state.kill(&request.extra, request.grace_ms).await,
         "resize" => state.resize(&request.extra).await,
-        "write" => state.write(&request.extra).await,
-        "write_batch" => state.write_batch(&request.extra).await,
+        "write" => state.write(conn_id, &request.extra).await,
+        "write_batch" => state.write_batch(conn_id, &request.extra).await,
         "snapshot" => state.snapshot(&request.extra).await,
         "subscribe_events" => {
             let (ack, rx) = state

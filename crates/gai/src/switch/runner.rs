@@ -217,10 +217,13 @@ pub(super) fn target_config(
         .target_api_base
         .clone()
         .ok_or_else(|| "Embedding switch target has no API base".to_owned())?;
+    let api_key = super::provider_key_for(binding, &api_base)
+        .map_err(message)?
+        .map(str::to_owned);
     Ok(EmbeddingConfig {
         api_base,
         model: journal.target_model.clone(),
-        api_key: binding.api_key.clone(),
+        api_key,
         query_prefix: journal.target_query_prefix.clone(),
         timeout_seconds: 10,
     })

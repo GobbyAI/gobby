@@ -364,6 +364,67 @@ async fn attach_accepting_child(
     received
 }
 
+#[cfg(all(unix, feature = "vt-engine"))]
+#[test]
+fn composer_restart_control_writes_distinguish_reused_connections() {
+    let mut host = state();
+    let old = host.writer_id(1);
+    std::sync::Arc::get_mut(&mut host).unwrap().generation += 1;
+    assert_ne!(host.writer_id(1), old);
+}
+
+#[cfg(feature = "vt-engine")]
+#[tokio::test]
+async fn composer_restart_control_writes_survive_replay_and_ring_eviction() {
+    let state = state();
+    for id in ["single", "batch", "other"] {
+        crate::host::state::insert_native_slot(&state, id, 24, 80).await;
+    }
+    let mut single = attach_accepting_child(&state, "single").await;
+    let mut batch = attach_accepting_child(&state, "batch").await;
+    let mut other = attach_accepting_child(&state, "other").await;
+    let (_, saved) = state.events.cursor().await;
+    let request = json!({"host_terminal_id": "single", "kind": "text", "data": "eA=="});
+    let targets = json!({"targets": [target("r", "batch")]});
+    assert_eq!(
+        state.write(7, request.as_object().unwrap()).await["written"],
+        true
+    );
+    let response = state.write_batch(7, targets.as_object().unwrap()).await;
+    assert_eq!(response["results"][0]["written"], true);
+    assert_eq!(single.try_recv().unwrap().as_ref(), b"x");
+    assert_eq!(batch.try_recv().unwrap().as_ref(), b"x");
+
+    // The daemon stopped after the saved cut, before either write was persisted.
+    let (ack, mut replay) = state.subscribe_events(Some(saved)).await;
+    assert_eq!(ack["gap"], false);
+    assert_eq!(ack["seq"], saved + 2);
+    for id in ["term-single", "term-batch"] {
+        let event = timeout(Duration::from_secs(1), replay.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["event"], "control_write");
+        assert_eq!(event["terminal_id"], id);
+        assert_eq!(event["connection_id"], "epoch:0:7");
+        assert!(event.get("data").is_none());
+    }
+    drop(replay);
+
+    let noise = json!({"host_terminal_id": "other", "kind": "text", "data": "eA=="});
+    for _ in 0..crate::protocol::EVENT_QUEUE_ENTRIES {
+        let response = state.write(8, noise.as_object().unwrap()).await;
+        assert_eq!(response["written"], true);
+        assert_eq!(other.try_recv().unwrap().as_ref(), b"x");
+    }
+    let (ack, _) = state.subscribe_events(Some(saved)).await;
+    assert_eq!(ack["gap"], true);
+    assert_eq!(
+        ack["composer_gap"]["changed"],
+        json!(["term-batch", "term-other", "term-single"])
+    );
+}
+
 #[cfg(feature = "vt-engine")]
 #[tokio::test]
 async fn native_write_refuses_enter_when_compact_is_queued() {
@@ -374,13 +435,14 @@ async fn native_write_refuses_enter_when_compact_is_queued() {
         let request = json!({"host_terminal_id": "ht-1", "kind": "text",
                 "data": base64::engine::general_purpose::STANDARD.encode(text)});
         assert_eq!(
-            state.write(request.as_object().unwrap()).await["written"],
+            state.write(1, request.as_object().unwrap()).await["written"],
             true
         );
     }
     let request = json!({"host_terminal_id": "ht-1", "kind": "key",
             "data": base64::engine::general_purpose::STANDARD.encode("enter")});
-    let response = state.write(request.as_object().unwrap()).await;
+    let response = state.write(1, request.as_object().unwrap()).await;
+    assert_eq!(state.events.cursor().await.1, 4);
     assert_eq!(
         response,
         json!({"ok": false, "written": false,
@@ -405,7 +467,7 @@ async fn native_write_refuses_closed_or_missing_writer() {
             }
             let request = json!({"host_terminal_id": "ht-1", "kind": kind,
                     "data": base64::engine::general_purpose::STANDARD.encode("enter")});
-            let response = state.write(request.as_object().unwrap()).await;
+            let response = state.write(1, request.as_object().unwrap()).await;
             assert_eq!(
                 response,
                 json!({"ok": false, "written": false,
@@ -429,7 +491,7 @@ async fn native_write_accepts_text_key_and_paste() {
         let request = json!({"host_terminal_id": "ht-1", "kind": kind,
                 "data": base64::engine::general_purpose::STANDARD.encode(payload)});
         assert_eq!(
-            state.write(request.as_object().unwrap()).await,
+            state.write(1, request.as_object().unwrap()).await,
             json!({"ok": true, "written": true})
         );
         assert_eq!(received.try_recv().unwrap().as_ref(), expected);
@@ -633,7 +695,7 @@ async fn batch_returns_one_ordered_result_per_target() {
     let value = json!({
         "targets": [target("r1", "t1"), target("r2", "t2"), target("r3", "t3")],
     });
-    let response = state().write_batch(value.as_object().unwrap()).await;
+    let response = state().write_batch(1, value.as_object().unwrap()).await;
 
     assert_eq!(response["ok"], true);
     assert_eq!(response["results"].as_array().unwrap().len(), 3);
@@ -653,7 +715,7 @@ async fn batch_rejects_global_and_per_target_limits_before_writes() {
         .map(|index| target(&format!("r{index}"), &format!("t{index}")))
         .collect();
     let too_many = json!({"targets": targets});
-    let response = state().write_batch(too_many.as_object().unwrap()).await;
+    let response = state().write_batch(1, too_many.as_object().unwrap()).await;
     assert_eq!(response["error"], "too_many_targets");
 
     let operations: Vec<_> = (0..=MAX_WRITE_BATCH_OPERATIONS_PER_TARGET)
@@ -667,7 +729,7 @@ async fn batch_rejects_global_and_per_target_limits_before_writes() {
         }],
     });
     let response = state()
-        .write_batch(invalid_target.as_object().unwrap())
+        .write_batch(1, invalid_target.as_object().unwrap())
         .await;
     assert_eq!(response["ok"], true);
     assert_eq!(response["results"][0]["error"], "too_many_operations");
@@ -685,7 +747,7 @@ async fn batch_rejects_global_and_per_target_limits_before_writes() {
             })).collect::<Vec<_>>(),
         }],
     });
-    let response = state().write_batch(delayed.as_object().unwrap()).await;
+    let response = state().write_batch(1, delayed.as_object().unwrap()).await;
     assert_eq!(response["results"][0]["error"], "invalid_delay");
     assert_eq!(response["results"][0]["stage"], "none");
 }
@@ -700,11 +762,11 @@ async fn native_input_is_refused_when_the_slot_owns_no_pty() {
     // Answering Ok here would report a delivery to a terminal that owns no
     // writer, and the frame stream would emit `input_activity` for it.
     assert_eq!(
-        deliver_native(slot, NativeInput::Bytes(b"x".to_vec())),
+        prepare_native(slot, NativeInput::Bytes(b"x".to_vec()))(),
         Err("terminal_gone"),
     );
     assert_eq!(
-        deliver_native(slot, NativeInput::Paste("x".to_owned())),
+        prepare_native(slot, NativeInput::Paste("x".to_owned()))(),
         Err("terminal_gone"),
     );
 }
@@ -771,7 +833,7 @@ async fn batch_delay_does_not_block_input_on_another_terminal() {
     let batch_state = state.clone();
     let batch_task = tokio::spawn(async move {
         batch_state
-            .write_batch(batch.as_object().expect("batch object"))
+            .write_batch(1, batch.as_object().expect("batch object"))
             .await
     });
     tokio::task::yield_now().await;
@@ -824,7 +886,7 @@ async fn batch_reports_removed_targets_and_continues_later_operations() {
     let batch_state = state.clone();
     let batch_task = tokio::spawn(async move {
         batch_state
-            .write_batch(batch.as_object().expect("batch object"))
+            .write_batch(1, batch.as_object().expect("batch object"))
             .await
     });
     tokio::task::yield_now().await;

@@ -234,7 +234,10 @@ fn pending_gc_blocks_start_until_cleanup_removes_journal() {
 
         assert_eq!(
             coordinator.start(replacement.clone(), binding()).await,
-            Err(CoordinatorError::Active(gc.run_id.clone()))
+            Err(CoordinatorError::PersistedConflict {
+                run_id: gc.run_id.clone(),
+                phase: SwitchPhase::Gc,
+            })
         );
         assert_eq!(db.journal().await, Some(gc.clone()));
         assert_eq!(
@@ -282,7 +285,10 @@ fn leftover_aborted_journal_blocks_start_until_cleanup_removes_it() {
 
         assert_eq!(
             coordinator.start(replacement.clone(), binding()).await,
-            Err(CoordinatorError::Active(aborted.run_id.clone()))
+            Err(CoordinatorError::PersistedConflict {
+                run_id: aborted.run_id.clone(),
+                phase: SwitchPhase::Aborted,
+            })
         );
         assert_eq!(db.journal().await, Some(aborted.clone()));
         assert_eq!(
@@ -353,7 +359,7 @@ fn coordinator_matches_python() {
             .await
             .unwrap();
         let mut aborted = journal(SwitchPhase::Aborted);
-        aborted.error = Some("cleanup needs retry".into());
+        aborted.error = Some("cleanup needs retry: api_key=fixture-placeholder".into());
         db.persist(Some(RUN_ID), Some(&aborted)).await;
         launch
             .finish
@@ -369,7 +375,7 @@ fn coordinator_matches_python() {
             idle(&coordinator).await,
             Some(RUN_ID),
             "aborted",
-            "Embedding switch is persisted and idle; last error: cleanup needs retry",
+            "Embedding switch is persisted and idle; last error: cleanup needs retry: api_key=<redacted>",
         );
 
         let retry = spawn_abort(&coordinator);

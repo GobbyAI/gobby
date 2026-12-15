@@ -1007,11 +1007,13 @@ fn intent_is_stored_on_pending_and_running_runs() {
     }
 }
 
-/// The first request time stays (`_termination.py:48`); action and reason are overwritten
-/// (`:46-47`), so a retry without a reason clears the stored one. A capture already stored is
-/// reported as it stands, for the next capture write to check against.
+/// Action and reason are overwritten (`_termination.py:46-47`), so a retry without a reason
+/// clears the stored one. The request time is stamped afresh, where Python keeps the first
+/// (`:48`), so an intent that a later writer overwrote never carries the earlier writer's
+/// time. A capture already stored is reported as it stands, for the next capture write to
+/// check against.
 #[test]
-fn a_second_intent_keeps_the_first_request_time() {
+fn a_second_intent_stamps_a_fresh_request_time() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", Some("fail"));
     fixture.change_binding(&format!(
@@ -1039,10 +1041,67 @@ fn a_second_intent_keeps_the_first_request_time() {
     assert_eq!(after["pending_terminal_action"], json!("cancel"));
     assert_eq!(after["pending_terminal_reason"], Value::Null);
     assert!(before["termination_requested_at"].is_string());
-    assert_eq!(
+    assert!(after["termination_requested_at"].is_string());
+    assert_ne!(
         after["termination_requested_at"],
         before["termination_requested_at"]
     );
+}
+
+/// The same action and reason recorded again still stamp a fresh request time, so a writer
+/// that compares the stored action, reason and time can tell its own intent from a rewrite.
+#[test]
+fn the_same_intent_recorded_again_stamps_a_fresh_request_time() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("cancel"));
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(42),
+           pending_terminal_reason = 'synthetic reason' WHERE id = '{RUN}'"
+    ));
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let (outcome, [before, after]) = record(&fixture, &pool, &cancel_intent(RUN));
+    drop(pool);
+    fixture.teardown();
+    let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+    assert!(
+        matches!(outcome, Ok(IntentOutcome::Recorded(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(after["pending_terminal_action"], json!("cancel"));
+    assert_eq!(after["pending_terminal_reason"], json!("synthetic reason"));
+    assert!(before["termination_requested_at"].is_string());
+    assert!(after["termination_requested_at"].is_string());
+    assert_ne!(
+        after["termination_requested_at"],
+        before["termination_requested_at"]
+    );
+}
+
+/// A stored request time ahead of the database clock still gives way to a strictly later
+/// one, so a clock tie or regression never leaves a rewrite with its predecessor's time.
+#[test]
+fn a_rewrite_stamps_a_time_later_than_a_stored_time_ahead_of_the_clock() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("cancel"));
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(4102444800),
+           pending_terminal_reason = 'synthetic reason' WHERE id = '{RUN}'"
+    ));
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let (outcome, _) = record(&fixture, &pool, &cancel_intent(RUN));
+    drop(pool);
+    let stored = fixture.stored(
+        "SELECT json_build_object(
+                  'later', termination_requested_at > to_timestamp(4102444800))::text
+         FROM agent_runs WHERE id = $1",
+        RUN,
+    );
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Ok(IntentOutcome::Recorded(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(stored["later"], json!(true));
 }
 
 /// `_termination.py:49-52`: an empty prefix, or a stored result, leaves the result alone.

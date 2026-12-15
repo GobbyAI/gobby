@@ -274,6 +274,21 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.recovery:wake_replay_open",
         params={"held_session_ids": StrArray()},
     ),
+    DomainOp(
+        name="submit_live_wakes",
+        func="gobby.worker.mailbox:submit_live_wakes",
+        params={"session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="submit_notice_wakes",
+        func="gobby.worker.mailbox:submit_notice_wakes",
+        params={"session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="poll_live_wakes",
+        func="gobby.worker.mailbox:poll_live_wakes",
+        params={"job_id": Str()},
+    ),
     # Lifecycle ops of the Rust-mode supervisor. No float decoder exists, so a budget in
     # seconds travels as decimal text.
     DomainOp(
