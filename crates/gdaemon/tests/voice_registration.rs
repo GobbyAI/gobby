@@ -130,6 +130,76 @@ async fn voice_family_registers_dormant() {
     assert_status_proxies(&families, Arc::new(FamilyContext::unconfigured())).await;
 }
 
+#[tokio::test]
+async fn configured_native_voice_serves_status_without_proxying() {
+    let home = tempfile::tempdir().expect("voice fixture home");
+    let values = json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": false,
+        "voice.tts_enabled": false,
+    });
+    let (config_publisher, config) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::from_value(values).expect("fixture config")),
+    });
+    let context = Arc::new(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    }));
+    let families = voice_families();
+    let routes = native_routes();
+    start_families(
+        &activation_plan(&families, &routes),
+        &context,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("fixture family startup");
+
+    let (seen, mut requests) = unbounded_channel();
+    let proxy = listen(Router::new().fallback(proxy_response).with_state(seen)).await;
+    let auth =
+        AuthState::new("fixture-voice".into(), None, Default::default()).expect("fixture auth");
+    let mut state = FrontDoorState::new(proxy.address, BackendState::Down, Arc::new(auth));
+    state.context = context;
+    let table = RouteTable::new(&families, &routes, &state);
+    let reply = FrontDoor::new(state, table)
+        .handle(
+            Request::get(STATUS_PATH)
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .expect("status request"),
+            SocketAddr::from(([127, 0, 0, 1], 49152)),
+            false,
+        )
+        .await;
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        reply
+            .headers()
+            .get(SERVED_BY_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("gdaemon"),
+        "configured native Voice must serve status"
+    );
+    let body = reply.into_body().collect().await.expect("status body");
+    let status: Value = serde_json::from_slice(&body.to_bytes()).expect("JSON voice status");
+    assert_eq!(status["enabled"], json!(true));
+    assert_eq!(status["stt_enabled"], json!(false));
+    assert_eq!(status["tts_enabled"], json!(false));
+    assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+}
+
 // A complete, nonempty mono PCM16 WAV at 24 kHz, from three synthetic samples.
 const REFERENCE_WAV: &[u8] = b"RIFF\x2a\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x06\x00\x00\x00\x01\x00\x02\x00\x03\x00";
 const REFERENCE_TEXT: &str = "Reference transcript.";
