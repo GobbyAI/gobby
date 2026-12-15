@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from gobby.events.wake_batch import notice_dispatch
 from gobby.worker.gate import current_owner
 
 if TYPE_CHECKING:
@@ -26,12 +28,13 @@ class _WakeJob:
     expires_at: float = float("inf")
 
     async def run(
-        self, dispatcher: WakeDispatcher, session_ids: tuple[str, ...]
+        self, dispatcher: WakeDispatcher, session_ids: tuple[str, ...], notice: bool
     ) -> list[dict[str, Any]] | None:
         try:
-            if len(session_ids) == 1:
-                return [await dispatcher.dispatch_live_wake(session_ids[0])]
-            return await dispatcher.dispatch_live_wakes(list(session_ids))
+            with notice_dispatch() if notice else nullcontext():
+                if len(session_ids) == 1:
+                    return [await dispatcher.dispatch_live_wake(session_ids[0])]
+                return await dispatcher.dispatch_live_wakes(list(session_ids))
         except Exception:
             logger.exception("Live mailbox wake job failed")
             return None
@@ -44,6 +47,15 @@ _JOBS: WeakKeyDictionary[object, dict[str, _WakeJob]] = WeakKeyDictionary()
 
 def submit_live_wakes(*, session_ids: tuple[str, ...]) -> dict[str, str]:
     """Schedule wakes on the owner loop and return before dispatch does I/O."""
+    return _submit_wakes(session_ids, notice=False)
+
+
+def submit_notice_wakes(*, session_ids: tuple[str, ...]) -> dict[str, str]:
+    """Schedule wake delivery for a daemon-owned notice."""
+    return _submit_wakes(session_ids, notice=True)
+
+
+def _submit_wakes(session_ids: tuple[str, ...], *, notice: bool) -> dict[str, str]:
     owner = current_owner()
     jobs = _JOBS.setdefault(owner, {})
     now = monotonic()
@@ -53,7 +65,7 @@ def submit_live_wakes(*, session_ids: tuple[str, ...]) -> dict[str, str]:
         return {"status": "capacity"}
     ticket = str(uuid4())
     job = _WakeJob()
-    job.task = asyncio.create_task(job.run(owner.wake_dispatcher, session_ids))
+    job.task = asyncio.create_task(job.run(owner.wake_dispatcher, session_ids, notice))
     jobs[ticket] = job
     return {"status": "submitted", "job_id": ticket}
 
