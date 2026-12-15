@@ -16,7 +16,7 @@ use crate::registry::CLI_PROVIDERS;
 /// private.
 pub const RUNTIME_UNAVAILABLE: &str = "Provider runtime unavailable";
 
-const GENERIC_LOCAL_UNAVAILABLE_REASON: &str =
+pub(super) const GENERIC_LOCAL_UNAVAILABLE_REASON: &str =
     "Generic OpenAI-compatible endpoints are unavailable for web chat";
 
 /// The CLI providers in registry order, then one row per configured Chat Completions
@@ -24,6 +24,21 @@ const GENERIC_LOCAL_UNAVAILABLE_REASON: &str =
 /// executable identity read, runs as its own blocking job, so a slow probe delays neither
 /// the others nor the runtime.
 pub async fn provider_list_data(ai: &Arc<AiState>, health: &dyn WebChatHealth) -> Value {
+    let mut providers = cli_provider_rows(ai, health).await;
+    let endpoints = ai
+        .config()
+        .map(|config| config.generation_endpoints_in_order())
+        .unwrap_or_default();
+    providers.extend(
+        endpoints
+            .into_iter()
+            .filter(|(_, endpoint)| endpoint.wire_api == "chat-completions")
+            .map(|(name, endpoint)| endpoint_row(&name, &endpoint.protocol)),
+    );
+    json!({"providers": providers})
+}
+
+pub(super) async fn cli_provider_rows(ai: &Arc<AiState>, health: &dyn WebChatHealth) -> Vec<Value> {
     let probes = CLI_PROVIDERS.map(|(name, _)| {
         let ai = Arc::clone(ai);
         task::spawn_blocking(move || {
@@ -42,17 +57,7 @@ pub async fn provider_list_data(ai: &Arc<AiState>, health: &dyn WebChatHealth) -
         };
         providers.push(cli_row(health, name, display_name, path, agy));
     }
-    let endpoints = ai
-        .config()
-        .map(|config| config.generation_endpoints_in_order())
-        .unwrap_or_default();
-    providers.extend(
-        endpoints
-            .into_iter()
-            .filter(|(_, endpoint)| endpoint.wire_api == "chat-completions")
-            .map(|(name, endpoint)| endpoint_row(&name, &endpoint.protocol)),
-    );
-    json!({"providers": providers})
+    providers
 }
 
 fn cli_row(
@@ -113,7 +118,7 @@ fn endpoint_row(name: &str, protocol: &str) -> Value {
 }
 
 // Python's `local_provider_display_label`.
-fn local_provider_label(protocol: &str) -> &str {
+pub(super) fn local_provider_label(protocol: &str) -> &str {
     let protocol = protocol.trim();
     match protocol.to_lowercase().as_str() {
         "lmstudio" => "LM Studio",

@@ -13,32 +13,36 @@ use crate::event::HookEvent;
 use crate::normalize::pyre::py_strip;
 use crate::seams::CheckoutReads;
 
-/// One delivery's ownership reads, its admitted checkout and the tool directory.
+/// One delivery's ownership reads, its admitted checkout and the prepared event whose tool
+/// directory the facts read.
 pub(super) struct LentOwnership<'a> {
     reads: &'a dyn FactReads,
     project_path: String,
-    tool_cwd: Option<String>,
+    event: &'a HookEvent,
 }
 
 impl<'a> LentOwnership<'a> {
-    /// Resolve the tool directory of the prepared event only when the caller supplied reads.
-    pub(super) fn new(
-        given: DeliveryOwnership<'a>,
-        checkout: &mut CheckoutReads<'_, DeliveryNode>,
-        event: &HookEvent,
-    ) -> Self {
+    pub(super) fn new(given: DeliveryOwnership<'a>, event: &'a HookEvent) -> Self {
         Self {
             reads: given.reads,
             project_path: given.project_path,
-            tool_cwd: effective_tool_cwd(checkout, event),
+            event,
         }
     }
 
-    pub(super) fn host(&self) -> OwnershipHost<'_> {
+    /// The host, with the tool directory resolved now: only when the facts ask for it, past
+    /// their event, session and project gates, and only for a nonempty project path
+    /// (hooks.py:585-617).
+    pub(super) fn host(&self, checkout: &mut CheckoutReads<'_, DeliveryNode>) -> OwnershipHost<'_> {
+        let tool_cwd = if self.project_path.is_empty() {
+            None
+        } else {
+            effective_tool_cwd(checkout, self.event)
+        };
         OwnershipHost {
             reads: self.reads,
             project_path: Some(self.project_path.clone()),
-            tool_cwd: self.tool_cwd.clone(),
+            tool_cwd,
         }
     }
 }

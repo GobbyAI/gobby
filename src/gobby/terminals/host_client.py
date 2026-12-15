@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from gobby.terminals.host_events import HostEventStream, HostInventorySnapshot
+from gobby.terminals.host_events import HostEventStream, HostInventorySnapshot, decode_composer_gap
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     HostListRow,
@@ -255,6 +255,7 @@ class HostClient:
         )
         self.closed = False
         self.host_epoch: str | None = None
+        self.connection_id: str | None = None
         self._control_token: str | None = None
         self._protocol_version = CONTROL_PROTOCOL_VERSION
         self.next_seq = 1
@@ -470,6 +471,10 @@ class HostClient:
             request["operation_seq"] = self.next_seq if operation_seq is None else operation_seq
             return await self._roundtrip(request)
 
+    def _bind_connection(self, hello: dict[str, Any]) -> None:
+        connection = hello.get("connection_id")
+        self.connection_id = connection if isinstance(connection, str) and connection else None
+
     async def hello(self, protocol_version: int, control_token: str) -> HelloResult:
         payload = await self._roundtrip(
             {
@@ -481,6 +486,7 @@ class HostClient:
         self._protocol_version = protocol_version
         self._control_token = control_token
         self.host_epoch = str(payload.get("host_epoch", ""))
+        self._bind_connection(payload)
         raw_capabilities = payload.get("capabilities")
         frame_version = payload.get("frame_protocol_version")
         return HelloResult(
@@ -743,15 +749,28 @@ class HostClient:
         try:
             await client.hello(CONTROL_PROTOCOL_VERSION, control_token)
             subscribed = await client.subscribe_events(since)
+            epoch, seq = subscribed.get("epoch"), subscribed.get("seq")
+            gap = subscribed.get("gap")
+            if (
+                not isinstance(epoch, str)
+                or not epoch
+                or type(seq) is not int
+                or seq < 0
+                or not isinstance(gap, bool)
+            ):
+                raise HostDecodeError("invalid host event subscription")
+            floor = subscribed.get("composer_floor")
+            return HostEventStream(
+                client,
+                epoch=epoch,
+                seq=seq,
+                gap=gap,
+                composer_gap=decode_composer_gap(subscribed.get("composer_gap"), since, seq),
+                composer_floor=floor if type(floor) is int and floor >= 0 else None,
+            )
         except BaseException:
             await client.close()
             raise
-        return HostEventStream(
-            client,
-            epoch=str(subscribed["epoch"]),
-            seq=int(subscribed["seq"]),
-            gap=bool(subscribed.get("gap", False)),
-        )
 
     async def reconnect(self, socket_path: Path, expected_epoch: str | None = None) -> str:
         # The operation lock is taken first, in the same order _mutating_roundtrip
@@ -759,6 +778,7 @@ class HostClient:
         # connection while this resets the sequence space for the new one.
         async with self._operation_lock, self._lifecycle_lock:
             await self._close_generation("control connection replaced")
+            self.connection_id = None
             try:
                 reader, writer = await asyncio.open_unix_connection(
                     path=str(socket_path), limit=MAX_CONTROL_LINE + 1
@@ -781,6 +801,7 @@ class HostClient:
                 )
                 hello = await hello_future
                 self.raise_for_payload(hello)
+                self._bind_connection(hello)
             ping_future = await self._begin_request({"method": "ping"})
             ping = self.require_ping(await ping_future)
             epoch = str(ping["host_epoch"])

@@ -21,6 +21,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::analyzer::{HandoffContext, extract_handoff_context};
 use gobby_sessions::analyzer_turns::analyzer_turns;
+use gobby_sessions::owner::{
+    OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
+    OwnerUnavailable, owner_unavailable_message,
+};
 use gobby_sessions::ports::{
     DefinitionCapabilities, SummaryJoinObserver, SummaryJoinPort, SummaryModel,
     SummaryModelFailure, SummaryModelPort, SummaryModelRequest,
@@ -1641,48 +1645,235 @@ fn generation_guards_match_python() -> Result<()> {
     })
 }
 
-/// Python's route refuses another machine's session before generation (`analytics.py`,
-/// `require_local_session_ownership`), with no model call.
+/// A doubled owner channel: it records every forwarded request and answers each with
+/// `reply`, or `OwnerUnavailable` when `reply` is `None`.
+struct OwnerDouble {
+    summaries: Mutex<Vec<OwnerSummary>>,
+    reply: Option<OwnerReply>,
+}
+
+impl OwnerDouble {
+    fn new(reply: Option<OwnerReply>) -> Arc<Self> {
+        Arc::new(Self {
+            summaries: Mutex::new(Vec::new()),
+            reply,
+        })
+    }
+
+    fn summaries(&self) -> Vec<OwnerSummary> {
+        self.summaries.lock().expect("forwarded summaries").clone()
+    }
+}
+
+impl OwnerChannel for OwnerDouble {
+    fn session_commits(
+        &self,
+        _request: OwnerCommits,
+    ) -> BoxFut<'_, Result<Value, OwnerUnavailable>> {
+        Box::pin(async { Err(OwnerUnavailable) })
+    }
+
+    fn session_messages(
+        &self,
+        _request: OwnerMessages,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        Box::pin(async { Err(OwnerUnavailable) })
+    }
+
+    fn generate_summary(
+        &self,
+        request: OwnerSummary,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        self.summaries
+            .lock()
+            .expect("forwarded summaries")
+            .push(request);
+        let reply = self.reply.clone().ok_or(OwnerUnavailable);
+        Box::pin(async move { reply })
+    }
+}
+
+/// `route_services` with an owner channel bound in the family extensions.
+fn owner_route_services(
+    pool: &Arc<Pool>,
+    home: &RouteHome,
+    model: Arc<ModelDouble>,
+    channel: Option<Arc<OwnerDouble>>,
+) -> RouteHost {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(home.transcripts(pool));
+    extensions.insert(SummaryModelPort(Arc::new(ModelForward(model))));
+    if let Some(channel) = channel {
+        extensions.insert(OwnerChannelPort(channel));
+    }
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(SilentPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(pool)),
+        config,
+        home: home.0.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    RouteHost(SessionServices::from_context(&context))
+}
+
+async fn seed_remote_session(pool: &Pool) -> Result<()> {
+    let remote = Uuid::parse_str(REMOTE_MACHINE)?;
+    let id = Uuid::parse_str(REMOTE_SESSION)?;
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ($1, 'remote-summary-owner', $2)",
+            &[&remote, &USER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                 status)
+             VALUES ($1, $2, $3, 'claude', $4, 33, 'active')",
+            &[&id, &id.to_string(), &remote, &PROJECT],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Plan 4.1.2, Debt B9 (waiver `sessions.http-generate-summary.remote-owner-served`): where
+/// Python refuses another machine's session with 403, the route forwards the request, body
+/// included, to the owning machine and answers with the owner's reply. This machine calls
+/// no model and writes nothing.
 #[test]
-fn generate_summary_refuses_a_remote_owner() -> Result<()> {
+fn generate_summary_serves_a_remote_owner() -> Result<()> {
     let home = RouteHome::new()?;
     with_session("active", async |pool| {
         let pool = Arc::new(pool);
-        let remote = Uuid::parse_str(REMOTE_MACHINE)?;
-        let id = Uuid::parse_str(REMOTE_SESSION)?;
-        let client = pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO machines (id, hostname, owner_user_id)
-                 VALUES ($1, 'remote-summary-owner', $2)",
-                &[&remote, &USER],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
-                     status)
-                 VALUES ($1, $2, $3, 'claude', $4, 33, 'active')",
-                &[&id, &id.to_string(), &remote, &PROJECT],
-            )
-            .await?;
-        drop(client);
+        seed_remote_session(&pool).await?;
+        let owner_body = json!({"status": "success", "summary_markdown": "Owner summary.",
+            "result": {"success": true, "session_id": REMOTE_SESSION}, "response_time_ms": 7});
+        let channel = OwnerDouble::new(Some(OwnerReply {
+            status: 200,
+            body: owner_body.clone(),
+        }));
         let model = ModelDouble::new(Script::Fail);
-        let router = route(route_services(&pool, &home, Some(Arc::clone(&model)), None));
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&channel)),
+        ));
+        let body = json!({"notes": "Remote note.", "persist": false});
+        assert_eq!(
+            post_body(&router, REMOTE_SESSION, body.clone()).await?,
+            (200, owner_body.clone()),
+            "the owner's answer is relayed"
+        );
+        // Without a body the request is forwarded without one.
+        assert_eq!(
+            post(&router, REMOTE_SESSION).await?,
+            (200, owner_body),
+            "the owner's answer is relayed"
+        );
+        let (machine_id, session_id) = (
+            Uuid::parse_str(REMOTE_MACHINE)?,
+            Uuid::parse_str(REMOTE_SESSION)?,
+        );
+        assert_eq!(
+            channel.summaries(),
+            vec![
+                OwnerSummary {
+                    machine_id,
+                    session_id,
+                    body: body.to_string().into_bytes(),
+                    content_type: Some("application/json".into()),
+                },
+                OwnerSummary {
+                    machine_id,
+                    session_id,
+                    body: Vec::new(),
+                    content_type: None,
+                },
+            ]
+        );
+        // The owner's status is relayed too, not only a success.
+        let refusing = OwnerDouble::new(Some(OwnerReply {
+            status: 422,
+            body: json!({"detail": "Unable to generate a valid session summary"}),
+        }));
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&refusing)),
+        ));
         assert_eq!(
             post(&router, REMOTE_SESSION).await?,
             (
-                403,
-                json!({"detail": format!(
-                    "Session {REMOTE_SESSION} belongs to remote machine {REMOTE_MACHINE}; \
-                     local machine is {MACHINE}"
-                )})
+                422,
+                json!({"detail": "Unable to generate a valid session summary"})
             )
         );
-        assert!(model.calls().is_empty(), "no model call for a remote owner");
+        assert!(
+            model.calls().is_empty(),
+            "no local model call for a remote owner"
+        );
         assert_eq!(
-            summary_state(&pool, REMOTE_SESSION).await?["summary_markdown"],
-            Value::Null
+            summary_state(&pool, REMOTE_SESSION).await?,
+            untouched_summary(),
+            "no local write for a remote owner"
+        );
+        Ok(())
+    })
+}
+
+/// An owner the hub cannot reach, or no owner channel at all, fails explicitly with 503 and
+/// is never served from this machine.
+#[test]
+fn generate_summary_refuses_an_unreachable_owner() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_remote_session(&pool).await?;
+        let unavailable = (
+            503,
+            json!({"detail": owner_unavailable_message(
+                Uuid::parse_str(REMOTE_SESSION)?,
+                Uuid::parse_str(REMOTE_MACHINE)?,
+            )}),
+        );
+        let model = ModelDouble::new(Script::Fail);
+        let offline = OwnerDouble::new(None);
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&offline)),
+        ));
+        assert_eq!(
+            post(&router, REMOTE_SESSION).await?,
+            unavailable,
+            "an offline owner fails explicitly"
+        );
+        assert_eq!(offline.summaries().len(), 1, "the owner was asked");
+        let unbound = route(owner_route_services(&pool, &home, Arc::clone(&model), None));
+        assert_eq!(
+            post(&unbound, REMOTE_SESSION).await?,
+            unavailable,
+            "no owner channel fails explicitly"
+        );
+        assert!(
+            model.calls().is_empty(),
+            "no local model call for a remote owner"
+        );
+        assert_eq!(
+            summary_state(&pool, REMOTE_SESSION).await?,
+            untouched_summary()
         );
         Ok(())
     })

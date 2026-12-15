@@ -27,8 +27,8 @@ use gobby_ingress::{
 };
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::{
-    engine::driver::{PassProject, RuleDriver},
-    event::{HookEvent, HookResponse},
+    engine::driver::{DriverError, PassProject, RuleDriver},
+    event::{HookEvent, HookEventType, HookResponse},
 };
 use uuid::Uuid;
 
@@ -67,7 +67,9 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        Box::pin(async move {
+        let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
+        let deadline = delivery.deadline;
+        let dispatch = async move {
             self.check_explicit_session_scope(delivery.event, delivery.scope, delivery.caller)
                 .await?;
 
@@ -116,6 +118,14 @@ impl HookDispatchComposition<'_> {
                 admission: &mut *delivery.admission,
             };
             manager.dispatch(&ports, delivery).await
+        };
+        if !before_tool {
+            return Box::pin(dispatch);
+        }
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline.into(), dispatch)
+                .await
+                .unwrap_or(Err(DispatchError::Rule(DriverError::DeadlineExceeded)))
         })
     }
 

@@ -24,6 +24,8 @@ pub fn assignment_notifier(
         pool: Arc::clone(&pool),
         #[cfg(unix)]
         worker_ops,
+        #[cfg(unix)]
+        notice: false,
     };
     let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), Arc::new(wake)));
     AssignmentNotifierPort(Arc::new(MailboxAssignment {
