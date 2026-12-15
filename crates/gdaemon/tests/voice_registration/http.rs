@@ -1,0 +1,469 @@
+//! Voice status and multipart HTTP parity through the native front door.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::State;
+use axum::http::header::{CONTENT_TYPE, HeaderValue, LOCATION};
+use axum::http::{Method, Request, Response, StatusCode};
+use bytes::Bytes;
+use gobby_core::admission::AgentClaims;
+use gobby_core::family::ConfigEpoch;
+use gobby_core::grant::AiCapability;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::health::SERVED_BY_HEADER;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use super::{
+    REFERENCE_TEXT, STATUS_MACHINE, STATUS_PATH, STATUS_PROJECT, StatusFixture, bound_status,
+    listen, status_grant, status_json, voice_http_fixture,
+};
+
+const TRANSCRIBE: &str = "/api/voice/transcribe";
+const BOUNDARY: &str = "voice-http-fixture";
+const MULTIPART: &str = "multipart/form-data; boundary=voice-http-fixture";
+
+fn active_config(values: Value) -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(values.as_object().expect("fixture config object").clone()),
+    }
+}
+
+fn voice_config(max_bytes: usize, provider: SocketAddr) -> ConfigEpoch {
+    audio_config(max_bytes, &[audio_binding("remote-stt", provider, false)])
+}
+
+fn audio_config(max_bytes: usize, bindings: &[Value]) -> ConfigEpoch {
+    active_config(json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": false,
+        "voice.tts_enabled": false,
+        "voice.openai_compatible_audio": bindings,
+        "chat.attachment_max_file_bytes": max_bytes,
+    }))
+}
+
+fn audio_binding(provider: &str, address: SocketAddr, translate: bool) -> Value {
+    json!({
+        "provider": provider,
+        "url": format!("http://{address}/v1"),
+        "model": "remote-audio-model",
+        "transcription_enabled": true,
+        "translation_enabled": translate,
+    })
+}
+
+fn multipart(audio: Option<&[u8]>, fields: &[(&str, &str)]) -> Body {
+    let mut body = Vec::new();
+    if let Some(audio) = audio {
+        let prefix = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.webm\"\r\n\
+             Content-Type: audio/webm\r\n\r\n"
+        );
+        body.extend_from_slice(prefix.as_bytes());
+        body.extend_from_slice(audio);
+        body.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    Body::from(body)
+}
+
+async fn transcribe(fixture: &StatusFixture, grant: &str, audio: Option<&[u8]>) -> Response<Body> {
+    submit_audio(fixture, grant, audio, &[]).await
+}
+
+async fn submit_audio(
+    fixture: &StatusFixture,
+    grant: &str,
+    audio: Option<&[u8]>,
+    fields: &[(&str, &str)],
+) -> Response<Body> {
+    fixture
+        .send(
+            Request::post(TRANSCRIBE).header(CONTENT_TYPE, MULTIPART),
+            multipart(audio, fields),
+            Some(&fixture.key),
+            Some(grant),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn scoped_status_reports_full_audio_capabilities() {
+    let mut fixture = voice_http_fixture(
+        Some(bound_status()),
+        voice_config(4, ([127, 0, 0, 1], 9).into()),
+        |state| state,
+    )
+    .await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = fixture
+        .send(
+            Request::get(format!("{STATUS_PATH}?want_stt=1&want_tts=no")),
+            Body::empty(),
+            Some(&fixture.key),
+            Some(&grant),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        reply.headers().get(SERVED_BY_HEADER),
+        Some(&HeaderValue::from_static("gdaemon"))
+    );
+    assert_eq!(
+        status_json(reply).await,
+        json!({
+            "enabled": true,
+            "stt_enabled": false,
+            "stt_available": false,
+            "stt_reason": "STT disabled in config",
+            "whisper_model": "base",
+            "stt_warmup_status": "idle",
+            "stt_warmup_error": "",
+            "tts_enabled": false,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": false,
+            "tts_provider": "crane",
+            "tts_available": false,
+            "tts_reason": "TTS disabled in config",
+            "tts_backend_kind": "embedded",
+            "tts_capabilities": {
+                "supports_reference_audio": false,
+                "supports_reference_text": false,
+                "supports_streaming": false,
+                "supports_voice_cloning": false,
+            },
+            "transcription_enabled": true,
+            "translation_enabled": false,
+        })
+    );
+
+    let invalid = fixture
+        .send(
+            Request::get(format!("{STATUS_PATH}?want_stt=invalid")),
+            Body::empty(),
+            Some(&fixture.key),
+            Some(&grant),
+        )
+        .await;
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid = status_json(invalid).await;
+    assert_eq!(invalid["detail"][0]["type"], json!("bool_parsing"));
+    assert_eq!(invalid["detail"][0]["loc"], json!(["query", "want_stt"]));
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn transcribe_missing_file_matches_fastapi() {
+    let mut fixture = voice_http_fixture(
+        Some(bound_status()),
+        voice_config(4, ([127, 0, 0, 1], 9).into()),
+        |state| state,
+    )
+    .await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = transcribe(&fixture, &grant, None).await;
+    assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        status_json(reply).await,
+        json!({"detail": [{"type": "missing", "loc": ["body", "file"], "msg": "Field required", "input": null}]})
+    );
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+type ProviderCall = (Method, String, Bytes);
+
+#[derive(Clone)]
+struct AudioProvider {
+    seen: UnboundedSender<ProviderCall>,
+    status: StatusCode,
+}
+
+fn audio_provider_router(seen: UnboundedSender<ProviderCall>, status: StatusCode) -> Router {
+    Router::new()
+        .fallback(audio_provider)
+        .with_state(AudioProvider { seen, status })
+}
+
+async fn audio_provider(
+    State(provider): State<AudioProvider>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, 3 * 1024 * 1024)
+        .await
+        .expect("fixture upload");
+    provider
+        .seen
+        .send((parts.method, parts.uri.path().to_owned(), bytes))
+        .expect("fixture provider observer");
+    let mut reply = Response::builder()
+        .status(provider.status)
+        .header(CONTENT_TYPE, "application/json");
+    if provider.status.is_redirection() {
+        reply = reply.header(LOCATION, "/must-not-follow");
+    }
+    let payload = if provider.status.is_success() {
+        json!({"text": REFERENCE_TEXT})
+    } else {
+        json!({"error": "fixture-upstream-detail"})
+    };
+    reply
+        .body(Body::from(payload.to_string()))
+        .expect("fixture provider reply")
+}
+
+#[tokio::test]
+async fn bounded_upload_and_fastapi_envelopes() {
+    let (seen, mut calls) = unbounded_channel();
+    let provider = listen(audio_provider_router(seen, StatusCode::OK)).await;
+    let limit = 2 * 1024 * 1024 + 1;
+    let mut accepted = voice_http_fixture(
+        Some(bound_status()),
+        voice_config(limit, provider.address),
+        |state| state,
+    )
+    .await;
+    let mut refused = voice_http_fixture(
+        Some(bound_status()),
+        voice_config(limit - 1, provider.address),
+        |state| state,
+    )
+    .await;
+    let audio = vec![b'x'; limit];
+    let grant = status_grant(AiCapability::Daemon {});
+    let at_limit = transcribe(&accepted, &grant, Some(&audio)).await;
+    let over_limit = transcribe(&refused, &grant, Some(&audio)).await;
+    assert_eq!(
+        [at_limit.status(), over_limit.status()],
+        [StatusCode::OK, StatusCode::PAYLOAD_TOO_LARGE]
+    );
+    assert_eq!(
+        status_json(over_limit).await,
+        json!({"detail": format!("Audio exceeds {} byte limit", limit - 1)})
+    );
+    assert_eq!(
+        status_json(at_limit).await,
+        json!({
+            "text": REFERENCE_TEXT, "segments": [], "language": null, "task": "transcribe",
+            "bytes": limit, "content_type": "audio/webm", "capability": "audio_transcribe",
+            "provider": "remote-stt", "model": "remote-audio-model"
+        })
+    );
+    let (method, path, body) = calls.try_recv().expect("one provider upload at the limit");
+    assert_eq!(
+        (method, path.as_str()),
+        (Method::POST, "/v1/audio/transcriptions")
+    );
+    assert!(body.windows(audio.len()).any(|window| window == audio));
+    assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(accepted.requests.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(refused.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn selection_fallback_and_secret_fail_closed() {
+    let (seen_first, mut first_calls) = unbounded_channel();
+    let (seen_second, mut second_calls) = unbounded_channel();
+    let first = listen(audio_provider_router(seen_first, StatusCode::OK)).await;
+    let second = listen(audio_provider_router(seen_second, StatusCode::OK)).await;
+    let mut bindings = [
+        audio_binding("first", first.address, true),
+        audio_binding("second", second.address, true),
+    ];
+    let fixture = voice_http_fixture(Some(bound_status()), audio_config(32, &bindings), |state| {
+        state
+    })
+    .await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let language = ("language", "fr-FR");
+    let prompt = ("prompt", "fixture vocabulary");
+    for (capability, path) in [
+        ("audio_transcribe", "/v1/audio/transcriptions"),
+        ("audio_translate", "/v1/audio/translations"),
+    ] {
+        let reply = submit_audio(
+            &fixture,
+            &grant,
+            Some(b"fixture audio"),
+            &[("capability", capability), language, prompt],
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            reply.headers().get(SERVED_BY_HEADER),
+            Some(&HeaderValue::from_static("gdaemon"))
+        );
+        let result = status_json(reply).await;
+        assert_eq!(result["provider"], json!("first"));
+        assert_eq!(result["capability"], json!(capability));
+        let (method, observed_path, body) =
+            first_calls.try_recv().expect("first available binding");
+        assert_eq!((method, observed_path.as_str()), (Method::POST, path));
+        let form = std::str::from_utf8(&body).expect("fixture multipart text");
+        assert_eq!(
+            form.contains("name=\"language\""),
+            capability == "audio_transcribe"
+        );
+        assert_eq!(form.contains(language.1), capability == "audio_transcribe");
+        assert!(form.contains(prompt.1));
+        assert!(form.contains("verbose_json"));
+        assert!(matches!(first_calls.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second_calls.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    bindings[1]["api_key"] = json!("$secret:voice-fixture-absent");
+    let denied = voice_http_fixture(Some(bound_status()), audio_config(32, &bindings), |state| {
+        state
+    })
+    .await;
+    let reply = transcribe(&denied, &grant, Some(b"fixture audio")).await;
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(status_json(reply).await["text"], json!(""));
+    assert!(matches!(first_calls.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(second_calls.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn provider_errors_keep_class_without_details() {
+    let (seen_second, mut second_calls) = unbounded_channel();
+    let second = listen(audio_provider_router(seen_second, StatusCode::OK)).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    for status in [StatusCode::TEMPORARY_REDIRECT, StatusCode::BAD_GATEWAY] {
+        let (seen_first, mut first_calls) = unbounded_channel();
+        let first = listen(audio_provider_router(seen_first, status)).await;
+        let bindings = [
+            audio_binding("first", first.address, false),
+            audio_binding("second", second.address, false),
+        ];
+        let fixture =
+            voice_http_fixture(Some(bound_status()), audio_config(32, &bindings), |state| {
+                state
+            })
+            .await;
+        let reply = transcribe(&fixture, &grant, Some(b"fixture audio")).await;
+        assert_eq!(reply.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            status_json(reply).await,
+            json!({"error": "Transcription failed", "text": ""})
+        );
+        let (_, path, _) = first_calls.try_recv().expect("one upstream attempt");
+        assert_eq!(path, "/v1/audio/transcriptions");
+        assert!(matches!(first_calls.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second_calls.try_recv(), Err(TryRecvError::Empty)));
+    }
+}
+
+#[tokio::test]
+async fn legacy_chatterbox_keys_parse_without_effect() {
+    let base = json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": false,
+        "voice.tts_enabled": false,
+        "voice.tts_provider": "chatterbox",
+    });
+    let mut with_legacy = base.clone();
+    with_legacy["voice.tts_mps_memory_limit_gb"] = json!(8.0);
+    with_legacy["voice.tts_temperature"] = json!(0.8);
+    with_legacy["voice.tts_chatterbox_max_generation_tokens"] = json!(733);
+    let grant = status_grant(AiCapability::Daemon {});
+    let mut results = Vec::new();
+    for config in [base, with_legacy] {
+        let mut fixture =
+            voice_http_fixture(Some(bound_status()), active_config(config), |state| state).await;
+        let reply = fixture
+            .send(
+                Request::get(format!("{STATUS_PATH}?want_stt=no&want_tts=no")),
+                Body::empty(),
+                Some(&fixture.key),
+                Some(&grant),
+            )
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            reply.headers().get(SERVED_BY_HEADER),
+            Some(&HeaderValue::from_static("gdaemon"))
+        );
+        assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+        results.push(status_json(reply).await);
+    }
+    assert_eq!(results[0]["tts_provider"], json!("chatterbox"));
+    assert_eq!(results[0], results[1]);
+}
+
+struct LiveProject;
+
+impl CapabilityLiveness for LiveProject {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { claims.project_id == STATUS_PROJECT })
+    }
+}
+
+#[tokio::test]
+async fn confined_status_public_post_refused() {
+    let browsers = Arc::new(BrowserTestingRegistry::new());
+    let token = browsers.mint(
+        "fixture-user",
+        &AgentClaims {
+            kind: "agent_run".into(),
+            session_id: "voice-fixture-session".into(),
+            project_id: STATUS_PROJECT.into(),
+            machine_id: STATUS_MACHINE.into(),
+            agent_run_id: Some("voice-fixture-run".into()),
+            managed_execution_id: None,
+            iat: 0,
+            exp: 0,
+        },
+    );
+    let mut fixture =
+        voice_http_fixture(Some(bound_status()), ConfigEpoch::unpublished(), |state| {
+            state.with_browser_testing(BrowserTestingOwner::Native, browsers, Arc::new(LiveProject))
+        })
+        .await;
+    let cookie = format!("gobby_session={token}");
+    let status = fixture
+        .send(
+            Request::get(STATUS_PATH).header("cookie", &cookie),
+            Body::empty(),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(
+        status.headers().get(SERVED_BY_HEADER),
+        Some(&HeaderValue::from_static("gdaemon"))
+    );
+    let upload = fixture
+        .send(
+            Request::post(TRANSCRIBE).header("cookie", &cookie),
+            Body::empty(),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(upload.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_json(upload).await["code"],
+        json!("browser_authority_refused")
+    );
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
