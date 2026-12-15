@@ -52,11 +52,16 @@ def init_project_purge(
     projects: ProjectStorage,
     cron_storage: CronJobStorage,
     cron_executor: CronExecutor,
+    native_cron_handlers: frozenset[str] = frozenset(),
 ) -> None:
     """Register project cleanup against shared code, memory and graph services."""
     try:
         from gobby.code_index.gcode_gateway import GcodeGateway
-        from gobby.projects.purge import ProjectPurgeService, register_project_purge_cron
+        from gobby.projects.purge import (
+            PROJECT_PURGE_HANDLER_NAME,
+            ProjectPurgeService,
+            register_project_purge_cron,
+        )
         from gobby.storage.projects import GLOBAL_PROJECT_ID
 
         runner.project_purge_service = ProjectPurgeService(
@@ -73,13 +78,14 @@ def init_project_purge(
                 getattr(runner, "code_indexer", None), "launch_factory", None
             ),
         )
-        register_project_purge_cron(
-            cron_storage,
-            cron_executor,
-            runner.project_purge_service,
-            project_id=GLOBAL_PROJECT_ID,
-        )
-        logger.debug("Project purge cron handler registered")
+        if PROJECT_PURGE_HANDLER_NAME not in native_cron_handlers:
+            register_project_purge_cron(
+                cron_storage,
+                cron_executor,
+                runner.project_purge_service,
+                project_id=GLOBAL_PROJECT_ID,
+            )
+            logger.debug("Project purge cron handler registered")
     except Exception:
         runner.project_purge_service = None
         mark_service_degraded(runner, "project_purge_service")

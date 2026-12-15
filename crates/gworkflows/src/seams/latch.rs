@@ -78,6 +78,11 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
         self.machine_id
     }
 
+    /// The code this delivery's reads latched on, if any.
+    pub(super) fn latched(&self) -> Option<&CheckoutReadCode> {
+        self.latched.as_ref()
+    }
+
     /// `path_facts`: only paths the memo lacks are queried; the node fills one reply
     /// budget in request order, so entries it cut are asked again until all are answered.
     pub(super) fn path_facts(

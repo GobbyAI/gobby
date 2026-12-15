@@ -36,6 +36,9 @@ use tower_service::Service;
 
 use super::fixture_database::migrated_database;
 
+#[path = "sessions_lookup/task_pass.rs"]
+mod task_pass;
+
 const PROJECT: &str = "51000000-0000-4000-8000-000000000001";
 const AWAY: &str = "51000000-0000-4000-8000-000000000002";
 const SESSION: &str = "52000000-0000-4000-8000-000000000001";

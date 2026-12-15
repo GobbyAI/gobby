@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::mcp::ToolContext;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
+use gobby_skills::delivery::{Completion, DeliveryTool};
 use gobby_skills::model::{RegistryEvent, SkillUpdate};
 use gobby_skills::registry::Registry;
 use gobby_test_support::database::{RunDatabase, start_run_database};
@@ -424,4 +426,187 @@ async fn delivery_lookup_misses_answer_none_born_passing() -> Result<()> {
         .collect();
     assert_eq!(lookups(&registry, &cases).await?, expected);
     Ok(())
+}
+
+#[tokio::test]
+async fn embedded_delivery_uses_owner_provenance_for_reference() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("snapshot-project").await?;
+    let name = "snapshot-guide";
+    let global = fixture.skill(name, None).await?;
+    let external = fixture.skill(name, Some(project)).await?;
+    fixture.file(global).await?;
+    fixture.file(external).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET source_type = 'zip' WHERE id = $1",
+            &[&external],
+        )
+        .await?;
+    let registry = fixture.registry(|_| {})?;
+    let context = ToolContext {
+        project_id: Some(project.to_string()),
+        ..ToolContext::default()
+    };
+    let request = json!({"name": name, "path": "guide.md", "brief": false});
+    let snapshot = registry
+        .delivery_snapshot(&context, name)
+        .await?
+        .expect("the caller's project skill has a delivery snapshot");
+    let deliver = |snapshot: &gobby_skills::delivery::DeliverySnapshot| {
+        snapshot.deliver(DeliveryTool::Reference, &request, |_| Ok(()), |_| {})
+    };
+    assert_eq!(
+        deliver(&snapshot)["result"]["file"]["skill_id"],
+        external.to_string()
+    );
+
+    // The scanner receives the whole stored companion, even for the first page.
+    let large_reference = "a".repeat(10 * 1024 * 1024 + 1);
+    registry
+        .write_file(Some(project), external, "guide.md", &large_reference)
+        .await?;
+    let updated = registry
+        .delivery_snapshot(&context, name)
+        .await?
+        .expect("the updated skill has a delivery snapshot");
+    assert_eq!(deliver(&updated)["error_code"], "security_scan_failed");
+    assert_eq!(deliver(&snapshot)["result"]["file"]["content"], "a");
+
+    let global_snapshot = registry
+        .delivery_snapshot(&ToolContext::default(), name)
+        .await?
+        .expect("the unscoped lookup selects the global skill");
+    assert_eq!(
+        deliver(&global_snapshot)["result"]["file"]["skill_id"],
+        global.to_string()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_completion_rolls_back_usage_ledgers_and_level() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("completion-project").await?;
+    let user = Uuid::new_v4();
+    let machine = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'completion@example.test', 'Completion fixture', 'fixture')",
+            &[&user],
+        )
+        .await?;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&machine, &user],
+        )
+        .await?;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+         VALUES ($1, 'completion-session', $2, 'codex', $3)",
+            &[&session, &machine, &project],
+        )
+        .await?;
+    let initial = json!({"loaded_skills": ["previous"], "other": "preserved"});
+    fixture
+        .client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&session, &initial],
+        )
+        .await?;
+    fixture
+        .client
+        .batch_execute(
+            "ALTER TABLE session_variables ADD CONSTRAINT reject_fixture_level
+         CHECK (NOT (variables ? 'stage_zeta_level'))",
+        )
+        .await?;
+
+    let completed = [
+        Completion {
+            identity: "stage-zeta",
+            level: Some("full"),
+        },
+        Completion {
+            identity: "stage-zeta:references/guide.md",
+            level: None,
+        },
+        Completion {
+            identity: "stage-alpha",
+            level: None,
+        },
+        Completion {
+            identity: "stage-alpha:references/start.md",
+            level: None,
+        },
+    ];
+    let registry = fixture.registry(|_| {})?;
+    let refused = registry
+        .record_delivery_completion(session, &completed)
+        .await;
+    assert!(
+        refused.is_err(),
+        "the level constraint must reject the completion"
+    );
+    assert_eq!(
+        completion_state(&fixture.client, session).await?,
+        (vec![], initial)
+    );
+
+    fixture
+        .client
+        .batch_execute("ALTER TABLE session_variables DROP CONSTRAINT reject_fixture_level")
+        .await?;
+    registry
+        .record_delivery_completion(session, &completed)
+        .await?;
+    registry
+        .record_delivery_completion(session, &completed)
+        .await?;
+    assert_eq!(
+        completion_state(&fixture.client, session).await?,
+        (
+            vec!["stage-zeta".to_owned(), "stage-alpha".to_owned()],
+            json!({
+                "loaded_skills": ["previous", "stage-zeta", "stage-alpha"],
+                "loaded_skill_references": ["stage-zeta:references/guide.md", "stage-alpha:references/start.md"],
+                "stage_zeta_level": "full",
+                "other": "preserved",
+            }),
+        ),
+    );
+    Ok(())
+}
+
+async fn completion_state(client: &Client, session: Uuid) -> Result<(Vec<String>, Value)> {
+    let used = client
+        .query(
+            "SELECT skill_name FROM session_skills WHERE session_id = $1 ORDER BY id",
+            &[&session],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    let variables = client
+        .query_one(
+            "SELECT variables FROM session_variables WHERE session_id = $1",
+            &[&session],
+        )
+        .await?
+        .get(0);
+    Ok((used, variables))
 }

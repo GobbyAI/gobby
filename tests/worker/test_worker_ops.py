@@ -244,6 +244,8 @@ def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
     assert set(ops.OPS) == {
         "mcp_tool_policy",
+        "release_composer",
+        "finalize_resume_handoff",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
@@ -295,6 +297,13 @@ def test_op_table_at_this_head() -> None:
         # The communications slot of the recovery order and its inbound open.
         "services.communications_start",
         "services.communications_inbound_open",
+        # The communications domain ops.
+        "communications.session_status_transition",
+        "communications.mirror_session_message",
+        "communications.retry_transcript_deliveries",
+        "communications.transcript_mirror_start_offset",
+        "communications.hold_transcript_message",
+        "communications.get_transcript_delivery",
         # The lifecycle ops: DAEMON BACK, the restart start proof and managed activation.
         "restart_notice",
         "restart_start_proof",
@@ -309,7 +318,22 @@ def test_op_table_at_this_head() -> None:
         "recipient_policy",
         "capture_terminal",
         "write_terminal",
+        # The native completion deliverer's two delivery ops.
+        "agents.deliver_existing_terminal_run",
+        "agents.deliver_composed_terminal_run",
     }
+
+
+def test_provisional_resume_finalization_op_accepts_only_handoff_ids() -> None:
+    registration = ops.OPS.get("finalize_resume_handoff")
+
+    assert registration is not None
+    assert set(registration.params) == {
+        "original_run_id",
+        "successor_run_id",
+        "child_session_id",
+    }
+    assert inspect.iscoroutinefunction(resolve(registration))
 
 
 def test_a_var_keyword_op_is_refused_at_registration() -> None:

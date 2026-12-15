@@ -130,6 +130,14 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             .then_some(self.delivery_cwd)
     }
 
+    /// The code a failed node read latched these reads on; a hub-local delivery never latches.
+    pub(crate) fn latched(&self) -> Option<CheckoutReadCode> {
+        match &self.checkout {
+            Checkout::Local(_) => None,
+            Checkout::Remote(node) => node.latched().cloned(),
+        }
+    }
+
     /// Match the checkout's reported project to the admission's project before using its root.
     pub(crate) fn admitted_project_root(
         &mut self,

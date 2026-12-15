@@ -2,7 +2,11 @@
 //! store and lifecycle over the run database, and the session status sink. The seams with no
 //! production owner yet are test fixtures here and nowhere else.
 
-use std::collections::BTreeSet;
+#[path = "hooks_policy/observer_host.rs"]
+mod observer_host;
+
+use std::collections::{BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
 use gobby_core::family::{
-    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
-    FramePublisher, PublishRefused, config_channel,
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices,
+    Extensions as ContextExtensions, FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -21,10 +25,12 @@ use gobby_daemon::front_door::hook_execution::{
     CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PendingToolContexts, PolicySeams, adapter_execution, rule_pass, status_sink,
+    PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
 };
+use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
@@ -42,22 +48,19 @@ use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
-use gobby_workflows::engine::lifecycle::{ProxyHooks, ProxyResult};
-use gobby_workflows::engine::observers::{
-    ClaimRepair, ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow,
-    VariableMutator,
-};
+use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tempfile::TempDir;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Checkouts, Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, admitted, uuid,
+    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, uuid,
 };
 
 const BLOCK_RULE: &str = "fixture-policy-block-read";
@@ -97,7 +100,12 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
     seed_rules(&hub)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let context = context(&hub, &frames, &worker, passes.hook)?;
     let port = adapter_execution(context.clone());
 
@@ -279,7 +287,12 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
             "reason": BLOCK_REASON,
         }]}),
     )?;
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let gateway = Arc::clone(&passes.gateway);
     let driver = Arc::clone(&passes.hook.driver);
     let worker = Arc::new(Mutex::new(Vec::new()));
@@ -367,6 +380,75 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
     Ok(())
 }
 
+/// The rule pass reads the rule config from the published config epoch on each event: a
+/// publish that turns enforcement off lets the next blocked call through, and the next
+/// publish restores the block.
+#[test]
+fn rule_pass_reads_the_active_rule_config() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        BLOCK_RULE,
+        20,
+        json!({"event": "before_tool", "effects": [{
+            "type": "block",
+            "mcp_tools": [format!("{MCP_SERVER}:{GATEWAY_TOOL}")],
+            "reason": BLOCK_REASON,
+        }]}),
+    )?;
+    let (publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, config, seams(&hub));
+    let gateway = Arc::clone(&passes.gateway);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let call = CanonicalCall {
+        server: MCP_SERVER.to_owned(),
+        tool: GATEWAY_TOOL.to_owned(),
+        arguments: Map::new(),
+    };
+    let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+    let publish = |revision: i64, values: Value| -> Result<()> {
+        let Value::Object(values) = values else {
+            return Err(anyhow!("config values are an object"));
+        };
+        let epoch = ConfigEpoch {
+            revision,
+            active_values: Arc::new(values),
+        };
+        let published = runtime.block_on(
+            publisher.reload(move || async move { Ok::<_, std::convert::Infallible>(epoch) }),
+        );
+        ensure!(
+            matches!(published, Ok(true)),
+            "revision {revision} publishes"
+        );
+        Ok(())
+    };
+
+    let decided = runtime.block_on(gateway.before(&caller, &call));
+    assert!(
+        matches!(decided, Ok(PolicyOutcome::Deny(_))),
+        "the default config enforces the block: {decided:?}"
+    );
+
+    publish(1, json!({"rules.enforcement_enabled": false}))?;
+    let decided = runtime.block_on(gateway.before(&caller, &call));
+    assert!(
+        matches!(decided, Ok(PolicyOutcome::Allow)),
+        "a published config with enforcement off lets the call through: {decided:?}"
+    );
+
+    publish(2, json!({}))?;
+    let decided = runtime.block_on(gateway.before(&caller, &call));
+    assert!(
+        matches!(decided, Ok(PolicyOutcome::Deny(_))),
+        "the next publish restores the block: {decided:?}"
+    );
+    Ok(())
+}
+
 /// For every CLI, a gateway call of a session whose hook pass holds the driver's FIFO waits
 /// behind that pass and runs once it ends.
 #[test]
@@ -385,9 +467,10 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
     let passes = rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
+        unconfigured(),
         PolicySeams {
             proxies: Arc::clone(&gate) as Arc<dyn ProxyHooks>,
-            ..seams()
+            ..seams(&hub)
         },
     );
     let gateway = Arc::clone(&passes.gateway);
@@ -471,6 +554,409 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
             .collect::<Vec<_>>(),
         "(source, hook pass evaluated, gateway outcome, gate entries): each pass ran once, \
          the gateway after the hook"
+    );
+    Ok(())
+}
+
+/// A spawned session's active step reaches the composed pass's rules. An after-tool call reads
+/// the stored step and leaves a lost task binding alone; a prompt rewinds the step to the
+/// binding one, and the prompt's rule reads that (gworkflows tests/support/current_step.rs:79,
+/// :221).
+#[test]
+fn rule_pass_reads_the_hub_active_step() -> Result<()> {
+    const LOST_TASK: &str = "99999999-8888-4777-8666-555555555555";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let snapshot = json!({"steps": [
+        {"name": "bind", "on_mcp_success": [
+            {"server": "gobby-tasks", "tool": "claim_task", "variable": "assigned_task_id"}
+        ]},
+        {"name": "work"}
+    ]});
+    let variables = json!({"is_spawned_agent": true, "assigned_task_id": LOST_TASK});
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_step_instances (id, session_id, agent_name, current_step, snapshot_json)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', 'work', $2::text::jsonb)",
+        &[&SESSION, &snapshot.to_string()],
+    )?;
+    drop(admin);
+    for (name, event, variable) in [
+        (
+            "fixture-policy-after-step",
+            "after_tool",
+            "fixture_after_step",
+        ),
+        (
+            "fixture-policy-agent-step",
+            "before_agent",
+            "fixture_agent_step",
+        ),
+    ] {
+        let body = json!({"event": event, "effects": [
+            {"type": "set_variable", "variable": variable, "value": "{{ current_step }}"},
+        ]});
+        seed_rule(&hub, name, 10, body)?;
+    }
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+
+    let after_tool = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Glob",
+        "tool_input": {"pattern": "*.md"},
+        "tool_response": "README.md",
+    });
+    let outcome = run(
+        &port,
+        &Delivery::claude("post-tool-use", EpochScope::Local, after_tool).header(SESSION),
+    )?;
+    ensure!(outcome.is_ok(), "the after-tool delivery ran: {outcome:?}");
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_after_step"),
+        Some(&json!("work")),
+        "an after-tool rule reads the stored step"
+    );
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("work"),
+        "an after-tool read leaves the lost binding alone"
+    );
+
+    let prompt = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "continue",
+    });
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        run(
+            &port,
+            &Delivery::claude("user-prompt-submit", EpochScope::Local, prompt).header(SESSION),
+        )
+    })?;
+    ensure!(outcome.is_ok(), "the prompt delivery ran: {outcome:?}");
+    let failed: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Workflow evaluation failed"))
+        .collect();
+    assert!(failed.is_empty(), "the prompt's pass ran: {failed:?}");
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("bind"),
+        "the rewind is stored"
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_agent_step"),
+        Some(&json!("bind")),
+        "the prompt's rule reads the rewound step"
+    );
+    Ok(())
+}
+
+fn stored_step(hub: &Hub) -> Result<Option<String>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let row = admin.query_one(
+        "SELECT current_step FROM agent_step_instances WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
+/// The composed pass resolves a session's named agent definition from the hub's stored rows
+/// (`hook_definition_reads`, AG-2 #26002): an enabled row gives the seat its tool authority, so
+/// its before-tool call is allowed and its rules run; once the row is disabled the same call is
+/// refused as unresolved (`definition_binding.rs`; `enforcement_checks.py:378-527`).
+#[test]
+fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
+    const UNRESOLVED: &str = "[unresolved-agent-definition]";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-seat'::text))",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', $2::text::jsonb, true)",
+        &[
+            &PROJECT,
+            &json!({"name": "fixture-seat", "prompts": {"agent": "fixture prompt"},
+                    "workflows": {"rule_selectors": {}}})
+            .to_string(),
+        ],
+    )?;
+    let ran = json!({"event": "before_tool", "effects": [
+        {"type": "set_variable", "variable": "fixture_seat_ran", "value": true},
+    ]});
+    seed_rule(&hub, "fixture-policy-seat-ran", 10, ran)?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    let enabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the enabled-definition delivery failed: {error:?}"))?;
+    assert!(enabled.evaluated, "the composed pass evaluated the call");
+    let decision = enabled
+        .response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        decision,
+        Some("deny"),
+        "the stored enabled definition gives the seat its tool authority: {:?}",
+        enabled.response
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_seat_ran"),
+        Some(&json!(true)),
+        "the seat's before-tool rules ran"
+    );
+
+    admin.execute(
+        "UPDATE agent_definitions SET enabled = false WHERE name = 'fixture-seat'",
+        &[],
+    )?;
+    drop(admin);
+    let disabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the disabled-definition delivery failed: {error:?}"))?;
+    let output = disabled
+        .response
+        .get("hookSpecificOutput")
+        .context("the refusal carries Claude's hook output")?;
+    assert_eq!(output["permissionDecision"], json!("deny"));
+    assert!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(UNRESOLVED)
+                && reason.contains("'fixture-seat' is missing or disabled")),
+        "a disabled stored definition is unresolved: {output}"
+    );
+    Ok(())
+}
+
+/// The composed pass answers a rule's session helper from the hub's rows
+/// (`HookRuleHelperQueries`): a pending stop signal makes `has_stop_signal` true and its negation
+/// false. With no reader each helper call is a condition error, so neither rule fires.
+#[test]
+fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_stop_signals (session_id, source, reason, requested_at)
+         VALUES ($1::text::uuid, 'fixture', 'fixture stop', now())",
+        &[&SESSION],
+    )?;
+    drop(admin);
+    let rule = |variable: &str, when: String| {
+        json!({"event": "before_tool", "when": when, "effects": [
+            {"type": "set_variable", "variable": variable, "value": true},
+        ]})
+    };
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-control",
+        10,
+        rule("fixture_control_ran", "True".into()),
+    )?;
+    let stop = format!("has_stop_signal('{SESSION}')");
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-stop",
+        10,
+        rule("fixture_stop_seen", stop.clone()),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-no-stop",
+        10,
+        rule("fixture_no_stop_seen", format!("not {stop}")),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    let outcome = run(&port, &delivery.header(SESSION))?
+        .map_err(|error| anyhow!("the helper delivery failed: {error:?}"))?;
+    assert!(outcome.evaluated, "the composed pass evaluated the call");
+    let decision = outcome
+        .response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        decision,
+        Some("deny"),
+        "the call is allowed: {:?}",
+        outcome.response
+    );
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_control_ran"),
+        Some(&json!(true)),
+        "the session's before-tool rules ran"
+    );
+    assert_eq!(
+        variables.get("fixture_stop_seen"),
+        Some(&json!(true)),
+        "has_stop_signal reads the pending stop signal"
+    );
+    assert_eq!(
+        variables.get("fixture_no_stop_seen"),
+        None,
+        "its negation is false"
+    );
+    Ok(())
+}
+
+/// A fixture RTK: version 0.45.0 with the rewrite contract, and scripted rewrites.
+const FIXTURE_RTK: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "rtk 0.45.0"; exit 0; fi
+if [ "$1" = rewrite ] && [ "$2" = --help ]; then echo "Raw command to rewrite"; exit 0; fi
+[ "$1" = rewrite ] && [ "$2" = -- ] || exit 1
+case "$3" in
+  "git status") echo "rtk git status" ;;
+  "fixture stderr") echo "rtk fixture stderr"; echo "fixture warning" >&2 ;;
+  "DATABASE_URL=fixture uv run pytest") echo "uv run rtk pytest" ;;
+  "npx vitest run") echo "rtk vitest run" ;;
+  "jq .") echo "rtk jq ." ;;
+  "pytest --collect-only") echo "rtk pytest --collect-only" ;;
+  "fixture deny") echo "fixture pipeline denied"; exit 2 ;;
+  *) exit 1 ;;
+esac
+"#;
+
+#[test]
+fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-proxy-rewrite",
+        10,
+        json!({"event": "before_tool", "effects": [{"type": "proxy_hook", "handler": "rtk"}]}),
+    )?;
+    let user_home = TempDir::new()?;
+    let bin = user_home.path().join(".gobby").join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let rtk = bin.join("rtk");
+    std::fs::write(&rtk, FIXTURE_RTK)?;
+    std::fs::set_permissions(&rtk, std::fs::Permissions::from_mode(0o755))?;
+    let seams = PolicySeams {
+        proxies: native_proxy_hooks(user_home.path().to_path_buf(), HashMap::new()),
+        ..seams(&hub)
+    };
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams);
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let bash = |command: &str| -> Result<Value> {
+        let delivery = Delivery::claude(
+            "pre-tool-use",
+            EpochScope::Local,
+            json!({
+                "session_id": EXTERNAL,
+                "cwd": hub.project_dir,
+                "machine_id": HUB,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            }),
+        );
+        let outcome = run(&port, &delivery.header(SESSION))?
+            .map_err(|error| anyhow!("the {command:?} delivery failed: {error:?}"))?;
+        ensure!(outcome.evaluated, "the composed pass evaluated {command:?}");
+        Ok(outcome
+            .response
+            .get("hookSpecificOutput")
+            .cloned()
+            .unwrap_or(Value::Null))
+    };
+    let rewritten = |output: &Value| {
+        output
+            .get("updatedInput")
+            .and_then(|input| input.get("command"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+
+    // Each keeps the original command: stderr output, a detached shell context, a dropped
+    // package-manager launcher, an unsupported jq rewrite and a pytest collection run.
+    for command in [
+        "fixture stderr",
+        "DATABASE_URL=fixture uv run pytest",
+        "npx vitest run",
+        "jq .",
+        "pytest --collect-only",
+    ] {
+        let output = bash(command)?;
+        assert_eq!(rewritten(&output), None, "{command:?} is kept: {output}");
+        assert_ne!(
+            output.get("permissionDecision").and_then(Value::as_str),
+            Some("deny"),
+            "{command:?} is allowed: {output}"
+        );
+    }
+    let output = bash("git status")?;
+    assert_eq!(
+        rewritten(&output).as_deref(),
+        Some("rtk git status"),
+        "RTK's rewrite replaces the command: {output}"
+    );
+    let output = bash("fixture deny")?;
+    assert_eq!(
+        output.get("permissionDecision").and_then(Value::as_str),
+        Some("deny"),
+        "an RTK pipeline denial denies the call: {output}"
+    );
+    assert_eq!(
+        output
+            .get("permissionDecisionReason")
+            .and_then(Value::as_str),
+        Some("fixture pipeline denied"),
+        "with RTK's message: {output}"
     );
     Ok(())
 }
@@ -559,6 +1045,22 @@ fn context(
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
 ) -> Result<FamilyContext> {
+    context_with_config(
+        hub,
+        frames,
+        worker,
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+    )
+}
+
+fn context_with_config(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     assert_eq!(
         pass.tool_classes,
@@ -575,7 +1077,6 @@ fn context(
             calls.push((op, params));
         }
     })));
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(FamilyContext::new(ContextParts {
         publisher: Arc::clone(frames) as Arc<dyn FramePublisher>,
         backend: None,
@@ -628,15 +1129,29 @@ fn block_rows(hub: &Hub) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-fn seams() -> PolicySeams {
+/// A config receiver whose epoch is never published: the rule config keeps its defaults.
+fn unconfigured() -> watch::Receiver<ConfigEpoch> {
+    config_channel(ConfigEpoch::unpublished()).1
+}
+
+fn seams(hub: &Hub) -> PolicySeams {
+    seams_with_config(hub, unconfigured())
+}
+
+fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicySeams {
     PolicySeams {
         proxies: Arc::new(NoProxies),
-        observer_reads: Arc::new(NoObserverReads),
+        observer_host: ObserverHost {
+            user_home: hub.home.clone(),
+            archive_dir: hub.home.join("fixture-transcript-archive"),
+            transcript_permits: Arc::clone(hub.transcripts.permits()),
+            config,
+        },
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
-        definitions: Arc::new(|| Box::new(NoDefinitions)),
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
+        activation: Arc::new(UnboundActivation),
     }
 }
 
@@ -669,6 +1184,7 @@ impl ProxyHooks for Gate {
         &'a self,
         _hooks: &'a [DeferredProxyHook],
         _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async move {
             self.entries.fetch_add(1, Ordering::SeqCst);
@@ -707,80 +1223,9 @@ impl ProxyHooks for NoProxies {
         &'a self,
         _hooks: &'a [DeferredProxyHook],
         _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async { Ok(ProxyResult::Unchanged) })
-    }
-}
-
-struct NoObserverReads;
-
-fn unread<'a, T: Send + 'a>() -> BoxFut<'a, ObserverRead<T>> {
-    Box::pin(async { ObserverRead::Unavailable })
-}
-
-impl ObserverReads for NoObserverReads {
-    fn session<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<SessionRow>> {
-        unread()
-    }
-    fn terminal_live<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
-        unread()
-    }
-    fn transcript<'a>(&'a self, _: &'a str, _: Option<u64>) -> BoxFut<'a, ObserverRead<String>> {
-        unread()
-    }
-    fn context_config(&self) -> Option<ContextConfig> {
-        None
-    }
-    fn tdd_skill(&self) -> Option<String> {
-        None
-    }
-    fn mutate_variables<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a [&'a str],
-        _: VariableMutator<'a>,
-    ) -> BoxFut<'a, ObserverRead<()>> {
-        unread()
-    }
-    fn variable_subset<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a [&'a str],
-    ) -> BoxFut<'a, ObserverRead<Map<String, Value>>> {
-        unread()
-    }
-    fn task<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<TaskRow>> {
-        unread()
-    }
-    fn task_by_ref<'a>(
-        &'a self,
-        _: Option<&'a str>,
-        _: &'a str,
-    ) -> BoxFut<'a, ObserverRead<TaskRow>> {
-        unread()
-    }
-    fn checkout_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<String>> {
-        unread()
-    }
-    fn claimed_tasks_of<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskRow>>> {
-        unread()
-    }
-    fn session_task_links<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskLink>>> {
-        unread()
-    }
-    fn is_ancestor<'a>(&'a self, _: Uuid, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
-        unread()
-    }
-    fn claim_task<'a>(
-        &'a self,
-        _: &'a str,
-        _: Uuid,
-        _: Uuid,
-    ) -> BoxFut<'a, ObserverRead<ClaimRepair>> {
-        unread()
-    }
-    fn link_task<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str) -> BoxFut<'a, ObserverRead<()>> {
-        unread()
     }
 }
 
@@ -805,25 +1250,6 @@ impl HelperHost for NoHelpers {
 
     fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
         Box::pin(async { Err(HelperError::Seam) })
-    }
-}
-
-struct NoDefinitions;
-
-impl AgentDefinitions for NoDefinitions {
-    fn session_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn named_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
-    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
-        Box::pin(async { Ok(None) })
     }
 }
 
@@ -1000,3 +1426,9 @@ fn path_host_is_filled_from_hub_facts() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "hooks_policy_store.rs"]
+mod store;
+
+#[path = "hooks_policy_activation.rs"]
+mod activation;

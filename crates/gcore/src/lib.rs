@@ -104,6 +104,8 @@ pub mod project_fence;
 #[cfg(feature = "postgres-pool")]
 pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]
+pub mod session_skills;
+#[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 
 #[cfg(feature = "postgres")]

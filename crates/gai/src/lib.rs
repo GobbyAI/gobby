@@ -3,6 +3,7 @@
 //! later chunk mounts native rows.
 
 pub mod config;
+pub mod decisions;
 mod families;
 pub mod handlers;
 pub mod host;

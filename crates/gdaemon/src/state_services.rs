@@ -726,11 +726,33 @@ pub(crate) mod tests {
         use crate::lifecycle::{
             backend::{BackendConfig, BackendSupervisor},
             pid_file::{Role, claim_pid_file},
+            worker_handshake::RunnerMode,
         };
+        // The marked worker uses the checkout's dependencies for its startup handshake.
+        // Its shutdown-intent writer runs in the isolated, dependency-free uv environment.
+        const MARKED_SHUTDOWN: &str = r#"
+import asyncio
+import os
+import sys
+
+import recovery_worker as worker
+
+async def write_intent_then_exit(spawn):
+    marker = worker.HOME / f"recovery-exit-{spawn}"
+    while not marker.exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    writer = await asyncio.create_subprocess_exec(
+        "uv", "run", "--offline", "--no-sync", "python", "-c", sys.argv[1]
+    )
+    os._exit(await writer.wait())
+
+worker._exit_on_spawn_marker = write_intent_then_exit
+worker.main()
+"#;
         let fixture_home = tempfile::tempdir()?;
         let runtime = fixture_home.path().join("uv-environment");
         let cache = fixture_home.path().join("uv-cache");
-        let environment = std::collections::BTreeMap::from([
+        let mut environment = std::collections::BTreeMap::from([
             (
                 "UV_PROJECT_ENVIRONMENT".into(),
                 runtime.clone().into_os_string(),
@@ -766,8 +788,20 @@ pub(crate) mod tests {
             runtime.join("bin/python").is_file(),
             "cold uv startup must finish inside the temp home before the supervisor deadline"
         );
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.join("../..");
+        let worker_python = root.join(".venv/bin/python");
+        environment.insert(
+            "PYTHONPATH".into(),
+            std::env::join_paths([crate_dir.join("tests/fixtures"), root.join("src")])?,
+        );
+        environment.insert("GOBBY_TEST_PROTECT".into(), "1".into());
         for drain in [false, true] {
             let home = tempfile::tempdir_in(fixture_home.path())?;
+            std::fs::write(
+                home.path().join("fixture.json"),
+                r#"{"exit_on_spawn_marker":true}"#,
+            )?;
             let binary = host_binary(home.path())?;
             let (mut host, family) =
                 running_host(home.path(), &binary, Duration::from_millis(100))?;
@@ -778,10 +812,12 @@ pub(crate) mod tests {
             );
             let config = BackendConfig {
                 home: home.path().to_owned(),
-                command: ["uv", "run", "--no-sync", "python", "-c", &script]
-                    .into_iter()
-                    .map(std::ffi::OsString::from)
-                    .collect(),
+                command: vec![
+                    worker_python.clone().into_os_string(),
+                    "-c".into(),
+                    MARKED_SHUTDOWN.into(),
+                    script.into(),
+                ],
                 environment: environment.clone(),
                 front_door_secret: None,
                 drain_timeout: Duration::from_secs(17),
@@ -806,10 +842,27 @@ pub(crate) mod tests {
             }
             let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
                 .context("test claim")?;
-            let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+            let mut supervisor =
+                BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
+            let worker = supervisor.worker_ops();
             let (_stop, shutdown) = watch::channel(false);
-            let outcome =
-                tokio::time::timeout(Duration::from_secs(5), supervisor.run(shutdown)).await??;
+            let run = async {
+                tokio::time::timeout(Duration::from_secs(65), supervisor.run(shutdown))
+                    .await
+                    .context("waiting for the marked worker to finish with its shutdown intent")?
+            };
+            let release = async {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    while worker.current().is_none() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .context("waiting for the marked shutdown worker to attach")?;
+                std::fs::write(home.path().join("recovery-exit-1"), "")?;
+                Ok(())
+            };
+            let (outcome, ()) = tokio::try_join!(run, release)?;
             assert_eq!(outcome.drains_terminals(), drain);
             services.stop(outcome.drains_terminals(), None).await?;
             if drain {

@@ -9,6 +9,11 @@
 //! `src/gobby/hub/remote_workspaces.py`. Expected refusals are outcomes; a node error reply
 //! or an undeliverable command is an [`EffectFailure`]. Spawn, cancel, pane read and
 //! terminal write join the trait with the agents rows.
+//!
+//! A checkout on this machine is removed through [`MachineEffects::local_workspace_remove`],
+//! because the per-tree removal lock it shares with node-local removal lives in gdaemon.
+
+use std::path::PathBuf;
 
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
@@ -66,6 +71,67 @@ pub enum MergeOutcome {
     },
     /// The workspace is held by another operation.
     Busy,
+}
+
+/// The surface a local removal answers, which selects its recorded reply wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalRemovalSurface {
+    /// The MCP delete tools.
+    Mcp,
+    /// The HTTP delete routes.
+    Http,
+    /// The start-time recovery pass.
+    Recovery,
+}
+
+/// A removal of a checkout this machine owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalWorkspaceRemove {
+    /// The project the checkout belongs to.
+    pub project_id: Uuid,
+    /// Worktree or clone.
+    pub mode: WorkspaceMode,
+    /// The checkout's path.
+    pub path: PathBuf,
+    /// The checkout's branch, when it has one.
+    pub branch_name: Option<String>,
+    /// The repository the checkout came from.
+    pub source_root: PathBuf,
+    /// The branch the checkout was based on.
+    pub base_branch: Option<String>,
+    /// Remove despite uncommitted changes.
+    pub force: bool,
+    /// Delete the branch even when it is unmerged.
+    pub force_delete_branch: bool,
+    /// The branch the checkout was merged into, when recorded.
+    pub merged_into: Option<String>,
+    /// The surface the reply is shaped for.
+    pub surface: LocalRemovalSurface,
+}
+
+/// The result of a local removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalRemoveOutcome {
+    /// The checkout is gone.
+    Removed,
+    /// Refused before removal started; the row returns to its prior status.
+    Refused {
+        /// The recorded error text.
+        error: String,
+        /// The recorded error code, when Python sends one.
+        error_code: Option<String>,
+        /// Whether the refusal was for uncommitted changes.
+        uncommitted_changes: bool,
+    },
+    /// Removal started and did not finish; the row stays deleting.
+    Incomplete {
+        /// The recorded error text.
+        error: String,
+        /// The recorded error code.
+        error_code: String,
+        /// Whether the branch was already deleted.
+        git_deleted: bool,
+    },
 }
 
 /// A `workspace.remove` payload.
@@ -244,6 +310,34 @@ pub struct EffectFailure {
     pub stage: Option<DeliveryStage>,
 }
 
+/// A local inspection before registering an unregistered checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCheckoutInspection {
+    /// The validated project.
+    pub project_id: Uuid,
+    /// The project name used by the managed clone directory.
+    pub project_name: String,
+    /// Worktree or clone.
+    pub mode: WorkspaceMode,
+    /// The requested path.
+    pub path: PathBuf,
+    /// The registered project checkout on this machine.
+    pub source_root: PathBuf,
+}
+
+/// Git metadata obtained from local read-only inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedCheckout {
+    /// The canonical path.
+    pub path: PathBuf,
+    /// The branch, when attached.
+    pub branch_name: Option<String>,
+    /// The source repository default branch.
+    pub base_branch: String,
+    /// The clone origin, if present.
+    pub remote_url: Option<String>,
+}
+
 /// The checkout effects on the machine that owns a checkout. Each call addresses that
 /// machine by id; the implementation refuses a machine with no live node.
 pub trait MachineEffects: Send + Sync {
@@ -274,4 +368,18 @@ pub trait MachineEffects: Send + Sync {
         machine_id: Uuid,
         request: CheckoutRead,
     ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>>;
+
+    /// Inspects a checkout on this machine without registering or removing it.
+    fn local_checkout_inspect(
+        &self,
+        _request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        Box::pin(async { Err("checkout_adoption_not_bound".into()) })
+    }
+
+    /// Removes a checkout this machine owns under the shared per-tree removal lock.
+    fn local_workspace_remove(
+        &self,
+        request: LocalWorkspaceRemove,
+    ) -> BoxFut<'_, LocalRemoveOutcome>;
 }

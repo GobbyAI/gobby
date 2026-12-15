@@ -21,7 +21,7 @@ use super::{
     perform_handshake, perform_initialize, perform_invoke, perform_recovery_invoke,
 };
 #[cfg(unix)]
-use super::{RUNNER_DEFAULT, RunnerMode, WorkerHandshake};
+use super::{RunnerMode, WorkerHandshake};
 #[cfg(unix)]
 use crate::lifecycle::backend::{BackendConfig, BackendSupervisor};
 #[cfg(unix)]
@@ -482,25 +482,7 @@ fn supervisor_in(home: &tempfile::TempDir) -> BackendSupervisor {
         .expect("fresh pid file is claimable");
     let config = BackendConfig::from_command_json(home.path(), Some(r#"["python3","-c","pass"]"#))
         .expect("backend config");
-    BackendSupervisor::with_lease(None, claim, config)
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn backend_handshake_dormant_in_python_mode_under_the_rust_default() {
-    assert_eq!(RUNNER_DEFAULT, RunnerMode::Rust);
-    let home = tempfile::TempDir::new().expect("temp home");
-    let supervisor = supervisor_in(&home);
-    let mut channel = ScriptedChannel::default();
-    let handshake = supervisor
-        .handshake_worker(&mut channel, &mut session_at(7), CREDENTIAL)
-        .await
-        .expect("dormant handshake");
-    assert!(
-        matches!(handshake, WorkerHandshake::Dormant),
-        "{handshake:?}"
-    );
-    assert!(channel.requests.is_empty(), "no exchange in Python mode");
+    BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
 }
 
 #[cfg(unix)]

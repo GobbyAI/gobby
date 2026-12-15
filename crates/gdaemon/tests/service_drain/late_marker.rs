@@ -9,7 +9,7 @@ use std::process::Command;
 use gobby_test_support::full_daemon::checkout_python;
 use serde_json::{Value, json};
 
-use super::{Drain, Leg, REPO_ROOT, case, listener, start, test_hub};
+use super::{Drain, REPO_ROOT, case, listener, start, test_hub};
 
 /// Writes the active shutdown marker with the restart intent in `home`, as a restart's sender
 /// does, through Python's own writer.
@@ -66,7 +66,7 @@ fn stop_through_the_hold_point(name: &str, late_marker: bool) -> (Option<u64>, V
         &["sessions", "session_inbox"],
         json!({"park": {"step": "hold_notice", "mode": "block", "release": true}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
     let holds = parked_stop(&mut drain, late_marker, &mut failures);
     failures.extend(drain.teardown());
@@ -74,7 +74,7 @@ fn stop_through_the_hold_point(name: &str, late_marker: bool) -> (Option<u64>, V
 }
 
 fn parked_stop(drain: &mut Drain, late_marker: bool, failures: &mut Vec<String>) -> Option<u64> {
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         return None;
     }
@@ -106,7 +106,7 @@ fn parked_stop(drain: &mut Drain, late_marker: bool, failures: &mut Vec<String>)
     if let Err(failure) = drain.wait_daemon_exit() {
         failures.push(failure);
     }
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => hold_notices(&snapshot),
         Err(failure) => {
             failures.push(failure);

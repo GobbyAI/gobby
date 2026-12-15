@@ -4,10 +4,11 @@
 async fn main() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use gobby_daemon::{
-        lease::{ActiveDaemonLease, LeaseMode},
+        lease::{ActiveDaemonLease, LeaseMode, NamedLock},
         lifecycle::{
             backend::{BackendConfig, BackendSupervisor},
             pid_file::{Role, claim_pid_file},
+            worker_handshake::RunnerMode,
         },
     };
     use gobby_test_support::hub_guard::TEST_HUB_PORTS;
@@ -40,7 +41,12 @@ async fn main() -> anyhow::Result<()> {
     ensure!(lease.try_acquire().await?);
     let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?.context("claim")?;
     let config = BackendConfig::from_environment(&home)?;
-    let mut supervisor = BackendSupervisor::new(lease, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(
+        Some(std::sync::Arc::new(NamedLock::new(lease))),
+        claim,
+        config,
+        RunnerMode::Rust,
+    );
     let (_tx, rx) = tokio::sync::watch::channel(false);
     supervisor.run(rx).await?;
     Ok(())

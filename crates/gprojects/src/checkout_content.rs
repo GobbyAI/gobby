@@ -50,6 +50,8 @@ pub(super) async fn answer(
         Wanted::Tree => tree(root, path).await?,
         Wanted::Text { max_size } => blocking(move || text(&root, &path, max_size)).await?,
         Wanted::Image => return image(root, path, headers).await,
+        Wanted::GitStatus => checkout_git::status(root).await?,
+        Wanted::GitDiff => checkout_git::diff(root, path).await?,
     };
     Ok(reply(StatusCode::OK, &body))
 }

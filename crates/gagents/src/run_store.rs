@@ -1,8 +1,8 @@
 //! The run candidate read a list joins inside the caller's snapshot.
 //!
-//! Dormant. Nothing implements [`RunCandidateRead`] yet; the agents rows supply the hub
-//! implementation. Session predicates are not part of the selector: the list read applies
-//! them after it reads the sessions through gsessions, so no agents query joins sessions.
+//! The hub implementation is [`crate::runs::store::HubRuns`]. Production callers will
+//! bind it when the run list route moves to Rust. The list read applies session predicates
+//! after reading the sessions through gsessions.
 
 use std::{num::NonZeroUsize, time::SystemTime};
 

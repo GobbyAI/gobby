@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use gobby_runtime::pystr::{format_g, repr};
 use serde_json::{Map, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
+use super::adapters::codex;
 use super::candidates::{self, Attempt};
-use super::endpoint;
+use super::{adapters, cli_runner, endpoint};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationBudgets};
 use crate::registry::{
@@ -109,6 +110,18 @@ pub(super) fn budget(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GenerationFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy)]
+struct GenerationInput<'a> {
+    request: &'a TextGenerationRequest,
+    format: GenerationFormat,
+}
+
 pub struct TextGenerationService {
     state: Arc<AiState>,
     breaker: Mutex<Breaker>,
@@ -141,6 +154,16 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<TextGenerationResult, GenerationError> {
+        self.generate_with(&request, GenerationFormat::Text, Ok)
+            .await
+    }
+
+    async fn generate_with<T>(
+        &self,
+        request: &TextGenerationRequest,
+        format: GenerationFormat,
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
+    ) -> Result<T, GenerationError> {
         let Some(config) = self.state.config() else {
             return Err(GenerationError::Unavailable(CapabilityUnavailable {
                 provider: None,
@@ -148,42 +171,53 @@ impl TextGenerationService {
                 reason: None,
             }));
         };
-        let Some(total) = request.total_timeout_seconds else {
-            return self.run(&request, &config).await;
+        let (cancel, signal) = watch::channel(false);
+        let input = GenerationInput { request, format };
+        let call = self.run(input, &config, signal, finish);
+        let Some((total, limit)) = request
+            .total_timeout_seconds
+            .and_then(|total| budget(total).map(|limit| (total, limit)))
+        else {
+            return call.await;
         };
-        let Some(limit) = budget(total) else {
-            return self.run(&request, &config).await;
-        };
-        tokio::time::timeout(limit, self.run(&request, &config))
-            .await
-            .unwrap_or_else(|_| {
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => result,
+            _ = tokio::time::sleep(limit) => {
+                cancel.send_replace(true);
+                let _ = call.await;
                 Err(GenerationError::Failed(format!(
-                    "Text generation exceeded total timeout ({}s)",
-                    format_g(total)
+                    "Text generation exceeded total timeout ({}s)", format_g(total)
                 )))
-            })
+            }
+        }
     }
 
-    /// The JSON entry (plan: green 8 binds JSON execution). Until then it reports the
-    /// capability unavailable through this service and mounts no route.
+    /// Generate a JSON object through a configured OpenAI-compatible endpoint.
     pub async fn generate_json(
         &self,
-        _request: TextGenerationRequest,
+        request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
-        Err(GenerationError::Unavailable(CapabilityUnavailable {
-            provider: None,
-            model: None,
-            reason: Some("No native text_generate JSON adapter is available.".into()),
-        }))
+        self.generate_with(&request, GenerationFormat::Json, |result| {
+            serde_json::from_str(&result.text).map_err(|_| {
+                GenerationError::Failed(
+                    "structured generation returned an invalid JSON object".into(),
+                )
+            })
+        })
+        .await
     }
 
     /// `_generate_result` (_text_generation_service.py:375-407) with the candidate loop of
     /// `_try_generate_result_candidates` (:457-572).
-    async fn run(
+    async fn run<T>(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         config: &AiConfigSnapshot,
-    ) -> Result<TextGenerationResult, GenerationError> {
+        signal: watch::Receiver<bool>,
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
+    ) -> Result<T, GenerationError> {
+        let request = input.request;
         let registry = CapabilityRegistry::build(&self.state);
         let status = registry.status(Capability::TextGenerate);
         let mut attempts = candidates::candidate_requests(request, config)?;
@@ -197,9 +231,13 @@ impl TextGenerationService {
         let budgets = config.generation_budgets();
         let mut errors: Vec<(String, GenerationError)> = Vec::new();
         for attempt in &attempts {
+            if *signal.borrow() {
+                return Err(cancellation_error());
+            }
             match self
-                .attempt(request, attempt, &status, config, &budgets)
+                .attempt(input, attempt, &status, config, &budgets, signal.clone())
                 .await
+                .and_then(&finish)
             {
                 Ok(result) => return Ok(result),
                 Err(error) => errors.push((attempt.label(), error)),
@@ -210,17 +248,29 @@ impl TextGenerationService {
 
     async fn attempt(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         attempt: &Attempt,
         status: &CapabilityStatus,
         config: &AiConfigSnapshot,
         budgets: &GenerationBudgets,
+        signal: watch::Receiver<bool>,
     ) -> Result<TextGenerationResult, GenerationError> {
+        candidates::gate_cli_model(attempt)?;
         let binding = candidates::select(
             status,
             attempt.provider.as_deref(),
             attempt.model.as_deref(),
         )?;
+        if input.format == GenerationFormat::Json
+            && !(binding.adapter_style == AdapterStyle::OpenaiCompatible
+                && binding.metadata["protocol"] == "openai-compatible")
+        {
+            return Err(GenerationError::Unavailable(CapabilityUnavailable {
+                provider: Some(binding.provider.clone()),
+                model: attempt.model.clone(),
+                reason: Some("Provider does not support structured generation".into()),
+            }));
+        }
         // `candidate.model or next(iter(binding.models), ...)`: an empty model is falsy.
         let model = attempt
             .model
@@ -239,9 +289,14 @@ impl TextGenerationService {
             reasoning_effort: effort.clone(),
             ..attempt.clone()
         };
-        native_adapter(binding)?;
+        // Endpoint initialization can wait on the secret store, so it observes the total
+        // deadline's cancellation as the launch path does. No child exists yet to clean up.
+        let adapter = tokio::select! {
+            adapter = native_adapter(&self.state, config, binding) => adapter?,
+            _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+        };
         let outcome = self
-            .admitted(request, &attempt, binding, config, budgets)
+            .admitted(input, &attempt, binding, adapter, budgets, signal)
             .await;
         let result = match outcome {
             Ok(result) => result,
@@ -253,7 +308,7 @@ impl TextGenerationService {
             }
         };
         self.breaker().record_success(&key, Instant::now());
-        validate_output(request, &result.text)?;
+        validate_output(input.request, &result.text)?;
         Ok(TextGenerationResult {
             text: result.text,
             provider: binding.provider.clone(),
@@ -267,12 +322,14 @@ impl TextGenerationService {
     /// spawn-cold lanes take a gate permit and the cold budget; others take the fast budget.
     async fn admitted(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         attempt: &Attempt,
         binding: &CapabilityBinding,
-        config: &AiConfigSnapshot,
+        adapter: Adapter<'_>,
         budgets: &GenerationBudgets,
+        signal: watch::Receiver<bool>,
     ) -> Result<TextResult, GenerationError> {
+        let request = input.request;
         let cold = spawn_cold(binding);
         let seconds = if cold {
             request
@@ -284,25 +341,75 @@ impl TextGenerationService {
                 .unwrap_or(budgets.candidate_timeout_seconds)
         };
         let _permit = if cold {
-            Some(
-                self.spawn_cold
-                    .acquire()
-                    .await
+            Some(tokio::select! {
+                permit = self.spawn_cold.acquire() => permit
                     .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
-            )
+                _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+            })
         } else {
             None
         };
-        let call = endpoint::generate(&self.state, config, binding, request, attempt);
-        let Some(limit) = budget(seconds) else {
-            return call.await;
+        let (cancel, candidate_signal) = watch::channel(false);
+        let call = async {
+            match adapter {
+                Adapter::Cli => {
+                    cli_runner::generate(
+                        &self.state,
+                        &binding.provider,
+                        request,
+                        (
+                            attempt.model.as_deref(),
+                            attempt.reasoning_effort.as_deref(),
+                        ),
+                        budgets.timeout_seconds,
+                        candidate_signal,
+                        None,
+                    )
+                    .await
+                }
+                Adapter::CodexEndpoint(endpoint) => {
+                    cli_runner::generate(
+                        &self.state,
+                        "codex",
+                        request,
+                        (
+                            attempt.model.as_deref(),
+                            attempt.reasoning_effort.as_deref(),
+                        ),
+                        budgets.timeout_seconds,
+                        candidate_signal,
+                        Some(endpoint),
+                    )
+                    .await
+                }
+                Adapter::ChatEndpoint(config) => tokio::select! {
+                    result = endpoint::generate(&self.state, config, binding, request, attempt, input.format) => result,
+                    _ = cancellation_requested(candidate_signal) => Err(cancellation_error()),
+                },
+            }
         };
-        tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
-            Err(GenerationError::Failed(format!(
-                "candidate timed out after {}s",
-                format_g(seconds)
-            )))
-        })
+        tokio::pin!(call);
+        let timeout = async {
+            match budget(seconds) {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            result = &mut call => result,
+            _ = cancellation_requested(signal) => {
+                cancel.send_replace(true);
+                let _ = call.await;
+                Err(cancellation_error())
+            }
+            _ = timeout => {
+                cancel.send_replace(true);
+                let _ = call.await;
+                Err(GenerationError::Failed(format!(
+                    "candidate timed out after {}s", format_g(seconds)
+                )))
+            }
+        }
     }
 
     fn breaker(&self) -> MutexGuard<'_, Breaker> {
@@ -318,19 +425,48 @@ fn spawn_cold(binding: &CapabilityBinding) -> bool {
     )
 }
 
-/// `_adapter_for_provider` (_text_generation_service.py:802-821): only Chat-Completions
-/// endpoints have a native adapter so far; any other binding fails as Python fails a provider
-/// with no registered factory, and the fallback loop continues.
-fn native_adapter(binding: &CapabilityBinding) -> Result<(), GenerationError> {
-    let endpoint = binding.provider.starts_with("endpoint:")
-        && binding.metadata.get("wire_api").and_then(Value::as_str) != Some("responses");
-    if endpoint {
-        return Ok(());
+/// The adapter a binding generates through.
+enum Adapter<'a> {
+    /// A native CLI provider.
+    Cli,
+    /// A Responses-wire endpoint, served through the Codex CLI.
+    CodexEndpoint(codex::Endpoint),
+    /// A Chat-Completions endpoint, served over HTTP.
+    ChatEndpoint(&'a AiConfigSnapshot),
+}
+
+/// `_adapter_for_provider` (_text_generation_service.py:802-821), before the candidate is
+/// admitted: a provider with no adapter fails as Python fails one with no registered factory,
+/// a Responses-wire endpoint resolves its key and overrides as Python's factory does, and the
+/// fallback loop continues past either failure.
+async fn native_adapter<'a>(
+    state: &AiState,
+    config: &'a AiConfigSnapshot,
+    binding: &CapabilityBinding,
+) -> Result<Adapter<'a>, GenerationError> {
+    if binding.provider.starts_with("endpoint:") {
+        if binding.metadata.get("wire_api").and_then(Value::as_str) == Some("responses") {
+            return codex::endpoint(state, config, binding)
+                .await
+                .map(Adapter::CodexEndpoint);
+        }
+        return Ok(Adapter::ChatEndpoint(config));
+    }
+    if adapters::supports(&binding.provider) {
+        return Ok(Adapter::Cli);
     }
     Err(GenerationError::Failed(format!(
         "No text_generate adapter registered for provider {}",
         repr(&binding.provider)
     )))
+}
+
+pub(super) async fn cancellation_requested(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|cancelled| *cancelled).await;
+}
+
+pub(super) fn cancellation_error() -> GenerationError {
+    GenerationError::Failed("Text generation cancelled".into())
 }
 
 /// The tail of `_generate_result` (_text_generation_service.py:389-407) and

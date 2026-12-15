@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.181"
+version = "0.4.182"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+rustix = { version = "=1.1.4", features = ["fs"] }
 # Password verification only, exact-pinned and kept out of every other crate's closure.
 argon2 = { version = "=0.6.0", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["query", "ws"] }
@@ -61,6 +62,10 @@ rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"
 fancy-regex = "0.11"
+flate2 = "1"
+regex = "1"
+# Private staging directories for the run's Zig package mirror.
+tempfile = "3"
 toml = "1"
 toml_edit = "0.25"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
@@ -95,7 +100,6 @@ axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"

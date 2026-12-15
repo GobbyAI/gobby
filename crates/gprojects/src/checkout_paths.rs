@@ -66,13 +66,18 @@ impl Target {
         enter(self.root, &self.relative)
     }
 
-    /// Finds the regular file the path names.
-    pub(crate) fn file(self) -> Result<FileEntry, PathError> {
+    /// Holds the existing parent and returns the leaf name without opening it.
+    pub(crate) fn parent(self) -> Result<(OwnedFd, OsString), PathError> {
         let (Some(parent), Some(name)) = (self.relative.parent(), self.relative.file_name()) else {
             return Err(PathError::Missing);
         };
-        let parent = enter(self.root, parent)?;
-        let found = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW);
+        Ok((enter(self.root, parent)?, name.to_owned()))
+    }
+
+    /// Finds the regular file the path names.
+    pub(crate) fn file(self) -> Result<FileEntry, PathError> {
+        let (parent, name) = self.parent()?;
+        let found = statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW);
         match found.as_ref().map(kind) {
             Ok(FileType::RegularFile) => {}
             Ok(FileType::Symlink) => return Err(PathError::Outside),
@@ -81,7 +86,7 @@ impl Target {
         Ok(FileEntry {
             size: found.map_or(0, |found| size(&found)),
             parent,
-            name: name.to_owned(),
+            name,
         })
     }
 }
