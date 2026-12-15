@@ -22,7 +22,7 @@ use super::{
     claim_holder, held_paths_available, named_task, refused, session_provenance, verified,
 };
 use crate::commits::CommitError;
-use crate::diff::net_patch::collect_net_commit_paths;
+use crate::diff::net_patch::collect_commit_paths;
 use crate::git::CHECKOUT_FREE_PROJECT_IDS;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED` text for an unlink without a session.
@@ -151,13 +151,12 @@ pub(crate) async fn admit_link_commit(
 ) -> Result<AdmittedLink, CommitError> {
     let root = checkout_root(task);
     let sha = normalize_commit_sha(git, &root, commit_sha).await?;
-    // `collect_net_commit_paths_async` over the commit as both the linked set and its candidate.
-    let paths = collect_net_commit_paths(git, &root, std::slice::from_ref(&sha), Some(&sha))
+    // Every parent's delta: a merge answers for whichever branch it is delivered onto.
+    let commit = collect_commit_paths(git, &root, &sha)
         .await
-        .map_err(|_| refused(COMMIT_PATHS, NET_DIFF))?
-        .changed;
+        .map_err(|_| refused(COMMIT_PATHS, NET_DIFF))?;
     if let Some(owner) = claim_holder(tx, &task.task_id).await? {
-        held_paths_available(tx, &owner, &task.task_id, &sha, &root, &paths, git).await?;
+        held_paths_available(tx, &owner, &task.task_id, &root, &commit).await?;
     }
     // `landed_on_integration`: landed history is never a new candidate; unproven refuses.
     let declared_candidate = candidate
@@ -211,7 +210,7 @@ pub(crate) async fn admit_unlink_commit(
     }
 }
 
-/// `collect_net_commit_paths_async`'s refusal when the commit cannot be netted.
+/// The refusal when the commit's paths cannot be read completely.
 const NET_DIFF: &str = "Cannot compute the net diff of the linked commits against their base.";
 const COMMON_DIR: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
 
@@ -256,11 +255,13 @@ async fn normalize_commit_sha(
     if given.chars().count() < 4 || given.starts_with('-') {
         return Err(invalid());
     }
-    match git_run(git, root, &["cat-file", "-t", given]).await {
+    // Stored objects only, the same view the path proof reads.
+    let exact = "--no-replace-objects";
+    match git_run(git, root, &[exact, "cat-file", "-t", given]).await {
         Ok(kind) if kind.trim() == "commit" => {}
         _ => return Err(invalid()),
     }
-    match git_run(git, root, &["rev-parse", "--short", given]).await {
+    match git_run(git, root, &[exact, "rev-parse", "--short", given]).await {
         Ok(short) if !short.trim().is_empty() => Ok(short.trim().to_owned()),
         _ => Err(invalid()),
     }

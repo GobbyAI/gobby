@@ -21,6 +21,10 @@ pub(crate) struct NetCommitPaths {
     pub(crate) undelivered: Vec<String>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "reserved for the linked-set close gate in #25972")
+)]
 pub(crate) async fn collect_net_commit_paths(
     git: &DaemonGit,
     root: &Path,
@@ -99,6 +103,219 @@ pub(crate) async fn collect_net_commit_paths(
         result.changed.insert(path);
     }
     Ok(result)
+}
+
+/// Git's global option that reads stored objects, never `git replace` substitutes.
+const EXACT_OBJECTS: &str = "--no-replace-objects";
+
+/// The paths one commit changes, and its committer time, both read from the same stored
+/// commit object.
+#[derive(Debug)]
+pub(crate) struct CommitPaths {
+    pub(crate) paths: BTreeSet<String>,
+    /// The committer timestamp; `None` unless the object carries one canonical, well-framed
+    /// `author` and `committer` pair.
+    pub(crate) committed: Option<f64>,
+}
+
+/// Every path `commit` changes against any of its parents (a root commit's tree against the
+/// empty tree), so a merge answers for each branch it can be delivered onto. Strict: a
+/// malformed commit object, a parent that is no readable commit, an incomplete Git read, an
+/// unparsable record or an unrepresentable path is an error, never a narrower fallback.
+pub(crate) async fn collect_commit_paths(
+    git: &DaemonGit,
+    root: &Path,
+    commit: &str,
+) -> Result<CommitPaths, DiffError> {
+    let repo = Repo {
+        git,
+        cwd: root,
+        timeout: GIT_TIMEOUT,
+    };
+    let invalid = || net_error("Git returned an invalid commit object");
+    let tip = resolve_commit(&repo, commit).await?;
+    // Parents come from the commit object itself: history traversal stops at a shallow
+    // boundary and would present a cut commit as a root.
+    let object = run_with_input(
+        &repo,
+        [EXACT_OBJECTS, "cat-file", "commit", tip.as_str()],
+        Vec::new(),
+    )
+    .await?;
+    let headers = CommitHeaders::parse(&object, tip.len()).ok_or_else(invalid)?;
+    let mut deltas = Vec::new();
+    for parent in headers.parents {
+        if resolve_commit(&repo, parent).await? != parent {
+            return Err(invalid());
+        }
+        deltas.push((parent.to_owned(), tip.clone()));
+    }
+    if deltas.is_empty() {
+        // A genuine root: its referenced tree must itself be a stored tree object.
+        let kind = run_with_input(
+            &repo,
+            [EXACT_OBJECTS, "cat-file", "-t", headers.tree],
+            Vec::new(),
+        )
+        .await?;
+        if kind != b"tree\n" {
+            return Err(invalid());
+        }
+        let empty =
+            run_with_input(&repo, ["hash-object", "-t", "tree", "--stdin"], Vec::new()).await?;
+        let empty = object_id(empty.strip_suffix(b"\n").unwrap_or_default(), tip.len())
+            .ok_or_else(invalid)?;
+        deltas.push((empty.to_owned(), headers.tree.to_owned()));
+    }
+    let mut paths = BTreeSet::new();
+    // A parent tree missing from the object store fails its diff, so the paths are unproven.
+    for (base, target) in &deltas {
+        let command = [
+            EXACT_OBJECTS,
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-status",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            base.as_str(),
+            target.as_str(),
+            "--",
+        ];
+        let bytes = run_with_input(&repo, command, Vec::new()).await?;
+        for (path, _) in parse_name_status(&bytes, false)? {
+            paths.insert(
+                String::from_utf8(path)
+                    .map_err(|_| net_error("A changed Git path cannot be represented as UTF-8"))?,
+            );
+        }
+    }
+    Ok(CommitPaths {
+        paths,
+        committed: headers.committed,
+    })
+}
+
+/// The full object id of the commit `revision` names, read without replacements.
+async fn resolve_commit(repo: &Repo<'_>, revision: &str) -> Result<String, DiffError> {
+    let revision = format!("{revision}^{{commit}}");
+    let resolved = run_with_input(
+        repo,
+        [
+            EXACT_OBJECTS,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            revision.as_str(),
+        ],
+        Vec::new(),
+    )
+    .await?;
+    resolved
+        .strip_suffix(b"\n")
+        .and_then(|line| object_id(line, 0))
+        .map(str::to_owned)
+        .ok_or_else(|| net_error("Git returned an invalid commit id"))
+}
+
+/// `bytes` as a hex object id of `width` characters (40 or 64 when `width` is 0).
+fn object_id(bytes: &[u8], width: usize) -> Option<&str> {
+    let fits = match width {
+        0 => matches!(bytes.len(), 40 | 64),
+        width => bytes.len() == width,
+    };
+    if !fits || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+/// A stored commit object's header block: `tree`, then contiguous `parent` lines, then the
+/// rest, ended by a blank line.
+struct CommitHeaders<'a> {
+    tree: &'a str,
+    parents: Vec<&'a str>,
+    committed: Option<f64>,
+}
+
+impl<'a> CommitHeaders<'a> {
+    fn parse(object: &'a [u8], width: usize) -> Option<Self> {
+        let end = object.windows(2).position(|pair| pair == b"\n\n")?;
+        let mut lines = object[..end].split(|byte| *byte == b'\n').peekable();
+        let tree = object_id(lines.next()?.strip_prefix(b"tree ")?, width)?;
+        let mut parents = Vec::new();
+        while let Some(parent) = lines
+            .peek()
+            .copied()
+            .and_then(|line| line.strip_prefix(b"parent "))
+        {
+            parents.push(object_id(parent, width)?);
+            lines.next();
+        }
+        let rest: Vec<&[u8]> = lines.collect();
+        if rest
+            .iter()
+            .any(|line| line.starts_with(b"tree ") || line.starts_with(b"parent "))
+        {
+            return None;
+        }
+        // Chronology needs the canonical `author` then `committer` pair right after the parents,
+        // both well framed, and no other record of either; anything else leaves it unproven.
+        let committed = match rest.as_slice() {
+            [author, committer, later @ ..]
+                if !later.iter().any(|line| {
+                    line.starts_with(b"author ") || line.starts_with(b"committer ")
+                }) =>
+            {
+                author
+                    .strip_prefix(b"author ")
+                    .and_then(identity_seconds)
+                    .and(
+                        committer
+                            .strip_prefix(b"committer ")
+                            .and_then(identity_seconds),
+                    )
+            }
+            _ => None,
+        };
+        Some(Self {
+            tree,
+            parents,
+            committed,
+        })
+    }
+}
+
+/// The integer seconds of a `<name> <<email>> <seconds> <zone>` identity record.
+fn identity_seconds(identity: &[u8]) -> Option<f64> {
+    let mut fields = identity.rsplitn(3, |byte| *byte == b' ');
+    let (zone, seconds, person) = (fields.next()?, fields.next()?, fields.next()?);
+    let zone_valid = matches!(zone, [b'+' | b'-', digits @ ..]
+        if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit));
+    // A non-empty name ending in a space, then `<email>` closing the record, with no other
+    // angle bracket on either side.
+    let angle = |byte: &u8| matches!(byte, b'<' | b'>');
+    let person_valid = person.strip_suffix(b">").is_some_and(|framed| {
+        framed
+            .iter()
+            .position(|byte| *byte == b'<')
+            .is_some_and(|open| {
+                let (name, email) = (&framed[..open], &framed[open + 1..]);
+                name.len() > 1
+                    && name.ends_with(b" ")
+                    && !name.iter().any(angle)
+                    && !email.iter().any(angle)
+            })
+    });
+    let seconds_valid =
+        matches!(seconds, [b'0'] | [b'1'..=b'9', ..]) && seconds.iter().all(u8::is_ascii_digit);
+    if !zone_valid || !person_valid || !seconds_valid {
+        return None;
+    }
+    // A `u64` is finite as `f64`; one out of range is unproven.
+    let seconds: u64 = std::str::from_utf8(seconds).ok()?.parse().ok()?;
+    Some(seconds as f64)
 }
 
 fn net_error(message: &str) -> DiffError {
