@@ -29,7 +29,7 @@ use gobby_ingress::{
     envelope::AdapterDelivery,
     pipeline::{
         DispatchError,
-        compaction::UnboundCompactionReader,
+        compaction::{SessionTranscriptReader, UnboundCompactionReader},
         health::{HealthMonitor, HealthStatus},
         ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
         project::{ProjectCheckout, ProjectReads, ProjectSession},
@@ -42,7 +42,11 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+use gobby_sessions::{
+    hook_rows::{HookRows, HookSessionPatch},
+    mutate::StatusSink,
+    transcripts::raw_read::TranscriptRoots,
+};
 use gobby_test_support::{
     database::start_migrated_run_database,
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -683,6 +687,27 @@ fn dormant_dispatch_replays_claude_compaction_on_fresh_boundary() -> Result<()> 
             &transcript,
             b"{\"subtype\":\"compact_boundary\",\"uuid\":\"old\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
         )?;
+        let row = composition
+            .rows
+            .update(
+                LOCAL_SESSION,
+                HookSessionPatch {
+                    transcript_path: Some(Some(transcript.to_str().context("UTF-8 transcript")?)),
+                    ..HookSessionPatch::default()
+                },
+            )
+            .await?
+            .context("the seeded local session")?;
+        let transcript_root = checkout.to_owned();
+        let roots = TranscriptRoots {
+            transcript_roots: std::slice::from_ref(&transcript_root),
+            archive_dir: &checkout.join("archive"),
+        };
+        let reader = SessionTranscriptReader::new(&row, HUB, &roots);
+        let composition = &HookDispatchComposition {
+            transcript: &reader,
+            ..*composition
+        };
         let take_steps = || std::mem::take(&mut *fixture.steps.lock().unwrap());
 
         // The corpus's manual PreCompact runs immediately. Use a fresh manager
