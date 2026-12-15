@@ -141,6 +141,7 @@ impl PassRunner for ScriptedPass {
                 response,
                 outcome,
                 eager_changes: Map::new(),
+                receipt_variables: Map::new(),
                 audit_order: matched.clone(),
                 matched,
                 proxy_hooks: Vec::new(),
