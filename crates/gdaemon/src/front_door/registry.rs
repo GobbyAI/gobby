@@ -19,12 +19,14 @@ use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
 use gobby_ingress::family::HooksFamily;
 use gobby_ingress::webhooks::WebhooksFamily;
+use gobby_memory::MEMORY;
 use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
 use gobby_templates::http::TemplatesFamily;
+use gobby_voice::VOICE;
 use gobby_workflows::RULES;
 use gobby_workflows::condition::regex_specs::cap_patterns;
 
@@ -66,6 +68,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &MEMORY,
     &OBS,
     &PROJECTS,
     &PROVIDERS,
@@ -77,6 +80,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &TEMPLATES,
     &TerminalFamily,
     &UI,
+    &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
 ];
 

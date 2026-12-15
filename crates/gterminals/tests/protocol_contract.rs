@@ -479,6 +479,17 @@ async fn event_epoch_and_cursor_are_fail_closed() -> Result<()> {
     let unknown = HostEvent::from_value(&json!({"event": "mystery", "epoch": "epoch-1", "seq": 1}))
         .expect_err("unknown events are refused");
     assert_eq!(unknown, EventError::UnknownEvent("mystery".into()));
+    let write = HostEvent::from_value(&json!({
+        "event": "control_write", "epoch": "epoch-1", "seq": 44,
+        "terminal_id": "t", "host_terminal_id": "ht-1", "connection_id": "epoch-1:0:7",
+    }))?;
+    assert!(matches!(
+        &write.kind,
+        HostEventKind::ControlWrite { connection_id, .. } if connection_id == "epoch-1:0:7"
+    ));
+    cursor.accept(&write)?;
+    cursor.commit(write.seq)?;
+    assert_eq!(cursor.since(), 44);
     Ok(())
 }
 

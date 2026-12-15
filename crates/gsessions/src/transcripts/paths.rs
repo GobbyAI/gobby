@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::parser::truthy;
 use super::raw_read::{TranscriptFile, open_regular_io, regular_file_metadata};
-use crate::transcript_service::configured_folder;
+use crate::transcript_service::{MISSING_TRANSCRIPT_PATH, configured_folder};
 
 /// Each source, the config key that names its transcript folder, and the folder under the user's
 /// home that an unset key means.
@@ -45,6 +45,7 @@ const TRANSCRIPT_FOLDERS: [(&str, &str, &str); 5] = [
 ];
 const MAX_DROID_PARENTS: usize = 256;
 const MAX_DROID_START_BYTES: usize = 1024 * 1024;
+const MAX_CODEX_HEADER_BYTES: usize = 1024 * 1024;
 
 static CLAUDE_PROJECT_ESCAPE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[^A-Za-z0-9]").expect("valid Claude project escape pattern"));
@@ -162,6 +163,65 @@ pub fn find_transcript_on_disk(
         _ => None,
     };
     Ok(path)
+}
+
+/// A readable stored transcript needs no discovery or association update.
+pub fn usable_hook_transcript(path: &Path) -> bool {
+    path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path)
+}
+
+/// Discover a local transcript without walking a provider's recovery history.
+/// Reported Codex paths must name the row's thread.
+pub fn find_hook_transcript_replacement(
+    folders: Option<&TranscriptFolders>,
+    source: &str,
+    external_id: &str,
+    cwd: Option<&Path>,
+    reported: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    if source == "codex" {
+        return Ok(reported
+            .filter(|path| codex_header_matches(path, external_id))
+            .map(Path::to_path_buf));
+    }
+    let Some(folders) = folders else {
+        return Ok(None);
+    };
+    find_transcript_on_disk(
+        folders,
+        source,
+        external_id,
+        DiscoveryOptions {
+            context: DiscoveryContext::Hook,
+            cwd,
+            max_age_days: 90,
+        },
+    )
+}
+
+fn codex_header_matches(path: &Path, external_id: &str) -> bool {
+    if external_id.is_empty() {
+        return false;
+    }
+    let Ok(file) = open_regular_io(path) else {
+        return false;
+    };
+    let mut line = Vec::new();
+    if BufReader::new(file)
+        .take((MAX_CODEX_HEADER_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line)
+        .is_err()
+        || line.len() > MAX_CODEX_HEADER_BYTES
+    {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&line).is_ok_and(|header| {
+        header["type"] == "session_meta"
+            && header["payload"]["id"] == external_id
+            && header["payload"]["originator"]
+                .as_str()
+                .is_some_and(|originator| !originator.is_empty())
+    })
 }
 
 fn hook_candidate(

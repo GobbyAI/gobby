@@ -20,8 +20,13 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
-use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
+use crate::owner::{OwnerChannel, OwnerChannelPort};
+use crate::ports::{
+    DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
+    SummaryModelPort,
+};
 use crate::stop_ws::StopWebSocket;
+use crate::summaries::SummaryFlights;
 use crate::transcript_service::TranscriptHost;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
@@ -51,6 +56,10 @@ pub struct SessionServices {
     config: watch::Receiver<ConfigEpoch>,
     composer_release: Option<Arc<ComposerReleasePort>>,
     publisher: Arc<dyn FramePublisher>,
+    summary_model: Option<Arc<SummaryModelPort>>,
+    summary_join: Option<Arc<SummaryJoinPort>>,
+    owner_channel: Option<Arc<OwnerChannelPort>>,
+    summary_flights: Arc<SummaryFlights>,
 }
 
 impl SessionServices {
@@ -65,6 +74,10 @@ impl SessionServices {
             config: ctx.subscribe_config(),
             composer_release: ctx.extension::<ComposerReleasePort>(),
             publisher: ctx.publisher(),
+            summary_model: ctx.extension::<SummaryModelPort>(),
+            summary_join: ctx.extension::<SummaryJoinPort>(),
+            owner_channel: ctx.extension::<OwnerChannelPort>(),
+            summary_flights: Arc::default(),
         })
     }
 
@@ -74,6 +87,30 @@ impl SessionServices {
 
     pub(crate) fn home(&self) -> &Path {
         &self.home
+    }
+
+    pub(crate) fn pool_handle(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
+    }
+
+    /// The summary text model, `None` until the daemon inserts one.
+    pub(crate) fn summary_model(&self) -> Option<Arc<dyn SummaryModel>> {
+        self.summary_model.as_ref().map(|port| Arc::clone(&port.0))
+    }
+
+    /// The observer of summary single-flight joins, when one is inserted.
+    pub(crate) fn summary_join(&self) -> Option<Arc<SummaryJoinPort>> {
+        self.summary_join.clone()
+    }
+
+    /// The channel to a session's owning machine, `None` until the daemon inserts one.
+    pub(crate) fn owner_channel(&self) -> Option<Arc<dyn OwnerChannel>> {
+        self.owner_channel.as_ref().map(|port| Arc::clone(&port.0))
+    }
+
+    /// The summary generations this process is running, one per session.
+    pub(crate) fn summary_flights(&self) -> Arc<SummaryFlights> {
+        Arc::clone(&self.summary_flights)
     }
 
     pub fn sink(&self) -> StatusSink {

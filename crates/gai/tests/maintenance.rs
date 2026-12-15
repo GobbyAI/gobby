@@ -1,19 +1,29 @@
 //! Dormant model-capability maintenance, exercised only with synthetic catalog data.
+#[path = "maintenance/endpoint_health.rs"]
+mod endpoint_health;
+#[path = "maintenance/metadata.rs"]
+mod metadata;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use gobby_ai::config::AiConfigSnapshot;
 use gobby_ai::providers::capabilities::{
     CapabilityCoordinator,
     collectors::{
         CapabilityCollector, CapabilityModel, CollectorFailure, CollectorRegistry, SourceSpec,
     },
-    coverage::{AuditFailure, Candidate, CoverageAudit, CoverageAuditor, CoverageInput},
+    coverage::{
+        AuditFailure, Candidate, CoverageAudit, CoverageAuditor, CoverageInput, StoreCoverageAudit,
+        audit_store,
+    },
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_runtime::config::ActiveState;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Barrier;
@@ -625,6 +635,165 @@ async fn capability_coverage_audit_matches_python() {
         model_names(&pool, "codex").await,
         ["model-b"],
         "audit failure cannot undo publication"
+    );
+}
+
+// The audit reads only supported providers' snapshots.
+const STORE_PROVIDER: &str = "codex";
+const STORE_MACHINE: &str = "40000000-0000-4000-8000-0000000000aa";
+
+fn store_audit_config() -> AiConfigSnapshot {
+    let active = json!({
+        "ai.model_metadata_aliases": [
+            {"provider": STORE_PROVIDER, "provider_model_id": "synthetic-alias-ok", "openrouter_model_id": "synthetic-alias-target"},
+            {"provider": STORE_PROVIDER, "provider_model_id": "synthetic-alias-gap", "openrouter_model_id": "synthetic-missing-target"},
+        ],
+        "ai.generation.endpoints.fixture-local.api_base": "http://127.0.0.1:9/v1",
+        "ai.generation.endpoints.fixture-local.model": "synthetic-local-model",
+        "ai.generation.endpoints.fixture-local.protocol": "openai-compatible",
+        // A CLI feature candidate routed through the local endpoint names the exact local tuple.
+        "session_summary.candidates": [format!("{STORE_PROVIDER}/endpoint:fixture-local/synthetic-routed-model")],
+    });
+    AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 1,
+            document: serde_json::from_value(json!({
+                "desired_values": {},
+                "active_values": active,
+                "desired_overrides": {},
+                "pending_restart_keys": [],
+                "failed_live_keys": {},
+                "desired_bindings": {},
+                "active_bindings": {},
+            }))
+            .unwrap(),
+        },
+        "store-audit-fixture",
+    )
+    .unwrap()
+}
+
+async fn store_coverage_audit(
+    pool: &Pool,
+    config: &AiConfigSnapshot,
+    machine_id: &str,
+    auditor: &CoverageAuditor,
+) -> Vec<Value> {
+    audit_store(pool, config, machine_id, auditor)
+        .await
+        .expect("the store audit reads its snapshot")
+        .iter()
+        .map(|notice| serde_json::to_value(notice).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn capability_coverage_audit_reads_published_store() {
+    let database = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+        .expect("DATABASE_URL must name the isolated test hub");
+    let pool = pool(database.url());
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO provider_model_capabilities
+             (provider, canonical_model, display_name, aliases, context_length, generation, provenance)
+             VALUES ('codex', 'synthetic-matrix', 'Matrix', '[]', 200000, 1, '{}'),
+                    ('codex', 'Synthetic-Exact', 'Exact', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-alias-ok', 'Alias', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-alias-gap', 'Gap', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-unaliased', 'Unaliased', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-routed-model', 'Routed', '[]', NULL, 1, '{}'),
+                    ('codex', 'openai/Synthetic-Vendor', 'Vendor', '[]', NULL, 1, '{}'),
+                    ('endpoint:fixture-local', 'synthetic-local-model', 'Local', '[]', NULL, 1, '{}'),
+                    ('__local_context__:fixture', 'synthetic-namespace-model', 'Namespace', '[]', NULL, 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    insert_context_metadata(&pool, "synthetic-exact", 160000).await;
+    insert_context_metadata(&pool, "synthetic-alias-target", 320000).await;
+    // Supplementary control: a known vendor prefix is stripped and the rest matches in case.
+    insert_context_metadata(&pool, "Synthetic-Vendor", 128000).await;
+    let mut seeded = model_names(&pool, STORE_PROVIDER).await;
+    seeded.sort();
+    assert_eq!(
+        seeded,
+        [
+            "Synthetic-Exact",
+            "openai/Synthetic-Vendor",
+            "synthetic-alias-gap",
+            "synthetic-alias-ok",
+            "synthetic-matrix",
+            "synthetic-routed-model",
+            "synthetic-unaliased"
+        ],
+        "the autocommitted seed is visible before the audit"
+    );
+    assert_eq!(
+        model_names(&pool, "endpoint:fixture-local").await,
+        ["synthetic-local-model"]
+    );
+    assert_eq!(
+        model_names(&pool, "__local_context__:fixture").await,
+        ["synthetic-namespace-model"]
+    );
+    let config = Arc::new(store_audit_config());
+    let auditor = Arc::new(CoverageAuditor::default());
+    assert_eq!(
+        store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor).await,
+        vec![
+            json!({"kind":"unresolved","count":3,"sample":["Synthetic-Exact","synthetic-alias-gap","synthetic-unaliased"],"omitted":0}),
+            json!({"kind":"missing_targets","count":1,"sample":["synthetic-alias-gap -> synthetic-missing-target"],"omitted":0}),
+        ],
+        "matrix, a resolved alias and the routed local tuple are covered; metadata matches in exact \
+         case only; the unsupported endpoint provider and the local namespace are not audited"
+    );
+    assert!(
+        store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor)
+            .await
+            .is_empty(),
+        "an unchanged store does not report again"
+    );
+    insert_context_metadata(&pool, "synthetic-missing-target", 64000).await;
+    insert_context_metadata(&pool, "synthetic-unaliased", 32000).await;
+    insert_context_metadata(&pool, "Synthetic-Exact", 96000).await;
+    assert_eq!(
+        store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor).await,
+        vec![
+            json!({"kind":"coverage_recovered"}),
+            json!({"kind":"alias_targets_recovered"})
+        ],
+        "committed metadata repairs, the exact-case row included, are read on the next audit"
+    );
+    // Supplementary control: the trait-bound audit captures its config and shares the
+    // auditor's prior, so a regression it records is not reported again.
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "DELETE FROM model_metadata WHERE model = 'synthetic-unaliased'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let shared = StoreCoverageAudit::new(
+        pool.clone(),
+        {
+            let config = config.clone();
+            Arc::new(move || config.clone())
+        },
+        STORE_MACHINE.to_owned(),
+        auditor.clone(),
+    );
+    assert!(shared.audit().await.is_ok());
+    assert!(
+        store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor)
+            .await
+            .is_empty(),
+        "the trait-bound audit recorded the regression in the shared prior"
     );
 }
 

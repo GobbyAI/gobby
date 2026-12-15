@@ -323,22 +323,9 @@ fn checkout_outcomes_preserve_each_surface() -> Result<()> {
                 "success":false, "session_id":FIRST, "error":"Registered project checkout is unavailable",
             })
         );
-        let response = get_session_commits(
-            pool,
-            &SECOND.to_string(),
-            Some(PROJECT),
-            MACHINE,
-            20,
-            &owner,
-        )
-        .await?;
-        assert_eq!(
-            serde_json::to_value(response)?,
-            json!({
-                "success":false,
-                "error":format!("Session {SECOND} belongs to remote machine {AWAY_MACHINE}; local machine is {MACHINE}"),
-            })
-        );
+        // A remote owner's commits are served through the owner channel (B9), not refused:
+        // `session_commits_serve_a_remote_owner` and
+        // `session_commits_refuse_an_unreachable_owner` in tests/messages.rs.
         Ok(())
     })
 }

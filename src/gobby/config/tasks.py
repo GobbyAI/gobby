@@ -515,6 +515,12 @@ def workflow_tdd_skill_default() -> str:
 class WorkflowConfig(BaseModel):
     """Workflow engine configuration."""
 
+    checkout_root_cache_max_entries: int = Field(
+        default=1024,
+        strict=True,
+        gt=0,
+        description="Maximum worktree roots the rule driver caches; least recently used evicted",
+    )
     definition_regex_max_length: int = Field(
         default=2048,
         gt=0,
@@ -524,6 +530,18 @@ class WorkflowConfig(BaseModel):
     enabled: bool = Field(
         default=True,
         description="Enable workflow engine",
+    )
+    ownership_release_lock_timeout_ms: int = Field(
+        default=1000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL lock timeout in milliseconds for releasing task ownership",
+    )
+    ownership_release_statement_timeout_ms: int = Field(
+        default=5000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL statement timeout in milliseconds for releasing task ownership",
     )
     tdd_skill: StrictStr | None = Field(
         default_factory=workflow_tdd_skill_default,

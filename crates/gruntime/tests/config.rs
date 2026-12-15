@@ -223,6 +223,32 @@ async fn json_body(response: Response<Body>) -> Value {
 }
 
 #[tokio::test]
+async fn schema_serves_the_public_contract_projection() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let response = call(
+        &family,
+        request(
+            Method::GET,
+            "/api/config/schema",
+            Some(caller_of(CallerClass::ApiKey)),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    let body = json_body(response).await;
+    assert_eq!(body, gobby_core::config::public_config_schema());
+    assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
+    assert_eq!(
+        body["properties"].as_object().map(serde_json::Map::len),
+        Some(530)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn effective_config_matches_python_projection() -> Result<()> {
     database_case(async |db| {
         let home = tempfile::tempdir()?;
@@ -376,6 +402,13 @@ async fn claims_follow_the_route_table() -> Result<()> {
     let home = tempfile::tempdir()?;
     let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
 
+    assert!(
+        NATIVE_ROUTES
+            .iter()
+            .any(|row| row.method == Method::GET && row.path == "/api/config/schema"),
+        "the public schema route must be in the native table"
+    );
+
     for row in NATIVE_ROUTES {
         let path = concrete(row.path);
         let method = &row.method;
@@ -510,6 +543,15 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
         let route = format!("{} {}", row.method, row.path);
         // Written out here, so a widened manifest row fails this test.
         let callers: &[CallerClass] = match row.path {
+            // R23: confined browsers join with their project selector (row 14).
+            "/api/config/schema"
+            | "/api/config/values"
+            | "/api/config/ui-settings"
+            | "/api/config/tool-approvals/global" => &[
+                CallerClass::ApiKey,
+                CallerClass::BreakGlass,
+                CallerClass::Browser,
+            ],
             "/api/config/effective" => &[CallerClass::ApiKey],
             "/api/runtime/config" => &[CallerClass::ApiKey, CallerClass::Agent],
             "/api/runtime/handshake" => &[

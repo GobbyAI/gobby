@@ -477,20 +477,19 @@ impl CallEntry {
             Ok(running) => running,
             Err(refused) => return Some(refused.payload(&canonical.server, &canonical.tool)),
         };
+        let Some(policy) = policy else {
+            return Some(self.upstream.send(call.inbound, &context, &canonical).await);
+        };
+        let Ok(bound) =
+            in_process::bind_native_dispatch(call.inbound, &context, &canonical, Some(&*policy))
+                .await
+        else {
+            return Some(super::call_tool::failure("policy evaluation unavailable"));
+        };
         // A decision made under a generation since replaced authorizes no effect.
-        if policy
-            .as_ref()
-            .is_some_and(|policy| !intercept::admits_effect(&**policy, &context))
-        {
+        if !intercept::admits_effect(&*policy, &context) {
             return Some(super::call_tool::failure("policy evaluation unavailable"));
         }
-        if policy.is_none() {
-            return Some(self.upstream.send(call.inbound, &context, &canonical).await);
-        }
-        let bound = context
-            .authorized_scope
-            .get()
-            .and_then(|scope| in_process::bind_verified_dispatch(call.inbound, scope).ok());
         let leg = NativeLeg {
             served: Served::RestCall,
             caller,
@@ -627,6 +626,23 @@ impl CallEntry {
                 return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
             }
         };
+        let bound = if matches!(&target, Target::Native) {
+            let Ok(bound) = in_process::bind_native_dispatch(
+                inbound,
+                &context,
+                &canonical,
+                pass_runs.then_some(&*policy),
+            )
+            .await
+            else {
+                return RestAnswer::plain(super::call_tool::failure(
+                    "policy evaluation unavailable",
+                ));
+            };
+            bound
+        } else {
+            None
+        };
         // A decision made under a generation since replaced authorizes no effect.
         if !intercept::admits_effect(&*policy, &context) {
             return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
@@ -686,10 +702,6 @@ impl CallEntry {
                 &CompatError::Unavailable,
             )),
             (Target::Native, _) => {
-                let bound = context
-                    .authorized_scope
-                    .get()
-                    .and_then(|scope| in_process::bind_verified_dispatch(inbound, scope).ok());
                 let leg = NativeLeg {
                     served,
                     caller,

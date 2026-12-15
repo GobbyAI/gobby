@@ -59,7 +59,6 @@ SCAN_PATHS = (
     "crates/gdaemon/src/state.rs",
     "crates/gdaemon/src/startup/progress.rs",
     "crates/gdaemon/src/startup/progress",
-    "crates/gdaemon/examples/python_runner_serve_fixture.rs",
     "crates/gdaemon/examples/rust_runner_serve_fixture.rs",
     "crates/gdaemon/tests/recovery_order.rs",
     "crates/gdaemon/tests/recovery_serve.rs",

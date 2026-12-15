@@ -447,6 +447,7 @@ def _typed_replay_host(
 
     class ReplayStream:
         gap = False
+        composer_floor = 0
 
         def __init__(self) -> None:
             self.epoch = epoch

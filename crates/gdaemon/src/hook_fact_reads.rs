@@ -37,9 +37,13 @@ use uuid::Uuid;
 mod edit_targets;
 mod ownership;
 mod scratchpad_scope;
+mod stop_confirmation;
 mod stop_evidence;
 
 use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
+use stop_confirmation::ConfiguredStopConfirmation;
+#[cfg(test)]
+use stop_confirmation::StopConfirmation;
 use stop_evidence::StopEvidence;
 
 #[cfg(test)]
@@ -59,6 +63,9 @@ pub struct HookFactReads<B> {
     deadline: Instant,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
     stop_evidence: Option<Arc<StopEvidence>>,
+    configured_stop_confirmation: Option<ConfiguredStopConfirmation>,
+    #[cfg(test)]
+    stop_confirmation: Option<Box<StopConfirmation>>,
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
@@ -81,6 +88,9 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             deadline,
             open_node: Arc::new(open_node),
             stop_evidence: None,
+            configured_stop_confirmation: None,
+            #[cfg(test)]
+            stop_confirmation: None,
         }
     }
 
@@ -717,10 +727,10 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn confirm_found_work_shirk<'a>(
         &'a self,
-        _message: &'a str,
-        _user_prompt: &'a str,
+        message: &'a str,
+        user_prompt: &'a str,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_stop_confirmation(message, user_prompt))
     }
 
     fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {

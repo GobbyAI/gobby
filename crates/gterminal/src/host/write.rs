@@ -43,7 +43,16 @@ struct ScheduledOperation {
 }
 
 impl HostState {
-    pub async fn write(&self, extra: &Map<String, Value>) -> Value {
+    /// Handover preserves the epoch and restarts the connection counter.
+    pub(super) fn writer_id(&self, conn_id: u64) -> String {
+        #[cfg(all(unix, feature = "vt-engine"))]
+        let generation = self.generation;
+        #[cfg(not(all(unix, feature = "vt-engine")))]
+        let generation = 0;
+        format!("{}:{generation}:{conn_id}", self.host_epoch)
+    }
+
+    pub async fn write(&self, conn_id: u64, extra: &Map<String, Value>) -> Value {
         let Ok(_gate) = self.mutation_gate.try_read() else {
             return err("host_upgrading");
         };
@@ -82,7 +91,7 @@ impl HostState {
             Ok(slot) => slot,
             Err(code) => return err(code),
         };
-        match deliver_native(slot, input) {
+        match self.write_control(conn_id, slot, input).await {
             Ok(()) => json!({"ok": true, "written": true}),
             Err(code @ ("pty_busy" | "terminal_gone")) => json!({
                 "ok": false,
@@ -141,7 +150,7 @@ impl HostState {
                 effect,
             };
             self.events
-                .emit_input_activity(activity, || deliver_native(slot, input))
+                .emit_input_activity(activity, prepare_native(slot, input))
                 .await?;
             drop(inner);
             Ok(())
@@ -185,13 +194,7 @@ impl HostState {
             let (effect, submit) = input.classify_mode(bracketed);
             activity.effect = effect;
             activity.submit = submit;
-            let payload = match input {
-                NativeInput::Bytes(bytes) => bytes::Bytes::from(bytes),
-                NativeInput::Paste(text) if bracketed => {
-                    bytes::Bytes::from(format!("\x1b[200~{text}\x1b[201~"))
-                }
-                NativeInput::Paste(text) => bytes::Bytes::from(text),
-            };
+            let payload = input.into_payload(bracketed);
             self.events
                 .emit_input_activity(activity, || {
                     writer.try_send(payload).map_err(|error| match error {
@@ -205,7 +208,23 @@ impl HostState {
         }
     }
 
-    pub async fn write_batch(&self, extra: &Map<String, Value>) -> Value {
+    // Prepare synchronously. Only the IDs and an owned enqueue operation cross
+    // the event lock await, never the non-Sync terminal slot.
+    fn write_control<'a>(
+        &'a self,
+        conn_id: u64,
+        slot: &'a TerminalSlot,
+        input: NativeInput,
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + Send + 'a {
+        self.events.emit_control_write(
+            self.writer_id(conn_id),
+            &slot.identity.terminal_id,
+            &slot.host_terminal_id,
+            prepare_native(slot, input),
+        )
+    }
+
+    pub async fn write_batch(&self, conn_id: u64, extra: &Map<String, Value>) -> Value {
         // Every delayed operation runs inside this call, so this one guard,
         // taken before any is scheduled, is held across each `sleep_until`.
         let Ok(_gate) = self.mutation_gate.try_read() else {
@@ -332,31 +351,25 @@ impl HostState {
                 continue;
             };
             #[cfg(feature = "vt-engine")]
-            match slot.child.as_ref() {
-                Some(child) => {
-                    let sent = match operation.payload {
-                        NativeInput::Bytes(data) => child
-                            .runtime
-                            .try_send_bytes(bytes::Bytes::from(data))
-                            .is_err(),
-                        NativeInput::Paste(text) => child.runtime.try_send_paste(text).is_err(),
-                    };
-                    if sent {
-                        mark_batch_failure(
-                            &mut results[operation.target_index],
-                            "write_queue_unavailable",
-                            operation.operation_index,
-                        );
-                    }
-                }
-                None => mark_batch_failure(
+            if slot.child.is_none() {
+                mark_batch_failure(
                     &mut results[operation.target_index],
                     "terminal_not_running",
                     operation.operation_index,
-                ),
+                );
+            } else if self
+                .write_control(conn_id, slot, operation.payload)
+                .await
+                .is_err()
+            {
+                mark_batch_failure(
+                    &mut results[operation.target_index],
+                    "write_queue_unavailable",
+                    operation.operation_index,
+                );
             }
             #[cfg(not(feature = "vt-engine"))]
-            let _ = (slot, operation.payload);
+            let _ = (conn_id, slot, operation.payload);
         }
         json!({"ok": true, "results": results})
     }
@@ -370,6 +383,17 @@ pub(crate) enum NativeInput {
 }
 
 impl NativeInput {
+    #[cfg(feature = "vt-engine")]
+    fn into_payload(self, bracketed: bool) -> bytes::Bytes {
+        match self {
+            Self::Bytes(bytes) => bytes::Bytes::from(bytes),
+            Self::Paste(text) if bracketed => {
+                bytes::Bytes::from(format!("\x1b[200~{text}\x1b[201~"))
+            }
+            Self::Paste(text) => bytes::Bytes::from(text),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
@@ -431,37 +455,31 @@ fn native_slot_mut<'a>(
     Ok(slot)
 }
 
-/// Hands `input` to a native slot's PTY. The size cap and the vt-engine gate
-/// live here so the control verb and the frame stream refuse identically:
-/// `request_too_large` over `MAX_WRITE_BYTES`, `pty_busy` when the bounded
-/// writer is full, `terminal_gone` once the writer has closed.
-///
-/// Every path out of here either handed the bytes to a writer or names why it
-/// could not. `Ok(())` means delivered, and the frame stream emits
-/// `input_activity` on it, so a path answering success for input it dropped
-/// would credit a keystroke that reached no terminal.
-fn deliver_native(slot: &TerminalSlot, input: NativeInput) -> Result<(), &'static str> {
-    if input.len() > MAX_WRITE_BYTES {
-        return Err("request_too_large");
-    }
-    send_to_pty(slot, input)
-}
-
+/// Prepare the write while the slot is borrowed. Only enqueue once the event
+/// lock is held, so cancellation cannot separate delivery from its record.
 #[cfg(feature = "vt-engine")]
-fn send_to_pty(slot: &TerminalSlot, input: NativeInput) -> Result<(), &'static str> {
+fn prepare_native(
+    slot: &TerminalSlot,
+    input: NativeInput,
+) -> impl FnOnce() -> Result<(), &'static str> + Send + 'static {
     use tokio::sync::mpsc::error::TrySendError;
 
-    // A slot outlives its child, so no writer means the PTY this input was aimed
-    // at has already gone.
-    let child = slot.child.as_ref().ok_or("terminal_gone")?;
-    let sent = match input {
-        NativeInput::Bytes(bytes) => child.runtime.try_send_bytes(bytes::Bytes::from(bytes)),
-        NativeInput::Paste(text) => child.runtime.try_send_paste(text),
+    let prepared = if input.len() > MAX_WRITE_BYTES {
+        Err("request_too_large")
+    } else if let Some(child) = &slot.child {
+        Ok((
+            child.runtime.input_writer(),
+            input.into_payload(child.runtime.bracketed_paste()),
+        ))
+    } else {
+        Err("terminal_gone")
     };
-    match sent {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => Err("pty_busy"),
-        Err(TrySendError::Closed(_)) => Err("terminal_gone"),
+    move || {
+        let (writer, payload) = prepared?;
+        writer.try_send(payload).map_err(|error| match error {
+            TrySendError::Full(_) => "pty_busy",
+            TrySendError::Closed(_) => "terminal_gone",
+        })
     }
 }
 
@@ -469,8 +487,16 @@ fn send_to_pty(slot: &TerminalSlot, input: NativeInput) -> Result<(), &'static s
 /// reach a terminal. `native_slot_alive` answers `false` here for the same
 /// reason.
 #[cfg(not(feature = "vt-engine"))]
-fn send_to_pty(_slot: &TerminalSlot, _input: NativeInput) -> Result<(), &'static str> {
-    Err("terminal_gone")
+fn prepare_native(
+    _slot: &TerminalSlot,
+    input: NativeInput,
+) -> impl FnOnce() -> Result<(), &'static str> + Send + 'static {
+    let reason = if input.len() > MAX_WRITE_BYTES {
+        "request_too_large"
+    } else {
+        "terminal_gone"
+    };
+    move || Err(reason)
 }
 
 #[cfg(all(test, feature = "vt-engine"))]

@@ -229,7 +229,11 @@ impl SessionPreparation for Script {
             Ok(None)
         })
     }
-    fn reconcile<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _scope: EpochScope,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async {
             self.call(Action::Reconcile);
             Ok(())

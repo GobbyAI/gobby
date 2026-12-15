@@ -1,36 +1,45 @@
 //! The providers route family and the provider probes the capability registry reads.
 
 pub mod capabilities;
+pub mod endpoint_health;
 pub mod health;
 pub mod list;
+pub mod model_metadata;
+mod models;
 pub mod usage;
+mod usage_route;
 pub mod version_gate;
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::Path;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response};
 use axum::routing::get;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::RouteFamily;
 
 use crate::AiState;
 use health::WebChatHealth;
+use usage::UsageService;
 
 const LIST: &str = "/api/providers";
+const MODELS: &str = "/api/providers/models";
 
 /// The services the providers routes read.
 #[derive(Clone)]
 struct ProvidersServices {
     health: Arc<dyn WebChatHealth>,
     ai: Arc<AiState>,
+    usage: Option<Arc<UsageService>>,
 }
 
 /// The `providers` family. It owns `/api/providers`. Without services it mounts no route
 /// and claims no request, so the front door proxies every request under it to Python.
-/// With services it serves the provider list; every other row still proxies.
+/// With services it serves the provider list, model catalog and usage.
 pub struct ProvidersFamily {
     services: Option<ProvidersServices>,
 }
@@ -42,8 +51,30 @@ impl ProvidersFamily {
 
     /// A family that reads `health` for web chat availability and `ai` for the registry.
     pub fn with_services(health: Arc<dyn WebChatHealth>, ai: Arc<AiState>) -> Self {
+        let usage = ai.local_store().map(|store| {
+            Arc::new(UsageService::new(
+                Arc::clone(&store.pool),
+                &store.machine_id,
+            ))
+        });
         Self {
-            services: Some(ProvidersServices { health, ai }),
+            services: Some(ProvidersServices { health, ai, usage }),
+        }
+    }
+
+    /// Mount the normal family with an isolated usage reporter and store fixture.
+    #[cfg(feature = "test-seams")]
+    pub fn with_test_usage_service(
+        health: Arc<dyn WebChatHealth>,
+        ai: Arc<AiState>,
+        usage: Arc<UsageService>,
+    ) -> Self {
+        Self {
+            services: Some(ProvidersServices {
+                health,
+                ai,
+                usage: Some(usage),
+            }),
         }
     }
 }
@@ -61,20 +92,57 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
         let Some(services) = self.services.clone() else {
             return Router::new();
         };
-        Router::new().route(
-            LIST,
-            get(move || {
-                let services = services.clone();
-                async move {
-                    let body = list::provider_list_data(&services.ai, &*services.health).await;
-                    json_response(&body)
-                }
-            }),
-        )
+        let list_services = services.clone();
+        let usage = services.usage.clone();
+        Router::new()
+            .route(
+                LIST,
+                get(move || {
+                    let services = list_services.clone();
+                    async move {
+                        let body = list::provider_list_data(&services.ai, &*services.health).await;
+                        json_response(&body)
+                    }
+                }),
+            )
+            .route(
+                MODELS,
+                get(move || {
+                    let services = services.clone();
+                    async move {
+                        let body = models::data(&services.ai, &*services.health).await;
+                        json_response(&body)
+                    }
+                }),
+            )
+            .route(
+                usage_route::PATH,
+                get(move |Path(provider): Path<String>| {
+                    let usage = usage.clone();
+                    async move { usage_route::response(usage.as_ref(), &provider).await }
+                }),
+            )
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        self.services.is_some() && parts.method == Method::GET && parts.uri.path() == LIST
+        self.services.is_some()
+            && parts.method == Method::GET
+            && (matches!(parts.uri.path(), LIST | MODELS) || usage_route::matches(parts.uri.path()))
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
+    }
+}
+
+/// A confined browser reads the provider list, the model catalog and a provider's usage on
+/// GET: each is global or serving-machine data that names no project and takes no selector,
+/// so the shared selector checks are its scope. Every other providers request stays refused
+/// to a confined caller.
+impl BrowserScope for ProvidersFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (method == Method::GET && (matches!(path, LIST | MODELS) || usage_route::matches(path)))
+            .then_some(ObjectScope::ProjectSelector)
     }
 }
 

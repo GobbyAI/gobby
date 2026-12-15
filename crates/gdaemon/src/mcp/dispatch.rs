@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::definitions::ToolScope;
 use serde_json::{Map, Value};
 
 use super::authority::{AuthorizedScope, EffectAuthority};
@@ -126,6 +127,15 @@ pub trait PreDispatch: Send + Sync {
         ctx: &'a CallContext,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>>;
+
+    /// Classifies the final canonical operation independently of the routing decision.
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Option<ToolScope>> {
+        Box::pin(async { None })
+    }
 
     /// Whether a decision made under `stamp` still authorizes an effect. A policy that
     /// stamps nothing admits every effect.

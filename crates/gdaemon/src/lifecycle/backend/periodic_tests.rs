@@ -773,53 +773,9 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
 // The real supervisor over the fixture worker.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame() {
-    let python_home = tempfile::tempdir().expect("a temporary home");
+async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
     let probe = LeaseProbe::new(free_groups());
     let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
-    let mut python = fixture_supervisor(
-        python_home.path(),
-        &script,
-        RunnerMode::Python,
-        &probe,
-        Vec::new(),
-    );
-    let (clients, client_collector) = Clients::collect(&python);
-    let home = python_home.path().to_path_buf();
-    let (booted, any_op) = supervise(&mut python, async {
-        let booted = wait_until(SPAWN_WAIT, || !boots(&home).is_empty()).await;
-        let any_op = wait_until(QUIET, || !records(&home).is_empty()).await;
-        (booted, any_op)
-    })
-    .await;
-    client_collector.abort();
-    assert!(booted, "the Python-mode backend booted");
-    assert!(
-        !any_op,
-        "nothing was sent to the Python-mode backend while it ran"
-    );
-    assert_eq!(
-        boots(&home),
-        [false],
-        "a Python-mode backend serves no worker"
-    );
-    assert!(
-        records(&home).is_empty(),
-        "no op of any kind reached the backend"
-    );
-    assert_eq!(
-        probe.builds(),
-        0,
-        "Python mode builds no registry and binds no native"
-    );
-    assert_eq!(probe.runs(), 0, "Python mode starts no periodic driver");
-    assert!(
-        clients.published().is_empty(),
-        "Python mode creates no exchange driver: {:?}",
-        clients.list()
-    );
-
-    // The positive control: the same probe under a Rust-mode supervisor.
     let rust_home = tempfile::tempdir().expect("a temporary home");
     let mut rust = fixture_supervisor(
         rust_home.path(),
@@ -1912,8 +1868,15 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) =
-        super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home,
+        NATIVE_STEPS,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2724,6 +2687,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
             fence.as_ref(),
             family.as_ref(),
             false,
+            None,
         );
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
@@ -2800,6 +2764,7 @@ async fn job_runs_only_when_native_and_single_owner() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert!(deps.hub, "read the hub bootstrap");
         assert_session_expiry_bindings(
@@ -2837,6 +2802,7 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
         assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
@@ -2847,8 +2813,15 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
 async fn sessions_expiry_stays_unbound_without_family_context() {
     let home = lease_home("datastore_mode: local\nhub: true\n");
     let families = BTreeSet::from(["sessions"]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(deps.hub, "read the hub bootstrap");
     assert_session_expiry_bindings(&registry, false, "no family context");
 }
@@ -2861,8 +2834,15 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2927,6 +2907,7 @@ fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
             None,
             Some(&family),
             false,
+            None,
         );
         let groups = registry.groups();
         let group = groups
@@ -2977,7 +2958,15 @@ fn native_context_carries_lease_home() {
         native_group,
         recording,
     )];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, None, false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -3009,6 +2998,7 @@ fn native_context_carries_lease_fence() {
         Some(&fence),
         None,
         false,
+        None,
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
@@ -3303,8 +3293,15 @@ fn claim_sweep_binds_only_for_native_tasks_on_hub() {
             family: &TASKS_FAMILY,
             backend,
         }]);
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            None,
+            false,
+            None,
+        );
         assert_eq!(deps.hub, hub);
         assert_eq!(
             registry
@@ -3343,6 +3340,7 @@ async fn lease_captures_the_current_config_epoch_per_attempt() {
         None,
         Some(&family),
         false,
+        None,
     );
     let before = registry.capture_attempt().expect("first lease capture");
     let epoch = ConfigEpoch {

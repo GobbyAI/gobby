@@ -222,9 +222,11 @@ def test_marker_without_descriptor_exits_78_before_any_owner(tmp_path: Path) -> 
     assert _events(home) == []
 
 
-def test_marker_absent_runs_only_the_full_runner(tmp_path: Path) -> None:
-    """With no marker, the full runner is the one owner that is constructed."""
+def test_marker_absent_refuses_before_starting_either_owner(tmp_path: Path) -> None:
     home, database_url = _write_home(tmp_path)
     result = _run_start(home, database_url, {}, pass_fds=())
     assert result.returncode == REFUSED_EXIT_CODE, result.stderr
-    assert _events(home) == ["runner-create"]
+    assert (_events(home), result.stderr.strip()) == (
+        [],
+        "The Python runner has been retired. Start Gobby through gdaemon.",
+    )

@@ -231,13 +231,18 @@ pub struct ActiveConfigSource {
     pub token: String,
 }
 
+impl ActiveConfigSource {
+    pub(crate) async fn load(&self) -> anyhow::Result<Option<gobby_runtime::config::ActiveState>> {
+        gobby_runtime::config::active_state(&self.pool, &self.token)
+            .await
+            .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))
+    }
+}
+
 impl ConfigEpochSource for ActiveConfigSource {
     fn read(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<ConfigEpoch>> + Send + '_>> {
         Box::pin(async move {
-            let state = gobby_runtime::config::active_state(&self.pool, &self.token)
-                .await
-                .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))?;
-            Ok(match state {
+            Ok(match self.load().await? {
                 None => ConfigEpoch::unpublished(),
                 Some(state) => ConfigEpoch {
                     revision: state.revision,

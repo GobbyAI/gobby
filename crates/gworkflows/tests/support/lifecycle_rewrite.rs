@@ -24,7 +24,7 @@ use crate::lifecycle_fixtures::{Observers, ScriptedObservers, hook};
 
 pub use gobby_workflows::engine::lifecycle::{
     DenialRecord, EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity,
-    ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
+    ProxyContext, ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +133,7 @@ impl ProxyHooks for ScriptedProxy {
         &'a self,
         hooks: &'a [DeferredProxyHook],
         data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async move {
             self.calls
@@ -161,6 +162,7 @@ impl CheckoutHelpers for LentCheckout {
     fn call(
         &mut self,
         _project_id: Option<Uuid>,
+        _project_path: Option<&str>,
         _variables: &Map<String, Value>,
         _name: &str,
         _args: Args,
@@ -268,6 +270,7 @@ pub fn pass(
     };
     response.modified_input = modified_input;
     PassOutcome {
+        tool_scope: None,
         outcome,
         response,
         matched: vec![Uuid::from_u128(1)],
@@ -281,6 +284,7 @@ pub fn pass(
 /// The block-only replay result: gates only, no response effects of its own.
 pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
     PassOutcome {
+        tool_scope: None,
         outcome: Outcome::ZeroMatch,
         response: HookResponse::default(),
         matched: Vec::new(),
