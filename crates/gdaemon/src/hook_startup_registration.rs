@@ -158,32 +158,34 @@ impl StartupRegistration for HookStartupRegistration<'_> {
         Box::pin(async move {
             let machine_id =
                 Uuid::parse_str(key.machine_id).map_err(|_| DispatchError::CallerScopeRefused)?;
-            let client = self.pool.get().await.map_err(unavailable)?;
             // Keep a concurrently replaced pin until its identity is durable.
-            client
-                .execute(
-                    "DELETE FROM session_startup_marks AS mark
-                     WHERE mark.machine_id = $1 AND mark.source = $2 AND mark.external_id = $3
-                       AND EXISTS (
-                           SELECT 1 FROM sessions AS s
-                           WHERE s.machine_id = $4 AND s.source = mark.source
-                             AND s.external_id = mark.external_id AND s.session_type = 'terminal'
-                             AND (mark.cli_pid IS NULL OR (
-                                 s.terminal_context -> 'parent_pid' = to_jsonb(mark.cli_pid)
-                                 AND s.terminal_context -> 'parent_create_time' =
-                                     to_jsonb(mark.cli_create_time)
-                             ))
-                       )",
-                    &[
-                        &key.machine_id,
-                        &key.source.as_str(),
-                        &key.external_id,
-                        &machine_id,
-                    ],
-                )
+            self.pool
+                .transaction(None, async |txn| {
+                    txn.execute(
+                        "DELETE FROM session_startup_marks AS mark
+                         WHERE mark.machine_id = $1 AND mark.source = $2 AND mark.external_id = $3
+                           AND EXISTS (
+                               SELECT 1 FROM sessions AS s
+                               WHERE s.machine_id = $4 AND s.source = mark.source
+                                 AND s.external_id = mark.external_id AND s.session_type = 'terminal'
+                                 AND (mark.cli_pid IS NULL OR (
+                                     s.terminal_context -> 'parent_pid' = to_jsonb(mark.cli_pid)
+                                     AND s.terminal_context -> 'parent_create_time' =
+                                         to_jsonb(mark.cli_create_time)
+                                 ))
+                           )",
+                        &[
+                            &key.machine_id,
+                            &key.source.as_str(),
+                            &key.external_id,
+                            &machine_id,
+                        ],
+                    )
+                    .await?;
+                    Ok::<(), gobby_core::postgres_pool::TransactionError>(())
+                })
                 .await
-                .map_err(unavailable)?;
-            Ok(())
+                .map_err(unavailable)
         })
     }
 }
