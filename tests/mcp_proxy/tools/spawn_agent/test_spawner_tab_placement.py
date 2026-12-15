@@ -6,8 +6,11 @@ spawnable agents, and the caller's own live pane decides the one tab it may plac
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from unittest.mock import patch
 
@@ -15,11 +18,12 @@ import pytest
 
 from gobby.agents.sandbox import SandboxConfig
 from gobby.mcp_proxy.tools.spawn_agent._placement import PlacedLaunch, preflight_placement
+from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.session_models import Session
 from gobby.storage.terminals import mint_terminal_id
 from gobby.storage.workspaces import WorkspacePane
 from gobby.terminals.workspace_agent_panes import AgentPlacementError
-from tests.fixtures.agent_definitions import seed_seat
+from tests.fixtures.agent_definitions import seat_definition_json, seed_seat
 from tests.mcp_proxy.tools.spawn_agent import test_placement as spawn_placement
 from tests.mcp_proxy.tools.spawn_agent.test_placement import placed as placed_fixture
 from tests.terminals.test_workspace_agent_panes import LOCAL_MACHINE_ID
@@ -206,6 +210,135 @@ async def test_reservation_refuses_once_the_callers_pane_has_left_the_tab(
     assert refused.value.code == "forbidden"
     assert spawn_placement._panes(h) == panes
     assert h.events == []
+
+
+@pytest.mark.asyncio
+async def test_reservation_refuses_once_the_spawners_definition_is_disabled(
+    placed: spawn_placement._Harness,
+) -> None:
+    """The installed grant is read again under the reservation fence, not only at preflight."""
+    h = placed
+    seed_seat(h.db, SPAWNER, spawnable_agents=[TARGET])
+    caller = _spawned_caller(h, SPAWNER)
+    own = _own_pane(h, caller, OWN_TAB)
+    admitted = await _place(h, caller, _beside(own.id))
+    assert isinstance(admitted, PlacedLaunch), admitted
+    definitions = AgentDefinitionManager(h.db)
+    row = definitions.get_by_name(SPAWNER)
+    assert row is not None
+    definitions.update(row.id, enabled=False)
+    panes = spawn_placement._panes(h)
+
+    with pytest.raises(AgentPlacementError) as refused:
+        await h.reserver.reserve(admitted.resolved, worktree_id=None)
+
+    assert refused.value.code == "forbidden"
+    assert spawn_placement._panes(h) == panes
+    assert h.events == [] and h.launches == []
+
+
+async def _reserve_while_held(
+    h: spawn_placement._Harness, admitted: PlacedLaunch, write: Callable[[], object]
+) -> tuple[bool, object]:
+    """Reserve while ``write`` is applied but uncommitted, then commit it.
+
+    Answers whether the reservation was blocked on a lock the held write owns, and still
+    unfinished, when the write committed, and what the reservation returned or raised.
+    """
+    held, started, blocked, release = (threading.Event() for _ in range(4))
+
+    def hold() -> None:
+        # A separate thread keeps this transaction out of the reservation's context. The
+        # holder watches for the wait on its own connection: the test pool has two, and the
+        # holder and the reservation's insert take both.
+        with h.db.transaction() as conn:
+            write()
+            held.set()
+            if started.wait(5):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not release.is_set():
+                    # pg_locks is read live on every statement, unlike pg_stat_activity.
+                    row = conn.execute(
+                        "SELECT count(*) AS waiting FROM pg_locks"
+                        " WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                    ).fetchone()
+                    if row is not None and int(row["waiting"]) > 0:
+                        blocked.set()
+                        break
+                    time.sleep(0.05)
+            assert release.wait(10), "Test did not release the held write"
+
+    holder = asyncio.create_task(asyncio.to_thread(hold))
+    reserve: asyncio.Task[Any] | None = None
+    try:
+        assert await asyncio.to_thread(held.wait, 5), "The held write did not apply"
+        reserve = asyncio.create_task(h.reserver.reserve(admitted.resolved, worktree_id=None))
+        started.set()
+        waited = await asyncio.to_thread(blocked.wait, 6) and not reserve.done()
+    finally:
+        started.set()
+        release.set()
+        await holder
+    assert reserve is not None
+    outcomes: list[object] = await asyncio.gather(reserve, return_exceptions=True)
+    return waited, outcomes[0]
+
+
+@pytest.mark.asyncio
+async def test_reservation_waits_out_a_concurrent_terminal_deactivation_and_refuses(
+    placed: spawn_placement._Harness,
+) -> None:
+    """A deactivation in flight at the insert is serialized with the decision, never read past."""
+    h = placed
+    seed_seat(h.db, SPAWNER, spawnable_agents=[TARGET])
+    caller = _spawned_caller(h, SPAWNER)
+    own = _own_pane(h, caller, OWN_TAB)
+    admitted = await _place(h, caller, _beside(own.id))
+    assert isinstance(admitted, PlacedLaunch), admitted
+    terminal_id = own.terminal_id
+    assert terminal_id is not None
+    panes = spawn_placement._panes(h)
+
+    waited, outcome = await _reserve_while_held(
+        h, admitted, lambda: h.terminals.fail_pending(terminal_id)
+    )
+
+    assert waited, f"The reservation read past an uncommitted deactivation: {outcome!r}"
+    assert isinstance(outcome, AgentPlacementError), outcome
+    assert outcome.code == "forbidden"
+    assert spawn_placement._panes(h) == panes
+    assert h.events == [] and h.launches == []
+
+
+@pytest.mark.asyncio
+async def test_reservation_waits_out_a_concurrent_shadowing_definition_and_refuses(
+    placed: spawn_placement._Harness,
+) -> None:
+    """A project definition shadowing the global grant is serialized with the decision."""
+    h = placed
+    seed_seat(h.db, SPAWNER, spawnable_agents=[TARGET])
+    caller = _spawned_caller(h, SPAWNER)
+    own = _own_pane(h, caller, OWN_TAB)
+    admitted = await _place(h, caller, _beside(own.id))
+    assert isinstance(admitted, PlacedLaunch), admitted
+    panes = spawn_placement._panes(h)
+
+    waited, outcome = await _reserve_while_held(
+        h,
+        admitted,
+        lambda: AgentDefinitionManager(h.db).create(
+            name=SPAWNER,
+            source="custom",
+            project_id=h.project_id,
+            definition_json=seat_definition_json(SPAWNER, spawnable_agents=[]),
+        ),
+    )
+
+    assert waited, f"The reservation read past an uncommitted shadowing definition: {outcome!r}"
+    assert isinstance(outcome, AgentPlacementError), outcome
+    assert outcome.code == "forbidden"
+    assert spawn_placement._panes(h) == panes
+    assert h.events == [] and h.launches == []
 
 
 @pytest.mark.asyncio
