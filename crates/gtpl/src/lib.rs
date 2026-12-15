@@ -28,6 +28,9 @@ pub use definition_resolution::{
     Definition, DefinitionReadError, ResolvedDefinition, current_session_definition_choices,
     resolve_definition,
 };
+pub use definition_store::fenced::{
+    FencedAgentDefinition, FencedReadError, read_enabled_agent_definition_fenced,
+};
 pub use definition_store::{
     DefinitionUnread, EffectiveAgentDefinition, ReadFailed as AgentDefinitionReadError,
     enabled_definition, read_effective_agent_definition, read_named_agent_definition,

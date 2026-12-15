@@ -24,6 +24,8 @@ use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
 use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
 
+pub(crate) mod fenced;
+
 /// Python's `_SELECT_HYDRATED` (`agents.py:46-57`). Every JSON column is read as its text,
 /// and each time as UTC at microsecond precision, whatever the session's settings.
 const SELECT_HYDRATED: &str = "SELECT a.id::text AS id, a.project_id::text AS project_id, \
