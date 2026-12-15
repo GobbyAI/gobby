@@ -1057,3 +1057,46 @@ fn a_null_own_live_start_entry_refuses_without_settling() -> Result<()> {
         refuses_unadopted(&client, &pool, &probe, seeded).await
     })
 }
+
+/// An adoptable `a.rs` beside `extra`, a stored ledger shape Python's attribution raises on or
+/// rewrites as `str()` text, is refused and changes no row. Refusing where Python stringifies
+/// is a deliberate difference: it keeps the attribution without imitating Python's repr.
+fn refuses_ledger(extra: Value) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(pending("a.rs", record(None, 1.0)), extra);
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+#[test]
+fn another_tasks_live_checkout_array_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts": {CHILD: {CHECKOUT: ["x.rs", ["y.rs"]]}}}))
+}
+
+#[test]
+fn another_tasks_live_checkout_object_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(
+        json!({"task_edited_file_checkouts": {CHILD: {CHECKOUT: ["x.rs", {"y.rs": 1}]}}}),
+    )
+}
+
+#[test]
+fn a_non_string_edited_file_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_files": {ROOT: ["k.rs", 5]}}))
+}
+
+#[test]
+fn a_scalar_edited_files_entry_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_files": {ROOT: 5}}))
+}
+
+#[test]
+fn a_non_string_live_checkout_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts": {ROOT: {CHECKOUT: ["k.rs", 5]}}}))
+}
+
+#[test]
+fn a_non_string_checkout_history_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts_history": {ROOT: {CHECKOUT: [{"y.rs": 1}]}}}))
+}
