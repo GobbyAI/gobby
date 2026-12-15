@@ -92,10 +92,10 @@ fn box_refuses_a_fifo_without_waiting_for_a_writer() {
     let (result, mut requests) = result.expect("Box refusal did not wait for a FIFO writer");
     assert_eq!(result["reason"], "invalid_request");
     assert_eq!(result["detail"], "image_path must name a regular file");
-    assert!(matches!(
-        requests.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(
+        requests.try_recv().is_err(),
+        "no POST should be queued after runtime shutdown"
+    );
 }
 
 #[tokio::test]
