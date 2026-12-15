@@ -345,11 +345,16 @@ mod tests {
     async fn prepare(pool: &Pool, id: Uuid, kind: HookEventType) -> anyhow::Result<Observation> {
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
-        let sessions =
-            HookPreparationOwner::new(pool, &rows, MACHINE, PassProject::Project(PROJECT));
+        let coordinator = SessionCoordinator::default();
+        let sessions = HookPreparationOwner::new(
+            pool,
+            &rows,
+            &coordinator,
+            MACHINE,
+            PassProject::Project(PROJECT),
+        );
         let remaining = RemainingEffects::default();
         let owner = ComposedPreparationOwner::new(sessions, &remaining);
-        let coordinator = SessionCoordinator::default();
         let machine = MACHINE.to_string();
         let preparation = CoordinatedPreparation {
             coordinator: &coordinator,
