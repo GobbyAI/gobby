@@ -60,7 +60,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::helper_queries::HookRuleHelperQueries;
-use super::hook_runtime::policy::{SessionActivation, status_sink};
+use super::hook_runtime::policy::{SessionActivation, reconcile_ahead, status_sink};
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
@@ -460,8 +460,8 @@ impl HookExecution {
             }
         };
         let adapter = binding.adapter;
-        let session_id = if adapter.codex.is_some() {
-            adapter.row.as_ref().map(|row| row.id)
+        let bound = if adapter.codex.is_some() {
+            adapter.row.as_ref().map(|row| (row.id, row.project_id))
         } else {
             bound_session(
                 binding.rows,
@@ -471,8 +471,21 @@ impl HookExecution {
                 event.source,
             )
             .await
-            .map(|row| row.id)
+            .map(|row| (row.id, row.project_id))
         };
+        let session_id = bound.map(|(id, _)| id);
+        // Python reconciles only a session with a platform id (session_activation.py:136-142);
+        // the repair writes, so it runs only for the bound row's own project.
+        if let Some((session_id, _)) = bound.filter(|&(_, stored)| stored == project) {
+            reconcile_ahead(
+                binding.pass.activation.as_ref(),
+                event,
+                session_id,
+                Some(project),
+                binding.deadline,
+            )
+            .await;
+        }
         // The pass's session helpers read the hub's rows within the resolved project.
         let definitions = hook_definition_reads(Arc::clone(binding.pool));
         let mut helpers = HookRuleHelperQueries::new(

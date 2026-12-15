@@ -71,7 +71,7 @@ pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 pub(crate) const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
-const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
+pub(crate) const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 pub(crate) const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const DROID_SESSION: &str = "44444444-5555-4666-8777-888888888888";
 pub(crate) const EXTERNAL: &str = "claude-external-1";
@@ -561,6 +561,12 @@ impl Delivery {
 
     pub(crate) fn header(mut self, header: &str) -> Self {
         self.header = Some(header.to_owned());
+        self
+    }
+
+    /// This delivery admitted with `deadline` as its budget's end.
+    pub(crate) fn deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = deadline;
         self
     }
 

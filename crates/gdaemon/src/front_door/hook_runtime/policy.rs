@@ -2,6 +2,7 @@
 //! [`PolicySeams`] have no production owner yet; the caller supplies them.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
@@ -22,7 +23,7 @@ use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverSto
 use gobby_workflows::engine::observers::{NativeObservers, ObserverReads};
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -66,6 +67,38 @@ impl SessionActivation for UnboundActivation {
         _project: Option<Uuid>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// The share of a pass's remaining budget the reconcile may spend: one part in this many.
+/// The pass keeps its own deadline, so a stalled reconcile cannot starve its decision.
+const RECONCILE_SHARE: u32 = 4;
+
+/// Reconcile session `session_id` ahead of the rule pass over `event`, on the events Python
+/// reconciles (hook_manager.py:586, :628; result_handling.py:141). It fails open: an error,
+/// an overrun of its share of the budget left before `deadline`, or no budget at all leaves
+/// the pass as it was.
+pub(crate) async fn reconcile_ahead(
+    activation: &dyn SessionActivation,
+    event: &HookEvent,
+    session_id: Uuid,
+    project: Option<Uuid>,
+    deadline: Instant,
+) {
+    if !matches!(
+        event.event_type,
+        HookEventType::SessionStart | HookEventType::BeforeAgent | HookEventType::BeforeTool
+    ) {
+        return;
+    }
+    let budget = deadline.saturating_duration_since(Instant::now()) / RECONCILE_SHARE;
+    if budget.is_zero() {
+        return;
+    }
+    match tokio::time::timeout(budget, activation.reconcile(event, session_id, project)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(?error, "Session activation reconcile failed open"),
+        Err(_) => tracing::warn!("Session activation reconcile overran its budget and failed open"),
     }
 }
 
@@ -136,6 +169,7 @@ pub fn rule_pass(
             driver: Arc::clone(&driver),
             tool_classes: tool_classes.clone(),
             pending: pending_tool_contexts,
+            activation: Arc::clone(&activation),
             pool,
             hub,
         }),
