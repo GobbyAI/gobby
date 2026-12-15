@@ -229,7 +229,7 @@ DROPPED_NODE_KEYS = frozenset(
 SCHEMA_NODE_KEYS: dict[str, frozenset[str]] = {
     "any": frozenset(),
     "bool": frozenset(),
-    "int": frozenset({"ge", "gt", "le"}),
+    "int": frozenset({"ge", "gt", "le", "strict"}),
     "float": frozenset({"ge", "gt", "le"}),
     "str": frozenset({"min_length", "pattern", "strict"}),
     "list": frozenset({"items_schema"}),

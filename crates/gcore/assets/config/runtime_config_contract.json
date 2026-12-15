@@ -7269,6 +7269,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1000,
+      "description": "PostgreSQL lock timeout in milliseconds for releasing task ownership",
+      "key": "workflow.ownership_release_lock_timeout_ms",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5000,
+      "description": "PostgreSQL statement timeout in milliseconds for releasing task ownership",
+      "key": "workflow.ownership_release_statement_timeout_ms",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "test-driven-development",
       "description": "Skill loaded for claimed tasks that require test-driven development",
       "key": "workflow.tdd_skill",
