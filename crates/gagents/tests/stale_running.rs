@@ -220,6 +220,45 @@ async fn sweep(pool: &Pool) -> Vec<Uuid> {
     swept.timed_out
 }
 
+/// Holds the `locked` runs' row locks, then runs a sweep. Once the sweep waits on a held
+/// lock, or after five seconds, applies `change` and commits. Returns the sweep's timed
+/// out runs and whether it waited.
+async fn race_the_sweep(pool: &Pool, locked: &[Uuid], change: String) -> (Vec<Uuid>, bool) {
+    let blocker = pool.get().await.expect("blocker connection");
+    blocker.batch_execute("BEGIN").await.expect("begin");
+    blocker
+        .execute(
+            "SELECT 1 FROM agent_runs WHERE id = ANY ($1) FOR UPDATE",
+            &[&locked],
+        )
+        .await
+        .expect("hold the runs' locks");
+    let settle = async {
+        let mut waited = false;
+        for _ in 0..500 {
+            waited = blocker
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                       WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .expect("lock waiters")
+                .get(0);
+            if waited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        blocker
+            .batch_execute(&format!("{change}; COMMIT"))
+            .await
+            .expect("change the runs");
+        waited
+    };
+    tokio::join!(sweep(pool), settle)
+}
+
 #[derive(Debug, PartialEq)]
 struct Stored {
     status: String,
@@ -520,43 +559,74 @@ fn a_run_settled_while_the_sweep_waits_for_its_lock_keeps_its_status() {
         let (control, settling) = (Uuid::from_u128(481), Uuid::from_u128(482));
         seed(pool, control, running(31)).await;
         seed(pool, settling, running(31)).await;
-        let blocker = pool.get().await.expect("blocker connection");
-        blocker
-            .batch_execute(&format!(
-                "BEGIN; SELECT 1 FROM agent_runs WHERE id = '{settling}' FOR UPDATE"
-            ))
-            .await
-            .expect("hold the run's lock");
-        // Settle once another backend waits on the held lock, or after five seconds.
-        let settle = async {
-            let mut waited = false;
-            for _ in 0..500 {
-                waited = blocker
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks
-                           WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
-                        &[],
-                    )
-                    .await
-                    .expect("lock waiters")
-                    .get(0);
-                if waited {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            blocker
-                .batch_execute(&format!(
-                    "UPDATE agent_runs SET status = 'success' WHERE id = '{settling}'; COMMIT"
-                ))
-                .await
-                .expect("settle the run");
-            waited
-        };
-        let (swept, waited) = tokio::join!(sweep(pool), settle);
+        let (swept, waited) = race_the_sweep(
+            pool,
+            &[settling],
+            format!("UPDATE agent_runs SET status = 'success' WHERE id = '{settling}'"),
+        )
+        .await;
 
         assert_eq!(swept, vec![control]);
         assert!(waited, "the sweep never waited on the settling run's lock");
         assert_eq!(status(pool, settling).await, "success");
+    });
+}
+
+#[test]
+fn a_run_resumed_or_active_while_the_sweep_waits_for_its_lock_keeps_running() {
+    fixture(async |pool| {
+        let (control, resumed, active) = (
+            Uuid::from_u128(491),
+            Uuid::from_u128(492),
+            Uuid::from_u128(493),
+        );
+        for run in [control, resumed, active] {
+            seed(pool, run, running(31)).await;
+        }
+        let (swept, waited) = race_the_sweep(
+            pool,
+            &[resumed, active],
+            format!(
+                "UPDATE agent_runs SET pid = 4242 WHERE id = '{resumed}';
+                 UPDATE agent_runs SET updated_at = now() WHERE id = '{active}'"
+            ),
+        )
+        .await;
+
+        assert_eq!(swept, vec![control]);
+        assert!(waited, "the sweep never waited on the changed runs' locks");
+        assert_eq!(status(pool, resumed).await, "running");
+        assert_eq!(status(pool, active).await, "running");
+    });
+}
+
+#[test]
+fn a_terminal_gone_live_while_the_sweep_waits_keeps_the_run_and_its_terminal() {
+    fixture(async |pool| {
+        let (control, relaunched) = (Uuid::from_u128(501), Uuid::from_u128(502));
+        seed(pool, control, running(31)).await;
+        seed(pool, relaunched, running(31)).await;
+        seed_terminal(pool, relaunched, "exited").await;
+        let terminal = Uuid::from_u128(relaunched.as_u128() + 1_000);
+        let (swept, waited) = race_the_sweep(
+            pool,
+            &[relaunched],
+            format!("UPDATE terminals SET state = 'live' WHERE id = '{terminal}'"),
+        )
+        .await;
+
+        assert_eq!(swept, vec![control]);
+        assert!(
+            waited,
+            "the sweep never waited on the relaunched run's lock"
+        );
+        assert_eq!(status(pool, relaunched).await, "running");
+        let client = pool.get().await.expect("terminal connection");
+        let terminal_state: String = client
+            .query_one("SELECT state FROM terminals WHERE id = $1", &[&terminal])
+            .await
+            .expect("terminal")
+            .get(0);
+        assert_eq!(terminal_state, "live");
     });
 }
