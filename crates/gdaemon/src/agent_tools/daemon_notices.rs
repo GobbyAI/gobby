@@ -15,6 +15,43 @@ use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_ops::WorkerOps;
 
+#[cfg(test)]
+mod selection_tests;
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum DaemonNoticeMode {
+    Legacy,
+    MailboxWithWorkerWake,
+    MailboxWithNativeWake,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum DaemonNoticeEvent {
+    Hold { worker_stopping: bool },
+    BackAfterHealthyAdmission,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonNoticeRoute {
+    PythonShutdown,
+    WorkerOperation,
+    MailboxWithWorkerWake,
+    MailboxWithNativeWake,
+}
+
+#[cfg(test)]
+fn select_daemon_notice(_mode: DaemonNoticeMode, event: DaemonNoticeEvent) -> DaemonNoticeRoute {
+    match event {
+        DaemonNoticeEvent::Hold {
+            worker_stopping: true,
+        } => DaemonNoticeRoute::PythonShutdown,
+        _ => DaemonNoticeRoute::WorkerOperation,
+    }
+}
+
 const HOLD: &str = concat!(
     "DAEMON HOLD: a daemon restart or cutover is in progress. ",
     "gobby-sessions:get_handoff stays allowed and is required: consume a pending handoff now, ",
