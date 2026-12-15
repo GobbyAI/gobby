@@ -1,0 +1,392 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
+use std::time::Duration;
+
+use gobby_core::admission::{Caller, Confinement};
+use gobby_core::family::PublishRefused;
+use gobby_core::family::websocket::{
+    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
+use gobby_core::route_family::BoxFut;
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
+    WorkspaceReadSelection, WorkspaceReadSnapshot, WorkspaceSubscription,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, Semaphore, mpsc};
+
+const PROJECT: &str = "signed-project";
+const OTHER: &str = "foreign-project";
+
+struct Socket(mpsc::UnboundedSender<Value>);
+
+impl WsSender for Socket {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let result = match frame {
+            WsFrame::Text(text) => self
+                .0
+                .send(serde_json::from_str(&text).unwrap())
+                .map_err(|_| WsSendRefused),
+            _ => panic!("fixture expects a JSON text frame"),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct Broker {
+    sockets: HashMap<WsConnectionId, Arc<Socket>>,
+    subscriptions: HashMap<WsConnectionId, WorkspaceSubscription>,
+    attempts: usize,
+}
+
+#[derive(Default)]
+struct Fixture {
+    broker: Mutex<Broker>,
+    reads: Mutex<Vec<WorkspaceReadSelection>>,
+    pause_reads: Option<Semaphore>,
+    read_started: Notify,
+    refuse_registration: bool,
+}
+
+impl Fixture {
+    fn connect(&self, id: u64, confined: bool) -> (WsConnection, mpsc::UnboundedReceiver<Value>) {
+        let (sender, frames) = mpsc::unbounded_channel();
+        let sender = Arc::new(Socket(sender));
+        let id = WsConnectionId::new(id);
+        self.broker
+            .lock()
+            .unwrap()
+            .sockets
+            .insert(id, sender.clone());
+        let caller = if confined {
+            Caller::BrowserConfined(Confinement {
+                user_id: "fixture-user".into(),
+                project_id: PROJECT.into(),
+                session_id: Some("fixture-session".into()),
+                run_id: Some("fixture-run".into()),
+                expires_at: i64::MAX,
+            })
+        } else {
+            Caller::ApiKey {
+                user_id: "fixture-user".into(),
+                machine_id: "fixture-machine".into(),
+                key_id: "fixture-key".into(),
+            }
+        };
+        (WsConnection { id, caller, sender }, frames)
+    }
+
+    fn subscriptions(&self) -> HashMap<WsConnectionId, WorkspaceSubscription> {
+        self.broker.lock().unwrap().subscriptions.clone()
+    }
+}
+
+impl WorkspaceReadPorts for Fixture {
+    fn read(
+        &self,
+        selection: WorkspaceReadSelection,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        Box::pin(async move {
+            self.reads.lock().unwrap().push(selection.clone());
+            self.read_started.notify_one();
+            if let Some(gate) = &self.pause_reads {
+                gate.acquire().await.unwrap().forget();
+            }
+            let (id, owner, projects, bad_pane): (&str, Option<&str>, &[_], bool) =
+                match selection.workspace.as_deref() {
+                    Some("foreign") => ("foreign", Some(OTHER), &[OTHER], false),
+                    Some("mixed") => ("mixed", Some(PROJECT), &[PROJECT, OTHER], false),
+                    Some("orphan") => ("orphan", Some(PROJECT), &[PROJECT], true),
+                    Some("local") => ("local", Some(PROJECT), &[PROJECT], false),
+                    None if selection.project_id.as_deref() == Some(PROJECT) => {
+                        ("project-default", Some(PROJECT), &[], false)
+                    }
+                    None => ("node-default", None, &[], false),
+                    Some(_) => {
+                        return Err(WorkspaceOpError {
+                            code: "not_found",
+                            reason: "Fixture workspace not found".into(),
+                        });
+                    }
+                };
+            let tabs = projects.iter().enumerate().map(|(index, project)| json!({"id":format!("tab-{index}"),"workspace_id":id,"project_id":project})).collect();
+            let panes = if bad_pane {
+                vec![json!({"id":"pane","tab_id":"foreign-tab"})]
+            } else {
+                Vec::new()
+            };
+            Ok(WorkspaceReadSnapshot {
+                workspace: json!({"id":id,"node_ref":1,"default_project_id":owner}),
+                tabs,
+                panes,
+                watermark: json!({"epoch":"fixture-epoch","seq":7}),
+            })
+        })
+    }
+
+    fn subscribe(
+        &self,
+        connection: WsConnectionId,
+        subscription: WorkspaceSubscription,
+    ) -> Result<(), PublishRefused> {
+        let mut broker = self.broker.lock().unwrap();
+        broker.attempts += 1;
+        if self.refuse_registration {
+            return Err(PublishRefused);
+        }
+        broker.subscriptions.insert(connection, subscription);
+        Ok(())
+    }
+
+    fn publish(&self, workspace_id: &str, scope: WorkspaceEventScope<'_>, event: Value) {
+        let broker = self.broker.lock().unwrap();
+        for (connection, subscription) in &broker.subscriptions {
+            if subscription.selects(workspace_id, scope) {
+                broker.sockets[connection].0.send(event.clone()).unwrap();
+            }
+        }
+    }
+}
+
+fn request(kind: &str, request_id: &str, workspace: Option<&str>) -> Value {
+    let mut message = json!({"type":kind,"request_id":request_id});
+    if let Some(workspace) = workspace {
+        message["workspace"] = json!(workspace);
+    }
+    message
+}
+
+async fn next(frames: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), frames.recv())
+        .await
+        .expect("fixture frame deadline")
+        .expect("fixture socket is open")
+}
+
+async fn assert_confined_read(kind: &str) {
+    let fixture = Arc::new(Fixture::default());
+    let handler = WorkspaceRead::new(fixture.clone());
+    let (socket, mut frames) = fixture.connect(1, true);
+    for workspace in ["foreign", "mixed", "orphan"] {
+        handler
+            .handle(&socket, &request(kind, workspace, Some(workspace)))
+            .await
+            .unwrap();
+        let reply = next(&mut frames).await;
+        assert_eq!(reply["type"], "workspace_error");
+        assert_eq!(reply["request_id"], workspace);
+        assert_eq!(
+            reply["code"], "not_found",
+            "{workspace} must be opaque to this project"
+        );
+        assert!(fixture.subscriptions().is_empty());
+    }
+    let mut mismatch = request(kind, "project-mismatch", Some("local"));
+    mismatch["project_id"] = json!(OTHER);
+    handler.handle(&socket, &mismatch).await.unwrap();
+    assert_eq!(next(&mut frames).await["code"], "not_found");
+    assert_eq!(
+        fixture.reads.lock().unwrap().len(),
+        3,
+        "mismatched selector never reads rows"
+    );
+    assert_eq!(fixture.broker.lock().unwrap().attempts, 0);
+
+    handler
+        .handle(&socket, &request(kind, "admitted", Some("local")))
+        .await
+        .unwrap();
+    let reply = next(&mut frames).await;
+    assert_eq!(reply["type"], "workspace_snapshot");
+    assert_eq!(reply["workspace"]["id"], "local");
+    assert_eq!(reply["tabs"][0]["project_id"], PROJECT);
+    assert!(
+        fixture
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|read| !read.sweep_dead_panes)
+    );
+    if kind == "workspace_snapshot" {
+        assert!(fixture.subscriptions().is_empty());
+        return;
+    }
+    assert_eq!(
+        fixture.subscriptions()[&socket.id].project_id.as_deref(),
+        Some(PROJECT)
+    );
+    for (workspace, scope, label) in [
+        ("local", WorkspaceEventScope::Project(OTHER), "foreign"),
+        ("local", WorkspaceEventScope::Ambiguous, "ambiguous"),
+        ("foreign", WorkspaceEventScope::Global, "other-workspace"),
+        ("local", WorkspaceEventScope::Project(PROJECT), "own"),
+        ("local", WorkspaceEventScope::Global, "global"),
+    ] {
+        handler
+            .publish(
+                workspace,
+                scope,
+                json!({"type":"workspace_event","label":label}),
+            )
+            .await;
+    }
+    assert_eq!(next(&mut frames).await["label"], "own");
+    assert_eq!(next(&mut frames).await["label"], "global");
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn workspace_confined_attach_refuses_foreign_or_mixed_workspace() {
+    assert_confined_read("workspace_attach").await;
+}
+
+#[tokio::test]
+async fn workspace_confined_snapshot_refuses_foreign_or_mixed_workspace() {
+    assert_confined_read("workspace_snapshot").await;
+}
+
+#[tokio::test]
+async fn workspace_confined_missing_selector_uses_signed_project_default() {
+    let fixture = Arc::new(Fixture::default());
+    let handler = WorkspaceRead::new(fixture.clone());
+    let (scoped, mut scoped_frames) = fixture.connect(1, true);
+    let (operator, mut operator_frames) = fixture.connect(2, false);
+    for kind in ["workspace_snapshot", "workspace_attach"] {
+        let selection = request(kind, kind, None);
+        handler.handle(&scoped, &selection).await.unwrap();
+        assert_eq!(
+            next(&mut scoped_frames).await["workspace"]["id"],
+            "project-default"
+        );
+        handler.handle(&operator, &selection).await.unwrap();
+        assert_eq!(
+            next(&mut operator_frames).await["workspace"]["id"],
+            "node-default"
+        );
+    }
+    let reads = fixture.reads.lock().unwrap();
+    assert_eq!(reads.len(), 4);
+    for (scoped, operator) in reads.iter().zip(reads.iter().skip(1)).step_by(2) {
+        assert_eq!(scoped.project_id.as_deref(), Some(PROJECT));
+        assert!(!scoped.sweep_dead_panes);
+        assert_eq!(operator.project_id, None);
+        assert!(operator.sweep_dead_panes);
+    }
+    let subscribers = fixture.subscriptions();
+    assert_eq!(subscribers[&scoped.id].workspace_id, "project-default");
+    assert_eq!(subscribers[&operator.id].workspace_id, "node-default");
+}
+
+#[tokio::test]
+async fn workspace_attach_broker_refusal_returns_terminal_failed() {
+    let fixture = Arc::new(Fixture {
+        refuse_registration: true,
+        ..Fixture::default()
+    });
+    let handler = WorkspaceRead::new(fixture.clone());
+    let (socket, mut frames) = fixture.connect(1, false);
+    handler
+        .handle(
+            &socket,
+            &request("workspace_attach", "refused", Some("local")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut frames).await,
+        json!({"type":"workspace_error","request_id":"refused","code":"terminal_failed","reason":"Workspace subscription unavailable"})
+    );
+    assert_eq!(fixture.reads.lock().unwrap().len(), 1);
+    assert_eq!(fixture.broker.lock().unwrap().attempts, 1);
+    assert!(fixture.subscriptions().is_empty());
+    assert!(
+        frames.try_recv().is_err(),
+        "no success snapshot follows a refusal"
+    );
+}
+
+#[tokio::test]
+async fn workspace_attach_fences_subscription_rows_and_seq() {
+    let fixture = Arc::new(Fixture {
+        pause_reads: Some(Semaphore::new(0)),
+        ..Fixture::default()
+    });
+    let handler = WorkspaceRead::new(fixture.clone());
+    let (first, mut first_frames) = fixture.connect(1, true);
+    let (second, mut second_frames) = fixture.connect(2, true);
+    let (canceled, mut canceled_frames) = fixture.connect(3, true);
+    let (late, mut late_frames) = fixture.connect(4, true);
+    let first_request = request("workspace_attach", "first", Some("local"));
+    let second_request = request("workspace_attach", "second", Some("local"));
+    let canceled_request = request("workspace_attach", "canceled", Some("local"));
+    let mut first_call = Box::pin(handler.handle(&first, &first_request));
+    let mut second_call = Box::pin(handler.handle(&second, &second_request));
+    let mut canceled_call = Box::pin(handler.handle(&canceled, &canceled_request));
+    let event = json!({"type":"workspace_event","workspace_id":"local","seq":8});
+    let mut delta = Box::pin(handler.publish(
+        "local",
+        WorkspaceEventScope::Project(PROJECT),
+        event.clone(),
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(
+        canceled_call.as_mut().poll(&mut context).is_pending(),
+        "attach must wait for its fenced snapshot"
+    );
+    assert!(second_call.as_mut().poll(&mut context).is_pending());
+    assert!(first_call.as_mut().poll(&mut context).is_pending());
+    drop(canceled_call);
+    assert!(
+        delta.as_mut().poll(&mut context).is_pending(),
+        "a queued delta must wait for the attach fence"
+    );
+    tokio::time::timeout(Duration::from_secs(3), fixture.read_started.notified())
+        .await
+        .unwrap();
+    assert!(fixture.subscriptions().is_empty());
+    assert_eq!(
+        fixture.reads.lock().unwrap().len(),
+        1,
+        "waiters share one in-flight read"
+    );
+    fixture.pause_reads.as_ref().unwrap().add_permits(1);
+    let (first_result, second_result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(first_call, second_call, delta)
+    })
+    .await
+    .unwrap();
+    first_result.unwrap();
+    second_result.unwrap();
+    for (frames, id) in [(&mut first_frames, "first"), (&mut second_frames, "second")] {
+        let snapshot = next(frames).await;
+        assert_eq!(snapshot["type"], "workspace_snapshot");
+        assert_eq!(snapshot["request_id"], id);
+        assert_eq!(
+            snapshot["snapshot"],
+            json!({"epoch":"fixture-epoch","seq":7})
+        );
+        assert_eq!(next(frames).await, event);
+    }
+    assert!(!fixture.subscriptions().contains_key(&canceled.id));
+    assert!(canceled_frames.try_recv().is_err());
+    fixture.pause_reads.as_ref().unwrap().add_permits(1);
+    handler
+        .handle(&late, &request("workspace_attach", "late", Some("local")))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut late_frames).await["request_id"], "late");
+    assert_eq!(
+        fixture.reads.lock().unwrap().len(),
+        2,
+        "late attach must read fresh rows"
+    );
+    assert!(late_frames.try_recv().is_err());
+}

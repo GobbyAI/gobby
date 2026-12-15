@@ -48,7 +48,7 @@ const fn claim(message_type: &'static str, schedule: fn(&Value) -> WsSchedule) -
     }
 }
 
-static CLAIMS: [WsClaim; 14] = [
+static CLAIMS: [WsClaim; 15] = [
     claim("terminal_attach", off_loop),
     claim("terminal_input", off_loop),
     claim("terminal_paste", off_loop),
@@ -63,6 +63,10 @@ static CLAIMS: [WsClaim; 14] = [
     claim("terminal_set_viewport", |_| WsSchedule::OnLoop),
     claim("terminal_set_scroll_offset", |_| WsSchedule::OnLoop),
     claim("terminal_set_theme", |_| WsSchedule::OnLoop),
+    claim(
+        crate::workspace::ws::MESSAGE,
+        crate::workspace::ws::schedule,
+    ),
 ];
 
 /// The terminal family's claims and attachment cleanup for one listener table.
@@ -84,7 +88,12 @@ impl TerminalWs {
 
 impl WsClaimPort for TerminalWs {
     fn claims(&self) -> &'static [WsClaim] {
-        &CLAIMS
+        if self.context.extension::<crate::WorkspaceOps>().is_some() {
+            &CLAIMS
+        } else {
+            // The last claim requires a bound workspace service on this listener.
+            &CLAIMS[..CLAIMS.len() - 1]
+        }
     }
 
     fn handle<'a>(
@@ -94,6 +103,9 @@ impl WsClaimPort for TerminalWs {
         frame: Value,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            if message_type == crate::workspace::ws::MESSAGE {
+                return crate::workspace::ws::handle(&self.context, connection, &frame).await;
+            }
             let handle = self.context.extension::<TerminalHandle>();
             let lease = handle.as_ref().and_then(|handle| handle.current());
             let request = Request {

@@ -1,10 +1,64 @@
-//! The stuck detector's tool-loop verdict (`src/gobby/autonomous/stuck_detector.py:277-396`),
-//! pure over a session's recent progress events.
+//! The stuck detector's verdicts: the tool loop (`src/gobby/autonomous/stuck_detector.py:277-396`),
+//! pure over a session's recent progress events, and the task loop (`:169-228`), read from the
+//! session's task selections.
 
 use std::fmt::Write as _;
+use std::time::{Duration, SystemTime};
 
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_sessions::progress::{ProgressEvent, ProgressKind};
 use serde_json::Value;
+use uuid::Uuid;
+
+/// A task-loop finding: the details `StuckDetector.detect_task_loop` reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLoop {
+    pub task_id: Uuid,
+    pub selection_count: u32,
+    pub threshold: u32,
+}
+
+/// Selections an hour or older are out of the window.
+const SELECTION_HORIZON: Duration = Duration::from_secs(60 * 60);
+
+/// The task loop among `session_id`'s last `window` task selections made after an hour
+/// before `now`, at `threshold` selections of one task; none when no task reaches it.
+///
+/// The most selected task is the loop. Equal counts go to the lowest task id, and equal
+/// selection times to the later stored row; Python leaves both orders undefined.
+pub async fn task_loop(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    now: SystemTime,
+    window: u32,
+    threshold: u32,
+) -> Result<Option<TaskLoop>, TransactionError> {
+    let cutoff = now - SELECTION_HORIZON;
+    let row = tx
+        .query_opt(
+            "SELECT task_id, count(*) AS selections
+             FROM (SELECT task_id FROM task_selection_history
+                   WHERE session_id = $1 AND selected_at > $2
+                   ORDER BY selected_at DESC, id DESC
+                   LIMIT $3) recent
+             GROUP BY task_id
+             HAVING count(*) >= $4
+             ORDER BY count(*) DESC, task_id
+             LIMIT 1",
+            &[
+                &session_id,
+                &cutoff,
+                &i64::from(window),
+                &i64::from(threshold),
+            ],
+        )
+        .await?;
+    Ok(row.map(|row| TaskLoop {
+        task_id: row.get("task_id"),
+        selection_count: u32::try_from(row.get::<_, i64>("selections")).unwrap_or(u32::MAX),
+        threshold,
+    }))
+}
 
 /// A tool-loop finding: the details `StuckDetector.detect_tool_loop` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
