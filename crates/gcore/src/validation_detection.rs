@@ -14,7 +14,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use super::shlex::is_py_space;
+use crate::admission::is_py_space;
 
 /// How a wrapper rule exposes the command it runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +94,8 @@ pub struct ValidationDetectionConfig {
     pub custom_matchers: Vec<ValidationCommandMatcher>,
 }
 
-pub(super) fn default_delimiter() -> String {
+/// The default separator for a validation command wrapper.
+pub fn default_delimiter() -> String {
     "--".to_owned()
 }
 

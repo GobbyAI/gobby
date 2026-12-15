@@ -273,12 +273,24 @@ async fn all_metadata_writers_share_serialization() {
     let (status, payload) = project
         .send(
             Method::PATCH,
-            json!({"validation_detection": {"enabled": false}}),
+            json!({
+                "approval_rules": ["mcp__fixture__list"],
+                "validation_detection": {"enabled": false}
+            }),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["validation_detection"]["enabled"], false);
-    assert_eq!(payload["approval_rules"], json!(["mcp__fixture__read"]));
+    assert_eq!(payload["approval_rules"], json!(["mcp__fixture__list"]));
+    let (row, bytes) = project.snapshot().await;
+    let marker = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert_eq!(row, before.0);
+    assert_eq!(marker["custom"], "preserved");
+    assert_eq!(marker["tool_approvals"]["allow"], payload["approval_rules"]);
+    assert_eq!(
+        marker["validation_detection"],
+        payload["validation_detection"]
+    );
 }
 
 #[tokio::test]
