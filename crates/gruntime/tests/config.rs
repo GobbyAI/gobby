@@ -646,9 +646,11 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 CallerClass::Agent,
                 CallerClass::AgentRenewal,
             ],
-            // The prompt, secret and preview rows serve the operator: an API key or an
+            // The document, prompt, secret and preview rows serve the operator: an API key or an
             // unconfined browser. Confined browsers and agents are refused.
-            "/api/config/prompts"
+            "/api/config/template"
+            | "/api/config/export"
+            | "/api/config/prompts"
             | "/api/config/prompts/{*path}"
             | "/api/config/secrets"
             | "/api/config/secrets/{name}"
