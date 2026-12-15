@@ -696,18 +696,18 @@ async fn run_case(
         "{}: the seeded state differs from before",
         case.name
     );
+    // The runtime publishes the request's baseline first. The test acts as the publisher: a
+    // case whose commit Python saw applied is published once this case's pool announces the
+    // committed revision, while the handler waits for it.
     if case.published {
-        let (revision, pending, failed) = match &case.expected.published_after {
-            Some(after) => (
-                after.revision,
-                after.pending_restart_keys.clone(),
-                after.failed_live_keys.clone(),
-            ),
-            None => (case.before.revision, Vec::new(), Map::new()),
-        };
-        hub.publish(&case.before, revision, &pending, &failed)
+        hub.publish(&case.before, case.before.revision, &[], &Map::new())
             .await?;
     }
+    let after = case
+        .expected
+        .published_after
+        .as_ref()
+        .filter(|_| case.published);
 
     let delays = Arc::new(Mutex::new(Vec::new()));
     let family = started(&hub, host(env, directory.join("home"), &delays)).await?;
@@ -718,7 +718,43 @@ async fn run_case(
     listener
         .batch_execute("LISTEN gobby_config_changed")
         .await?;
-    let response = call(&family, request(segment, case.request.bytes(filled_base)?)?).await;
+    let (publisher, mut commits) = connect(&db.url).await?;
+    publisher
+        .batch_execute("LISTEN gobby_config_changed")
+        .await?;
+    let publish_after_commit = async {
+        let Some(after) = after else {
+            return std::future::pending::<Result<()>>().await;
+        };
+        let revision = after.revision.to_string();
+        while let Some(notification) = commits.recv().await {
+            // Cases run in parallel on one database: only this case's pool counts. Its
+            // backends are read at each notification, since the pool connects lazily.
+            if notification.payload() == revision
+                && hub.backends().await?.contains(&notification.process_id())
+            {
+                return hub
+                    .publish(
+                        &case.before,
+                        after.revision,
+                        &after.pending_restart_keys,
+                        &after.failed_live_keys,
+                    )
+                    .await;
+            }
+        }
+        Err(anyhow!("{}: the commit listener closed", case.name))
+    };
+    let calling = call(&family, request(segment, case.request.bytes(filled_base)?)?);
+    tokio::pin!(calling);
+    let response = tokio::select! {
+        response = &mut calling => response,
+        published = publish_after_commit => {
+            published?;
+            calling.await
+        }
+    };
+    drop(publisher);
     let status = response.status();
     let body = json_body(response).await;
 
@@ -1003,7 +1039,8 @@ fn tampered(state: &State, key: &str, value: &str) -> Result<State> {
 }
 
 /// 5.14.4: `check_proxied` verifies a Python-committed activation and a pre-probe Python 422,
-/// reports a tampered evidence row and a differing 422 body as mismatches, skips a probe 422
+/// reports a tampered evidence row and a differing 422 body as mismatches (a member only
+/// Python's 422 has is reported at native's containing object), skips a probe 422
 /// and a moved revision, and starts no fake.
 #[tokio::test]
 async fn proxied_activations_are_checked() -> Result<()> {
@@ -1063,19 +1100,33 @@ async fn proxied_activations_are_checked() -> Result<()> {
         let (case, state) = before("api_base_blank")?;
         let differing = json!({"detail": "a differing validation answer"});
         checks.push(("differing 422 body", case, state, 422, differing));
+        // A member only Python's body has, named to sort before every native member, so the
+        // first difference lands on it.
+        let python_only = "!python-only-member";
+        let (case, state) = before("api_base_blank")?;
+        let mut extended = case.expected.body.clone();
+        extended
+            .as_object_mut()
+            .context("the corpus 422 body is an object")?
+            .insert(python_only.into(), json!("python only"));
+        checks.push(("Python-only 422 member", case, state, 422, extended));
         let (case, mut state) = before("api_base_blank")?;
         state.revision += 1;
         let (status, body) = (case.expected.status, case.expected.body.clone());
         checks.push(("moved revision", case, state, status, body));
 
         let mut actual = Vec::new();
+        let mut pointers = Vec::new();
         for (label, case, state, status, body) in &checks {
             hub.seed(state).await?;
             hub.publish(state, state.revision, &[], &Map::new()).await?;
             let checked = check(&family, case, &base, *status, body).await?;
             let kind = match checked {
                 ProxiedCheck::Verified => "Verified",
-                ProxiedCheck::Mismatch(_) => "Mismatch",
+                ProxiedCheck::Mismatch(pointer) => {
+                    pointers.push((*label, pointer));
+                    "Mismatch"
+                }
                 ProxiedCheck::Skipped => "Skipped",
             };
             actual.push((*label, kind));
@@ -1096,8 +1147,21 @@ async fn proxied_activations_are_checked() -> Result<()> {
                 ("stale revision 409", "Skipped"),
                 ("tampered evidence row", "Mismatch"),
                 ("differing 422 body", "Mismatch"),
+                ("Python-only 422 member", "Mismatch"),
                 ("moved revision", "Skipped"),
             ]
+        );
+        // A mismatch names native's containing object, never a member Python alone supplied.
+        let reported = pointers
+            .iter()
+            .find(|(label, _)| *label == "Python-only 422 member")
+            .map(|(_, pointer)| pointer.as_str());
+        assert_eq!(reported, Some(""));
+        assert!(
+            pointers
+                .iter()
+                .all(|(_, pointer)| !pointer.contains(python_only)),
+            "a mismatch echoed Python's member: {pointers:?}"
         );
         assert_eq!(
             log(&directory)?,

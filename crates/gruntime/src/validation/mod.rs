@@ -340,13 +340,33 @@ pub enum ModelError {
 /// `Model.model_validate_json(text, strict=True).model_dump(mode="json")` for the
 /// model the candidate schema names `reference` (`module.QualName`).
 pub fn validate_model(reference: &str, value: &Json) -> Result<Json, ModelError> {
+    model(reference, value, messages::detail)
+}
+
+/// [`validate_model`] whose refusal joins the error messages alone with `"; "`, as
+/// `"; ".join(error["msg"] for error in exc.errors())` does.
+pub fn validate_model_messages(reference: &str, value: &Json) -> Result<Json, ModelError> {
+    model(reference, value, |errors| {
+        errors
+            .iter()
+            .map(|error| error.kind.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+fn model(
+    reference: &str,
+    value: &Json,
+    detail: fn(&[messages::LineError]) -> String,
+) -> Result<Json, ModelError> {
     let candidate = &carrier().candidate;
     let root = candidate
         .refs
         .get(reference)
         .ok_or_else(|| ModelError::UnknownModel(reference.to_string()))?;
     interpret::validate_node(candidate, root, value).map_err(|refusal| match refusal {
-        Refusal::Invalid(errors) => ModelError::Invalid(messages::detail(&errors)),
+        Refusal::Invalid(errors) => ModelError::Invalid(detail(&errors)),
         Refusal::Unported(functions) => ModelError::Unported {
             model: reference.to_string(),
             functions: functions.into_iter().collect(),
