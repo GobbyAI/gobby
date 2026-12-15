@@ -1,0 +1,200 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
+};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
+use gobby_ingress::envelope::Envelope;
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
+use gobby_workflows::engine::pass::Outcome;
+use gobby_workflows::event::SessionSource;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::gateway::GatewayPolicy;
+use super::policy::{PendingToolContexts, UnboundActivation};
+use crate::front_door::hook_execution::{HookExecution, RulePass};
+use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
+use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+
+#[derive(Default)]
+struct CapabilityRecorder(Mutex<Vec<(SessionSource, bool)>>);
+
+impl RuleDriver for CapabilityRecorder {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((input.event.source, input.supports_model_context));
+        Box::pin(async {
+            Ok(DriverOutcome {
+                response: Default::default(),
+                eager_changes: Map::new(),
+                staged_effects: Default::default(),
+                outcome: Outcome::ZeroMatch,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+struct NoPending;
+
+impl PendingToolContexts for NoPending {
+    fn has_pending<'a>(
+        &'a self,
+        _source: SessionSource,
+        _session_id: Uuid,
+        _data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+struct NoAdmission;
+
+impl AdmissionRelease for NoAdmission {
+    fn release(&mut self) {}
+}
+
+#[test]
+fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let identity = schema_identity();
+    let db = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let home = tempfile::tempdir()?;
+    let hub = Uuid::from_u128(7101);
+    let session = Uuid::from_u128(7102);
+    let owner = Uuid::from_u128(7103);
+    let project = Uuid::from_u128(7104);
+    let external = "fixture-model-context-session";
+    std::fs::write(home.path().join("machine_id"), hub.to_string())?;
+    connect_readwrite_without_grant(db.url())?.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('{owner}', 'fixture@example.test', 'Fixture', 'unused');
+         INSERT INTO machines (id, owner_user_id) VALUES ('{hub}', '{owner}');
+         INSERT INTO projects (id, name) VALUES ('{project}', 'fixture');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+         VALUES ('{session}', '{external}', '{hub}', 'claude', '{project}');"
+    ))?;
+
+    let pool = Arc::new(Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-model-context-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let driver = Arc::new(CapabilityRecorder::default());
+    let mut extensions = Extensions::new();
+    extensions.insert(RulePass {
+        driver: driver.clone(),
+        tool_classes: Default::default(),
+        activation: Arc::new(UnboundActivation),
+    });
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let door = HookExecution::new(FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&pool)),
+        config,
+        home: home.path().to_owned(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }));
+    let gateway = GatewayPolicy {
+        driver: driver.clone(),
+        tool_classes: Default::default(),
+        pending: Arc::new(NoPending),
+        activation: Arc::new(UnboundActivation),
+        pool,
+        hub,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(door.execute(AdmittedDelivery {
+            envelope: Envelope {
+                hook_type: "pre-tool-use".into(),
+                source: "claude".into(),
+                input_data: json!({
+                    "session_id": external,
+                    "project_id": project.to_string(),
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": "README.md"},
+                    "metadata": {"_native_hook_type": "Stop"},
+                }),
+                critical: false,
+                enqueued_at: None,
+                response_capability: json!(1),
+            },
+            admitted_header: None,
+            live_decision_id: None,
+            platform_session_id: Some(session.to_string()),
+            verified_agent: None,
+            scope: EpochScope::Local,
+            deadline: Instant::now() + Duration::from_secs(15),
+            admission: Box::new(NoAdmission),
+        }))
+        .map_err(|error| anyhow!("native hook delivery failed: {error:?}"))?;
+
+    let caller = CallContext::new(session.to_string(), Some(project.to_string()));
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-tool".into(),
+        arguments: Map::new(),
+    };
+    let result = runtime.block_on(gateway.before(&caller, &call));
+    assert!(matches!(result, Ok(PolicyOutcome::Allow)), "{result:?}");
+    assert_eq!(
+        *driver.0.lock().unwrap(),
+        [
+            (SessionSource::Claude, true),
+            (SessionSource::Claude, false)
+        ]
+    );
+    drop(gateway);
+    drop(door);
+    db.teardown()?;
+    Ok(())
+}
