@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_agents::attention::{AttentionState, AttentionStore, AttentionTransition};
+use gobby_agents::attention::{
+    AttentionEpisodeResult, AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -181,6 +183,45 @@ fn format_state(state: &AttentionState) -> Value {
         "seen_at": state.seen_at.map(|value| value.to_rfc3339()),
         "updated_at": state.updated_at.to_rfc3339(),
     })
+}
+
+fn event_payload(event: &Value, run_id: Option<&str>) -> Value {
+    let mut payload = event.clone();
+    let fields = payload.as_object_mut().unwrap();
+    for key in [
+        "type",
+        "event",
+        "parent_session_id",
+        "timestamp",
+        "mode",
+        "provider",
+        "pid",
+    ] {
+        fields.remove(key);
+    }
+    if event["type"] == "agent_event" {
+        if fields.contains_key("state") {
+            fields.insert("run_id".into(), json!(run_id));
+        } else {
+            fields.remove("run_id");
+            fields.remove("session_id");
+        }
+    }
+    payload
+}
+
+fn expected_agent_event(mut payload: Value, event: &str, run_id: &str, seconds: u64) -> Value {
+    payload.as_object_mut().unwrap().extend([
+        ("type".into(), json!("agent_event")),
+        ("event".into(), json!(event)),
+        ("run_id".into(), json!(run_id)),
+        ("parent_session_id".into(), json!("")),
+        ("timestamp".into(), json!(wall_time(seconds).to_rfc3339())),
+        ("mode".into(), Value::Null),
+        ("provider".into(), Value::Null),
+        ("pid".into(), Value::Null),
+    ]);
+    payload
 }
 
 fn expected_state(
@@ -438,7 +479,10 @@ async fn cursor_assigns_after_commit_and_never_on_failed_transaction() -> Result
     expected_fields.remove("updated_at");
     expected_fields.insert("epoch".into(), json!(cursor.epoch));
     expected_fields.insert("seq".into(), json!(cursor.seq));
-    assert_eq!(published.event, expected);
+    assert_eq!(
+        event_payload(&published.event, current.run_id.as_deref()),
+        expected
+    );
     Ok(())
 }
 
@@ -683,5 +727,632 @@ async fn caller_cancellation_keeps_committed_publication_order() -> Result<()> {
             .iter()
             .all(|item| item.event["epoch"] == json!(snapshot.epoch))
     );
+    Ok(())
+}
+
+fn metadata_case(document: &str, id: &str) -> Result<Value> {
+    let corpus: Value = serde_json::from_str(document)?;
+    corpus["cases"]
+        .as_array()
+        .context("recorded cases")?
+        .iter()
+        .find(|case| case["id"] == id)
+        .cloned()
+        .with_context(|| format!("recorded case {id}"))
+}
+
+fn format_metadata(chip: &AttentionMetadata) -> Value {
+    json!({"text": chip.text, "expires_at": chip.expires_at})
+}
+
+#[tokio::test]
+async fn metadata_vectors_match_python() -> Result<()> {
+    let case = metadata_case(
+        include_str!("../../../tests/contracts/turn_attention/cases/event.json"),
+        "event_metadata_set_expire_and_clear",
+    )?;
+    let fixture = Fixture::open().await?;
+    let entry = entry_id("session");
+    let epoch = fixture.store.snapshot().await?.epoch;
+    let steps = case["steps"].as_array().context("recorded operations")?;
+    let expected_steps = case["expect"]["steps"]
+        .as_array()
+        .context("recorded outcomes")?;
+    assert_eq!(steps.len(), expected_steps.len());
+    for (step, expected) in steps.iter().zip(expected_steps) {
+        match step["op"].as_str().context("recorded operation")? {
+            "set_metadata" => {
+                let result = fixture
+                    .store
+                    .set_metadata(&entry, &step["text"], &step["ttl_ms"])
+                    .await?;
+                assert_eq!(
+                    format_metadata(&result),
+                    expected["result"],
+                    "recorded metadata set result"
+                );
+                assert_eq!(
+                    fixture
+                        .store
+                        .get_metadata(&entry)
+                        .await
+                        .as_ref()
+                        .map(format_metadata),
+                    Some(expected["result"].clone())
+                );
+            }
+            "clear_metadata" => {
+                assert_eq!(
+                    json!(fixture.store.clear_metadata(&entry).await?),
+                    expected["result"],
+                );
+                assert!(fixture.store.get_metadata(&entry).await.is_none());
+            }
+            "snapshot" => {
+                let snapshot = fixture.store.snapshot().await?;
+                assert_eq!(snapshot.epoch, epoch);
+                assert_eq!(snapshot.seq, expected["result"]["seq"].as_u64().unwrap());
+                let expected_chip = &expected["result"]["metadata"]["session:@id-00@"];
+                assert_eq!(
+                    snapshot
+                        .metadata
+                        .get(&entry)
+                        .map_or(Value::Null, format_metadata),
+                    *expected_chip
+                );
+                assert_eq!(
+                    fixture
+                        .store
+                        .get_metadata(&entry)
+                        .await
+                        .as_ref()
+                        .map_or(Value::Null, format_metadata),
+                    *expected_chip
+                );
+                assert!(snapshot.states.is_empty());
+            }
+            "advance_clock" => fixture.advance(step["seconds"].as_u64().unwrap()),
+            op => panic!("unexpected recorded operation {op}"),
+        }
+
+        let events = fixture.drain_events();
+        let calls = expected["calls"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(events.len(), calls.len(), "metadata publication count");
+        for (published, call) in events.iter().zip(calls) {
+            let mut expected_event = call["args"][0].clone();
+            expected_event["entry_id"] = json!(entry);
+            expected_event["epoch"] = json!(epoch);
+            assert_eq!(event_payload(&published.event, None), expected_event);
+            assert!(published.committed.is_none(), "metadata stays in memory");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_snapshot_matches_roster_expiry() -> Result<()> {
+    let case = metadata_case(
+        include_str!("../../../tests/contracts/turn_attention/cases/roster.json"),
+        "roster_metadata_chips",
+    )?;
+    let fixture = Fixture::open().await?;
+    let steps = case["steps"].as_array().context("recorded operations")?;
+    let expected_steps = case["expect"]["steps"]
+        .as_array()
+        .context("recorded outcomes")?;
+    assert_eq!(steps.len(), expected_steps.len());
+    let mut entry_ids = HashMap::new();
+    for (step, expected) in steps.iter().zip(expected_steps) {
+        match step["op"].as_str().context("recorded operation")? {
+            "seed_seat" | "seed_terminal" | "seed_run" => {}
+            "seed_metadata" => {
+                let entry = step["entry"].as_str().context("metadata entry")?;
+                let (kind, _) = entry.split_once(':').context("roster entry kind")?;
+                entry_ids.insert(kind, entry);
+                fixture
+                    .store
+                    .set_metadata(entry, &step["text"], &step["ttl_ms"])
+                    .await?;
+            }
+            "read_roster" => {
+                let snapshot = fixture.store.snapshot().await?;
+                let entries = expected["result"]["entries"]
+                    .as_array()
+                    .context("recorded roster entries")?;
+                let expected_metadata: HashMap<_, _> = entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let (kind, _) = entry["entry_id"].as_str()?.split_once(':')?;
+                        entry
+                            .get("metadata")
+                            .filter(|chip| !chip.is_null())
+                            .map(|chip| (entry_ids[kind], chip.clone()))
+                    })
+                    .collect();
+                let metadata: HashMap<_, _> = snapshot
+                    .metadata
+                    .iter()
+                    .map(|(entry, chip)| (entry.as_str(), format_metadata(chip)))
+                    .collect();
+                assert_eq!(metadata, expected_metadata, "recorded roster metadata");
+                assert_eq!(snapshot.seq, expected["result"]["seq"].as_u64().unwrap());
+            }
+            "advance_clock" => fixture.advance(step["seconds"].as_u64().unwrap()),
+            op => panic!("unexpected recorded operation {op}"),
+        }
+    }
+    assert_eq!(fixture.drain_events().len(), 2, "expiry must not publish");
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_validation_is_strict_and_does_not_publish() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "synthetic-chip";
+    let text = json!("synthetic status");
+    let ttl = json!(1000);
+    let invalid = [
+        ("", text.clone(), ttl.clone(), "entry_id is required"),
+        (
+            entry,
+            json!(false),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!(""),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!("é".repeat(121)),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!("status\u{0085}"),
+            ttl,
+            "text must not contain control characters",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(true),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(1.0),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(0),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text,
+            json!(600_001),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+    ];
+    for (entry, text, ttl, message) in &invalid {
+        let error = fixture.store.set_metadata(entry, text, ttl).await.err();
+        assert_eq!(
+            error.as_ref().map(|error| error.message()),
+            Some(*message),
+            "metadata validation"
+        );
+    }
+    assert!(fixture.store.clear_metadata("").await.is_err());
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+
+    let boundary_text = "é".repeat(120);
+    let chip = fixture
+        .store
+        .set_metadata(entry, &json!(boundary_text), &json!(1))
+        .await?;
+    assert_eq!(chip.text, boundary_text);
+    assert_eq!(fixture.drain_events().len(), 1);
+    fixture.advance(1);
+    assert!(fixture.store.get_metadata(entry).await.is_none());
+    assert!(!fixture.store.clear_metadata(entry).await?);
+    assert_eq!(fixture.store.snapshot().await?.seq, 1);
+    assert!(
+        fixture.drain_events().is_empty(),
+        "get expiry must not publish"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_changes_take_cursor_seq() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "synthetic-shared-cursor";
+    assert!(fixture.store.transition(blocked(entry)).await?.applied);
+    fixture
+        .store
+        .set_metadata(entry, &json!("synthetic status"), &json!(5000))
+        .await?;
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(
+        snapshot.seq, 2,
+        "durable attention and metadata share one cursor"
+    );
+    assert_eq!(snapshot.states.len(), 1);
+    assert_eq!(snapshot.metadata.len(), 1);
+    assert!(fixture.store.clear_metadata(entry).await?);
+    assert!(!fixture.store.clear_metadata(entry).await?);
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].event["state"], "blocked");
+    assert_eq!(events[1].event["metadata"]["text"], "synthetic status");
+    assert!(events[2].event["metadata"].is_null());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.event["epoch"], json!(snapshot.epoch));
+        assert_eq!(event.event["seq"], index + 1);
+    }
+    let final_snapshot = fixture.store.snapshot().await?;
+    assert_eq!(final_snapshot.seq, 3);
+    assert_eq!(final_snapshot.states, snapshot.states);
+    assert!(final_snapshot.metadata.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn attention_event_envelope_uses_run_identity_and_entry_fallback() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let epoch = fixture.store.snapshot().await?.epoch;
+    for (seq, entry, run_id, session_id) in [
+        (1, "run:fixture-run", Some(RUN), Some(SESSION)),
+        (2, "session:fixture-session", None, Some(SESSION)),
+    ] {
+        let result = fixture
+            .store
+            .transition(AttentionTransition {
+                run_id,
+                session_id,
+                ..blocked(entry)
+            })
+            .await?;
+        let mut payload = format_state(&result.current.context("missing attention row")?);
+        payload.as_object_mut().unwrap().remove("updated_at");
+        payload["epoch"] = json!(epoch);
+        payload["seq"] = json!(seq);
+        let expected =
+            expected_agent_event(payload, "attention_changed", run_id.unwrap_or(entry), 0);
+        let frames = fixture.drain_events();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event, expected, "transition envelope for {entry}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn attention_event_enriches_only_with_current_metadata_for_its_entry() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:fixture-session";
+    fixture
+        .store
+        .set_metadata(entry, &json!("fixture chip"), &json!(2_000))
+        .await?;
+    fixture.drain_events();
+
+    fixture.advance(1);
+    fixture.store.transition(blocked(entry)).await?;
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].event.get("metadata"),
+        Some(&json!({"text": "fixture chip", "expires_at": wall_time(2).to_rfc3339()})),
+        "an attention frame carries its entry's live metadata"
+    );
+
+    fixture.store.transition(blocked("session:other")).await?;
+    fixture.advance(1);
+    fixture
+        .store
+        .transition(AttentionTransition {
+            fingerprint: Some("fixture-next-prompt"),
+            ..blocked(entry)
+        })
+        .await?;
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2, "expiry emits no independent event");
+    assert!(events[0].event.get("metadata").is_none(), "different entry");
+    assert!(events[1].event.get("metadata").is_none(), "expired chip");
+    assert_eq!(events[1].event["seq"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_events_keep_the_entry_identity_and_explicit_clear() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "run:fixture-run";
+    let epoch = fixture.store.snapshot().await?.epoch;
+    fixture
+        .store
+        .set_metadata(entry, &json!("fixture chip"), &json!(5_000))
+        .await?;
+    fixture.advance(1);
+    assert!(fixture.store.clear_metadata(entry).await?);
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    let chip = json!({"text": "fixture chip", "expires_at": wall_time(5).to_rfc3339()});
+    for (index, metadata) in [chip, Value::Null].into_iter().enumerate() {
+        let payload = json!({
+            "entry_id": entry, "epoch": epoch, "seq": index + 1,
+            "session_id": null, "metadata": metadata,
+        });
+        assert_eq!(
+            events[index].event,
+            expected_agent_event(payload, "attention_metadata_changed", entry, index as u64),
+            "metadata event at sequence {}",
+            index + 1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_never_insert_missing_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:missing";
+    assert_eq!(
+        fixture.store.mark_episode_seen(entry, "old-id").await?,
+        AttentionEpisodeResult::Missing
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, "old-id", "old-fingerprint")
+            .await?,
+        AttentionEpisodeResult::Missing
+    );
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&entry])
+            .await?
+            .is_none()
+    );
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_refuse_stale_identity_or_fingerprint() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:stale";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    let stale = AttentionEpisodeResult::Stale {
+        attention_id: row.attention_id.clone(),
+        fingerprint: row.fingerprint.clone(),
+    };
+    assert_eq!(
+        fixture.store.mark_episode_seen(entry, "old-id").await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, "old-id", "fixture-prompt")
+            .await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "old-fingerprint")
+            .await?,
+        stale
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.states, [row]);
+    assert_eq!(snapshot.seq, 1);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_refuse_a_cleared_row_with_matching_identity() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:cleared";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    assert!(
+        fixture
+            .store
+            .transition(AttentionTransition {
+                entry_id: entry,
+                ..Default::default()
+            })
+            .await?
+            .applied
+    );
+    fixture.drain_events();
+    let stale = AttentionEpisodeResult::Stale {
+        attention_id: row.attention_id.clone(),
+        fingerprint: row.fingerprint.clone(),
+    };
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        stale
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert!(snapshot.states.is_empty());
+    assert_eq!(snapshot.seq, 2);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_episode_seen_is_idempotent_and_preserves_current_payload() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:seen";
+    let payload = json!({"excerpt": "fixture redraw", "turn_lifecycle": {"generation": 7}});
+    let row = fixture
+        .store
+        .transition(AttentionTransition {
+            payload: Some(&payload),
+            ..blocked(entry)
+        })
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    fixture.advance(1);
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        AttentionEpisodeResult::Applied
+    );
+    fixture.advance(1);
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        AttentionEpisodeResult::AlreadySeen
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.seq, 2);
+    let seen = &snapshot.states[0];
+    assert_eq!(seen.attention_id, row.attention_id);
+    assert_eq!(seen.payload, payload);
+    assert_eq!(seen.seen_at, Some(wall_time(1)));
+    let frames = fixture.drain_events();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event["seen_at"], json!(wall_time(1).to_rfc3339()));
+    assert_eq!(frames[0].committed.as_ref(), Some(&format_state(seen)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_episode_clear_emits_once_and_retains_lifecycle_and_fingerprint() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:clear";
+    let payload = json!({"excerpt": "fixture prompt", "turn_lifecycle": {"generation": 7}});
+    let row = fixture
+        .store
+        .transition(AttentionTransition {
+            payload: Some(&payload),
+            ..blocked(entry)
+        })
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        AttentionEpisodeResult::Applied
+    );
+    assert!(matches!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        AttentionEpisodeResult::Stale { .. }
+    ));
+    let frames = fixture.drain_events();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event["seq"], 2);
+    assert_eq!(frames[0].event.get("state"), Some(&Value::Null));
+    assert_eq!(frames[0].event["fingerprint"], "fixture-prompt");
+    let retained_payload = json!({"turn_lifecycle": {"generation": 7}});
+    assert_eq!(frames[0].event["payload"], retained_payload);
+    let committed = frames[0]
+        .committed
+        .as_ref()
+        .context("cleared row must be committed")?;
+    assert_eq!(committed["payload"], retained_payload);
+    assert_eq!(committed["attention_id"], row.attention_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_episode_mutation_cannot_overwrite_a_concurrent_replacement() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:concurrent-episode";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    fixture.client.batch_execute("BEGIN").await?;
+    let replacement = Uuid::new_v4().to_string();
+    fixture.client.execute(
+        "UPDATE attention_states SET attention_id = $2, fingerprint = 'replacement' WHERE entry_id = $1",
+        &[&entry, &replacement],
+    ).await?;
+
+    let clear = fixture
+        .store
+        .clear_episode(entry, &row.attention_id, "fixture-prompt");
+    tokio::pin!(clear);
+    let blocked_by_fixture = async {
+        loop {
+            let blocked: bool = fixture.client.query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            ).await?.get(0);
+            if blocked {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut clear => panic!("clear returned before waiting on the row lock: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), blocked_by_fixture) => result??,
+    }
+    fixture.client.batch_execute("COMMIT").await?;
+    assert_eq!(
+        clear.await?,
+        AttentionEpisodeResult::Stale {
+            attention_id: replacement.clone(),
+            fingerprint: Some("replacement".into())
+        }
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.states[0].attention_id, replacement);
+    assert_eq!(snapshot.states[0].state.as_deref(), Some("blocked"));
+    assert_eq!(snapshot.seq, 1);
+    assert!(fixture.drain_events().is_empty());
     Ok(())
 }

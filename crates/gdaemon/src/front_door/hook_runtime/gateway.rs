@@ -90,6 +90,7 @@ impl GatewayPolicy {
                 &event,
                 row.id,
                 Some(row.project_id),
+                None,
                 deadline,
             )
             .await;
@@ -131,6 +132,7 @@ impl GatewayPolicy {
             .driver
             .evaluate(DriverInput {
                 event: &mut event,
+                supports_model_context: false,
                 session_id: Some(session_id),
                 project: pass_project,
                 checkout_origin: EpochScope::Local,

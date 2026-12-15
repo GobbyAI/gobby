@@ -385,6 +385,7 @@ impl RuleDriver for Script {
             }
             assert_eq!(input.deadline, self.deadline);
             assert_eq!(input.project, PassProject::GlobalOnly);
+            assert!(!input.supports_model_context);
             assert_eq!(
                 input.session_id.map(|v| v.to_string()).as_deref(),
                 Some("2851582c-2f9f-463c-852d-7f8bacb39aea")

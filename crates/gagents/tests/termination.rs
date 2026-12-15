@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
-    StoppedTerminal, capture_then_stop, terminate_run,
+    CapturedOutput, EndedRun, Held, RunTerminal, RunTermination, StopEffect, StopFailure,
+    StoppedTerminal, TerminalIncarnation, capture_then_stop, terminate_run,
 };
 use gobby_agents::completion_wait::{CompletionWaiter, DurableCompletion};
 use gobby_agents::effects::EffectFailure;
@@ -38,6 +38,10 @@ use uuid::Uuid;
 
 #[path = "termination/blocked_run.rs"]
 mod blocked_run;
+#[path = "termination/host_binding.rs"]
+mod host_binding;
+#[path = "termination/retry_selection.rs"]
+mod retry_selection;
 
 const PARENT: Uuid = Uuid::from_u128(301);
 const RUN: Uuid = Uuid::from_u128(401);
@@ -2110,6 +2114,12 @@ struct FakeTerminal {
     /// The effect during which another connection runs a statement on the database.
     meanwhile: Option<(&'static str, String, String)>,
     effects: Mutex<Vec<&'static str>>,
+    /// The attempt the host holds, or `None` to answer every binding as its own.
+    attempt: Option<i32>,
+    /// The host call, counted from 0, from which the host holds the next attempt.
+    respawn_at: Option<usize>,
+    /// Every host call, with the attempt it was bound to.
+    calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
 }
 
 fn host_failure() -> EffectFailure {
@@ -2138,7 +2148,33 @@ impl FakeTerminal {
             stop: StopReply::Kills,
             meanwhile: None,
             effects: Mutex::new(Vec::new()),
+            attempt: None,
+            respawn_at: None,
+            calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A live terminal whose host holds `attempt`, and from host call `respawn_at` on the
+    /// attempt after it.
+    fn holding(attempt: i32, respawn_at: Option<usize>) -> Self {
+        Self {
+            attempt: Some(attempt),
+            respawn_at,
+            ..Self::live()
+        }
+    }
+
+    /// Records the call, and says whether the host holds an attempt other than the bound one.
+    fn other_attempt(&self, call: &'static str, bound: Option<&TerminalIncarnation>) -> bool {
+        let mut calls = self.calls.lock().expect("call recorder");
+        calls.push((call, bound.cloned()));
+        let respawned = self.respawn_at.is_some_and(|at| calls.len() > at);
+        let holding = self.attempt.map(|attempt| attempt + i32::from(respawned));
+        matches!((bound, holding), (Some(bound), Some(holding)) if bound.attempt_generation != holding)
+    }
+
+    fn calls(&self) -> Vec<(&'static str, Option<TerminalIncarnation>)> {
+        self.calls.lock().expect("call recorder").clone()
     }
 
     fn meanwhile(mut self, fixture: &Fixture, effect: &'static str, statement: String) -> Self {
@@ -2153,10 +2189,15 @@ impl FakeTerminal {
 
     fn begin(&self, effect: &'static str) {
         self.effects.lock().expect("effect recorder").push(effect);
+        self.rival(effect);
+    }
+
+    /// Runs the rival statement when `call` is the one it waits for.
+    fn rival(&self, call: &'static str) {
         let Some((during, url, statement)) = &self.meanwhile else {
             return;
         };
-        if *during != effect {
+        if *during != call {
             return;
         }
         // The blocking client cannot run on a runtime thread.
@@ -2178,38 +2219,62 @@ impl FakeTerminal {
 }
 
 impl RunTerminal for FakeTerminal {
-    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn present<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("present", bound);
+            self.rival("present");
             if self.presence_fails {
                 return Err(host_failure());
             }
-            Ok(self.present.load(std::sync::atomic::Ordering::SeqCst))
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
+            Ok(Held::Attempt(
+                self.present.load(std::sync::atomic::Ordering::SeqCst),
+            ))
         })
     }
 
-    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
+    fn capture<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("capture", bound);
             self.begin("capture");
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
             if self.gone_after_capture {
                 self.leave();
             }
-            self.output.clone()
+            self.output.clone().map(Held::Attempt)
         })
     }
 
-    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn stop<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("stop", bound);
             self.begin("stop");
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
             match self.stop {
                 StopReply::Kills => {
                     self.leave();
-                    Ok(true)
+                    Ok(Held::Attempt(true))
                 }
                 StopReply::GoesUnconfirmed => {
                     self.leave();
-                    Ok(false)
+                    Ok(Held::Attempt(false))
                 }
-                StopReply::Stays => Ok(false),
+                StopReply::Stays => Ok(Held::Attempt(false)),
                 StopReply::Fails => Err(host_failure()),
             }
         })
@@ -2973,10 +3038,17 @@ fn interrupted(
         run_id,
         terminal_id: Some(terminal_for(run_id)),
         child_session_id: Some(session_for(run_id)),
+        started_at: None,
         action,
         reason: reason.map(str::to_owned),
+        requested_at: None,
         counters: [1, 2],
     }
+}
+
+/// The time `to_timestamp(seconds)` stores.
+fn stamped(seconds: u64) -> Option<std::time::SystemTime> {
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 fn candidates(fixture: &Fixture, limit: i64) -> Vec<TerminationCandidate> {
@@ -2998,7 +3070,7 @@ fn retry(
     candidate: &TerminationCandidate,
     counters: [i32; 2],
     admission_closed: bool,
-) -> (Result<EndedRun, StopFailure>, Vec<Delivery>) {
+) -> (Result<Option<EndedRun>, StopFailure>, Vec<Delivery>) {
     runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-retry-candidate");
         let recorder = Recorder::new(fixture, candidate.run_id, admission_closed);
@@ -3045,7 +3117,11 @@ fn interrupted_stop_retries_to_one_terminal_and_delivery() {
     };
     let interruption = terminate(&fixture, &stuck, &termination(RUN, TerminalAction::Timeout));
     let listed = candidates(&fixture, 100);
-    let candidate = interrupted(RUN, Some(TerminalAction::Timeout), Some(TERMINATE_REASON));
+    // The interrupted stop stamped its request time from the database clock.
+    let candidate = TerminationCandidate {
+        requested_at: listed.first().and_then(|listed| listed.requested_at),
+        ..interrupted(RUN, Some(TerminalAction::Timeout), Some(TERMINATE_REASON))
+    };
     let terminal = FakeTerminal::live();
     let (outcome, deliveries) = retry(&fixture, &terminal, &candidate, [3, 4], false);
     let ended = stored_run(&fixture, RUN);
@@ -3064,11 +3140,11 @@ fn interrupted_stop_retries_to_one_terminal_and_delivery() {
     );
     assert_done(
         &outcome,
-        &EndedRun {
+        &Some(EndedRun {
             status: RunStatus::Timeout,
             ended_here: true,
             effect: StopEffect::Killed,
-        },
+        }),
     );
     assert_eq!(terminal.effects(), ["capture", "stop"]);
     assert_eq!(deliveries, [existing_delivery(RUN, "timeout", "failed")]);
@@ -3101,6 +3177,10 @@ fn a_retry_hands_off_only_an_ending_it_stored() {
     for run_id in [RUN, second] {
         fixture.seed_run(run_id, "running", Some("fail"));
         fixture.seed_terminal(run_id, "live");
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET pending_terminal_reason = '{TERMINATE_REASON}'
+             WHERE id = '{run_id}'"
+        ));
     }
     let ended_elsewhere = FakeTerminal::live().meanwhile(
         &fixture,
@@ -3138,11 +3218,11 @@ fn a_retry_hands_off_only_an_ending_it_stored() {
     fixture.teardown();
     assert_done(
         &lost,
-        &EndedRun {
+        &Some(EndedRun {
             status: RunStatus::Success,
             ended_here: false,
             effect: StopEffect::Killed,
-        },
+        }),
     );
     assert!(lost_deliveries.is_empty(), "{lost_deliveries:?}");
     assert!(
@@ -3215,8 +3295,15 @@ fn a_retry_picks_the_ending_from_the_intent_or_the_activity() {
     ];
     let mut actual = Vec::new();
     for (run_id, case) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
-        fixture.seed_run(run_id, "running", None);
+        // Each run is one the candidate read returns: its intent is stored, or its session ended.
+        fixture.seed_run(run_id, "running", case.0.map(TerminalAction::as_str));
         fixture.seed_terminal(run_id, "live");
+        if case.0.is_none() {
+            let session = session_for(run_id);
+            fixture.change_binding(&format!(
+                "UPDATE sessions SET status = 'expired' WHERE id = '{session}'"
+            ));
+        }
         let (outcome, deliveries) = retry(
             &fixture,
             &FakeTerminal::live(),
@@ -3238,10 +3325,10 @@ fn a_retry_picks_the_ending_from_the_intent_or_the_activity() {
         assert!(
             matches!(
                 outcome,
-                Ok(EndedRun {
+                Ok(Some(EndedRun {
                     ended_here: true,
                     ..
-                })
+                }))
             ),
             "{action:?}: {outcome:?}"
         );
@@ -3280,11 +3367,11 @@ fn a_refused_hand_off_leaves_the_retried_run_ended() {
     fixture.teardown();
     assert_done(
         &outcome,
-        &EndedRun {
+        &Some(EndedRun {
             status: RunStatus::Success,
             ended_here: true,
             effect: StopEffect::Killed,
-        },
+        }),
     );
     assert_eq!(deliveries, [existing_delivery(RUN, "success", "completed")]);
     assert_eq!(run["status"], json!("success"));
@@ -3363,10 +3450,12 @@ fn candidates_are_this_machines_unfinished_terminations() {
     let expected = [
         TerminationCandidate {
             terminal_id: None,
+            requested_at: stamped(10),
             ..interrupted(early, Some(TerminalAction::Cancel), None)
         },
         TerminationCandidate {
             terminal_id: None,
+            requested_at: stamped(20),
             ..interrupted(late, Some(TerminalAction::Fail), Some(TERMINATE_REASON))
         },
         TerminationCandidate {
@@ -4188,6 +4277,7 @@ fn only_a_completed_run_gets_close_details() {
 fn a_retried_completion_gets_close_details() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", Some("complete"));
+    fixture.seed_terminal(RUN, "live");
     let candidate = interrupted(RUN, Some(TerminalAction::Complete), None);
     let (outcome, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-retry-candidate");
@@ -4206,7 +4296,7 @@ fn a_retried_completion_gets_close_details() {
     });
     let run = stored_run(&fixture, RUN);
     fixture.teardown();
-    assert_done(&outcome, &ENDED_HERE);
+    assert_done(&outcome, &Some(ENDED_HERE));
     assert_eq!(deliveries, [existing_delivery(RUN, "success", "completed")]);
     assert_eq!(
         run["result"],
