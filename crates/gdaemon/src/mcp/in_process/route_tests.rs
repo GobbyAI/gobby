@@ -679,6 +679,28 @@ async fn decisions_caller_timeout_caps_the_endpoint_without_opening_cooldown() {
 }
 
 #[tokio::test]
+async fn decisions_refuse_invalid_caller_timeouts_before_transport() {
+    let (gateway, host, mut invocation) = configured_decision_replay(Duration::ZERO).await;
+    for (timeout, detail) in [
+        (json!(true), "timeout_seconds must be a number"),
+        (json!("1"), "timeout_seconds must be a number"),
+        (json!(0), "timeout_seconds must be finite and above 0"),
+        (json!(-1), "timeout_seconds must be finite and above 0"),
+    ] {
+        invocation["invocation"]["arguments"]["timeout_seconds"] = timeout;
+        let reply = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+        let result = decision_mcp_result(&reply);
+        assert_eq!(result["isError"], true, "{reply}");
+        assert_eq!(
+            result["content"][0]["text"],
+            format!("Error: invalid_request: {detail}"),
+            "{reply}"
+        );
+    }
+    assert!(host.requests.lock().expect("observed requests").is_empty());
+}
+
+#[tokio::test]
 async fn decisions_replay_unconfigured_without_dialing() {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

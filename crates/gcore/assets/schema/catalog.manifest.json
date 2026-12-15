@@ -3081,6 +3081,18 @@
       "definition": "timestamp with time zone|timestamptz|NO|now()|NEVER"
     },
     {
+      "name": "project_file_mutations.candidate_sha256",
+      "definition": "bytea|bytea|NO||NEVER"
+    },
+    {
+      "name": "project_file_mutations.operation_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "project_file_mutations.project_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
       "name": "project_lifecycle_events.by_actor",
       "definition": "text|text|NO||NEVER"
     },
@@ -6791,6 +6803,14 @@
       "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE"
     },
     {
+      "name": "project_file_mutations.project_file_mutations_candidate_sha256_check",
+      "definition": "CHECK (octet_length(candidate_sha256) = 32)"
+    },
+    {
+      "name": "project_file_mutations.project_file_mutations_pkey",
+      "definition": "PRIMARY KEY (operation_id)"
+    },
+    {
       "name": "project_lifecycle_events.project_lifecycle_events_pkey",
       "definition": "PRIMARY KEY (id)"
     },
@@ -9477,6 +9497,10 @@
     {
       "name": "project_checkouts_pkey",
       "definition": "CREATE UNIQUE INDEX project_checkouts_pkey ON $schema.project_checkouts USING btree (machine_id, project_id)"
+    },
+    {
+      "name": "project_file_mutations_pkey",
+      "definition": "CREATE UNIQUE INDEX project_file_mutations_pkey ON $schema.project_file_mutations USING btree (operation_id)"
     },
     {
       "name": "project_lifecycle_events_pkey",

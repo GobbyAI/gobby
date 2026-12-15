@@ -7,7 +7,7 @@ use gobby_core::schema::{
 
 #[test]
 fn embedded_assets_publish_a_complete_schema_identity() {
-    // Identity pin for the checkout-only project schema after cutover.
+    // Identity pin for the embedded migration chain and catalog.
     let identity = schema_identity();
 
     assert_eq!(BASELINE_VERSION, 420);
@@ -18,18 +18,18 @@ fn embedded_assets_publish_a_complete_schema_identity() {
     assert_eq!(identity.runner_protocol_version, RUNNER_PROTOCOL_VERSION);
     assert_eq!(identity.baseline.version, BASELINE_VERSION);
     assert_eq!(identity.baseline.checksum, BASELINE_CHECKSUM);
-    assert_eq!(identity.latest_asset.version, 506);
+    assert_eq!(identity.latest_asset.version, 507);
     assert_eq!(
         identity.latest_asset.filename,
-        "506_code_overlay_retirement_pin_hashes.sql"
+        "507_project_file_mutations.sql"
     );
     assert_eq!(
         identity.latest_asset.checksum,
-        "7b32fbb4f242ceb9fc73ea51272aab83171cb6ddbd2ecb7bf71d867d9ead06b2"
+        "80095e4115eb07cc221c019eb6de670e2dda6820ab5457e8c5ab41451e11e246"
     );
     assert_eq!(
         identity.root_hash,
-        "3319aedd069ad740795e5e5a8069de190f4bd34a2f24de8502b7a47bc444b8fc"
+        "c2a34567afdffa292a703aa97a2fcf436d421eaa3464ce58c87d77d9742ae598"
     );
 
     let _public_runner_type = std::any::type_name::<SchemaRunner<'static>>();
