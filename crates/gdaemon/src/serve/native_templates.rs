@@ -1,13 +1,16 @@
-//! Startup publication of embedded templates for the native worker.
+//! Startup publication of embedded templates by the native owner.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::startup::sequence::NativeContentSteps;
+use gobby_core::postgres_pool::Pool;
+use gobby_templates::sync::startup::{
+    StartupIssue, sync_embedded_startup_content, sync_no_worker_startup_content,
+};
 
-pub(super) fn worker_template_publisher(
-    pool: &Arc<gobby_core::postgres_pool::Pool>,
-) -> NativeContentSteps {
+use crate::startup::sequence::{AfterAdmissionStep, NativeContentSteps};
+
+pub(super) fn worker_template_publisher(pool: &Arc<Pool>) -> NativeContentSteps {
     let pool = Arc::clone(pool);
     NativeContentSteps(vec![Box::new(move || {
         let pool = Arc::clone(&pool);
@@ -15,20 +18,41 @@ pub(super) fn worker_template_publisher(
             .install_dir()
             .map(|dir| Path::new(&dir).join("shared"));
         Box::pin(async move {
-            for issue in gobby_templates::sync::startup::sync_embedded_startup_content(
-                &pool,
-                shared_root.as_deref(),
-            )
-            .await
-            {
-                tracing::warn!(
-                    target: "gobby.templates",
-                    kind = issue.kind,
-                    error = %issue.message,
-                    "Native startup publication failed"
-                );
-            }
+            log_issues(sync_embedded_startup_content(&pool, shared_root.as_deref()).await);
             Ok(())
         })
     })])
+}
+
+pub(super) fn no_worker_template_publisher(
+    pool: &Arc<Pool>,
+    home: &Path,
+    published: Option<fn() -> anyhow::Result<()>>,
+) -> AfterAdmissionStep {
+    let pool = Arc::clone(pool);
+    let home = home.to_path_buf();
+    AfterAdmissionStep(Arc::new(move |_admitted| {
+        // Admission has already rebound this pool to the lifetime's fence.
+        let capture = pool.capture_fence();
+        let pool = Arc::clone(&pool);
+        let home = home.clone();
+        Box::pin(async move {
+            log_issues(sync_no_worker_startup_content(&pool, capture, &home).await);
+            if let Some(published) = published {
+                published()?;
+            }
+            Ok(())
+        })
+    }))
+}
+
+fn log_issues(issues: Vec<StartupIssue>) {
+    for issue in issues {
+        tracing::warn!(
+            target: "gobby.templates",
+            kind = issue.kind,
+            error = %issue.message,
+            "Native startup publication failed"
+        );
+    }
 }

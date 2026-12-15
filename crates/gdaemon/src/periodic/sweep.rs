@@ -193,6 +193,7 @@ fn failed(error: String) -> NativeOutcome {
         ok: false,
         error: Some(error),
         next_delay: None,
+        count: None,
     }
 }
 
@@ -210,6 +211,7 @@ impl NativeStep for SweepStep {
                         ok: true,
                         error: None,
                         next_delay: None,
+                        count: None,
                     },
                     Ok(status) => failed(format!("the sweep exited with {status}")),
                     Err(error) => failed(format!("failed to wait for the sweep: {error}")),

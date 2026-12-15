@@ -60,6 +60,10 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    pub(crate) fn is_armed_for(&self, pool: &Pool) -> bool {
+        Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
+    }
+
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
     /// the captured binding, not the pool's current one.
     pub async fn scope<F: Future>(self, work: F) -> F::Output {
@@ -111,6 +115,13 @@ impl Pool {
             slot: Arc::clone(&self.fence),
             binding: self.fence.current(),
         }
+    }
+
+    /// Captures this pool only when its armed binding agrees with the lease being admitted.
+    pub fn capture_fence_for(&self, fence: &WriteFence) -> Option<FenceCapture> {
+        let capture = self.capture_fence();
+        matches!(&capture.binding, Binding::Armed(bound) if bound.as_ref() == fence)
+            .then_some(capture)
     }
 
     /// The binding a transaction opened now runs under: the request's capture of this pool if

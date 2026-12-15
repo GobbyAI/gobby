@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.181"
+version = "0.4.182"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+rustix = { version = "=1.1.4", features = ["fs"] }
 # Password verification only, exact-pinned and kept out of every other crate's closure.
 argon2 = { version = "=0.6.0", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["query", "ws"] }
@@ -50,6 +51,7 @@ gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
+gobby-voice = { path = "../gvoice" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
 hmac = "0.12"

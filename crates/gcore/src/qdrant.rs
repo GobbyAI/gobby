@@ -7,7 +7,7 @@
 use crate::config::QdrantConfig;
 use crate::degradation::ServiceState;
 use serde_json::{Map, Value};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 const QDRANT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_UPSERT_BATCH_SIZE: usize = 128;
@@ -119,21 +119,9 @@ pub fn search(
     collection: &str,
     request: SearchRequest,
 ) -> anyhow::Result<Vec<SearchHit>> {
-    let url = config
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Qdrant URL not configured"))?
-        .trim_end_matches('/');
-    let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-        .timeout(QDRANT_TIMEOUT)
-        .build()?;
-
     let collection_path = encoded_collection(collection);
     let request_path = format!("/collections/{collection_path}/points/search");
-    let mut req = client.post(format!("{url}{request_path}"));
-    if let Some(key) = &config.api_key {
-        req = req.header("api-key", key);
-    }
+    let req = qdrant_request(config, reqwest::Method::POST, &request_path)?;
 
     let body = serde_json::json!({
         "vector": request.vector,
@@ -325,26 +313,86 @@ pub fn delete_collection(config: &QdrantConfig, collection: &str) -> anyhow::Res
     Ok(())
 }
 
+/// One operation in a Qdrant alias update request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasAction<'a> {
+    Create {
+        alias_name: &'a str,
+        collection_name: &'a str,
+    },
+    Delete {
+        alias_name: &'a str,
+    },
+}
+
+/// Apply all alias operations in one Qdrant request.
+pub fn update_aliases(config: &QdrantConfig, actions: &[AliasAction<'_>]) -> anyhow::Result<()> {
+    const PATH: &str = "/collections/aliases";
+    const OPERATION: &str = "update aliases";
+    let actions = actions
+        .iter()
+        .map(|action| match action {
+            AliasAction::Create {
+                alias_name,
+                collection_name,
+            } => serde_json::json!({ "create_alias": { "alias_name": alias_name, "collection_name": collection_name } }),
+            AliasAction::Delete { alias_name } => {
+                serde_json::json!({ "delete_alias": { "alias_name": alias_name } })
+            }
+        })
+        .collect::<Vec<_>>();
+    let response = qdrant_request(config, reqwest::Method::POST, PATH)?
+        .json(&serde_json::json!({ "actions": actions }))
+        .send()?;
+    let data: Value = checked_global_response(response, OPERATION, PATH)?.json()?;
+    if data.get("result").and_then(Value::as_bool) != Some(true) {
+        return Err(QdrantError::OperationStatus {
+            operation: OPERATION,
+            operation_status: "alias operations were not acknowledged".to_string(),
+            collection: None,
+            request: Some(format!("POST {PATH}")),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Read the alias-to-physical-collection mapping.
+pub fn list_aliases(config: &QdrantConfig) -> anyhow::Result<BTreeMap<String, String>> {
+    const PATH: &str = "/aliases";
+    let response = qdrant_request(config, reqwest::Method::GET, PATH)?.send()?;
+    let data: Value = checked_global_response(response, "list aliases", PATH)?.json()?;
+    let aliases = data
+        .get("result")
+        .and_then(|result| result.get("aliases"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Qdrant alias listing is missing the result.aliases array")
+        })?;
+    aliases
+        .iter()
+        .map(|alias| {
+            let field = |key| {
+                alias
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Qdrant alias listing contains an entry without a string {key}"
+                        )
+                    })
+            };
+            Ok((field("alias_name")?, field("collection_name")?))
+        })
+        .collect()
+}
+
 /// Lists every collection name from Qdrant in deterministic order.
 pub fn list_collections(config: &QdrantConfig) -> anyhow::Result<Vec<String>> {
     const REQUEST_PATH: &str = "/collections";
     let resp = qdrant_request(config, reqwest::Method::GET, REQUEST_PATH)?.send()?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp
-            .text()
-            .unwrap_or_else(|error| format!("<failed to read response body: {error}>"));
-        return Err(QdrantError::HttpStatus {
-            operation: "list collections",
-            status,
-            body,
-            collection: None,
-            request: Some(format!("GET {REQUEST_PATH}")),
-        }
-        .into());
-    }
-
-    let data: Value = resp.json()?;
+    let data: Value = checked_global_response(resp, "list collections", REQUEST_PATH)?.json()?;
     let collection_values = data
         .get("result")
         .and_then(|result| result.get("collections"))
@@ -417,15 +465,6 @@ pub fn upsert(
     collection: &str,
     points: Vec<UpsertRequest>,
 ) -> anyhow::Result<UpsertResult> {
-    let url = config
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Qdrant URL not configured"))?
-        .trim_end_matches('/');
-    let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-        .timeout(QDRANT_TIMEOUT)
-        .build()?;
-
     let points: Vec<Value> = points
         .into_iter()
         .map(|point| {
@@ -440,10 +479,7 @@ pub fn upsert(
 
     let collection_path = encoded_collection(collection);
     let request_path = format!("/collections/{collection_path}/points?wait=true");
-    let mut req = client.put(format!("{url}{request_path}"));
-    if let Some(key) = &config.api_key {
-        req = req.header("api-key", key);
-    }
+    let req = qdrant_request(config, reqwest::Method::PUT, &request_path)?;
 
     let resp = req.json(&body).send()?;
     let status = resp.status();
@@ -621,6 +657,9 @@ fn qdrant_request(
         .trim_end_matches('/');
     let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
         .timeout(QDRANT_TIMEOUT)
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the api-key to another origin.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut req = client.request(method, format!("{url}{path}"));
     if let Some(key) = &config.api_key {
@@ -649,10 +688,32 @@ fn qdrant_http_error(
     .into()
 }
 
+fn checked_global_response(
+    response: reqwest::blocking::Response,
+    operation: &'static str,
+    path: &str,
+) -> anyhow::Result<reqwest::blocking::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response
+        .text()
+        .unwrap_or_else(|error| format!("<failed to read response body: {error}>"));
+    Err(QdrantError::HttpStatus {
+        operation,
+        status,
+        body,
+        collection: None,
+        request: Some(format!("{} {path}", operation_method(operation))),
+    }
+    .into())
+}
+
 fn operation_method(operation: &str) -> &'static str {
     match operation {
         "get collection" => "GET",
-        "list collections" => "GET",
+        "list aliases" | "list collections" => "GET",
         "create collection" => "PUT",
         "delete collection" => "DELETE",
         "delete points" => "POST",

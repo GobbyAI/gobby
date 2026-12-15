@@ -160,7 +160,7 @@ pub(super) fn strip_redirections(tokens: &[ShellToken], output: bool) -> Vec<She
 }
 
 /// Indices of the tokens `strip_redirections` keeps, for callers that need token identity.
-pub(super) fn kept_after_redirections(tokens: &[ShellToken], output: bool) -> Vec<usize> {
+pub(crate) fn kept_after_redirections(tokens: &[ShellToken], output: bool) -> Vec<usize> {
     let is_redirect = if output {
         is_shell_output_redirection_token
     } else {

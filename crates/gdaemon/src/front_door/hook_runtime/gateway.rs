@@ -10,7 +10,9 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
 };
@@ -21,7 +23,10 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::policy::PendingToolContexts;
+use super::helper_queries::HookRuleHelperQueries;
+use super::policy::{PendingToolContexts, SessionActivation, reconcile_ahead};
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
@@ -35,6 +40,7 @@ pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
     pub(super) tool_classes: ToolClassPolicy,
     pub(super) pending: Arc<dyn PendingToolContexts>,
+    pub(super) activation: Arc<dyn SessionActivation>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -72,6 +78,22 @@ impl GatewayPolicy {
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));
         let mut event = self.event(ctx, row.as_ref(), project, call).await;
+        let deadline = ctx
+            .policy_not_after
+            .get()
+            .map(|instant| instant.into_std())
+            .unwrap_or_else(|| Instant::now() + PREFLIGHT_TIMEOUT);
+        // The repair writes, so it runs only for a stored session within its own project.
+        if let Some(row) = row.as_ref().filter(|row| project == Some(row.project_id)) {
+            reconcile_ahead(
+                self.activation.as_ref(),
+                &event,
+                row.id,
+                Some(row.project_id),
+                deadline,
+            )
+            .await;
+        }
 
         // A pending context of the hook that already saw this call marks it a duplicate; a
         // failed check is only logged (result_handling.py:152-169).
@@ -97,11 +119,14 @@ impl GatewayPolicy {
             Some(id) => PassProject::Project(id),
             None => PassProject::GlobalOnly,
         };
-        let deadline = ctx
-            .policy_not_after
-            .get()
-            .map(|instant| instant.into_std())
-            .unwrap_or_else(|| Instant::now() + PREFLIGHT_TIMEOUT);
+        // The session helpers read within the call's project; without one they answer
+        // unavailable.
+        let mut helpers = project.map(|id| {
+            HookRuleHelperQueries::new(
+                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id)),
+                hook_definition_reads(Arc::clone(&self.pool))(),
+            )
+        });
         let evaluated = self
             .driver
             .evaluate(DriverInput {
@@ -112,6 +137,10 @@ impl GatewayPolicy {
                 tool_classes: &self.tool_classes,
                 deadline,
                 admission: &mut NoAdmission,
+                ownership: None,
+                session_queries: helpers
+                    .as_mut()
+                    .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
             })
             .await;
         let response = match evaluated {

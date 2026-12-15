@@ -13,7 +13,7 @@ use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::{
-    DAEMON_LOG, Drain, Leg, OPEN_WAIT, assert_clean, case, listener, node_dir, start, test_hub,
+    DAEMON_LOG, Drain, OPEN_WAIT, assert_clean, case, listener, node_dir, start, test_hub,
     wait_until,
 };
 
@@ -53,7 +53,7 @@ fn phases(drain: &Drain) -> Vec<String> {
 
 /// The BACK notices the listener holds.
 fn backs(drain: &Drain) -> Result<u64, String> {
-    let snapshot = drain.snapshot(Leg::Rust)?;
+    let snapshot = drain.snapshot()?;
     snapshot["tables"]["session_inbox"]
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["label"] == json!("listener")))
@@ -107,9 +107,9 @@ fn kill_at(action: Action, phase: &str) {
         &["sessions", "session_inbox"],
         json!({"path": node}),
     );
-    let mut drain = start(&spec, Leg::Rust).expect("start");
+    let mut drain = start(&spec).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     } else if let Err(failure) = run(&mut drain, action, phase, &mut failures) {
         failures.push(failure);
@@ -171,7 +171,7 @@ fn run(
         .daemon
         .relaunch()
         .map_err(|error| format!("relaunch after {landed:?}: {error}"))?;
-    drain.wait_served(Leg::Rust)?;
+    drain.wait_served()?;
     let (leases, _) = hub_state(drain)?;
     if leases != 1 {
         failures.push(format!("the relaunch holds the lease once: {leases}"));

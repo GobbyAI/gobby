@@ -804,6 +804,34 @@ pub async fn get_session_tasks(
     Ok(json!({"session_id": session, "tasks": tasks}))
 }
 
+/// Read the task for the session's newest `worked_on` link, optionally matched by exact task ID.
+pub async fn get_worked_on_task(
+    client: &Client,
+    session_id: &str,
+    task_id: Option<&str>,
+) -> Result<Option<Map<String, Value>>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT t.*
+             FROM tasks t
+             JOIN session_tasks st ON t.id = st.task_id
+             WHERE st.session_id = $1::text::uuid
+               AND st.action = 'worked_on'
+               AND ($2::text IS NULL OR st.task_id::text = $2)
+             ORDER BY st.created_at DESC
+             LIMIT 1",
+            &[&session_id, &task_id],
+        )
+        .await?;
+    match row {
+        Some(row) => match task_projections(&row)?.0 {
+            Value::Object(fields) => Ok(Some(fields)),
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
 /// Return one page of a task's comments in creation order as `{"comments", "count", "total"}`.
 /// Every comment row counts, including receipt and attestation rows, as in Python.
 pub async fn task_comments(

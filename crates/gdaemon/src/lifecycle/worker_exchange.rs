@@ -333,6 +333,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerPort for ExchangeClient<C> {
                 ok: error.is_none(),
                 error,
                 next_delay: None,
+                count: None,
             }
         })
     }

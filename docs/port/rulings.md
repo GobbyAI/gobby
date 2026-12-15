@@ -818,3 +818,96 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
     pre-delete with final, and node with post-clean. Each checkpoint retains its review,
     evidence and approval.
+47. Engine code carries no runbook-specific concept, and teams are removed from the port
+    (Josh, 2026-12-14, through his helper gobby#23326, relayed by the coordinator gobby#23332
+    at 1:32 PM Central). Josh: "The agents still appear to be hardcoding runbook specific
+    concepts in code. Runbooks are custom and specific to user workflows. we provide rhe engine
+    and examples, but concepts like teams and team admission (not Microsoft Teams) need to be
+    further audited and removed. all we care about is whether the engine works and the yaml
+    validates. we have had so many commits addressing this issue and we still have agents
+    doing it. talk to 23332, get it fixed". On timing, earlier the same day at 12:29 PM
+    Central: "1. Rework, but after the rust runner cutover."
+    - Teams, team admission, team managers, plan-review or reviewer slots, seat hierarchy and
+      task-closure policy tied to a roster are example content. None of them belongs in `.rs`
+      or `.py` code, tests or comments, whatever it is named. Ruling 39 named the definitions;
+      this ruling extends it to the concepts they carry.
+    - What stays is generally useful engine operations (cancellation, task links, workspace
+      safety, authorization, lifecycle APIs) and generic validation of every example: syntax,
+      resolved tool and data references, and an engine dry run. Behavior tests use synthetic
+      definitions only.
+    - Every freeze note, static read and port handoff asks: "Would the behavior still make
+      sense if all example workflows, names and roles were absent?" A reader who answers no
+      returns HOLD. A name scan does not answer it.
+    - D10 and AG-5 are superseded (map-v2, "Changed on 2026-12-14"). Rust does not port
+      admit_team, check_runbook_seats, get_team or team_progress. The example pipelines,
+      agents, rules, skill text and fixtures that depend on those tools migrate first. The
+      providers are removed after that.
+    - The removal starts after the Rust runner cutover. Until then, nothing team-specific is
+      added to 0.9.0.
+
+48. Speech output engines (Josh, 2026-12-05, over Telegram to the port coordinator
+    gobby#23088). Item 8, about 11:06 AM Central (888ce482): "It needs to work as part of the
+    port". About 11:25 AM (4df3d119): "I was thinking we build our own version of Crane into
+    gobby-voice". At 12:10 PM (c16a6e55) he answered "Agreed." to the recommendation that
+    gobby-voice be its own supervised binary. At 12:54 PM (4f6c618d): "Push it", for the Crane fork branch. About 1:57 PM
+    (3625c8fb): "1. Yes" to the automatic weight download on first local speech, "2. Chatterbox
+    should be removed entirely" and "3. Yes" to `tts_device: cuda` running on the CPU. About
+    3:28 PM (a754c2ca): "We’re not using the python code for chatterbox so whenever is fine.
+    Probably before we build gobby-voice".
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Two engines sit behind VOICE's one text-to-speech trait. `tts_provider: local` runs Crane's
+      Qwen3-TTS in `gobby-voice`, its own binary, which the voice family installs, starts lazily
+      through S13's shared child port and supervises. The binary is built from crates/gvoice-engine
+      (package gobby-voice-engine) on GobbyAI/Crane at rev
+      412014a6d5019dada49b733fb7ab62bba0164d58, a Cargo git dependency. `crane` keeps the port of
+      tts_crane.py over HTTP at `voice.tts_crane_url`.
+    - gdaemon's dependency closure contains no Crane code and no candle. The family crate talks to
+      the binary only through crates/gvoice-wire, length-prefixed frames on the child's stdin and
+      stdout.
+    - The voice family downloads the Qwen3-TTS weights (about 2.52 GB) on first local speech. It
+      verifies each file against a pinned SHA-256 before publishing it and again before every
+      spawn. The engine makes no network request. The approval covers the download, not a new
+      host: the weight byte host is verified before the download commit.
+    - Chatterbox is removed entirely: no alias, no native mention, no migration (AGENTS.md rule
+      10). A stored `chatterbox` value gets the unknown-provider status like any other unknown
+      value. Task 26186 removed the Python engine, its load guard, the chatterbox-tts dependency,
+      the UI option and the three Chatterbox-only keys (72319b6b1f, 2026-12-06), and it made
+      `crane` the default. VOICE's activation commit at CP-WAVE3-CUT makes `local` the default and
+      offers both values in Settings.
+    - `tts_device: cuda` runs on the CPU, a recorded limitation. VOICE builds no CUDA feature. macOS
+      arm64 runs on Metal. macOS x64, Linux and Windows run on the CPU, with one record line each.
+      Windows is compile-checked only (ruling 31, task 26184).
+    - D107's speech-to-text half stands: whisper-rs 0.16.0 in gvoice inside gdaemon, ffmpeg through
+      S13, and OpenAI-compatible endpoints. Nothing of speech-to-text moves into `gobby-voice`.
+    - This supersedes D107's text-to-speech half and its CP-FINAL-CUT default, option and key
+      items. CP-FINAL-CUT keeps `voice.tts_device`, which the local engine reads. Sources:
+      session-23088/josh-decisions-dec5.md and session-22918/VOICE/amendment-dec5-own-binary.md,
+      amendment-dec5-remove-chatterbox.md.
+
+49. Family checkpoint cuts (Josh, 2026-12-14, over Telegram to the port coordinator
+    gobby#23332): At 1:23 PM Central, asked whether the coordinator should run each family's
+    cutover once its proof was green and its backup was restore-tested, Josh answered
+    "1. You do it. As long as we have a valid pgdump and a push before we are good." At about
+    4:34 PM Central, he said "1. Yes. We should be doing this with strangler fig pattern. The more
+    code we port to rust the less problems we have with python. Everything runs faster." At about
+    4:35 PM Central, he said "Not just port, make live." At 4:41 PM Central, the coordinator asked
+    "1. Should each ready family be its own checkpoint, with me approving and running its cut
+    after a restore-tested dump and a push? Checkpoint cuts are yours today; until you answer, I
+    run only the runner cutover." and "2. Should the one Compare day before each native cut stay?
+    If you say drop it, families go live the day they are ready." At about 4:43 PM Central, Josh
+    answered "1. Yes" and "2. No."
+
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Each ready family is its own checkpoint. The port coordinator approves and runs its cut
+      once the dormant code has landed, its activation dependencies are met and its proof is
+      green. Before each cut, the coordinator takes and restore-tests a full PostgreSQL hub dump
+      per [backup.md](backup.md) and pushes `0.9.0` with verification enabled.
+    - Drop the required live Compare day before a family's native cut. The family goes live
+      when ready. The parity proof, corpus replay and forward rehearsal still apply.
+    - Non-family checkpoint cuts, daemon restarts outside a cut, guard toggles and restores into
+      the live hub remain under Josh's authority.
+    - For ready-family cuts, this supersedes ruling 14's separate go/no-go review pause with Josh
+      and the corresponding reference to ruling 14 in ruling 20. The family cut is still a
+      checkpoint cutover for binary promotion and schema steps. It supersedes D13's live Compare
+      day and the provision that retained it in ruling 36. Ruling 36 already superseded ruling
+      14's rollback provisions and continues to govern fix-forward, backups and recovery.

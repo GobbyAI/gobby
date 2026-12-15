@@ -292,19 +292,25 @@ impl AiConfigSnapshot {
     }
 }
 
+fn decision_endpoint(decisions: &Json, kind: DecisionKind) -> Option<&Json> {
+    // `DecisionsConfig.endpoint_for`: the override, else the default when it has a base.
+    let override_entry = field(field(decisions, "overrides"), kind_name(kind));
+    if *override_entry != Json::Null {
+        Some(override_entry)
+    } else if *field(decisions, "api_base") != Json::Null {
+        Some(decisions)
+    } else {
+        None
+    }
+}
+
 /// Python's `_decision_route` over the validated `ai.decisions` tree.
 pub(super) fn decision_route(decisions: &Json, kind: DecisionKind) -> DecisionRoute {
     let name = kind_name(kind);
     let unserved = || DecisionRoute::Unavailable {
         reason: format!("no decisions endpoint serves {name}"),
     };
-    // `DecisionsConfig.endpoint_for`: the override, else the default when it has a base.
-    let override_entry = field(field(decisions, "overrides"), name);
-    let endpoint = if *override_entry != Json::Null {
-        override_entry
-    } else if *field(decisions, "api_base") != Json::Null {
-        decisions
-    } else {
+    let Some(endpoint) = decision_endpoint(decisions, kind) else {
         return unserved();
     };
     let Some(model) = text(field(endpoint, "model")) else {
@@ -332,5 +338,74 @@ pub(super) fn decision_route(decisions: &Json, kind: DecisionKind) -> DecisionRo
             max_input_tokens,
         },
         _ => unserved(),
+    }
+}
+
+pub(crate) struct SystemOneEndpoint<'a> {
+    settings: &'a Json,
+    pub(crate) base: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) failure_cooldown_seconds: f64,
+    pub(crate) max_input_tokens: u32,
+    pub(crate) max_request_bytes: Option<u32>,
+    pub(crate) max_question_tokens: Option<u32>,
+    pub(crate) max_state_tokens: u32,
+}
+
+impl SystemOneEndpoint<'_> {
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        fn matches_settings(left: &Json, right: &Json) -> bool {
+            let Json::Object(fields) = left else {
+                return false;
+            };
+            fields
+                .iter()
+                .all(|(key, value)| key == "overrides" || value == field(right, key))
+        }
+        matches_settings(self.settings, other.settings)
+            && matches_settings(other.settings, self.settings)
+    }
+}
+
+impl AiConfigSnapshot {
+    pub(crate) fn systemone_decision_endpoint(
+        &self,
+        kind: DecisionKind,
+    ) -> Option<SystemOneEndpoint<'_>> {
+        let decisions = field(field(&self.tree, "ai"), "decisions");
+        let settings = decision_endpoint(decisions, kind)?;
+        if !decision_wires(kind).contains(&"systemone")
+            || text(field(settings, "wire_api")) != Some("systemone")
+            || *field(settings, "api_key") != Json::Null
+            || *field(settings, "identity_contract") != Json::Null
+            || field(settings, "long_context") == &Json::Bool(true)
+        {
+            return None;
+        }
+        Some(SystemOneEndpoint {
+            settings,
+            base: text(field(settings, "api_base"))?,
+            model: text(field(settings, "model"))?,
+            timeout: std::time::Duration::try_from_secs_f64(seconds(field(
+                settings,
+                "timeout_seconds",
+            ))?)
+            .ok()?,
+            failure_cooldown_seconds: seconds(field(settings, "failure_cooldown_seconds"))?,
+            max_input_tokens: unsigned(field(settings, "max_input_tokens"))?,
+            max_request_bytes: unsigned(field(settings, "max_request_bytes")),
+            max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")),
+            max_state_tokens: unsigned(field(settings, "backend_max_state_tokens"))
+                .unwrap_or(65536),
+        })
+    }
+}
+
+fn seconds(value: &Json) -> Option<f64> {
+    match value {
+        Json::Float(seconds) => Some(*seconds),
+        Json::Int(seconds) => seconds.parse().ok(),
+        _ => None,
     }
 }

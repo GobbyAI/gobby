@@ -6,6 +6,7 @@
 
 mod admission;
 pub(crate) mod agent_monitor;
+pub mod claim_sweep;
 pub mod driver;
 mod native_tasks;
 pub mod natives;

@@ -8,7 +8,8 @@
 //! `Initialize`. The worker's message and error type reach only the daemon log.
 
 use super::worker_handshake::{
-    ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession, perform_initialize,
+    ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession,
+    perform_initialize_with_cron_handlers,
 };
 use crate::startup::progress::StartupProgress;
 use crate::startup::sequence::NativeContentSteps;
@@ -96,20 +97,33 @@ pub async fn initialize_phases<C: WorkerChannel>(
 pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
+    steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_owners(channel, session, steps, progress, native_templates, &[])
+        .await
+}
+
+pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
     mut steps: ContentSteps,
     progress: &StartupProgress,
     native_templates: Option<&NativeContentSteps>,
+    cron_handlers: &[&str],
 ) -> Result<(), WorkerStartError> {
     if native_templates.is_some() {
         steps.check_bundled_content = false;
         steps.sync_bundled = false;
     }
     for phase in INIT_PHASES {
-        let reply = perform_initialize(channel, session, phase, steps)
-            .await
-            .map_err(|error| {
-                WorkerStartError::from_exchange(phase, error, WorkerStartError::Initialize)
-            })?;
+        let reply =
+            perform_initialize_with_cron_handlers(channel, session, phase, steps, cron_handlers)
+                .await
+                .map_err(|error| {
+                    WorkerStartError::from_exchange(phase, error, WorkerStartError::Initialize)
+                })?;
         if let Some(dir) = reply.install_dir.as_deref() {
             progress.set_install_dir(dir);
         }

@@ -4,16 +4,23 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
+use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
+use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
-use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::{
+    engine::driver::PassProject,
+    event::{HookEventType, SessionSource},
+};
 use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::*;
+use crate::hook_preparation::HookPreparationOwner;
 
 const MACHINE: &str = "7c300000-0000-4000-8000-000000000002";
 const PROJECT: &str = "7c300000-0000-4000-8000-000000000003";
@@ -162,4 +169,315 @@ fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyho
         .get(0);
     assert_eq!(foreign_pid, 702);
     Ok(())
+}
+
+fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-preparation-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let id = Uuid::parse_str("7c300000-0000-4000-8000-000000000005")?;
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, status, terminal_context)
+                     VALUES ($1, $2, $3, 'codex', $4, 'expired', $5)",
+                    &[
+                        &id,
+                        &THREAD,
+                        &machine,
+                        &project,
+                        &json!({"cwd": "/fixture/old"}),
+                    ],
+                )
+                .await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            let mut event = event();
+            event.event_type = kind;
+            event
+                .data
+                .insert("terminal_context".into(), json!({"cwd": "/fixture/new"}));
+            let scope = EpochScope::Local;
+            let binding = bind_lookup_row(
+                &mut event,
+                scope,
+                MACHINE,
+                Some(BindingRow {
+                    id: id.to_string(),
+                    machine_id: Some(MACHINE.into()),
+                    session_type: "terminal".into(),
+                    terminal_context: Some(json!({"cwd": "/fixture/old"})),
+                }),
+                BindingOrigin::Ordinary,
+            )
+            .expect("fixture owns the expired row");
+            owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::BackfillTerminal,
+                )
+                .await?;
+            owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::ReviveExpired,
+                )
+                .await?;
+            Ok(rows.get(id).await?.expect("durable prepared row"))
+        })
+}
+
+#[test]
+fn preparation_activity_revives_the_bound_expired_row() -> anyhow::Result<()> {
+    let row = prepare_expired_session(HookEventType::BeforeAgent)?;
+    assert_eq!(row.status.as_deref(), Some("active"));
+    assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/new"})));
+    Ok(())
+}
+
+#[test]
+fn preparation_session_end_backfills_without_reviving() -> anyhow::Result<()> {
+    let row = prepare_expired_session(HookEventType::SessionEnd)?;
+    assert_eq!(row.status.as_deref(), Some("expired"));
+    assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/new"})));
+    Ok(())
+}
+
+#[test]
+fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let transcript = directory.path().join("rollout.jsonl");
+    std::fs::write(
+        &transcript,
+        json!({
+            "type": "session_meta",
+            "payload": {"id": THREAD, "originator": "codex-tui"}
+        })
+        .to_string(),
+    )?;
+    let path = transcript.to_str().expect("UTF-8 fixture path");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-recheck-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let other_project = Uuid::new_v4();
+            let id = Uuid::new_v4();
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                     VALUES ($1, $2, $3, 'codex', $4, 'active')",
+                    &[&id, &THREAD, &machine, &project],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1, 'reassigned-transcript-fixture')",
+                    &[&other_project],
+                )
+                .await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            let mut event = event();
+            event.event_type = HookEventType::BeforeTool;
+            event.data.insert("transcript_path".into(), json!(path));
+            let scope = EpochScope::Local;
+            let binding = bind_lookup_row(
+                &mut event,
+                scope,
+                MACHINE,
+                Some(BindingRow {
+                    id: id.to_string(),
+                    machine_id: Some(MACHINE.into()),
+                    session_type: "terminal".into(),
+                    terminal_context: None,
+                }),
+                BindingOrigin::Ordinary,
+            )
+            .expect("fixture owns the session row");
+            let applied = owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::RecheckTranscript,
+                )
+                .await;
+            let row = rows.get(id).await?.expect("admitted row");
+            assert_eq!(row.transcript_path.as_deref(), Some(path));
+            assert!(applied?.is_none());
+
+            client
+                .execute(
+                    "UPDATE sessions SET project_id = $2, transcript_path = NULL WHERE id = $1",
+                    &[&id, &other_project],
+                )
+                .await?;
+            let refused = owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::RecheckTranscript,
+                )
+                .await;
+            let row = rows.get(id).await?.expect("reassigned row");
+            assert_eq!(row.project_id, other_project);
+            assert_eq!(row.transcript_path, None);
+            assert!(matches!(refused, Err(DispatchError::CallerScopeRefused)));
+            Ok(())
+        })
+}
+
+#[test]
+fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-budget-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            let scope = EpochScope::Local;
+            let client = pool.get().await?;
+
+            for (thread, misses) in [("exhausted", 8), ("independent", 7)] {
+                let id = Uuid::new_v4();
+                let transcript = directory.path().join(format!("{thread}.jsonl"));
+                std::fs::write(
+                    &transcript,
+                    json!({"type": "session_meta", "payload": {"id": thread, "originator": "fixture"}})
+                        .to_string(),
+                )?;
+                let path = transcript.to_str().expect("UTF-8 fixture path");
+                client
+                    .execute(
+                        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, transcript_path)
+                         VALUES ($1, $2, $3, 'codex', $4, $5)",
+                        &[&id, &thread, &machine, &project, &path],
+                    )
+                    .await?;
+                let mut event = event();
+                event.session_id = thread.into();
+                event.event_type = HookEventType::BeforeTool;
+                let binding = bind_lookup_row(
+                    &mut event,
+                    scope,
+                    MACHINE,
+                    Some(BindingRow {
+                        id: id.to_string(),
+                        machine_id: Some(MACHINE.into()),
+                        session_type: "terminal".into(),
+                        terminal_context: None,
+                    }),
+                    BindingOrigin::Ordinary,
+                )
+                .expect("fixture owns the session row");
+                let recheck = async |event: &mut HookEvent| {
+                    owner
+                        .effect(
+                            event,
+                            scope,
+                            Some(&binding),
+                            PreparationEffect::RecheckTranscript,
+                        )
+                        .await
+                };
+
+                let remove_transcript = async || {
+                    client
+                        .execute("UPDATE sessions SET transcript_path = NULL WHERE id = $1", &[&id])
+                        .await
+                };
+                recheck(&mut event).await?;
+                assert_eq!(rows.get(id).await?.expect("admitted row").transcript_path.as_deref(), Some(path));
+                remove_transcript().await?;
+                for _ in 0..misses {
+                    recheck(&mut event).await?;
+                }
+                event.data.insert("transcript_path".into(), json!(path));
+                recheck(&mut event).await?;
+                let associated = rows.get(id).await?.expect("admitted row").transcript_path;
+                if misses == 8 {
+                    assert_eq!(
+                        associated, None,
+                        "the ninth unresolved delivery must not discover the transcript",
+                    );
+                    continue;
+                }
+                assert_eq!(associated.as_deref(), Some(path), "the independent session can use its eighth attempt after a usable-path delivery");
+
+                remove_transcript().await?;
+                recheck(&mut event).await?;
+                assert_eq!(
+                    rows.get(id).await?.expect("admitted row").transcript_path.as_deref(),
+                    Some(path),
+                    "a successful association must clear the exhausted budget",
+                );
+            }
+            Ok(())
+        })
 }

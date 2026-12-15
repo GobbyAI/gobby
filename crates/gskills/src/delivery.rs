@@ -7,13 +7,19 @@ mod batch;
 mod cursor;
 mod page;
 
-use gobby_core::domain_error::DomainError;
-use serde_json::{Value, json};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::mcp::ToolContext;
+use gobby_core::session_skills::record_skills_used;
+use gobby_core::session_variables::{
+    SessionVariableError, SessionVariableMutation, append_to_set_variable_in, merge_variables_in,
+};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::files::{document_projection, file_type, sha256_hex};
+use crate::files::{delivery_companions, document_projection, file_type, sha256_hex};
 use crate::model::SkillSummary;
 use crate::registry::Failure;
+use crate::repo;
 use crate::scanner::{ScanFile, Scanner, ServeMode};
 use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_cursor};
 use page::build_content_page;
@@ -57,6 +63,31 @@ type Tracker<'a> = &'a mut dyn FnMut(&[Completion<'_>]);
 pub struct Completion<'a> {
     pub identity: &'a str,
     pub level: Option<&'a str>,
+}
+
+/// The owner row and companion files selected together for delivery.
+pub struct DeliverySnapshot {
+    documents: Vec<DeliveryDocument>,
+}
+
+impl DeliverySnapshot {
+    /// Serve a page using the embedded scanner over the captured owner and bytes.
+    pub fn deliver(
+        &self,
+        tool: DeliveryTool,
+        request: &Value,
+        track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
+        diagnose_tracking_failure: impl FnMut(&DomainError),
+    ) -> Value {
+        deliver(
+            &self.documents,
+            tool,
+            request,
+            &mut Scanner::embedded(),
+            track,
+            diagnose_tracking_failure,
+        )
+    }
 }
 
 /// Answer one `get_skill` (`Entry`) or `get_skill_file` (`Reference`) request.
@@ -113,6 +144,102 @@ fn serve_scan_error(
 }
 
 impl crate::registry::Registry {
+    /// Persist the ordered completions from one page for an admitted session.
+    pub async fn record_delivery_completion(
+        &self,
+        session_id: Uuid,
+        completed: &[Completion<'_>],
+    ) -> Result<(), DomainError> {
+        if completed.is_empty() {
+            return Ok(());
+        }
+        let mut skills = Vec::new();
+        let mut references = Vec::new();
+        let mut levels = Map::new();
+        for Completion { identity, level } in completed {
+            // Delivered reference identities use the validated `skill:path` form.
+            if identity.contains(':') {
+                references.push((*identity).to_owned());
+            } else {
+                skills.push((*identity).to_owned());
+                if let Some(level) = level {
+                    let key = format!("{}_level", identity.replace('-', "_"));
+                    levels.insert(key, Value::String((*level).to_owned()));
+                }
+            }
+        }
+        let lock = SessionVariableMutation { session_id };
+        self.pool()
+            .transaction(Some(&lock), async |tx| {
+                record_skills_used(tx, session_id, &skills).await?;
+                append_to_set_variable_in(tx, session_id, "loaded_skills", &skills, true).await?;
+                append_to_set_variable_in(
+                    tx,
+                    session_id,
+                    "loaded_skill_references",
+                    &references,
+                    true,
+                )
+                .await?;
+                merge_variables_in(tx, session_id, &levels).await
+            })
+            .await
+            .map_err(|error| match error {
+                SessionVariableError::Transaction(error) => Failure::from(error).into(),
+                error => DomainError::internal(error),
+            })
+    }
+
+    /// Capture one live skill by name using the gateway's project context.
+    pub async fn delivery_snapshot(
+        &self,
+        context: &ToolContext,
+        name: &str,
+    ) -> Result<Option<DeliverySnapshot>, DomainError> {
+        let project = context
+            .project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| DomainError::new(DomainErrorClass::Validation, "Invalid project ID"))?;
+        let snapshot = self
+            .pool()
+            .read_snapshot(async |tx| -> Result<_, Failure> {
+                let Some(skill) = repo::by_name(tx, project, name).await? else {
+                    return Ok(None);
+                };
+                let owner = repo::delivery_owner(tx, skill).await?;
+                let files = delivery_companions(tx, owner.id).await?;
+                let mut documents = Vec::with_capacity(1 + files.len());
+                documents.push(owner);
+                // Companion entries carry identity and bytes. The entry document
+                // supplies package metadata and provenance for every serve scan.
+                for (path, content) in files {
+                    let owner = &documents[0];
+                    documents.push(DeliveryDocument {
+                        id: owner.id,
+                        name: owner.name.clone(),
+                        path: Some(path),
+                        content,
+                        description: String::new(),
+                        version: None,
+                        license: None,
+                        compatibility: None,
+                        allowed_tools: Vec::new(),
+                        metadata: Value::Null,
+                        enabled: owner.enabled,
+                        source_scope: owner.source_scope.clone(),
+                        source_type: owner.source_type.clone(),
+                        source_path: None,
+                        source_ref: None,
+                    });
+                }
+                Ok(Some(DeliverySnapshot { documents }))
+            })
+            .await?;
+        Ok(snapshot)
+    }
+
     /// Python `get_by_name` for the caller's scope
     /// (`src/gobby/storage/skills/_metadata.py:293-362`): the live project row
     /// precedes the live global row of the same name.
@@ -124,7 +251,7 @@ impl crate::registry::Registry {
         let found = self
             .pool()
             .transaction(None, async |tx| -> Result<_, Failure> {
-                Ok(crate::repo::by_name(tx, project, name).await?)
+                Ok(repo::by_name(tx, project, name).await?)
             })
             .await?;
         Ok(found)

@@ -8,6 +8,7 @@ mod seed;
 mod store;
 
 pub use context_window::resolve_context_window;
+pub(super) use context_window::{ContextWindow, resolve_context};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

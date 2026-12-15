@@ -207,6 +207,7 @@ impl NativeStep for ProbeNative {
                     ok: true,
                     error: None,
                     next_delay: None,
+                    count: None,
                 }
             })
         }
@@ -772,53 +773,9 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
 // The real supervisor over the fixture worker.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame() {
-    let python_home = tempfile::tempdir().expect("a temporary home");
+async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
     let probe = LeaseProbe::new(free_groups());
     let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
-    let mut python = fixture_supervisor(
-        python_home.path(),
-        &script,
-        RunnerMode::Python,
-        &probe,
-        Vec::new(),
-    );
-    let (clients, client_collector) = Clients::collect(&python);
-    let home = python_home.path().to_path_buf();
-    let (booted, any_op) = supervise(&mut python, async {
-        let booted = wait_until(SPAWN_WAIT, || !boots(&home).is_empty()).await;
-        let any_op = wait_until(QUIET, || !records(&home).is_empty()).await;
-        (booted, any_op)
-    })
-    .await;
-    client_collector.abort();
-    assert!(booted, "the Python-mode backend booted");
-    assert!(
-        !any_op,
-        "nothing was sent to the Python-mode backend while it ran"
-    );
-    assert_eq!(
-        boots(&home),
-        [false],
-        "a Python-mode backend serves no worker"
-    );
-    assert!(
-        records(&home).is_empty(),
-        "no op of any kind reached the backend"
-    );
-    assert_eq!(
-        probe.builds(),
-        0,
-        "Python mode builds no registry and binds no native"
-    );
-    assert_eq!(probe.runs(), 0, "Python mode starts no periodic driver");
-    assert!(
-        clients.published().is_empty(),
-        "Python mode creates no exchange driver: {:?}",
-        clients.list()
-    );
-
-    // The positive control: the same probe under a Rust-mode supervisor.
     let rust_home = tempfile::tempdir().expect("a temporary home");
     let mut rust = fixture_supervisor(
         rust_home.path(),
@@ -1911,8 +1868,15 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) =
-        super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home,
+        NATIVE_STEPS,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2684,7 +2648,9 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
 #[tokio::test]
 async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::write_fence::WriteFence;
 
+    const DATABASE_URL: &str = "postgresql://127.0.0.1:1/retention_test";
     let home = tempfile::tempdir().expect("a temporary bootstrap directory");
     for (mode, backend, expected) in [
         ("node", RouteBackend::Native, false),
@@ -2699,7 +2665,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         };
         std::fs::write(
             home.path().join("bootstrap.yaml"),
-            format!("{mode_fields}\ndatabase_url: postgresql://127.0.0.1:1/retention_test\n"),
+            format!("{mode_fields}\ndatabase_url: {DATABASE_URL}\n"),
         )
         .expect("write the isolated bootstrap");
         let families = if backend == RouteBackend::Native {
@@ -2707,8 +2673,22 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         } else {
             BTreeSet::new()
         };
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let fence = expected.then(|| WriteFence::new("retention-fixture", 1));
+        let family = fence.as_ref().map(|fence| {
+            let pool = crate::native_pools::build_serve(DATABASE_URL)
+                .expect("construct a lazy shared pool")
+                .with_fence(fence.clone());
+            construct::family(home.path(), false, Some(Arc::new(pool)))
+        });
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            fence.as_ref(),
+            family.as_ref(),
+            false,
+            None,
+        );
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
             registry
@@ -2784,6 +2764,7 @@ async fn job_runs_only_when_native_and_single_owner() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert!(deps.hub, "read the hub bootstrap");
         assert_session_expiry_bindings(
@@ -2821,6 +2802,7 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
         assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
@@ -2831,8 +2813,15 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
 async fn sessions_expiry_stays_unbound_without_family_context() {
     let home = lease_home("datastore_mode: local\nhub: true\n");
     let families = BTreeSet::from(["sessions"]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(deps.hub, "read the hub bootstrap");
     assert_session_expiry_bindings(&registry, false, "no family context");
 }
@@ -2845,8 +2834,15 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2911,6 +2907,7 @@ fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
             None,
             Some(&family),
             false,
+            None,
         );
         let groups = registry.groups();
         let group = groups
@@ -2961,7 +2958,15 @@ fn native_context_carries_lease_home() {
         native_group,
         recording,
     )];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, None, false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -2993,6 +2998,7 @@ fn native_context_carries_lease_fence() {
         Some(&fence),
         None,
         false,
+        None,
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
@@ -3271,6 +3277,95 @@ fn python_cut_row() -> (Vec<String>, Vec<SegmentSpec>) {
 }
 
 #[test]
+fn claim_sweep_binds_only_for_native_tasks_on_hub() {
+    use crate::periodic::claim_sweep::{CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+    use gobby_core::bootstrap::RouteBackend;
+
+    static TASKS_FAMILY: NamedFamily = NamedFamily("tasks");
+    for (mode, backend, hub, bound) in [
+        (HUB_BOOTSTRAP, RouteBackend::Native, true, true),
+        (HUB_BOOTSTRAP, RouteBackend::Proxy, true, false),
+        (HUB_BOOTSTRAP, RouteBackend::Compare, true, false),
+        (NODE_BOOTSTRAP, RouteBackend::Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &TASKS_FAMILY,
+            backend,
+        }]);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(deps.hub, hub);
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|name| name == CLAIM_SWEEP_STEP),
+            bound
+        );
+        let spec = registry
+            .groups()
+            .into_iter()
+            .find(|spec| spec.group == CLAIM_SWEEP_GROUP)
+            .expect("system automation group");
+        assert_eq!(
+            spec.native_error_rule(CLAIM_SWEEP_STEP),
+            bound.then_some((true, "tick"))
+        );
+        if !bound {
+            assert!(spec.segments.iter().any(|segment| {
+                matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|step| step == CLAIM_SWEEP_STEP))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_captures_the_current_config_epoch_per_attempt() {
+    use gobby_core::family::ConfigEpoch;
+
+    let home = lease_home(HUB_BOOTSTRAP);
+    let family = FamilyContext::unconfigured();
+    let (registry, _) = super::daemon_lease(
+        home.path(),
+        &[],
+        &BTreeSet::new(),
+        None,
+        Some(&family),
+        false,
+        None,
+    );
+    let before = registry.capture_attempt().expect("first lease capture");
+    let epoch = ConfigEpoch {
+        revision: 42,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "synthetic.flag".to_owned(),
+            json!(false),
+        )])),
+    };
+    family
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch.clone()) })
+        .await
+        .expect("publish the new epoch");
+    assert_ne!(before.epoch, epoch);
+    assert_eq!(
+        registry
+            .capture_attempt()
+            .expect("next lease capture")
+            .epoch,
+        epoch
+    );
+}
+
+#[test]
 fn inactive_step_cut_in_a_native_family_stays_python() {
     let registry = cut_worker_row(Some(PROBE_CUT), false);
     assert_eq!(cut_row_state(&registry), python_cut_row());
@@ -3294,4 +3389,247 @@ fn active_step_cut_in_a_native_family_binds() {
     let registry = cut_worker_row(Some(PROBE_CUT), true);
     assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
     assert!(registry.statuses().refused_bindings.is_empty());
+}
+
+const CHAT_SWEEP_GROUP: &str = "chat-attachment-cleanup";
+const CHAT_SWEEP_STEP: &str = "chat-attachment-sweep";
+
+fn chat_sweep_inventory() -> (GroupSpec, &'static NativeEntry) {
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == CHAT_SWEEP_GROUP)
+        .expect("the existing worker row");
+    let entry = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == CHAT_SWEEP_STEP)
+        .expect("the CHAT native registration");
+    (row, entry)
+}
+
+#[test]
+fn chat_sweep_cut_selects_native_only_on_the_admitted_hub() -> anyhow::Result<()> {
+    let (row, entry) = chat_sweep_inventory();
+    let cut = entry.cut.as_ref().expect("the CHAT cut");
+    let unknown_cut = NativeEntry::existing(
+        entry.group,
+        entry.step,
+        entry.family,
+        entry.hub_only,
+        entry.construct,
+    )
+    .cut("unadmitted-cut-fixture", cut.active);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let context = chat_sweep_context(home.path(), &family);
+    let native_chat = BTreeSet::from(["chat"]);
+    for (label, candidate, families, hub, native) in [
+        ("admitted hub", entry, &native_chat, true, true),
+        ("proxy hub", entry, &BTreeSet::new(), true, false),
+        ("native node", entry, &native_chat, false, false),
+        ("other cut", &unknown_cut, &native_chat, true, false),
+    ] {
+        let registry = Registry::new(vec![row.clone()]);
+        super::bind_natives(
+            &registry,
+            std::slice::from_ref(candidate),
+            &context,
+            families,
+            hub,
+        );
+        let groups = registry.groups();
+        if native {
+            assert_eq!(registry.advertised_natives(1), [CHAT_SWEEP_STEP], "{label}");
+            assert!(
+                matches!(
+                    groups[0].segments.as_slice(),
+                    [SegmentSpec::Native { step, .. }] if step == CHAT_SWEEP_STEP
+                ),
+                "{label}"
+            );
+        } else {
+            assert!(registry.advertised_natives(1).is_empty(), "{label}");
+            assert_eq!(
+                groups[0].segments,
+                [SegmentSpec::Python {
+                    steps: vec![CHAT_SWEEP_STEP.to_owned()]
+                }],
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn chat_sweep_family(home: &Path) -> FamilyContext {
+    use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
+
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    })
+}
+
+fn chat_sweep_context<'a>(home: &'a Path, family: &'a FamilyContext) -> NativeContext<'a> {
+    NativeContext {
+        // This lazy pool is never opened: the temporary family home has no files home.
+        database_url: "postgresql://gobby_daemon_runtime@127.0.0.1:9/gobby",
+        home,
+        fence: None,
+        family: Some(family),
+        clock: None,
+    }
+}
+
+#[derive(Default)]
+struct ChatSweepWorker {
+    python_requests: AtomicUsize,
+}
+
+impl crate::periodic::WorkerPort for ChatSweepWorker {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest, PortError};
+
+        let answer = match request {
+            PeriodicRequest::Schedule { bound_natives, .. } => {
+                assert_eq!(bound_natives, [CHAT_SWEEP_STEP]);
+                Ok(Delivered {
+                    reply: json!({"groups": [{
+                        "group": CHAT_SWEEP_GROUP,
+                        "first_run_ms": 0,
+                        "segments": [{"segment": 0, "kind": "native", "step": CHAT_SWEEP_STEP}]
+                    }]}),
+                    dispatched_at: Instant::now(),
+                    received_at: Instant::now(),
+                })
+            }
+            PeriodicRequest::Start { .. } | PeriodicRequest::Poll { .. } => {
+                self.python_requests.fetch_add(1, Ordering::SeqCst);
+                Err(PortError::Closed)
+            }
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use gobby_core::family::ConfigEpoch;
+    use gobby_core::periodic::AttemptContext;
+
+    let (row, entry) = chat_sweep_inventory();
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let epoch = |revision, minutes| ConfigEpoch {
+        revision,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "chat.attachment_gc_interval_minutes".to_owned(),
+            json!(minutes),
+        )])),
+    };
+    let publisher = family.config_publisher();
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(1, 7)) })
+        .await?;
+    let first_delay = Duration::from_secs(7 * 60);
+    let second_delay = Duration::from_secs(19 * 60);
+    let began = Arc::new(Mutex::new(Vec::new()));
+    let capture = {
+        let family = family.clone();
+        let began = Arc::clone(&began);
+        move || {
+            lock(&began).push(Instant::now());
+            AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }
+        }
+    };
+    let registry = Arc::new(Registry::new(vec![row]).with_attempt_capture(capture));
+    let context = chat_sweep_context(home.path(), &family);
+    super::bind_natives(
+        &registry,
+        std::slice::from_ref(entry),
+        &context,
+        &BTreeSet::from(["chat"]),
+        true,
+    );
+    let native = registry
+        .native(CHAT_SWEEP_STEP)
+        .expect("the admitted CHAT sweep");
+    let (_stop, stop) = watch::channel(false);
+    let outcome = native
+        .run(
+            NativeStop(stop),
+            Some(&AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }),
+            None,
+        )
+        .await;
+    assert!(outcome.ok);
+    assert_eq!(outcome.next_delay, Some(first_delay));
+
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), HUB)
+        .expect("start the driver");
+    let worker = Arc::new(ChatSweepWorker::default());
+    let origin = Instant::now();
+    assert!(lock(&began).is_empty());
+    handle.attach(crate::periodic::Attachment {
+        generation: 1,
+        port: worker.clone(),
+        succeeded: BTreeSet::new(),
+        held: BTreeMap::new(),
+    });
+    let tick = Duration::from_secs(1);
+    tokio::time::sleep(tick).await;
+    assert_eq!(*lock(&began), [origin]);
+    let statuses = registry.statuses();
+    let row = statuses
+        .group(CHAT_SWEEP_GROUP)
+        .expect("the CHAT worker row");
+    assert!(row.last_result.as_ref().is_some_and(|result| result.ok));
+    assert_eq!(row.interval, Some(first_delay));
+
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(2, 19)) })
+        .await?;
+    tokio::time::sleep(first_delay - 2 * tick).await;
+    assert_eq!(
+        *lock(&began),
+        [origin],
+        "the new epoch cannot move a scheduled pass"
+    );
+    tokio::time::sleep(2 * tick).await;
+    let starts = [origin, origin + first_delay];
+    assert_eq!(*lock(&began), starts);
+    assert_eq!(
+        registry
+            .statuses()
+            .group(CHAT_SWEEP_GROUP)
+            .unwrap()
+            .interval,
+        Some(second_delay)
+    );
+    handle.drain().await;
+    tokio::time::sleep(second_delay).await;
+    assert_eq!(
+        *lock(&began),
+        starts,
+        "a drained driver cannot start a new pass"
+    );
+    assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
+    Ok(())
 }

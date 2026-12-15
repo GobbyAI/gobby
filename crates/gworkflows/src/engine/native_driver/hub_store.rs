@@ -1,18 +1,23 @@
 //! The hub store behind the native rule driver.
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
+use gobby_tasks::git::{registered_overlay, require_root};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    BlockAuditRow, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore, ProjectRecord,
-    ReleaseError, project,
+    BaseMergeBranches, BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError,
+    DriverStore, ProjectRecord, ReleaseBounds, ReleaseError, project, release_bounds,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
@@ -121,8 +126,13 @@ impl<'p> HubDriverStore<'p> {
 
 impl HubDriverStore<'_> {
     /// session_edit_ledger.py:163-221 for one owner. The root is normalized here, off the async
-    /// thread and before the transaction (task_claim_state.py:148-155).
-    async fn release_owner(&self, release: &CleanLedgerRelease) -> Result<(), ReleaseError> {
+    /// thread and before the transaction (task_claim_state.py:148-155). `bounds` are set local
+    /// to the transaction before `mutate_in` waits for the session variable lock.
+    async fn release_owner(
+        &self,
+        release: &CleanLedgerRelease,
+        bounds: ReleaseBounds,
+    ) -> Result<(), ReleaseError> {
         let owner = &release.owner_session_id;
         let Ok(session_id) = Uuid::parse_str(owner) else {
             warn_release(owner, "not a session id");
@@ -135,10 +145,13 @@ impl HubDriverStore<'_> {
             warn_release(owner, "checkout root unavailable");
             return Ok(());
         };
-        let lock = SessionVariableMutation { session_id };
+        let lock_timeout = format!("{}ms", bounds.lock_ms);
+        let statement_timeout = format!("{}ms", bounds.statement_ms);
         let outcome = self
             .pool
-            .transaction(Some(&lock), async |txn| {
+            .transaction(None, async |txn| -> Result<_, SessionVariableError> {
+                txn.execute(SET_RELEASE_BOUNDS, &[&lock_timeout, &statement_timeout])
+                    .await?;
                 mutate_in(txn, session_id, &RELEASE_KEYS, true, |variables| {
                     match release_session_dirty_files(variables, &release.paths, root.as_deref()) {
                         Ok((_, write)) => (Ok(()), write),
@@ -174,16 +187,19 @@ fn warn_release(owner: &str, class: &str) {
     tracing::warn!("Could not release stale clean ledger entries for session {owner:?}: {class}");
 }
 
-/// commit_guard.py:749: a pool acquire timeout or a canceled statement (SQLSTATE 57014) is a
-/// timeout;
-/// any other store error is a database failure.
+/// commit_guard.py:749: a pool acquire timeout, a lock wait past its bound (SQLSTATE 55P03) or
+/// a canceled statement (SQLSTATE 57014) is a timeout; any other store error is a database
+/// failure.
 fn release_error(error: &SessionVariableError) -> ReleaseError {
     match error {
         SessionVariableError::Transaction(TransactionError::Pool(PoolError::AcquireTimeout)) => {
             ReleaseError::TimedOut
         }
         SessionVariableError::Transaction(TransactionError::Server(error))
-            if error.code().map(|code| code.code()) == Some("57014") =>
+            if matches!(
+                error.code().map(|code| code.code()),
+                Some("55P03" | "57014")
+            ) =>
         {
             ReleaseError::TimedOut
         }
@@ -221,6 +237,9 @@ fn merge_error(error: SessionVariableError) -> DriverError {
     }
 }
 
+/// `SET LOCAL lock_timeout` and `SET LOCAL statement_timeout`, with the values bound.
+const SET_RELEASE_BOUNDS: &str = "SELECT set_config('lock_timeout', $1, true), \
+     set_config('statement_timeout', $2, true)";
 const LOAD_VARIABLES: &str =
     "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
 /// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
@@ -234,6 +253,42 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
+    /// project_checkouts.py:363-423 on the admitted machine: this hub's own for a local
+    /// delivery, the node's for a remote one. A missing or sentinel row answers no primary.
+    fn checkout_roots<'a>(
+        &'a self,
+        origin: EpochScope,
+        project_id: Uuid,
+        overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async move {
+            let machine = match origin {
+                EpochScope::Local => self.machine_id,
+                EpochScope::Remote(machine) => Some(machine),
+            };
+            let Some(machine) = machine.map(|id| id.to_string()) else {
+                return Ok(CheckoutRoots::default());
+            };
+            let project = project_id.to_string();
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let primary = require_root(&client, &project, &machine)
+                .await
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?
+                .ok();
+            let overlay = match overlay {
+                Some(path) => registered_overlay(&client, &machine, &project, path)
+                    .await
+                    .map_err(|error| statement_error(error.code().map(|code| code.code())))?,
+                None => None,
+            };
+            Ok(CheckoutRoots { primary, overlay })
+        })
+    }
+
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(project::read(self.pool, self.machine_id, project_id))
     }
@@ -271,11 +326,18 @@ impl DriverStore for HubDriverStore<'_> {
     fn release_clean_ledger<'a>(
         &'a self,
         releases: &'a [CleanLedgerRelease],
+        bounds: ReleaseBounds,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async move {
             let mut first = None;
             for release in releases {
-                if let Err(error) = self.release_owner(release).await {
+                // An owner reached with less than a millisecond left opens no transaction.
+                let outcome = match release_bounds::clamp(bounds, deadline, Instant::now()) {
+                    Some(bounds) => self.release_owner(release, bounds).await,
+                    None => Err(ReleaseError::TimedOut),
+                };
+                if let Err(error) = outcome {
                     first.get_or_insert(error);
                 }
             }
@@ -376,5 +438,103 @@ impl DriverStore for HubDriverStore<'_> {
                 }
             }
         })
+    }
+}
+
+/// [`HubDriverStore`] over a shared pool, for a driver that outlives any borrow of it. Every
+/// [`DriverStore`] method, trait defaults included, answers through the hub store that names
+/// the machine `machine_id`.
+pub struct OwnedHubDriverStore {
+    pool: Arc<Pool>,
+    machine_id: Uuid,
+}
+
+impl OwnedHubDriverStore {
+    pub fn new(pool: Arc<Pool>, machine_id: Uuid) -> Self {
+        Self { pool, machine_id }
+    }
+
+    fn store(&self) -> HubDriverStore<'_> {
+        HubDriverStore::new(&self.pool).with_machine_id(self.machine_id)
+    }
+}
+
+impl DriverStore for OwnedHubDriverStore {
+    fn base_merge_branches<'a>(
+        &'a self,
+        session_id: Uuid,
+        project_id: Uuid,
+        checkout_root: &'a Path,
+    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        Box::pin(async move {
+            self.store()
+                .base_merge_branches(session_id, project_id, checkout_root)
+                .await
+        })
+    }
+
+    fn checkout_roots<'a>(
+        &'a self,
+        origin: EpochScope,
+        project_id: Uuid,
+        overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async move {
+            self.store()
+                .checkout_roots(origin, project_id, overlay)
+                .await
+        })
+    }
+
+    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async move { self.store().project(project_id).await })
+    }
+
+    fn target_task_commit_presence(
+        &self,
+        project_id: Uuid,
+        task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async move {
+            self.store()
+                .target_task_commit_presence(project_id, task_id)
+                .await
+        })
+    }
+
+    fn release_clean_ledger<'a>(
+        &'a self,
+        releases: &'a [CleanLedgerRelease],
+        bounds: ReleaseBounds,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async move {
+            self.store()
+                .release_clean_ledger(releases, bounds, deadline)
+                .await
+        })
+    }
+
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async move { self.store().load(session_id).await })
+    }
+
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move { self.store().merge(session_id, changes, claims).await })
+    }
+
+    fn audit<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.store().audit(session_id, step, tool_name, rows).await })
     }
 }

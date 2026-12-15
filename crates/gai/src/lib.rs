@@ -3,6 +3,7 @@
 //! later chunk mounts native rows.
 
 pub mod config;
+pub mod decisions;
 mod families;
 pub mod handlers;
 pub mod host;
@@ -11,15 +12,15 @@ pub mod local_context;
 pub mod providers;
 pub mod registry;
 
-/// The embedding switch's extension point. AI-2 adds its rows here.
-pub mod switch {}
+/// Native embedding catalog and switch lifecycle.
+pub mod switch;
 
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::watch;
 
-pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily};
+pub use families::{AI, AI_EMBEDDING_SWITCH, AiFamily, DormantFamily};
 pub use providers::{PROVIDERS, ProvidersFamily};
 
 use config::{AiConfigSnapshot, SecretSource};
@@ -45,6 +46,7 @@ pub struct AiState {
     local_context: Option<Arc<LocalContextService>>,
     pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
     pub(crate) recovery: llm::readiness::Cooldowns,
+    decision_cooldowns: decisions::Cooldowns,
 }
 
 impl AiState {
@@ -75,6 +77,7 @@ impl AiState {
             local_context,
             embedding_cache: llm::embed_cache::EmbeddingCache::default(),
             recovery: llm::readiness::Cooldowns::default(),
+            decision_cooldowns: decisions::Cooldowns::default(),
         })
     }
 

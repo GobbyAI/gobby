@@ -15,7 +15,7 @@ use axum::extract::{FromRef, Path, State};
 use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use gobby_core::admission::{self, Admission, Caller, Refusal, py_strip, query_pairs, scoped_get};
 use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::Pool;
@@ -30,6 +30,8 @@ use crate::graph::{DependencyDirection, enriched_dependency_tree};
 use crate::mcp::{sort, task_type_filter_values};
 use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
+#[path = "http_claim.rs"]
+pub(crate) mod claim;
 #[path = "http_write.rs"]
 mod write;
 
@@ -41,6 +43,7 @@ type Reads = Option<Arc<Pool>>;
 pub(crate) struct Handles {
     pub(crate) pool: Reads,
     pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
+    pub(crate) assignment: Option<Arc<crate::AssignmentNotifierPort>>,
 }
 
 impl FromRef<Handles> for Reads {
@@ -55,7 +58,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Rout
     let only_get = |route: axum::routing::MethodRouter<Handles>| {
         route.head(method_not_allowed).fallback(method_not_allowed)
     };
-    Router::new()
+    let router = Router::new()
         .route("/api/tasks", only_get(get(list).post(write::create)))
         .route(
             "/api/tasks/{task_id}",
@@ -76,8 +79,13 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Rout
         .route(
             "/api/tasks/{task_id}/dependencies/{depends_on_id}",
             delete(write::remove_edge).fallback(method_not_allowed),
-        )
-        .with_state(handles)
+        );
+    let router = if handles.assignment.is_some() {
+        router.route("/api/tasks/{task_id}/claim", post(claim::claim))
+    } else {
+        router
+    };
+    router.with_state(handles)
 }
 
 /// Starlette's 405: the GET route is the first registered on each path.

@@ -896,11 +896,13 @@ async fn all_six_observers_match_expected_changes() {
 
     // Turn interrupt (turn_interrupt_observer.py:21-34; transcript_interrupt.py:52-97,186-197).
     let interrupted = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n";
-    let stop = event(
+    let mut stop = event(
         HookEventType::Stop,
         SessionSource::Claude,
         json!({"transcript_path": "fixture/claude.jsonl"}),
     );
+    stop.metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let (result, reads) = observe(
         ScriptedReads {
             transcript: Read::Available(interrupted.into()),
@@ -915,6 +917,7 @@ async fn all_six_observers_match_expected_changes() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/claude.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -1136,11 +1139,15 @@ async fn node_transcript_plan_observation_matches_python() {
         "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"plan\"}}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
     );
-    let start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let none = Map::new();
     let trace = vec![
         ReadCall::Session,
         ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/node/rollout.jsonl".into(),
             tail: None,
         },
@@ -4176,6 +4183,7 @@ async fn codex_and_denial_interrupts_match_python() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/rollout.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -8040,7 +8048,9 @@ mod eval_context {
     use gobby_core::route_family::BoxFut;
     use gobby_workflows::definitions::StoredRule;
     use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
-    use gobby_workflows::engine::eval_context::{ProjectRecord, RuleConfig, SurveyScope};
+    use gobby_workflows::engine::eval_context::{
+        ProjectRecord, ReleaseBounds, RuleConfig, SurveyScope,
+    };
     use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::{HookEvent, SessionSource};
@@ -8455,9 +8465,36 @@ mod eval_context {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::Gobby,
+            release_bounds: ReleaseBounds {
+                lock_ms: 1000,
+                statement_ms: 5000,
+            },
+            checkout_root_cache_max_entries: 1024,
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // Each release bound is a positive integer of milliseconds; anything else keeps its
+        // default.
+        let lock = "workflow.ownership_release_lock_timeout_ms";
+        let statement = "workflow.ownership_release_statement_timeout_ms";
+        assert_eq!(
+            read(json!({lock: 250, statement: 750})).release_bounds,
+            ReleaseBounds {
+                lock_ms: 250,
+                statement_ms: 750,
+            }
+        );
+        // So is the root cache bound, a count of entries.
+        let roots = "workflow.checkout_root_cache_max_entries";
+        assert_eq!(read(json!({roots: 3})).checkout_root_cache_max_entries, 3);
+        for value in [json!(0), json!(-5), json!(2.5), json!("250"), json!(null)] {
+            assert_eq!(
+                read(json!({lock: value, statement: value, roots: value})),
+                defaults,
+                "{value}"
+            );
+        }
 
         // `is False` and `is not False`: only the literal turns a switch off.
         for value in [

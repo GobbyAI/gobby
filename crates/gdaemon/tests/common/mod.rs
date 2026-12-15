@@ -28,11 +28,6 @@ pub fn rust_serve() -> PathBuf {
     serve_example("rust_runner_serve_fixture")
 }
 
-/// The example that serves in Python mode, which the gdaemon binary no longer does.
-pub fn python_serve() -> PathBuf {
-    serve_example("python_runner_serve_fixture")
-}
-
 fn serve_example(name: &str) -> PathBuf {
     let example = Path::new(env!("CARGO_BIN_EXE_gdaemon"))
         .parent()

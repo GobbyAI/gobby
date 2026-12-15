@@ -25,6 +25,7 @@ use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
 use gobby_templates::http::TemplatesFamily;
+use gobby_voice::VOICE;
 use gobby_workflows::RULES;
 use gobby_workflows::condition::regex_specs::cap_patterns;
 
@@ -77,6 +78,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &TEMPLATES,
     &TerminalFamily,
     &UI,
+    &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
 ];
 

@@ -275,3 +275,48 @@ pub async fn session_task_summaries(
         })
         .collect()
 }
+
+/// One `session_tasks` link with its task's reference, title and recorded commits, as a
+/// delivered handoff's archival summary reads them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoffTaskLink {
+    pub link_id: i32,
+    pub task_id: Uuid,
+    pub action: String,
+    pub created_at: DateTime<Utc>,
+    pub seq_num: Option<i32>,
+    pub title: String,
+    pub commits: Option<Value>,
+}
+
+/// The session's task links made at or before `authored_at`, oldest first: Python's
+/// `handoff_summary._load_task_evidence` query.
+pub async fn handoff_task_links(
+    client: &impl GenericClient,
+    session_id: Uuid,
+    authored_at: DateTime<Utc>,
+) -> Result<Vec<HandoffTaskLink>, Error> {
+    client
+        .query(
+            "SELECT st.id, st.task_id, st.action, st.created_at, t.seq_num, t.title, t.commits
+             FROM session_tasks AS st
+             JOIN tasks AS t ON t.id = st.task_id
+             WHERE st.session_id = $1 AND st.created_at <= $2
+             ORDER BY st.created_at, st.id",
+            &[&session_id, &authored_at],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(HandoffTaskLink {
+                link_id: row.try_get(0)?,
+                task_id: row.try_get(1)?,
+                action: row.try_get(2)?,
+                created_at: row.try_get(3)?,
+                seq_num: row.try_get(4)?,
+                title: row.try_get(5)?,
+                commits: row.try_get(6)?,
+            })
+        })
+        .collect()
+}

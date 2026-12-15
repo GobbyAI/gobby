@@ -5,6 +5,8 @@
 //! The stop runs outside the write fence. The last fenced write before it is the capture, or
 //! the intent when nothing is captured.
 
+use std::time::SystemTime;
+
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
@@ -15,8 +17,9 @@ use crate::effects::EffectFailure;
 use crate::runs::completion::ComposedResult;
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    IntentOutcome, RunEnding, SandboxViolations, TerminalCapture, TerminationIntent,
-    record_termination_intent, status_from_stored, store_capture, store_ending,
+    Admitted, CaptureState, IntentOutcome, RunEnding, SandboxViolations, TerminalCapture,
+    TerminationIntent, record_termination_intent, status_from_stored, store_capture_as,
+    store_ending,
 };
 
 /// A terminal's full text, and how much of it the host dropped.
@@ -123,6 +126,19 @@ pub async fn capture_then_stop(
         IntentOutcome::NotActive { status } => return Err(StopFailure::NotActive { status }),
         IntentOutcome::NotFound => return Err(StopFailure::NotFound),
     };
+    stop_recorded(pool, terminal, intent, state, None).await
+}
+
+/// The rest of [`capture_then_stop`], once the intent is recorded with `state`. With
+/// `admitted`, a capture made after the run became another instance is not stored, so
+/// nothing is stopped and the call fails with [`StopFailure::CaptureConflict`].
+pub(crate) async fn stop_recorded(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    intent: &TerminationIntent<'_>,
+    state: CaptureState,
+    admitted: Option<&Admitted>,
+) -> Result<StoppedTerminal, StopFailure> {
     let present = terminal.present().await.map_err(StopFailure::Presence)?;
     let has_result = state
         .result
@@ -145,7 +161,7 @@ pub async fn capture_then_stop(
                 dropped_bytes: output.dropped_bytes,
                 total_bytes: output.total_bytes,
             };
-            store_capture(pool, intent.run_id, &state, &capture)
+            store_capture_as(pool, intent.run_id, &state, &capture, admitted)
                 .await
                 .map_err(StopFailure::Storage)?
                 .ok_or(StopFailure::CaptureConflict)?;
@@ -203,10 +219,23 @@ pub(crate) async fn end_stopped_run(
     stopped: &StoppedTerminal,
     composed: Option<&ComposedResult>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
+    end_admitted_run(pool, sessions, request, stopped, composed, None).await
+}
+
+/// [`end_stopped_run`], which with `admitted` leaves the run as it is once it is another
+/// instance, reporting its stored status with `ended_here` false.
+pub(crate) async fn end_admitted_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, composed).await
+            end_run(tx, sessions, request, &error, composed, admitted).await
         })
         .await
         .map_err(StopFailure::Ending)?
@@ -227,11 +256,13 @@ async fn end_run(
     request: &RunTermination<'_>,
     error: &str,
     composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
 ) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
-            "SELECT status, terminal_id, result, error, terminal_reason, task_id, child_session_id
+            "SELECT status, terminal_id, result, error, terminal_reason, task_id, child_session_id,
+                    started_at
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&intent.run_id],
         )
@@ -250,6 +281,15 @@ async fn end_run(
         return Ok(Some((status, false, stored)));
     }
     let terminal_id: Option<Uuid> = row.get(1);
+    if let Some(admitted) = admitted {
+        let started_at: Option<SystemTime> = row.get(7);
+        if started_at != Some(admitted.started_at)
+            || stored.child_session_id != Some(admitted.child_session)
+            || terminal_id != Some(admitted.terminal_id)
+        {
+            return Ok(Some((status, false, stored)));
+        }
+    }
     if let Some(terminal_id) = terminal_id {
         get_for_update(tx, terminal_id).await?;
     }
