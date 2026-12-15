@@ -34,6 +34,15 @@ mod serving_owner {
         },
     };
 
+    #[test]
+    fn serving_registration_requires_supervisor_fence() {
+        let _: fn(
+            &ServingRegistration,
+            &Registry,
+            &gobby_core::write_fence::WriteFence,
+        ) -> Result<(), crate::periodic::registry::BindRefused> = ServingRegistration::bind;
+    }
+
     struct NativeConsumer;
 
     impl ServingSource for NativeConsumer {
