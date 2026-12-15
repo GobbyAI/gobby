@@ -380,8 +380,8 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
     Ok(())
 }
 
-/// The rule pass reads the rule config from the published config epoch on each event: a
-/// publish that turns enforcement off lets the next blocked call through, and the next
+/// The rule pass reads the rule config from the observer host's config epoch on each event:
+/// a publish that turns enforcement off lets the next blocked call through, and the next
 /// publish restores the block.
 #[test]
 fn rule_pass_reads_the_active_rule_config() -> Result<()> {
@@ -398,7 +398,12 @@ fn rule_pass_reads_the_active_rule_config() -> Result<()> {
         }]}),
     )?;
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, config, seams(&hub));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams_with_config(&hub, config),
+    );
     let gateway = Arc::clone(&passes.gateway);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
