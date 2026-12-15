@@ -84,6 +84,7 @@ fn manager_checks_caller_scope_before_reading_compaction_owner() {
             &script.ports(),
             AdmittedDelivery {
                 event: &mut delivery,
+                receipt_delivery_id: None,
                 scope: EpochScope::Local,
                 caller,
                 received_at: OffsetDateTime::UNIX_EPOCH,
@@ -123,6 +124,7 @@ fn manager_keeps_compaction_state_separate_for_admitted_projects() {
                 &ports,
                 AdmittedDelivery {
                     event: &mut delivery,
+                    receipt_delivery_id: None,
                     scope: EpochScope::Local,
                     caller: Some(HookCallerScope::Project {
                         caller_project: project,

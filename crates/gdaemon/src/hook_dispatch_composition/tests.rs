@@ -78,6 +78,7 @@ enum Seen {
 #[derive(Default)]
 struct Fixture {
     seen: Mutex<Vec<Seen>>,
+    receipt_variable: Option<&'static str>,
     end_processor: Option<Processor>,
     block_end: AtomicBool,
 }
@@ -94,8 +95,9 @@ impl DriverLifecycle for Fixture {
                 .unwrap()
                 .push(Seen::Rule(context.session_id, context.project));
             let trigger = if context.event.event_type == HookEventType::BeforeTool {
+                let variable = self.receipt_variable.unwrap_or(RECEIPT_VARIABLE);
                 self.seen.lock().unwrap().push(Seen::ReceiptVariable(
-                    context.variables.get(RECEIPT_VARIABLE).cloned(),
+                    context.variables.get(variable).cloned(),
                 ));
                 RuleTriggerEvent::BeforeTool
             } else {
@@ -425,6 +427,7 @@ async fn deliver_event(
             manager,
             AdmittedDelivery {
                 event,
+                receipt_delivery_id: None,
                 scope: EpochScope::Local,
                 caller: Some(HookCallerScope::Project {
                     caller_project: PROJECT,
