@@ -15,11 +15,12 @@ use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::transcripts::paths::{
     TranscriptFolders, find_hook_transcript_replacement, usable_hook_transcript,
 };
+use gobby_tasks::detail::get_worked_on_task;
 use gobby_workflows::{
     engine::{driver::PassProject, tool_class::ToolClassPolicy},
     event::{HookEvent, HookEventType, HookResponse},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::hook_preparation_reads::read_preparation_selection;
@@ -27,6 +28,7 @@ use crate::hook_startup_registration::HookStartupRegistration;
 
 /// Binds the session-row preparation effects to the admitted project's Sessions owner.
 pub struct HookPreparationOwner<'a> {
+    pool: &'a Pool,
     startup: HookStartupRegistration<'a>,
     rows: &'a HookRows<'a>,
     coordinator: &'a SessionCoordinator,
@@ -43,12 +45,61 @@ impl<'a> HookPreparationOwner<'a> {
         project: PassProject,
     ) -> Self {
         Self {
+            pool,
             startup: HookStartupRegistration::new(pool, rows),
             rows,
             coordinator,
             hub_machine,
             project,
         }
+    }
+
+    async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {
+        if event.task_id.is_some() {
+            event
+                .metadata
+                .insert("_task_id_origin".into(), json!("explicit"));
+        }
+        let result = async {
+            let client = self.pool.get().await?;
+            let task =
+                get_worked_on_task(&client, &session.row().id, event.task_id.as_deref()).await?;
+            Ok::<_, anyhow::Error>(task)
+        }
+        .await;
+        let task = match result {
+            Ok(Some(task)) => task,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "Failed to resolve active task");
+                return;
+            }
+        };
+        let (Some(id), Some(title)) = (
+            task.get("id").and_then(Value::as_str),
+            task.get("title").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        let state = task.get("state").unwrap_or(&Value::Null);
+        let label = if state["is_closed"] == true {
+            "closed"
+        } else if state["is_escalated"] == true {
+            "escalated"
+        } else {
+            "ready"
+        };
+        if event.task_id.is_none() {
+            event.task_id = Some(id.to_owned());
+            event
+                .metadata
+                .insert("_task_id_origin".into(), json!("session_context"));
+        }
+        event.metadata.insert(
+            "_task_context".into(),
+            json!({"id": id, "title": title, "state": label}),
+        );
+        event.metadata.insert("_task_title".into(), json!(title));
     }
 
     async fn recheck_transcript(
@@ -162,6 +213,12 @@ impl PreparationOwner for HookPreparationOwner<'_> {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             match effect {
+                PreparationEffect::EnrichTaskContext => {
+                    if let Some(session) = session {
+                        self.enrich_task_context(event, session).await;
+                    }
+                    return Ok(None);
+                }
                 PreparationEffect::ReviveExpired
                     if event.event_type == HookEventType::SessionEnd =>
                 {
