@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, Held, RunTerminal, RunTermination, StopEffect, StopFailure,
-    StoppedTerminal, TerminalIncarnation, capture_then_stop, terminate_run,
+    CapturedOutput, EndedRun, HOST_DEADLINE, Held, RunTerminal, RunTermination, STOP_CEILING,
+    StopEffect, StopFailure, StopOutcome, StoppedTerminal, TerminalIncarnation, capture_then_stop,
+    terminate_run,
 };
 use gobby_agents::completion_wait::{CompletionWaiter, DurableCompletion};
 use gobby_agents::effects::EffectFailure;
@@ -42,6 +43,8 @@ mod blocked_run;
 mod host_binding;
 #[path = "termination/retry_selection.rs"]
 mod retry_selection;
+#[path = "termination/stop_lock.rs"]
+mod stop_lock;
 
 const PARENT: Uuid = Uuid::from_u128(301);
 const RUN: Uuid = Uuid::from_u128(401);
@@ -2094,15 +2097,26 @@ fn the_terminal_is_locked_between_the_run_and_its_session() {
 const RIVAL_SLOT: &str = "synthetic rival capture";
 const TERMINATE_REASON: &str = "synthetic termination";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StopReply {
     /// The terminal goes, and the host confirms it.
     Kills,
     /// The terminal goes, but the host does not confirm it.
     GoesUnconfirmed,
+    /// The host withdraws the stop and the terminal stays.
     Stays,
     Fails,
+    /// The first stop is dispatched and can still take effect: after a delay the host answers
+    /// that its outcome is unknown, and every later stop dispatches nothing and answers the
+    /// same. The terminal stays.
+    InFlight,
+    /// The first stop is withdrawn and the terminal stays; a later one kills it.
+    CancelsOnce,
+    /// The host never answers a stop.
+    NeverAnswers,
 }
+
+type Hook = Box<dyn Fn() + Send + Sync>;
 
 /// A terminal that records the effects asked of it.
 struct FakeTerminal {
@@ -2120,6 +2134,10 @@ struct FakeTerminal {
     respawn_at: Option<usize>,
     /// Every host call, with the attempt it was bound to.
     calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
+    /// The host call during which the test's own code runs, on the host's thread.
+    hook: Option<(&'static str, Hook)>,
+    /// The deadline each stop was given.
+    deadlines: Mutex<Vec<Duration>>,
 }
 
 fn host_failure() -> EffectFailure {
@@ -2151,7 +2169,21 @@ impl FakeTerminal {
             attempt: None,
             respawn_at: None,
             calls: Mutex::new(Vec::new()),
+            hook: None,
+            deadlines: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Runs `hook` during `effect`.
+    fn hooked(self, effect: &'static str, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            hook: Some((effect, Box::new(hook))),
+            ..self
+        }
+    }
+
+    fn deadlines(&self) -> Vec<Duration> {
+        self.deadlines.lock().expect("deadline recorder").clone()
     }
 
     /// A live terminal whose host holds `attempt`, and from host call `respawn_at` on the
@@ -2194,6 +2226,11 @@ impl FakeTerminal {
 
     /// Runs the rival statement when `call` is the one it waits for.
     fn rival(&self, call: &'static str) {
+        if let Some((during, hook)) = &self.hook
+            && *during == call
+        {
+            hook();
+        }
         let Some((during, url, statement)) = &self.meanwhile else {
             return;
         };
@@ -2258,9 +2295,19 @@ impl RunTerminal for FakeTerminal {
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        deadline: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
         Box::pin(async move {
             let other = self.other_attempt("stop", bound);
+            self.deadlines
+                .lock()
+                .expect("deadline recorder")
+                .push(deadline);
+            let earlier = self.effects().iter().filter(|e| **e == "stop").count();
+            if self.stop == StopReply::InFlight && earlier > 0 {
+                self.rival("stop");
+                return Ok(Held::Attempt(StopOutcome::Uncertain));
+            }
             self.begin("stop");
             if other {
                 return Ok(Held::OtherAttempt);
@@ -2268,14 +2315,24 @@ impl RunTerminal for FakeTerminal {
             match self.stop {
                 StopReply::Kills => {
                     self.leave();
-                    Ok(Held::Attempt(true))
+                    Ok(Held::Attempt(StopOutcome::Confirmed))
                 }
                 StopReply::GoesUnconfirmed => {
                     self.leave();
-                    Ok(Held::Attempt(false))
+                    Ok(Held::Attempt(StopOutcome::Uncertain))
                 }
-                StopReply::Stays => Ok(Held::Attempt(false)),
+                StopReply::Stays => Ok(Held::Attempt(StopOutcome::Cancelled)),
                 StopReply::Fails => Err(host_failure()),
+                StopReply::InFlight => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok(Held::Attempt(StopOutcome::Uncertain))
+                }
+                StopReply::CancelsOnce if earlier == 0 => Ok(Held::Attempt(StopOutcome::Cancelled)),
+                StopReply::CancelsOnce => {
+                    self.leave();
+                    Ok(Held::Attempt(StopOutcome::Confirmed))
+                }
+                StopReply::NeverAnswers => std::future::pending().await,
             }
         })
     }

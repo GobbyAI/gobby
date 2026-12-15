@@ -3,9 +3,11 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, TerminalIncarnation,
+    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, StopOutcome,
+    TerminalIncarnation,
 };
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
@@ -127,7 +129,8 @@ impl RunTerminal for Pane<'_> {
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        _: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
         Box::pin(async move {
             let other = self.other_attempt("stop", bound);
             self.begin("stop").await;
@@ -141,7 +144,7 @@ impl RunTerminal for Pane<'_> {
                 });
             }
             self.present.store(false, Ordering::SeqCst);
-            Ok(Held::Attempt(true))
+            Ok(Held::Attempt(StopOutcome::Confirmed))
         })
     }
 }

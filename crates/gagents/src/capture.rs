@@ -6,7 +6,7 @@
 //! the intent when nothing is captured; an admitted stop with no capture stored then reads
 //! the run once more before the stop.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
@@ -77,12 +77,33 @@ pub trait RunTerminal: Send + Sync {
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>>;
 
-    /// Stops the terminal. `false` means the host did not confirm that it stopped.
+    /// Stops the terminal, settling the stop within `deadline` at the effect boundary. One
+    /// stop per bound attempt runs at a time: while an earlier one can still take effect, the
+    /// call dispatches nothing and answers that stop's outcome.
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>>;
+        deadline: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>>;
 }
+
+/// How a host settled a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The terminal stopped.
+    Confirmed,
+    /// The stop was withdrawn, and the host guarantees it can have no later effect.
+    Cancelled,
+    /// The stop was dispatched, and whether it took effect or still can is unknown.
+    Uncertain,
+}
+
+/// The longest an admitted stop holds the run row, through its release.
+pub const STOP_CEILING: Duration = Duration::from_secs(4);
+
+/// The deadline a host is given to settle a stop, leaving the rest of [`STOP_CEILING`] for
+/// the row lock, the presence checks and the release.
+pub const HOST_DEADLINE: Duration = Duration::from_millis(2_500);
 
 /// The terminal of a run that has none: absent, with no output, and no call reaches a host.
 pub(crate) struct NoTerminal;
@@ -105,8 +126,11 @@ impl RunTerminal for NoTerminal {
     fn stop<'a>(
         &'a self,
         _: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
-        Box::pin(std::future::ready(Ok(Held::Attempt(false))))
+        _: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
+        Box::pin(std::future::ready(Ok(Held::Attempt(
+            StopOutcome::Cancelled,
+        ))))
     }
 }
 
@@ -141,6 +165,9 @@ pub enum StopFailure {
     Presence(EffectFailure),
     /// The host failed to stop the terminal, or it outlived the stop.
     Stop(Option<EffectFailure>),
+    /// The terminal is still there and the stop's outcome is unknown, so no other stop is
+    /// dispatched until the host settles it.
+    StopUncertain,
     /// A bound call found the host holding another attempt, so nothing more was stored or
     /// stopped.
     OtherAttempt,
@@ -266,13 +293,13 @@ async fn stop_if_present(
     if !is_present(terminal, bound).await? {
         return Ok(StopEffect::AlreadyAbsent);
     }
-    let confirmed = held(
+    let outcome = held(
         terminal
-            .stop(bound)
+            .stop(bound, HOST_DEADLINE)
             .await
             .map_err(|failure| StopFailure::Stop(Some(failure)))?,
     )?;
-    if confirmed {
+    if outcome == StopOutcome::Confirmed {
         Ok(StopEffect::Killed)
     } else if is_present(terminal, bound).await? {
         Err(StopFailure::Stop(None))
