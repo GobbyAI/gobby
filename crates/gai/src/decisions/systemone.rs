@@ -68,8 +68,22 @@ fn normalize(question: &Value, raw: &Value) -> Result<Value, Failure> {
             .as_array()
             .and_then(|levels| score(levels, raw))
             .ok_or_else(invalid_answer),
+        "box" => box_answer(raw).ok_or_else(invalid_answer),
         _ => Err(invalid_answer()),
     }
+}
+
+fn box_answer(raw: &Value) -> Option<Value> {
+    let bounds = &raw["box"];
+    let (top, bottom) = (unit(&bounds["top"])?, unit(&bounds["bottom"])?);
+    let (left, right) = (unit(&bounds["left"])?, unit(&bounds["right"])?);
+    let confidence = unit(&raw["confidence"])?;
+    (top < bottom && left < right).then(|| {
+        json!({
+            "box": {"top": top, "bottom": bottom, "left": left, "right": right},
+            "confidence": confidence,
+        })
+    })
 }
 
 fn invalid_answer() -> Failure {
