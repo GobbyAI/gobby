@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::attention::{
-    AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
+    AttentionEpisodeResult, AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -1099,5 +1099,260 @@ async fn metadata_events_keep_the_entry_identity_and_explicit_clear() -> Result<
             index + 1
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_never_insert_missing_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:missing";
+    assert_eq!(
+        fixture.store.mark_episode_seen(entry, "old-id").await?,
+        AttentionEpisodeResult::Missing
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, "old-id", "old-fingerprint")
+            .await?,
+        AttentionEpisodeResult::Missing
+    );
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&entry])
+            .await?
+            .is_none()
+    );
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_refuse_stale_identity_or_fingerprint() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:stale";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    let stale = AttentionEpisodeResult::Stale {
+        attention_id: row.attention_id.clone(),
+        fingerprint: row.fingerprint.clone(),
+    };
+    assert_eq!(
+        fixture.store.mark_episode_seen(entry, "old-id").await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, "old-id", "fixture-prompt")
+            .await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "old-fingerprint")
+            .await?,
+        stale
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.states, [row]);
+    assert_eq!(snapshot.seq, 1);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_mutations_refuse_a_cleared_row_with_matching_identity() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:cleared";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    assert!(
+        fixture
+            .store
+            .transition(AttentionTransition {
+                entry_id: entry,
+                ..Default::default()
+            })
+            .await?
+            .applied
+    );
+    fixture.drain_events();
+    let stale = AttentionEpisodeResult::Stale {
+        attention_id: row.attention_id.clone(),
+        fingerprint: row.fingerprint.clone(),
+    };
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        stale
+    );
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        stale
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert!(snapshot.states.is_empty());
+    assert_eq!(snapshot.seq, 2);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_episode_seen_is_idempotent_and_preserves_current_payload() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:seen";
+    let payload = json!({"excerpt": "fixture redraw", "turn_lifecycle": {"generation": 7}});
+    let row = fixture
+        .store
+        .transition(AttentionTransition {
+            payload: Some(&payload),
+            ..blocked(entry)
+        })
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    fixture.advance(1);
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        AttentionEpisodeResult::Applied
+    );
+    fixture.advance(1);
+    assert_eq!(
+        fixture
+            .store
+            .mark_episode_seen(entry, &row.attention_id)
+            .await?,
+        AttentionEpisodeResult::AlreadySeen
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.seq, 2);
+    let seen = &snapshot.states[0];
+    assert_eq!(seen.attention_id, row.attention_id);
+    assert_eq!(seen.payload, payload);
+    assert_eq!(seen.seen_at, Some(wall_time(1)));
+    let frames = fixture.drain_events();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event["seen_at"], json!(wall_time(1).to_rfc3339()));
+    assert_eq!(frames[0].committed.as_ref(), Some(&format_state(seen)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_episode_clear_emits_once_and_retains_lifecycle_and_fingerprint() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:clear";
+    let payload = json!({"excerpt": "fixture prompt", "turn_lifecycle": {"generation": 7}});
+    let row = fixture
+        .store
+        .transition(AttentionTransition {
+            payload: Some(&payload),
+            ..blocked(entry)
+        })
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    assert_eq!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        AttentionEpisodeResult::Applied
+    );
+    assert!(matches!(
+        fixture
+            .store
+            .clear_episode(entry, &row.attention_id, "fixture-prompt")
+            .await?,
+        AttentionEpisodeResult::Stale { .. }
+    ));
+    let frames = fixture.drain_events();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event["seq"], 2);
+    assert_eq!(frames[0].event.get("state"), Some(&Value::Null));
+    assert_eq!(frames[0].event["fingerprint"], "fixture-prompt");
+    let retained_payload = json!({"turn_lifecycle": {"generation": 7}});
+    assert_eq!(frames[0].event["payload"], retained_payload);
+    let committed = frames[0]
+        .committed
+        .as_ref()
+        .context("cleared row must be committed")?;
+    assert_eq!(committed["payload"], retained_payload);
+    assert_eq!(committed["attention_id"], row.attention_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_episode_mutation_cannot_overwrite_a_concurrent_replacement() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:concurrent-episode";
+    let row = fixture
+        .store
+        .transition(blocked(entry))
+        .await?
+        .current
+        .context("missing fixture")?;
+    fixture.drain_events();
+    fixture.client.batch_execute("BEGIN").await?;
+    let replacement = Uuid::new_v4().to_string();
+    fixture.client.execute(
+        "UPDATE attention_states SET attention_id = $2, fingerprint = 'replacement' WHERE entry_id = $1",
+        &[&entry, &replacement],
+    ).await?;
+
+    let clear = fixture
+        .store
+        .clear_episode(entry, &row.attention_id, "fixture-prompt");
+    tokio::pin!(clear);
+    let blocked_by_fixture = async {
+        loop {
+            let blocked: bool = fixture.client.query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            ).await?.get(0);
+            if blocked {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut clear => panic!("clear returned before waiting on the row lock: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), blocked_by_fixture) => result??,
+    }
+    fixture.client.batch_execute("COMMIT").await?;
+    assert_eq!(
+        clear.await?,
+        AttentionEpisodeResult::Stale {
+            attention_id: replacement.clone(),
+            fingerprint: Some("replacement".into())
+        }
+    );
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(snapshot.states[0].attention_id, replacement);
+    assert_eq!(snapshot.states[0].state.as_deref(), Some("blocked"));
+    assert_eq!(snapshot.seq, 1);
+    assert!(fixture.drain_events().is_empty());
     Ok(())
 }
