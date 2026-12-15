@@ -90,10 +90,11 @@ fn host_route_for_family(
     routes: &BTreeMap<String, RouteBackend>,
     family: &dyn RouteFamily<FrontDoorState>,
 ) -> RouteBackend {
+    // Activating the front door must not transfer ownership of the terminal host.
     routes
         .get(family.name())
         .copied()
-        .unwrap_or_else(|| family.default_backend())
+        .unwrap_or(RouteBackend::Proxy)
 }
 
 /// A claim row together with the family that declared it.
