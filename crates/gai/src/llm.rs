@@ -15,6 +15,7 @@ pub mod readiness;
 pub mod startup;
 pub(crate) mod status;
 
+pub(crate) use endpoint::vllm_origin;
 pub use generate::generation_router;
 pub use generation::{
     CapabilityUnavailable, GenerationError, TextGenerationRequest, TextGenerationResult,
