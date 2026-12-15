@@ -34,7 +34,7 @@ use gobby_ingress::{
         health::{HealthMonitor, HealthStatus},
         ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
         project::{ProjectCheckout, ProjectReads, ProjectSession},
-        rules::CapturedResult,
+        rules::{CapturedResult, DiscoveryResults, process_dispatch_results},
     },
     seams::{HandlerError, HookHandlers},
     sessions::{
@@ -156,8 +156,26 @@ impl DriverLifecycle for ReplayPorts {
             {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
+            let mut response = outcome.response;
+            let captured = self.captured_discovery.lock().unwrap().take();
+            if let Some(mut captured) = captured {
+                let session = context.session_id.map(|id| id.to_string());
+                let mut extra_context = Vec::new();
+                if let Some(intercepted) = process_dispatch_results(
+                    session.as_deref(),
+                    std::slice::from_mut(&mut captured),
+                    &mut extra_context,
+                    self,
+                )
+                .expect("the fixture processes the captured discovery result")
+                {
+                    response = intercepted;
+                } else {
+                    response.add_context(extra_context, false);
+                }
+            }
             Ok(DriverOutcome {
-                response: outcome.response,
+                response,
                 eager_changes: outcome.eager_changes,
                 staged_effects: Default::default(),
                 outcome: outcome.outcome,
@@ -165,6 +183,29 @@ impl DriverLifecycle for ReplayPorts {
                 observed_claim_task_id: None,
             })
         })
+    }
+}
+
+impl DiscoveryResults for ReplayPorts {
+    fn format(&self, captured: &CapturedResult) -> Result<String, DispatchError> {
+        Ok(captured.result.to_string())
+    }
+
+    fn suggested_names(&self, session_id: &str) -> Result<HashSet<String>, DispatchError> {
+        assert_eq!(session_id, LOCAL_SESSION.to_string());
+        Ok(self.known_suggestions.lock().unwrap().clone())
+    }
+
+    fn stage_suggested_names(
+        &self,
+        session_id: &str,
+        names: &[String],
+    ) -> Result<(), DispatchError> {
+        self.staged_suggestions
+            .lock()
+            .unwrap()
+            .push((session_id.to_owned(), names.to_vec()));
+        Ok(())
     }
 }
 

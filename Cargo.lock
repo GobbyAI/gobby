@@ -3010,8 +3010,12 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures-util",
+ "gobby-ai",
  "gobby-core",
+ "gobby-runtime",
  "gobby-test-support",
+ "icu_casemap",
  "log",
  "reqwest",
  "serde",
@@ -3020,6 +3024,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "unicode-normalization",
  "uuid",
 ]
 

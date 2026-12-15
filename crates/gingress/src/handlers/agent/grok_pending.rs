@@ -67,4 +67,7 @@ pub use state::{GROK_PENDING_KEYS, QueueCodecError, acknowledge_variables};
 
 pub mod inbox;
 pub mod owner;
-pub use inbox::{PendingContextError, PendingInboxDecision, decide_pending_inbox_for_session};
+pub use inbox::{
+    PendingContextError, PendingInboxDecision, ScopedPendingInboxDecision,
+    decide_pending_inbox_for_session, decide_pending_inbox_for_session_in_scope,
+};

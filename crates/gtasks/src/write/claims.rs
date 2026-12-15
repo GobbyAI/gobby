@@ -128,13 +128,7 @@ pub async fn link_session_task(
         {
             return Err(WriteError::NotFound(task_id.to_string()));
         }
-        tx.execute(
-            "INSERT INTO session_tasks (session_id, task_id, action) VALUES ($1, $2, $3)
-             ON CONFLICT (session_id, task_id, action) DO NOTHING",
-            &[&session_id, &task_id, &action],
-        )
-        .await?;
-        Ok(())
+        insert_session_task(tx, session_id, task_id, action).await
     })
     .await
 }
@@ -524,4 +518,64 @@ fn claimed_tasks(variables: &Map<String, Value>) -> Map<String, Value> {
             (task_id.clone(), Value::String(text))
         })
         .collect()
+}
+
+/// Record discovery with the project and any task-bound delegation checked under row locks.
+/// A discovery link supplies no claim authority and leaves the owner untouched.
+pub(crate) async fn link_discovered_task(
+    pool: &Pool,
+    project_id: Uuid,
+    task_id: Uuid,
+    caller: Uuid,
+    target: Uuid,
+) -> Result<bool, WriteError> {
+    pool.transaction(None, async |tx| {
+        if tx
+            .query_opt(
+                "SELECT 1 FROM tasks t
+                 JOIN sessions caller ON caller.project_id = t.project_id
+                 JOIN sessions target ON target.project_id = t.project_id
+                 WHERE t.id = $1 AND t.project_id = $2 AND caller.id = $3 AND target.id = $4
+                 FOR SHARE OF t, caller, target",
+                &[&task_id, &project_id, &caller, &target],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(WriteError::NotFound(task_id.to_string()));
+        }
+        if caller != target
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM agent_runs WHERE task_id = $1
+                       AND status IN ('pending', 'running')
+                       AND ((parent_session_id = $2 AND child_session_id = $3)
+                         OR (parent_session_id = $3 AND child_session_id = $2))
+                     ORDER BY created_at DESC LIMIT 1 FOR SHARE",
+                    &[&task_id, &caller, &target],
+                )
+                .await?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        insert_session_task(tx, target, task_id, "discovered").await?;
+        Ok(true)
+    })
+    .await
+}
+
+async fn insert_session_task(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    task_id: Uuid,
+    action: &str,
+) -> Result<(), WriteError> {
+    tx.execute(
+        "INSERT INTO session_tasks (session_id, task_id, action) VALUES ($1, $2, $3)
+         ON CONFLICT (session_id, task_id, action) DO NOTHING",
+        &[&session_id, &task_id, &action],
+    )
+    .await?;
+    Ok(())
 }

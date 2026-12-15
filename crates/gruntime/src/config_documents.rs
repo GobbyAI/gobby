@@ -203,7 +203,7 @@ fn registered_leaf(key: &str) -> Result<bool, DocumentError> {
     }
 }
 
-fn dynamic_segment_follows(prefix: &str) -> bool {
+pub(crate) fn dynamic_segment_follows(prefix: &str) -> bool {
     carrier()
         .specs()
         .iter()

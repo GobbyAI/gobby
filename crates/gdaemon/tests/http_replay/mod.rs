@@ -18,6 +18,8 @@ mod admin_auth_binding;
 #[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(test)]
+mod ai_switch;
+#[cfg(test)]
 mod auth_bootstrap;
 #[cfg(test)]
 mod auth_keys;
