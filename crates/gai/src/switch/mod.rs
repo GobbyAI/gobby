@@ -46,12 +46,14 @@ pub struct StageRequest<'a> {
     pub model: Option<&'a str>,
 }
 
-/// Stage diagnostics are categories and never contain remote response data.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Switch diagnostics omit remote response data and credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StageError {
     Unavailable,
     CredentialOriginMismatch,
     UnsupportedProvider,
+    /// Location is a validated configured origin or a fixed label.
+    ProviderDetectionFailed(String),
     UnsupportedApi,
     InvalidModel,
     NoLoadedModel,
@@ -65,7 +67,13 @@ pub enum StageError {
 
 impl std::fmt::Display for StageError {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(output, "{self:?}")
+        match self {
+            Self::ProviderDetectionFailed(location) => write!(
+                output,
+                "Cannot identify the embedding server at {location}; pass --provider explicitly."
+            ),
+            _ => write!(output, "{self:?}"),
+        }
     }
 }
 
