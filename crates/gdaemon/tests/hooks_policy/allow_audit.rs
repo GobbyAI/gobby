@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_daemon::front_door::hook_execution::RulePass;
+use gobby_daemon::front_door::hook_runtime::allow_audit::{AllowAuditCounts, AllowAuditSettings};
 use gobby_daemon::front_door::hook_runtime::policy::{adapter_execution, rule_pass};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
@@ -196,6 +197,202 @@ fn blocking_pass_writes_no_allow_line() -> Result<()> {
     assert!(
         capture.lines(RULE)?.is_empty(),
         "a block is audited in the hub, not as an allow line"
+    );
+    Ok(())
+}
+
+/// Shutdown drains every accepted line, then refuses and counts any later one, while the
+/// pass that offered it completes unchanged (rule_allow_audit.py:52-58, :89-125).
+#[test]
+fn shutdown_drains_the_queue_then_refuses_lines() -> Result<()> {
+    const RULE: &str = "fixture-audit-drain-allow";
+    let capture = capture()?;
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_allow(&hub, RULE)?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let audit = passes.allow_audit.clone();
+    let port = door(&hub, passes.hook)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    for attempt in 0..2 {
+        let outcome = runtime
+            .block_on(port.0.execute(glob().header(SESSION).admitted()))
+            .map_err(|error| anyhow!("pass {attempt} failed: {error:?}"))?;
+        ensure!(outcome.evaluated, "pass {attempt} evaluated");
+    }
+    let counts = runtime
+        .block_on(async { tokio::time::timeout(WAIT, audit.shutdown()).await })
+        .map_err(|_| anyhow!("shutdown overran its bound"))?;
+    assert_eq!(
+        counts,
+        AllowAuditCounts {
+            submitted: 2,
+            ..AllowAuditCounts::default()
+        },
+        "shutdown returns once both accepted lines are submitted"
+    );
+    assert_eq!(capture.lines(RULE)?.len(), 2);
+
+    let late = runtime
+        .block_on(port.0.execute(glob().header(SESSION).admitted()))
+        .map_err(|error| anyhow!("the late pass failed: {error:?}"))?;
+    ensure!(late.evaluated, "the pass after shutdown still evaluates");
+    ensure!(
+        late.response.get("hookSpecificOutput").is_none(),
+        "the pass after shutdown still allows: {:?}",
+        late.response
+    );
+    assert_eq!(audit.counts().dropped_shutdown, 1, "its line is refused");
+    std::thread::sleep(SETTLE);
+    assert_eq!(capture.lines(RULE)?.len(), 2, "and never written");
+    Ok(())
+}
+
+/// A full queue counts its drop. Shutdown waits only the configured deadline, then counts
+/// the lines it could not drain and skips the queued one (rule_allow_audit.py:131-160). A
+/// cancelled, overlapping or later call keeps that deadline and counts those lines once.
+#[test]
+fn shutdown_deadline_counts_what_it_could_not_drain() -> Result<()> {
+    const RULE: &str = "fixture-audit-deadline-allow";
+    let capture = capture()?;
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_allow(&hub, RULE)?;
+    let Value::Object(values) = json!({
+        "logging.allow_audit_queue_capacity": 1,
+        "logging.allow_audit_shutdown_timeout_seconds": 0.2,
+    }) else {
+        return Err(anyhow!("config values are an object"));
+    };
+    let (_publisher, config) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(values),
+    });
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        seams_with_config(&hub, config),
+    );
+    let audit = passes.allow_audit.clone();
+    let port = door(&hub, passes.hook)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pass = |attempt: usize| -> Result<()> {
+        let delivery =
+            Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub)).header(SESSION);
+        let outcome = runtime
+            .block_on(async {
+                tokio::time::timeout(WAIT, port.0.execute(delivery.admitted())).await
+            })
+            .map_err(|_| anyhow!("pass {attempt} waited on the held writer"))?
+            .map_err(|error| anyhow!("pass {attempt} failed: {error:?}"))?;
+        ensure!(outcome.evaluated, "pass {attempt} evaluated");
+        Ok(())
+    };
+
+    let held = capture.hold(RULE)?;
+    pass(0)?;
+    capture.parked_within(WAIT)?;
+    pass(1)?;
+    pass(2)?;
+    assert_eq!(
+        audit.counts().dropped_overflow,
+        1,
+        "the third line is dropped"
+    );
+
+    // A shutdown cancelled while the writer is parked fixes the deadline and takes nothing
+    // from the calls after it.
+    let started = Instant::now();
+    let cancelled = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(20), audit.shutdown()).await
+    });
+    ensure!(
+        cancelled.is_err(),
+        "a shutdown reported completion while the writer was parked: {cancelled:?}"
+    );
+    let (counts, overlapping) = runtime
+        .block_on(async {
+            tokio::time::timeout(WAIT, async {
+                tokio::join!(audit.shutdown(), audit.shutdown())
+            })
+            .await
+        })
+        .map_err(|_| anyhow!("shutdown overran its bound"))?;
+    let waited = started.elapsed();
+    ensure!(
+        waited >= Duration::from_millis(200),
+        "shutdown returned after {waited:?}, before its 0.2 s deadline"
+    );
+    ensure!(
+        waited < WAIT / 2,
+        "shutdown waited {waited:?}, past its 0.2 s deadline"
+    );
+    let expected = AllowAuditCounts {
+        submitted: 0,
+        submit_errors: 0,
+        dropped_overflow: 1,
+        dropped_shutdown: 2,
+    };
+    assert_eq!(
+        counts, expected,
+        "the parked line and the queued one were not drained by the deadline"
+    );
+    assert_eq!(
+        overlapping, expected,
+        "an overlapping shutdown counts them once"
+    );
+    let again = runtime
+        .block_on(async { tokio::time::timeout(WAIT / 4, audit.shutdown()).await })
+        .map_err(|_| anyhow!("a later shutdown waited again"))?;
+    assert_eq!(again, expected, "a later shutdown counts them once");
+    drop(held);
+
+    capture.lines_within(RULE, 1, WAIT)?;
+    std::thread::sleep(SETTLE);
+    assert_eq!(
+        capture.lines(RULE)?.len(),
+        1,
+        "the parked write finishes; the queued line is skipped"
+    );
+    Ok(())
+}
+
+/// Missing or non-positive settings keep Python's defaults (config/logging.py:76-108).
+#[test]
+fn allow_audit_settings_default_like_python() -> Result<()> {
+    let settings = |values: Value| -> Result<AllowAuditSettings> {
+        let Value::Object(values) = values else {
+            return Err(anyhow!("config values are an object"));
+        };
+        Ok(AllowAuditSettings::from_values(&values))
+    };
+    let defaults = AllowAuditSettings {
+        queue_capacity: 8192,
+        shutdown_timeout: Duration::from_secs(2),
+    };
+    assert_eq!(settings(json!({}))?, defaults);
+    assert_eq!(
+        settings(json!({
+            "logging.allow_audit_queue_capacity": 0,
+            "logging.allow_audit_shutdown_timeout_seconds": -1.0,
+        }))?,
+        defaults
+    );
+    assert_eq!(
+        settings(json!({
+            "logging.allow_audit_queue_capacity": 16,
+            "logging.allow_audit_shutdown_timeout_seconds": 0.5,
+        }))?,
+        AllowAuditSettings {
+            queue_capacity: 16,
+            shutdown_timeout: Duration::from_millis(500),
+        }
     );
     Ok(())
 }
