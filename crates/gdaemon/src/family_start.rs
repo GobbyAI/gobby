@@ -166,6 +166,8 @@ async fn prepare_from(
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts).await;
     let ctx = FamilyContext::new(parts);
+    #[cfg(not(unix))]
+    gobby_workflows::registry::bind_export_home(&ctx);
     let activation = activation_plan(&inputs.families, &inputs.routes);
     let report = start_families(&activation, &ctx, FAMILY_STOP_BUDGET).await?;
     for failure in report.ordinary {
@@ -229,13 +231,18 @@ pub struct ActiveConfigSource {
     pub token: String,
 }
 
+impl ActiveConfigSource {
+    pub(crate) async fn load(&self) -> anyhow::Result<Option<gobby_runtime::config::ActiveState>> {
+        gobby_runtime::config::active_state(&self.pool, &self.token)
+            .await
+            .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))
+    }
+}
+
 impl ConfigEpochSource for ActiveConfigSource {
     fn read(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<ConfigEpoch>> + Send + '_>> {
         Box::pin(async move {
-            let state = gobby_runtime::config::active_state(&self.pool, &self.token)
-                .await
-                .map_err(|error| anyhow::anyhow!("reading the active configuration: {error}"))?;
-            Ok(match state {
+            Ok(match self.load().await? {
                 None => ConfigEpoch::unpublished(),
                 Some(state) => ConfigEpoch {
                     revision: state.revision,

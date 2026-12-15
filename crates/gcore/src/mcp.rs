@@ -3,15 +3,18 @@
 //! Family crates depend inward on this module. The hub gateway owns registry
 //! composition, caller authentication, policy, and backend selection.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use jsonschema::{Draft, JSONSchema};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::json::{CANONICAL, Json, dumps};
@@ -28,6 +31,9 @@ pub struct ToolContext {
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,
+    /// The receipt of the verified invocation this call runs in, which a nested in-process
+    /// call passes on. Only the gateway fills it; a family never builds one.
+    pub dispatch_authority: Option<DispatchAuthority>,
 }
 
 /// The class and user of a call's verified caller, set by the gateway from the authority it
@@ -64,12 +70,163 @@ pub enum ToolCaller {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherScope {
     /// No caller scope is bound: no request launched the work, or its caller binds none.
-    Unbound,
+    Unbound {
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
+    },
     /// The launching request bound a caller scope, with this user or with none.
     Bound {
         /// The bound user, or `None` when the scope is bound with no user.
         user_id: Option<String>,
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
     },
+}
+
+impl LauncherScope {
+    /// An unbound scope that carries no run fact.
+    pub fn unbound() -> Self {
+        Self::Unbound { run_fact: None }
+    }
+
+    /// A scope bound with `user_id`, or with no user, that carries no run fact.
+    pub fn bound(user_id: Option<String>) -> Self {
+        Self::Bound {
+            user_id,
+            run_fact: None,
+        }
+    }
+
+    /// The verified run fact this launch carries, on either variant.
+    pub fn run_fact(&self) -> Option<&VerifiedRunFact> {
+        match self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => run_fact.as_ref(),
+        }
+    }
+
+    /// This scope carrying `fact`.
+    #[must_use]
+    pub fn with_run_fact(mut self, fact: VerifiedRunFact) -> Self {
+        match &mut self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => *run_fact = Some(fact),
+        }
+        self
+    }
+}
+
+/// The verified run and step an in-process call was invoked from: the invoking pipeline
+/// execution, its persisted lineage, and the step row that issued the call. Only
+/// `admission::verify_run_fact` builds one, from the rows the hub holds in one read-only
+/// snapshot, so no argument, header or credential claim can supply it, and no code outside
+/// this crate can construct one:
+///
+/// ```compile_fail
+/// let _ = gobby_core::mcp::VerifiedRunFact {
+///     run_id: String::new(),
+///     parent_execution_id: None,
+///     root_execution_id: String::new(),
+///     project_id: String::new(),
+///     step_row_id: 0,
+///     step_id: String::new(),
+/// };
+/// ```
+///
+/// The type itself is public, so outside code reads a fact it was handed:
+///
+/// ```
+/// fn describe(fact: &gobby_core::mcp::VerifiedRunFact) -> (String, i64) {
+///     let _ = (fact.parent_execution_id(), fact.root_execution_id(), fact.project_id());
+///     (format!("{}:{}", fact.run_id(), fact.step_id()), fact.step_row_id())
+/// }
+/// ```
+///
+/// It has no other construction path: no `Default`, `Deserialize`, `From` or `TryFrom`, and
+/// no public function but `admission::verify_run_fact` returns one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRunFact {
+    run_id: String,
+    parent_execution_id: Option<String>,
+    root_execution_id: String,
+    project_id: String,
+    step_row_id: i64,
+    step_id: String,
+}
+
+impl VerifiedRunFact {
+    /// The fact `admission::verify_run_fact` read; nothing else in the crate calls this.
+    #[cfg(feature = "route-family")]
+    pub(crate) fn new(
+        run_id: String,
+        parent_execution_id: Option<String>,
+        root_execution_id: String,
+        project_id: String,
+        step_row_id: i64,
+        step_id: String,
+    ) -> Self {
+        Self {
+            run_id,
+            parent_execution_id,
+            root_execution_id,
+            project_id,
+            step_row_id,
+            step_id,
+        }
+    }
+
+    /// The invoking pipeline execution.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// The invoking execution's persisted immediate parent, if it has one.
+    pub fn parent_execution_id(&self) -> Option<&str> {
+        self.parent_execution_id.as_deref()
+    }
+
+    /// The execution its lineage reaches at a null parent.
+    pub fn root_execution_id(&self) -> &str {
+        &self.root_execution_id
+    }
+
+    /// The project of the invoking execution's row.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// The persisted step execution row that issued the call.
+    pub fn step_row_id(&self) -> i64 {
+        self.step_row_id
+    }
+
+    /// The step's id in the pipeline definition.
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+}
+
+/// The opaque authority of one verified invocation, carried to an in-process call. It
+/// holds a receipt whose type only the gateway can name, so an empty carrier, a carrier
+/// holding any other value, and a context a family builds itself confer nothing.
+#[derive(Clone, Default)]
+pub struct DispatchAuthority(Option<Arc<dyn Any + Send + Sync>>);
+
+impl DispatchAuthority {
+    /// A carrier holding `receipt`.
+    pub fn new<R: Any + Send + Sync>(receipt: R) -> Self {
+        Self(Some(Arc::new(receipt)))
+    }
+
+    /// The receipt, when the carrier holds one of type `R`.
+    pub fn receipt<R: Any + Send + Sync>(&self) -> Option<&R> {
+        self.0.as_deref()?.downcast_ref()
+    }
+}
+
+/// Redacted: a receipt binds a verified credential.
+impl fmt::Debug for DispatchAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DispatchAuthority(..)")
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +269,8 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
+    relay_argument: Option<&'static str>,
+    terminal_control: bool,
     handler: Handler,
 }
 
@@ -131,6 +290,8 @@ impl ToolDefinition {
             output_schema: None,
             context_in_schema,
             read_only: false,
+            relay_argument: None,
+            terminal_control: false,
             handler: Box::new(move |ctx, arguments| {
                 // The registry validates first. Serde can still reject custom
                 // constraints that JSON Schema cannot express.
@@ -159,6 +320,19 @@ impl ToolDefinition {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Marks a call carrying `argument`, whatever its value, as one this handler does not
+    /// serve. The gateway relays such a call whole, before any policy pass or effect.
+    pub fn relay_with(mut self, argument: &'static str) -> Self {
+        self.relay_argument = Some(argument);
+        self
+    }
+
+    /// Classify terminal access in the registry, including read-only access.
+    pub fn terminal_control(mut self, terminal_control: bool) -> Self {
+        self.terminal_control = terminal_control;
         self
     }
 }
@@ -211,6 +385,16 @@ impl RegisteredTool {
     }
     pub fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+    /// Whether a call with `arguments` carries the argument this tool is marked to relay
+    /// with ([`ToolDefinition::relay_with`]).
+    pub fn relays(&self, arguments: &Map<String, Value>) -> bool {
+        self.definition
+            .relay_argument
+            .is_some_and(|argument| arguments.contains_key(argument))
+    }
+    pub fn terminal_control(&self) -> bool {
+        self.definition.terminal_control
     }
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash

@@ -9,8 +9,10 @@ in its own headers.
 
 A case whose request declares a ``multipart`` or raw ``content`` body (``platform_http.py``) is
 checked through ``declared_body_view``: its route must carry no tool call or pipeline run, its
-wire content type must match the declaration, and the send policy then checks a body-less copy,
-so every route, credential and header rule still applies.
+wire content type must match the declaration, and every route, credential and header rule still
+applies. A ``multipart`` body then reaches the send policy whole, which checks it part by part
+(``pilot_policy_multipart``); a ``content`` body, already matched byte for byte, is checked as a
+body-less copy.
 """
 
 from __future__ import annotations
@@ -59,9 +61,10 @@ def declared_body_view(
 ) -> httpx.Request:
     """The request the send policy checks: ``request`` itself, or a body-less copy of it.
 
-    Only a case whose request declares ``multipart`` or ``content`` gets the copy. Such a body is
-    refused on a tool-carrying route, on the pipeline run route and on a method without a body,
-    and when the wire content type (and, for ``content``, the bytes) differ from the declaration.
+    Only a case whose request declares ``content`` gets the copy; a ``multipart`` body is kept,
+    so the send policy checks each part. Either body is refused on a tool-carrying route, on the
+    pipeline run route and on a method without a body, and when the wire content type (and, for
+    ``content``, the bytes) differ from the declaration.
     """
     form = platform_http.declared_body_form(case)
     if form is None:
@@ -88,6 +91,8 @@ def declared_body_view(
         raise pilot_policy.SendRefusedError(
             f"{name}: the wire body differs from its declared {form}"
         )
+    if form == "multipart":
+        return request
     return httpx.Request(method, request.url, headers=request.headers)
 
 

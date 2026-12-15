@@ -10,8 +10,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -160,12 +162,17 @@ class RuleTriggerEvent(str, Enum):
     TEAMMATE_IDLE = "teammate_idle"
     INSTRUCTIONS_LOADED = "instructions_loaded"
     CONFIG_CHANGE = "config_change"
+    CONFIG_PATCH_AUTHORIZATION = "config_patch_authorization"
     CWD_CHANGED = "cwd_changed"
     FILE_CHANGED = "file_changed"
     WORKTREE_CREATE = "worktree_create"
     WORKTREE_REMOVE = "worktree_remove"
     ELICITATION = "elicitation"
     ELICITATION_RESULT = "elicitation_result"
+
+
+# Python preserves these effects in stored rules without executing them.
+PYTHON_SCHEMA_ONLY_RULE_EFFECT_TYPES = frozenset({"set_tool_scope"})
 
 
 class RuleEffect(BaseModel):
@@ -189,6 +196,7 @@ class RuleEffect(BaseModel):
         "load_skill",
         "run_command",
         "proxy_hook",
+        "set_tool_scope",
     ]
 
     # Per-effect condition (gates this individual effect within a multi-effect rule)
@@ -274,6 +282,16 @@ class RuleEffect(BaseModel):
     # proxy_hook — trusted synchronous input transformation resolved internally.
     handler: str | None = None
 
+    # Retained for native dispatch. Python does not execute this effect.
+    scope: Literal["restrict", "visible_global"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_effect(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.scope is None:
+            data.pop("scope", None)
+        return data
+
     @classmethod
     def variable_write_targets(cls, effect: Mapping[str, Any]) -> list[str]:
         """Enumerate target names from the writer fields declared on this model.
@@ -306,6 +324,7 @@ class RuleEffect(BaseModel):
             "load_skill": ("skill",),
             "run_command": ("command",),
             "proxy_hook": ("handler",),
+            "set_tool_scope": ("scope",),
         }
         missing = [
             field_name
@@ -396,6 +415,9 @@ class RuleEffect(BaseModel):
 
         # Post-init precedes after-model validators. Reject this invalid contract
         # before advisory irrelevant-field warnings can obscure its ValidationError.
+        if self.type != "set_tool_scope" and "scope" in self.model_fields_set:
+            raise ValueError("scope is only valid on set_tool_scope effects")
+
         if self.recovery_when is not None and self.type != "block":
             raise ValueError("recovery_when is only valid on block effects")
 
@@ -449,6 +471,7 @@ class RuleEffect(BaseModel):
                 *selector_fields,
             },
             "proxy_hook": {"handler", "timeout_seconds", *selector_fields},
+            "set_tool_scope": {"scope", *selector_fields},
         }
         # Fields with non-None defaults that shouldn't trigger warnings
         _default_skip = {

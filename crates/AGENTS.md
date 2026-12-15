@@ -278,9 +278,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   admission. Add a constructor there at the step's group position in the loop
   inventory and take any counter owned by the step. An entry whose `family` is set
   binds only when that family's backend resolves Native in this process
-  (`BackendSupervisor::with_native_families`, from serve's activation plan); under
-  Proxy or Compare it stays unbound, admission leaves the step in the Python
-  segment, and Python stays its sole owner. An entry with `hub_only` binds only when
+  (`BackendSupervisor::with_native_families`, from serve's activation plan) and the
+  cut it declares with `.cut(id, predicate)` is active. Otherwise, including when it
+  declares no cut, it stays unbound, admission leaves the step in the Python
+  segment, and Python stays its sole owner. An entry with no family binds unless it
+  declares an inactive cut. An entry with `hub_only` binds only when
   the lease is a hub; on a node the worker keeps it the same way. The generation's exchange
   client drains before worker stop. OBS reads `Registry::statuses`, including the
   per-segment bound on finish-time estimation. Node-mode timer work uses the
@@ -305,8 +307,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - Dormancy. A family ships with `default_backend` returning `Proxy`, and no runtime
   switch turns it on. Its checkpoint's activation commit changes the compiled
   default to `Native`; the change reaches a daemon only through `gobby cutover`, and
-  rollback restores an earlier binary generation (`docs/guides/configuration.md`,
-  Family activation and rollback). `front_door.routes` is a harness and
+  a misbehaving family takes a fix forward, while restoring an earlier binary
+  generation runs only on the operator's word (`docs/guides/configuration.md`,
+  Family activation and rollback, whose First activation subsection is the
+  procedure each family repeats). `front_door.routes` is a harness and
   isolated-test override, not an operator switch.
 - Freeze. The seam's production files are frozen: the `### Frozen files` list in
   the `seam-contract` kept block of `docs/port/record.md` (section Frozen seam

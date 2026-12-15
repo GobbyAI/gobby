@@ -586,7 +586,7 @@ async def _resume_dead_handoff_dispatches(runner: GobbyRunner) -> None:
         logger.warning("Failed resuming dead handoff dispatches", exc_info=True)
 
 
-def _schedule_workflow_skill_prewarm(runner: GobbyRunner) -> None:
+def _schedule_workflow_skill_prewarm(runner: GobbyRunner) -> asyncio.Task[None] | None:
     server = getattr(runner, "http_server", None)
     services = getattr(server, "services", None)
     hook_manager = getattr(server, "_hook_manager", None)
@@ -598,7 +598,7 @@ def _schedule_workflow_skill_prewarm(runner: GobbyRunner) -> None:
             services is not None,
             engine is not None,
         )
-        return
+        return None
 
     task = create_background_task(engine.prewarm_skill_scripts(project_id=services.project_id))
 
@@ -614,6 +614,7 @@ def _schedule_workflow_skill_prewarm(runner: GobbyRunner) -> None:
             )
 
     task.add_done_callback(report)
+    return task
 
 
 def _start_websocket_server(runner: GobbyRunner, tracker: StartupTracker | None) -> None:

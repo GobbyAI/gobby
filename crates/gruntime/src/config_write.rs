@@ -18,7 +18,7 @@ use crate::validation::candidate::{
 use crate::validation::{Resolved, ValueError, carrier, validate_value};
 
 /// The largest integer JSON readers in every language hold exactly.
-const MAX_REVISION: i64 = (1 << 53) - 1;
+pub(crate) const MAX_REVISION: i64 = (1 << 53) - 1;
 
 /// The keys only an embedding switch changes.
 const EMBEDDING_STRUCTURE: [&str; 5] = [
@@ -29,6 +29,8 @@ const EMBEDDING_STRUCTURE: [&str; 5] = [
     "ai.embeddings.query_prefix",
 ];
 const EMBEDDING_JOURNAL: &str = "ai.embeddings.switch_run";
+/// The canonical secret of `ai.embeddings.api_key`.
+const EMBEDDING_SECRET: &str = "embeddings_api_key";
 /// The proof an embedding switch leaves when it completes.
 const EMBEDDING_COMPLETED: &str = "ai.embeddings.completed_switch";
 
@@ -193,6 +195,32 @@ pub async fn locked_snapshot(
     })
 }
 
+pub(crate) async fn compare_snapshot(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+) -> Result<Snapshot, ConfigWriteError> {
+    let row = tx
+        .query_one("SELECT revision FROM config_state WHERE id = true", &[])
+        .await?;
+    let revision = row.try_get(0).map_err(TransactionError::from)?;
+    Ok(Snapshot {
+        revision,
+        stored: read_stored(tx, store, revision).await?,
+    })
+}
+
+/// Validates an unscoped public PATCH against a read-only snapshot.
+pub(crate) async fn compare_patch(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    patch: &ConfigPatch,
+    snapshot: &Snapshot,
+) -> Result<BTreeSet<String>, ConfigWriteError> {
+    check_overlap(patch)?;
+    let (_, changed) = plan_patch(tx, store, patch, &snapshot.stored, false, None).await?;
+    Ok(changed)
+}
+
 /// Applies `write` for the embedding switch `switch`, or for any other writer.
 async fn apply(
     tx: &Transaction<'_>,
@@ -214,10 +242,8 @@ async fn apply(
         patch.to_mut().unset.extend(unnamed);
     }
     let patch = patch.as_ref();
-    admit(patch, &stored, switch)?;
-    let secrets = named_secrets(tx, store, patch, &stored).await;
-    let accepted = validate_candidate(patch, &stored, secrets, write.allow_internal)?;
-    let changed = effective_changes(patch, &accepted, &stored)?;
+    let (accepted, changed) =
+        plan_patch(tx, store, patch, &stored, write.allow_internal, switch).await?;
     if changed.is_empty() {
         return Ok(Committed { revision, changed });
     }
@@ -247,6 +273,21 @@ async fn apply(
     })
 }
 
+async fn plan_patch(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    patch: &ConfigPatch,
+    stored: &StoredConfig,
+    allow_internal: bool,
+    switch: Option<&str>,
+) -> Result<(Accepted, BTreeSet<String>), ConfigWriteError> {
+    admit(patch, stored, switch)?;
+    let secrets = named_secrets(tx, store, patch, stored).await;
+    let accepted = validate_candidate(patch, stored, secrets, allow_internal)?;
+    let changed = effective_changes(patch, &accepted, stored)?;
+    Ok((accepted, changed))
+}
+
 /// What is wrong with the request whatever is stored.
 fn check_request(write: &ConfigWrite<'_>) -> Result<(), ConfigWriteError> {
     if write
@@ -264,14 +305,17 @@ fn check_request(write: &ConfigWrite<'_>) -> Result<(), ConfigWriteError> {
             None,
         ));
     }
-    let values: BTreeSet<&String> = write.patch.values.iter().map(|(key, _)| key).collect();
-    let secrets: BTreeSet<&String> = write.patch.secrets.iter().map(|(key, _)| key).collect();
+    check_overlap(write.patch)
+}
+
+fn check_overlap(patch: &ConfigPatch) -> Result<(), ConfigWriteError> {
+    let values: BTreeSet<&String> = patch.values.iter().map(|(key, _)| key).collect();
+    let secrets: BTreeSet<&String> = patch.secrets.iter().map(|(key, _)| key).collect();
     let overlap: BTreeSet<&String> = values
         .intersection(&secrets)
         .copied()
         .chain(
-            write
-                .patch
+            patch
                 .unset
                 .iter()
                 .filter(|key| values.contains(key) || secrets.contains(key)),
@@ -444,25 +488,57 @@ fn admit(
     {
         return Ok(());
     }
-    let active = active_switch(stored)?;
+    let active = journal_run(stored.value(EMBEDDING_JOURNAL))?;
     if active == switch {
         return Ok(());
     }
-    Err(ConfigWriteError::Blocked(match (active, switch) {
-        (Some(run), None) => {
-            format!("Embedding switch {run} is active; config mutation is blocked")
-        }
-        (active, switch) => format!(
+    Err(match (active, switch) {
+        (Some(run), None) => held_by(run),
+        (active, switch) => ConfigWriteError::Blocked(format!(
             "Embedding switch owner mismatch: expected {}, got {}",
             active.unwrap_or("none"),
             switch.unwrap_or("none")
-        ),
-    }))
+        )),
+    })
 }
 
-/// The run that owns the stored journal.
-fn active_switch(stored: &StoredConfig) -> Result<Option<&str>, ConfigWriteError> {
-    let run = match stored.value(EMBEDDING_JOURNAL) {
+/// Takes the mutation lock for a write of the secret `name`, which is normalized. Refuses
+/// the embedding API key's secret while a switch's journal holds it. Reads no other row.
+pub(crate) async fn admit_secret(tx: &Transaction<'_>, name: &str) -> Result<(), ConfigWriteError> {
+    tx.acquire_lock(&ConfigMutation).await?;
+    if name != EMBEDDING_SECRET {
+        return Ok(());
+    }
+    let Some(row) = tx
+        .query_opt(
+            "SELECT value FROM config_store WHERE key = $1 FOR UPDATE",
+            &[&EMBEDDING_JOURNAL],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let text: String = row.try_get(0).map_err(TransactionError::from)?;
+    let journal = json::parse(text.as_bytes()).map_err(|_| malformed_journal())?;
+    match journal_run(Some(&journal))? {
+        None => Ok(()),
+        Some(run) => Err(held_by(run)),
+    }
+}
+
+fn held_by(run: &str) -> ConfigWriteError {
+    ConfigWriteError::Blocked(format!(
+        "Embedding switch {run} is active; config mutation is blocked"
+    ))
+}
+
+fn malformed_journal() -> ConfigWriteError {
+    ConfigWriteError::Blocked("Malformed embedding switch journal".to_string())
+}
+
+/// The run that owns the stored `journal`.
+fn journal_run(journal: Option<&Json>) -> Result<Option<&str>, ConfigWriteError> {
+    let run = match journal {
         None | Some(Json::Null) => return Ok(None),
         Some(Json::Object(entries)) => entries.iter().find_map(|(name, value)| match value {
             // `unknown` is what Python calls a run it cannot read.
@@ -473,8 +549,7 @@ fn active_switch(stored: &StoredConfig) -> Result<Option<&str>, ConfigWriteError
         }),
         Some(_) => None,
     };
-    run.map(Some)
-        .ok_or_else(|| ConfigWriteError::Blocked("Malformed embedding switch journal".to_string()))
+    run.map(Some).ok_or_else(malformed_journal)
 }
 
 /// The secrets the patch newly points keys at, by normalized name. One that cannot be read
@@ -555,7 +630,7 @@ fn effective_changes(
 }
 
 /// The config model's declared default: what the classifier gives a key with no row.
-fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
+pub(crate) fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
     let nothing_stored = CapturedConfig {
         revision: 0,
         rows: Vec::new(),

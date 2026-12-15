@@ -1,5 +1,5 @@
 //! Compare a proxied handshake or managed challenge without issuing a second PostgreSQL
-//! credential.
+//! credential, and a proxied write against the state Python left.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use crate::handshake::{
 use crate::managed::{CurrentBinding, current_binding};
 use crate::secrets::SecretStore;
 use crate::{HANDSHAKE_PATH, RuntimeState, claims_managed_challenge};
+use crate::{preview, prompts, secret_routes};
 
 const GENERATION: &str = "/grant/capabilities/postgres/credential_generation";
 
@@ -65,6 +66,14 @@ pub(crate) async fn check(
         check_challenge(state, parts, request, status, response).await
     } else if parts.method == Method::POST && parts.uri.path() == HANDSHAKE_PATH {
         check_handshake(state, parts, request, status, response).await
+    } else if secret_routes::is_deletion(parts) {
+        Ok(secret_routes::check_deleted(state, &parts.uri, status).await)
+    } else if secret_routes::is_save(parts) {
+        Ok(secret_routes::check_saved(state, parts, request, status, response).await)
+    } else if prompts::is_write(parts) {
+        Ok(prompts::check_proxied(state, parts, request, status, response).await)
+    } else if preview::is_preview(parts) {
+        Ok(preview::check_proxied(state, parts, request, status, response).await)
     } else {
         Ok(ProxiedCheck::Skipped)
     };
@@ -334,9 +343,14 @@ async fn binding(state: &RuntimeState, pool: &Pool, execution: &str) -> Option<C
     current_binding(pool, machine, execution).await.ok()?
 }
 
-// Mirrors compare's pointer-only JSON traversal. Inputs are typed grant fields,
-// so neither arbitrary response keys nor credential values enter the diagnostic.
-fn first_difference(expected: &Value, actual: &Value, pointer: String) -> Option<String> {
+// Mirrors compare's pointer-only JSON traversal. The grant checks pass typed grant
+// fields, so neither arbitrary response keys nor credential values enter the
+// diagnostic; the preview check reports a member only Python answered at its object.
+pub(crate) fn first_difference(
+    expected: &Value,
+    actual: &Value,
+    pointer: String,
+) -> Option<String> {
     match (expected, actual) {
         (Value::Object(expected), Value::Object(actual)) => {
             let keys: BTreeSet<&String> = expected.keys().chain(actual.keys()).collect();

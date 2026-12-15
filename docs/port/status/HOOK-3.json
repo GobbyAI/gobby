@@ -1,0 +1,15 @@
+{
+  "chunk": "HOOK-3",
+  "rows": [
+    {
+      "row": "HTTP POST /api/nodes/hooks/replay",
+      "status": "partial",
+      "evidence": "red c8387a9cdc47788902304a1095d66fcded40a359 (6a) and red 5c9909347d3754e621c199e23b437b1b2329e691 (6b), run order 192: 6 run, 2 passed, 4 failed, 0 skipped. Green 7 is split under coordinator ruling 829e3e00. 7a is the node door's unreadable-body refusal in crates/gdaemon/src/nodes/hooks/ingress.rs, run alone (expected 6 run, 3 passed, 3 failed). 7b is native replay and receipts in crates/gingress/src/{node_hooks,replay_decision,receipt_store}.rs; its six-of-six run follows green 3, which adds the hooks family and the gingress module lines. test cargo test --locked --offline -p gobby-daemon --test suite hooks_node::"
+    },
+    {
+      "row": "HTTP POST /api/nodes/receipts",
+      "status": "partial",
+      "evidence": "red c8387a9cdc47788902304a1095d66fcded40a359 (6a) and red 5c9909347d3754e621c199e23b437b1b2329e691 (6b), run order 192: 6 run, 2 passed, 4 failed, 0 skipped. Green 7 is split under coordinator ruling 829e3e00. 7a is the node door's unreadable-body refusal in crates/gdaemon/src/nodes/hooks/ingress.rs, run alone (expected 6 run, 3 passed, 3 failed). 7b is native replay and receipts in crates/gingress/src/{node_hooks,replay_decision,receipt_store}.rs; its six-of-six run follows green 3, which adds the hooks family and the gingress module lines. test cargo test --locked --offline -p gobby-daemon --test suite hooks_node::"
+    }
+  ]
+}

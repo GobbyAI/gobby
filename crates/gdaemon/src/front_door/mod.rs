@@ -8,14 +8,19 @@ pub mod challenge;
 pub mod claims;
 pub mod compare;
 pub mod cors;
+pub(crate) mod files_owner;
 pub mod health;
+pub mod hook_execution;
+pub mod hook_runtime;
 pub mod internal_call;
+pub(crate) mod peer_identity;
 pub mod pre_proof;
 pub mod proxy;
 pub mod registry;
 pub mod relay;
 pub mod request_path;
 pub mod routes;
+pub mod sessions;
 pub mod surfaces;
 #[cfg(unix)]
 pub mod terminal_api;
@@ -35,6 +40,8 @@ use axum::body::Body;
 use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
+#[cfg(unix)]
+use gobby_projects::files_owner::AttachmentRoute;
 
 use health::BackendState;
 use proxy::ProxyClient;
@@ -283,6 +290,18 @@ impl FrontDoor {
                 }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await
+                } else if node.serves_chat_history
+                    && decoded.round_trips()
+                    && let Some(delete) = gobby_chat::CHAT.node_history_delete(peer.ip(), &request)
+                    && let Some(owner) =
+                        files_owner::VerifiedHistoryOwner::verify(&node.relay, request.headers())
+                            .await
+                {
+                    delete.forward(&owner).await
+                } else if node.serves_attachments
+                    && let Some(route) = AttachmentRoute::of(request.method(), path)
+                {
+                    gobby_projects::files_owner::relay(&node.relay, route, request).await
                 } else {
                     node.relay.forward(request).await
                 };

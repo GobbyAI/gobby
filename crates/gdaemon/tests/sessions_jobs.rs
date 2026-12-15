@@ -1,0 +1,610 @@
+//! The owned session expiry steps as native steps: their fence, their settings, the real
+//! terminal read and the driver's failure rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gobby_core::family::ConfigEpoch;
+use gobby_core::process_identity::process_birth_identity;
+use gobby_core::write_fence::WriteFence;
+use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
+use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext};
+use gobby_daemon::periodic::{
+    self, AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, steps,
+};
+use gobby_daemon::sessions_jobs::expiry_steps;
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::jobs::ExpiryStep;
+use gobby_sessions::mutate::StatusSink;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
+
+use crate::fixture_database;
+
+const CASES: &str = include_str!("../../../tests/contracts/sessions_3b/cases/jobs.json");
+const DEPLOYMENT: &str = "expiry-fixture-deployment";
+const EPOCH: i64 = 2;
+const PROJECT: Uuid = Uuid::from_u128(0x3200_0000_0000_4000_8000_0000_0000_0002);
+const MACHINE: Uuid = Uuid::from_u128(0x3200_0000_0000_4000_8000_0000_0000_0004);
+const REMOTE: Uuid = Uuid::from_u128(0x3200_0000_0000_4000_8000_0000_0000_0005);
+/// How long a test waits for another task or backend before it fails.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+type Sent = Arc<Mutex<Vec<StatusEffects>>>;
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+async fn seed_world(client: &Client) {
+    client
+        .batch_execute(&format!(
+            "INSERT INTO deployment_runtime
+                 (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('{DEPLOYMENT}', {EPOCH}, 'fixture-signing-placeholder');
+             INSERT INTO users (id, email, name, password_hash)
+             VALUES ('{PROJECT}', 'expiry@example.test', 'Synthetic', 'synthetic');
+             INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ('{MACHINE}', 'expiry', '{PROJECT}'),
+                    ('{REMOTE}', 'expiry-remote', '{PROJECT}');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project');"
+        ))
+        .await
+        .unwrap();
+}
+
+/// Seeds one terminal session from the recording's row shape.
+async fn seed_session(client: &Client, row: &Value, context: Option<Value>) -> Uuid {
+    let id = Uuid::new_v4();
+    let age = |key: &str| row[key].as_f64().unwrap_or(0.0);
+    let messages = row["message_count"]
+        .as_i64()
+        .and_then(|count| i32::try_from(count).ok())
+        .unwrap_or(0);
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, project_id, status, source,
+                 message_count, terminal_context, updated_at, last_activity)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4::text::uuid, $5, $6, $7,
+                 $8::text::jsonb,
+                 now() - $9::float8 * interval '1 minute',
+                 now() - $10::float8 * interval '1 minute')",
+            &[
+                &id.to_string(),
+                &row["name"].as_str(),
+                &MACHINE.to_string(),
+                &PROJECT.to_string(),
+                &row["status"].as_str(),
+                &row["source"].as_str().unwrap_or("claude"),
+                &messages,
+                &context.map(|context| context.to_string()),
+                &age("updated_minutes_ago"),
+                &age("last_activity_minutes_ago"),
+            ],
+        )
+        .await
+        .unwrap();
+    id
+}
+
+/// Every session's status by external ID.
+async fn statuses(client: &Client) -> BTreeMap<String, String> {
+    client
+        .query("SELECT external_id, status FROM sessions", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+fn config(values: Value) -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(values.as_object().unwrap().clone()),
+    }
+}
+
+/// The adapter's steps under `epoch`, each with its segment.
+fn native_steps(
+    url: &str,
+    epoch: i64,
+    home: &Path,
+    config: &watch::Receiver<ConfigEpoch>,
+    sent: &Sent,
+) -> Vec<(SegmentSpec, Arc<dyn NativeStep>)> {
+    let fence = WriteFence::new(DEPLOYMENT, epoch);
+    let context = NativeContext {
+        database_url: url,
+        home,
+        fence: Some(&fence),
+        family: None,
+        clock: None,
+    };
+    let sent = Arc::clone(sent);
+    let sink: StatusSink = Arc::new(move |effects| sent.lock().unwrap().push(effects));
+    expiry_steps(&context, config, &sink).expect("construct the expiry steps")
+}
+
+fn pick(steps: &[(SegmentSpec, Arc<dyn NativeStep>)], wanted: ExpiryStep) -> Arc<dyn NativeStep> {
+    let (_, native) = steps
+        .iter()
+        .find(|(segment, _)| {
+            matches!(segment, SegmentSpec::Native { step, .. } if step == wanted.name())
+        })
+        .expect("an owned step");
+    Arc::clone(native)
+}
+
+async fn run(native: &Arc<dyn NativeStep>) -> NativeOutcome {
+    let (_stop, receiver) = watch::channel(false);
+    native.run(NativeStop(receiver)).await
+}
+
+/// Waits until `sql`, one boolean, turns true.
+async fn wait_for(client: &Client, sql: &str) {
+    tokio::time::timeout(PATIENCE, async {
+        while !client.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never true: {sql}"));
+}
+
+#[tokio::test]
+async fn expiry_cancellation_and_dormancy_match_registry() {
+    // The Proxy inventory still leaves the expiry pass with Python.
+    let groups = steps::groups();
+    let expire = groups
+        .iter()
+        .find(|group| group.group == "session-expire")
+        .expect("the expiry group");
+    let Some(SegmentSpec::Python { steps: python }) = expire.segments.first() else {
+        panic!("Python owns the first segment");
+    };
+    for step in ExpiryStep::ALL {
+        let name = match step {
+            ExpiryStep::ExpiredVariables => "expired-session-state",
+            step => step.name(),
+        };
+        assert!(python.iter().any(|held| held == name), "{name}");
+    }
+
+    assert!(
+        NATIVE_STEPS
+            .iter()
+            .all(|entry| entry.step != ExpiryStep::ExpiredVariables.name())
+    );
+    for step in ExpiryStep::ALL
+        .into_iter()
+        .filter(|step| *step != ExpiryStep::ExpiredVariables)
+    {
+        let name = step.name();
+        let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.step == name);
+        let entry = entries
+            .next()
+            .unwrap_or_else(|| panic!("missing native entry for {name}"));
+        assert!(
+            entries.next().is_none(),
+            "duplicate native entry for {name}"
+        );
+        assert_eq!(entry.group, "session-expire", "{name}");
+        assert_eq!(entry.family, Some("sessions"), "{name}");
+        assert_eq!(
+            entry.cut.as_ref().map(|cut| cut.id),
+            Some("CP-WAVE2-CUT"),
+            "{name}"
+        );
+        assert!(entry.hub_only, "{name} must be hub-only");
+    }
+
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let idle = json!({"name": "quiet", "status": "active", "message_count": 1,
+                      "last_activity_minutes_ago": 31});
+    seed_session(&client, &idle, None).await;
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let at = |epoch| native_steps(database.url(), epoch, home.path(), &receiver, &sent);
+    let only = |status: &str| BTreeMap::from([("quiet".to_owned(), status.to_owned())]);
+
+    // A replaced lease commits nothing and sends nothing.
+    let stale = run(&pick(&at(EPOCH - 1), ExpiryStep::IdleInactive)).await;
+    assert!(!stale.ok, "a stale lease must refuse the step");
+    assert_eq!(statuses(&client).await, only("active"));
+    assert!(sent.lock().unwrap().is_empty());
+
+    // Neither does a run that is cancelled while it waits for a row.
+    let current = pick(&at(EPOCH), ExpiryStep::IdleInactive);
+    let locker = connect(database.url()).await;
+    locker
+        .batch_execute("BEGIN; SELECT 1 FROM sessions FOR UPDATE")
+        .await
+        .unwrap();
+    let blocked = Arc::clone(&current);
+    let task = tokio::spawn(async move { run(&blocked).await });
+    wait_for(
+        &client,
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+    )
+    .await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    wait_for(
+        &client,
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+               AND backend_type = 'client backend' AND state <> 'idle')",
+    )
+    .await;
+    assert_eq!(statuses(&client).await, only("active"));
+    assert!(sent.lock().unwrap().is_empty());
+
+    // The current lease commits the same step.
+    let outcome = run(&current).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(statuses(&client).await, only("idle"));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn expiry_steps_read_settings_and_machine_on_each_run() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let quiet = json!({"name": "quiet", "status": "active", "message_count": 1,
+                       "last_activity_minutes_ago": 20});
+    seed_session(&client, &quiet, None).await;
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this process's birth")
+        .created_at;
+    let stale = |name: &str| {
+        json!({"name": name, "status": "paused", "message_count": 1,
+               "last_activity_minutes_ago": 180})
+    };
+    let running = json!({"parent_pid": pid, "parent_create_time": started});
+    seed_session(&client, &stale("running"), Some(running)).await;
+    seed_session(&client, &stale("gone"), None).await;
+
+    let home = tempfile::tempdir().unwrap();
+    let (publish, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let sweep = async || {
+        for step in [ExpiryStep::IdleInactive, ExpiryStep::StaleSessions] {
+            let outcome = run(&pick(&steps, step)).await;
+            assert!(outcome.ok, "{:?}", outcome.error);
+        }
+        statuses(&client).await
+    };
+    let expected = |quiet: &str, running: &str, gone: &str| {
+        BTreeMap::from(
+            [("quiet", quiet), ("running", running), ("gone", gone)]
+                .map(|(name, status)| (name.to_owned(), status.to_owned())),
+        )
+    };
+
+    // Unset keys mean Python's defaults, 30 minutes and 24 hours.
+    assert_eq!(sweep().await, expected("active", "paused", "paused"));
+
+    // A later revision and a later machine identity reach the next run.
+    publish.send_replace(config(json!({
+        "session_lifecycle.active_session_pause_minutes": 10,
+        "session_lifecycle.stale_session_timeout_hours": 2,
+    })));
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    assert_eq!(sweep().await, expected("idle", "paused", "expired"));
+
+    // Another machine's identity vouches for nothing here.
+    std::fs::write(home.path().join("machine_id"), REMOTE.to_string()).unwrap();
+    assert_eq!(sweep().await, expected("idle", "expired", "expired"));
+}
+
+#[tokio::test]
+async fn orphaned_handoffs_follow_the_terminals_table() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let cases: Value = serde_json::from_str(CASES).unwrap();
+    let case = &cases["expiry.released_handoff_only"];
+    let request = &case["request"];
+    let terminals: BTreeMap<&str, Uuid> = request["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap(), Uuid::new_v4()))
+        .collect();
+    let mut sessions = BTreeMap::new();
+    for row in request["sessions"].as_array().unwrap() {
+        let context = row["terminal_context"]["gobby_terminal"]
+            .as_str()
+            .map(|name| json!({"gobby_terminal_id": terminals[name]}));
+        let id = seed_session(&client, row, context).await;
+        sessions.insert(row["name"].as_str().unwrap(), id);
+    }
+    for row in request["terminals"].as_array().unwrap() {
+        let name = row["name"].as_str().unwrap();
+        let machine = if row["machine"] == "remote" {
+            REMOTE
+        } else {
+            MACHINE
+        };
+        let session = row["session"].as_str().map(|name| sessions[name]);
+        client
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, machine_id, project_id,
+                     spawn_key, session_id)
+                 VALUES ($1::text::uuid, 'native', 'gobby', $2, $3::text::uuid, $4::text::uuid,
+                     $5, $6::text::uuid)",
+                &[
+                    &terminals[name].to_string(),
+                    &row["state"].as_str(),
+                    &machine.to_string(),
+                    &PROJECT.to_string(),
+                    &name,
+                    &session.map(|id| id.to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    // A context that names no terminal ID is not released, and it fails nothing.
+    let malformed = json!({"name": "synthetic-malformed", "status": "awaiting_handoff",
+                           "updated_minutes_ago": 45});
+    let context = json!({"gobby_terminal_id": "synthetic-not-an-id"});
+    seed_session(&client, &malformed, Some(context)).await;
+
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let outcome = run(&pick(&steps, ExpiryStep::OrphanedHandoffs)).await;
+
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let body = &case["response"]["body"];
+    let mut expected = body["state"]["sessions"].clone();
+    expected["synthetic-malformed"] = json!("awaiting_handoff");
+    assert_eq!(json!(statuses(&client).await), expected);
+    let released: BTreeSet<Uuid> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|effects| effects.session_id)
+        .collect();
+    let recorded: BTreeSet<Uuid> = body["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|transition| sessions[transition[0].as_str().unwrap()])
+        .collect();
+    assert_eq!(released, recorded);
+}
+
+/// The last scope of the group: it reports that the iteration reached it.
+struct LaterScope(mpsc::UnboundedSender<()>);
+
+impl NativeStep for LaterScope {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let _ = self.0.send(());
+        Box::pin(async {
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+                count: None,
+            }
+        })
+    }
+}
+
+/// One row per owned step, named after the step, that only that step may change.
+async fn seed_work(client: &Client) {
+    client
+        .batch_execute("TRUNCATE sessions, synthetic_fault CASCADE")
+        .await
+        .unwrap();
+    for step in ExpiryStep::ALL {
+        let mut row = match step {
+            ExpiryStep::IdleInactive => {
+                json!({"status": "active", "message_count": 3, "last_activity_minutes_ago": 31})
+            }
+            ExpiryStep::OrphanedHandoffs => {
+                json!({"status": "awaiting_handoff", "message_count": 3, "updated_minutes_ago": 45})
+            }
+            ExpiryStep::ExpiredVariables => {
+                json!({"status": "expired", "message_count": 3, "updated_minutes_ago": 1560})
+            }
+            ExpiryStep::StaleSessions => {
+                json!({"status": "paused", "message_count": 3, "last_activity_minutes_ago": 1441})
+            }
+            ExpiryStep::EmptySessions => {
+                json!({"status": "paused", "message_count": 0, "last_activity_minutes_ago": 121})
+            }
+            ExpiryStep::PruneEmpty => {
+                json!({"status": "expired", "message_count": 0, "updated_minutes_ago": 120})
+            }
+        };
+        row["name"] = json!(step.name());
+        let id = seed_session(client, &row, None).await;
+        if step == ExpiryStep::ExpiredVariables {
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables)
+                     VALUES ($1::text::uuid, '{}')",
+                    &[&id.to_string()],
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The owned steps whose row changed, in pass order.
+async fn completed(client: &Client) -> Vec<&'static str> {
+    let statuses = statuses(client).await;
+    let variables: i64 = client
+        .query_one("SELECT count(*) FROM session_variables", &[])
+        .await
+        .unwrap()
+        .get(0);
+    ExpiryStep::ALL
+        .into_iter()
+        .filter(|step| {
+            let status = statuses.get(step.name()).map(String::as_str);
+            match step {
+                ExpiryStep::IdleInactive => status == Some("idle"),
+                ExpiryStep::ExpiredVariables => variables == 0,
+                ExpiryStep::PruneEmpty => status.is_none(),
+                ExpiryStep::OrphanedHandoffs
+                | ExpiryStep::StaleSessions
+                | ExpiryStep::EmptySessions => status == Some("expired"),
+            }
+        })
+        .map(ExpiryStep::name)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_expiry_step_skips_only_its_later_siblings() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    // The row named in synthetic_fault refuses every change.
+    client
+        .batch_execute(
+            "CREATE TABLE synthetic_fault (step text NOT NULL);
+             CREATE FUNCTION synthetic_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE owner uuid;
+             BEGIN
+                 IF TG_TABLE_NAME = 'sessions' THEN
+                     owner := OLD.id;
+                 ELSE
+                     owner := OLD.session_id;
+                 END IF;
+                 IF EXISTS (SELECT 1 FROM sessions s
+                            JOIN synthetic_fault f ON f.step = s.external_id
+                            WHERE s.id = owner) THEN
+                     RAISE EXCEPTION 'synthetic fault';
+                 END IF;
+                 IF TG_OP = 'DELETE' THEN
+                     RETURN OLD;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER synthetic_fault BEFORE UPDATE OR DELETE ON sessions
+                 FOR EACH ROW EXECUTE FUNCTION synthetic_fault();
+             CREATE TRIGGER synthetic_fault BEFORE DELETE ON session_variables
+                 FOR EACH ROW EXECUTE FUNCTION synthetic_fault();",
+        )
+        .await
+        .unwrap();
+    let cases: Value = serde_json::from_str(CASES).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+
+    for (case, fault) in [
+        ("expiry.owned_step_order", None),
+        ("expiry.idle_failure", Some(ExpiryStep::IdleInactive)),
+        (
+            "expiry.orphan_handoff_failure",
+            Some(ExpiryStep::OrphanedHandoffs),
+        ),
+        (
+            "expiry.guarded_variable_deletion_failure",
+            Some(ExpiryStep::ExpiredVariables),
+        ),
+        ("expiry.stale_failure", Some(ExpiryStep::StaleSessions)),
+        (
+            "expiry.empty_expiry_failure",
+            Some(ExpiryStep::EmptySessions),
+        ),
+        ("expiry.empty_prune_failure", Some(ExpiryStep::PruneEmpty)),
+    ] {
+        seed_work(&client).await;
+        if let Some(step) = fault {
+            client
+                .execute(
+                    "INSERT INTO synthetic_fault (step) VALUES ($1)",
+                    &[&step.name()],
+                )
+                .await
+                .unwrap();
+        }
+        let sent = Sent::default();
+        let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+        let (reached, mut iterations) = mpsc::unbounded_channel();
+        let mut segments: Vec<SegmentSpec> =
+            steps.iter().map(|(segment, _)| segment.clone()).collect();
+        segments.push(SegmentSpec::Native {
+            step: "synthetic-later-scope".to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "synthetic-later".to_owned(),
+        });
+        let registry = Arc::new(Registry::new(vec![GroupSpec {
+            group: "synthetic-expire".to_owned(),
+            // Starts at lease entry, with no worker schedule to agree with.
+            origin: GroupOrigin::LeaseNative,
+            segments,
+            slots: Vec::new(),
+            node_slots: None,
+            hub_only: false,
+            iteration_timeout: None,
+            cadence: Cadence {
+                first_run: Duration::ZERO,
+                next: Duration::from_secs(3600),
+            },
+        }]));
+        for (segment, native) in steps {
+            let SegmentSpec::Native { step, .. } = segment else {
+                panic!("an owned step is native");
+            };
+            registry.bind_native(&step, native).expect("bind the step");
+        }
+        registry
+            .bind_native("synthetic-later-scope", Arc::new(LaterScope(reached)))
+            .expect("bind the later scope");
+        let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+            .expect("Rust mode starts the periodic driver");
+        tokio::time::timeout(PATIENCE, iterations.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the later scope never ran"))
+            .expect("the later scope reports once");
+        driver.drain().await;
+
+        let recorded: Vec<&str> = cases[case]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect["failed"] == false)
+            .filter_map(|effect| match effect["step"].as_str()? {
+                "expired-session-state" => Some(ExpiryStep::ExpiredVariables.name()),
+                step => ExpiryStep::ALL
+                    .into_iter()
+                    .map(ExpiryStep::name)
+                    .find(|owned| *owned == step),
+            })
+            .collect();
+        assert_eq!(completed(&client).await, recorded, "{case}");
+    }
+}

@@ -138,7 +138,7 @@ pub fn check(
                 short(&base)
             ));
         }
-        check_status(root, chunk_id, &owned, &commits, &mut refusals)?;
+        check_status(root, &base, chunk_id, &owned, &commits, &mut refusals)?;
     }
 
     for refusal in &refusals {
@@ -446,6 +446,7 @@ fn describe(version: Option<&toml::Value>) -> String {
 /// and its rows must be exactly the owned rows with each done row's evidence holding.
 fn check_status(
     root: &Path,
+    base: &str,
     chunk_id: &str,
     owned: &[&str],
     commits: &[Commit],
@@ -477,7 +478,7 @@ fn check_status(
         .iter()
         .filter(|row| row.state == Some(State::Done))
     {
-        if let Some(detail) = evidence_problem(root, &row.key, &row.evidence, commits)? {
+        if let Some(detail) = evidence_problem(root, base, &row.key, &row.evidence, commits)? {
             refusals.push(status::refusal(&path, &detail));
         }
     }
@@ -485,9 +486,10 @@ fn check_status(
 }
 
 /// The problem with a done row's evidence, or None when `red <sha> green <sha> test <command>`
-/// names two commits of `0.9.0..HEAD` with red an ancestor of green.
+/// names commits from the range or the base's history, with red an ancestor of green.
 fn evidence_problem(
     root: &Path,
+    base: &str,
     key: &str,
     evidence: &str,
     commits: &[Commit],
@@ -497,38 +499,51 @@ fn evidence_problem(
             "row {key} is done, but its evidence is not `red <sha> green <sha> test <command>`"
         )));
     };
-    let red = match resolve(red, commits) {
+    let red = match resolve(root, base, red, commits)? {
         Ok(sha) => sha,
         Err(detail) => return Ok(Some(format!("row {key} evidence: red {detail}"))),
     };
-    let green = match resolve(green, commits) {
+    let green = match resolve(root, base, green, commits)? {
         Ok(sha) => sha,
         Err(detail) => return Ok(Some(format!("row {key} evidence: green {detail}"))),
     };
-    if !git::succeeds(root, &["merge-base", "--is-ancestor", red, green])? {
+    if !git::succeeds(root, &["merge-base", "--is-ancestor", &red, &green])? {
         return Ok(Some(format!(
             "row {key} evidence: red {} is not an ancestor of green {}",
-            short(red),
-            short(green)
+            short(&red),
+            short(&green)
         )));
     }
     Ok(None)
 }
 
-/// The full SHA of the one commit of `0.9.0..HEAD` that `token` names as a prefix.
-fn resolve<'a>(token: &str, commits: &'a [Commit]) -> Result<&'a str, String> {
+/// Resolve an unambiguous commit SHA in the range or in the base's history.
+fn resolve(
+    root: &Path,
+    base: &str,
+    token: &str,
+    commits: &[Commit],
+) -> anyhow::Result<Result<String, String>> {
     if token.len() < SHA_PREFIX || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{token:?} is not a commit SHA"));
+        return Ok(Err(format!("{token:?} is not a commit SHA")));
     }
-    let mut hits = commits
-        .iter()
-        .map(|commit| commit.sha.as_str())
-        .filter(|sha| sha.starts_with(token));
-    match (hits.next(), hits.next()) {
-        (Some(sha), None) => Ok(sha),
-        (None, _) => Err(format!("{token} is not in {INTEGRATION_BRANCH}..HEAD")),
-        (Some(_), Some(_)) => Err(format!("{token} matches more than one commit")),
+    let object_ids = git::text(root, &["rev-parse", &format!("--disambiguate={token}")])?;
+    let mut candidate = None;
+    for sha in object_ids.lines().filter(|sha| sha.starts_with(token)) {
+        if git::text(root, &["cat-file", "-t", sha])? != "commit" {
+            continue;
+        }
+        if candidate.replace(sha).is_some() {
+            return Ok(Err(format!("{token} matches more than one commit")));
+        }
     }
+    if let Some(sha) = candidate {
+        let in_range = commits.iter().any(|commit| commit.sha == sha);
+        if in_range || git::succeeds(root, &["merge-base", "--is-ancestor", sha, base])? {
+            return Ok(Ok(sha.to_owned()));
+        }
+    }
+    Ok(Err(format!("{token} is not in {INTEGRATION_BRANCH}..HEAD")))
 }
 
 /// A SHA abbreviated for display.

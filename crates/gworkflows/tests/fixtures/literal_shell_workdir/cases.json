@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "id": "proven",
+      "command": "cd /srv/app/task && git status --short",
+      "expect": "/srv/app/task"
+    },
+    {
+      "id": "proven-double-dash-quoted",
+      "command": "cd -- '/srv/app/task tree' && git status --short",
+      "expect": "/srv/app/task tree"
+    },
+    {
+      "id": "over-length",
+      "repeat": {
+        "prefix": "cd /srv/app/task && echo ",
+        "fragment": "x",
+        "count": 16400
+      },
+      "expect": null
+    },
+    {
+      "id": "unscannable",
+      "command": "cd /srv/app/task && echo 'open",
+      "expect": null
+    },
+    {
+      "id": "over-token-count",
+      "repeat": {
+        "prefix": "cd /srv/app/task && echo",
+        "fragment": " x",
+        "count": 520
+      },
+      "expect": null
+    },
+    {
+      "id": "heredoc",
+      "command": "cd /srv/app/task && cat <<EOF\nx\nEOF",
+      "expect": null
+    },
+    {
+      "id": "three-segments",
+      "command": "cd /srv/app/task && git status --short && git log -1",
+      "expect": null
+    },
+    {
+      "id": "semicolon-separator",
+      "command": "cd /srv/app/task; git status --short",
+      "expect": null
+    },
+    {
+      "id": "first-not-cd",
+      "command": "pushd /srv/app/task && git status --short",
+      "expect": null
+    },
+    {
+      "id": "cd-with-option",
+      "command": "cd -P /srv/app/task && git status --short",
+      "expect": null
+    },
+    {
+      "id": "relative-target",
+      "command": "cd task && git status --short",
+      "expect": null
+    },
+    {
+      "id": "redirect-token",
+      "command": "cd /srv/app/task && git status --short > out.txt",
+      "expect": "/srv/app/task"
+    },
+    {
+      "id": "non-literal-word",
+      "command": "cd /srv/app/task && echo $HOME",
+      "expect": null
+    },
+    {
+      "id": "unquoted-brace",
+      "command": "cd /srv/app/task && echo {a,b}",
+      "expect": null
+    },
+    {
+      "id": "directory-operand",
+      "command": "cd /srv/app/task && env -C /srv/other git status --short",
+      "expect": null
+    },
+    {
+      "id": "uv-working-dir-assignment",
+      "command": "cd /srv/app/task && UV_WORKING_DIR=/srv/other uv run --no-sync ruff format file.py",
+      "expect": null
+    },
+    {
+      "id": "unproven-execution-directory",
+      "command": "cd /srv/app/task && uv run --directory /srv/other ruff format file.py",
+      "expect": null
+    },
+    {
+      "id": "eval-shell-program",
+      "command": "cd /srv/app/task && eval 'git status --short'",
+      "expect": null
+    },
+    {
+      "id": "trailing-background",
+      "command": "cd /srv/app/task && git status --short &",
+      "expect": null
+    },
+    {
+      "id": "trailing-semicolon",
+      "command": "cd /srv/app/task && git status --short;",
+      "expect": null
+    },
+    {
+      "id": "escaped-paren",
+      "command": "cd /srv/app/task && echo \\(x\\)",
+      "expect": "/srv/app/task"
+    },
+    {
+      "id": "escaped-brace",
+      "command": "cd /srv/app/task && echo a\\{b\\}",
+      "expect": "/srv/app/task"
+    },
+    {
+      "id": "builtin-popd",
+      "command": "cd /srv/app/task && popd",
+      "expect": null
+    },
+    {
+      "id": "builtin-command-cd",
+      "command": "cd /srv/app/task && command cd /srv/other",
+      "expect": null
+    },
+    {
+      "id": "nested-shell",
+      "command": "cd /srv/app/task && bash -c 'git status --short'",
+      "expect": null
+    }
+  ]
+}

@@ -12,6 +12,9 @@ use crate::local_token::{
 
 pub(crate) fn daemon_client() -> Result<Client, AiError> {
     Client::builder()
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the grant and identity headers to another origin.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(super::super::reqwest_error)
 }

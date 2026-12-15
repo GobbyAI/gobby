@@ -1,29 +1,34 @@
-//! The guard's Windows opens, LockFileEx attempt and recovery scan (never run on Windows).
+//! The Windows metadata guard, recovery scan and marker writer.
 //!
 //! Every open passes `FILE_FLAG_OPEN_REPARSE_POINT`, so a final symlink or junction is opened
 //! as itself and refused by its attributes. `.gobby` is held without `FILE_SHARE_DELETE`, and a
 //! child is accepted only when its final path's parent is the held directory's final path.
 //! There is no stale-temp sweep here: a multiply linked project.json is refused.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, UnlockFileEx, VOLUME_NAME_DOS,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, UnlockFileEx, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-use super::{MetadataRefusal, classify_entries};
+use crate::files_home::windows::nt;
+
+use super::{ExistingMarker, Metadata, MetadataRefusal, classify_entries};
+
+mod authority;
 
 /// The admitted `.gobby` directory: its handle and the final path taken once at admission.
 #[derive(Debug)]
@@ -71,14 +76,17 @@ pub(super) fn open_gobby(path: &Path) -> Result<Option<Dir>, MetadataRefusal> {
 /// Opens or creates the sidecar through the held directory and validates it: a regular file
 /// with one link whose parent is the held directory. It is never truncated.
 pub(super) fn open_sidecar(dir: &Dir) -> Result<File, MetadataRefusal> {
-    let sidecar = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .share_mode(HELD_SHARE)
-        .custom_flags(OPEN_FLAGS)
-        .open(dir.held.join(SIDECAR))
-        .map_err(|_| MetadataRefusal::LockInvalid)?;
+    let name = nt::entry_name(OsStr::new(SIDECAR)).map_err(|_| MetadataRefusal::LockInvalid)?;
+    let sidecar = nt::open_at(
+        &dir.handle,
+        &name,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        HELD_SHARE,
+        FILE_OPEN_IF,
+        0,
+    )
+    .map(File::from)
+    .map_err(|_| MetadataRefusal::LockInvalid)?;
     if !matches!(kind(&sidecar), Ok(Kind::File))
         || !matches!(links(&sidecar), Ok(1))
         || !dir.is_parent_of(&sidecar)
@@ -148,6 +156,139 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
     file.read_to_end(&mut bytes)
         .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
     Ok(Some(bytes))
+}
+
+pub(super) fn store_metadata(
+    dir: &Dir,
+    metadata: &Metadata,
+    existing: ExistingMarker,
+) -> io::Result<bool> {
+    require_current_writer(dir)?;
+    let name = nt::entry_name(OsStr::new(METADATA))?;
+    let replace = matches!(existing, ExistingMarker::Replace);
+    if !publication_needed(dir, &name, replace)? {
+        return Ok(false);
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(metadata).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let temp = nt::entry_name(OsStr::new(&format!(
+        ".project.json.{}.tmp",
+        uuid::Uuid::new_v4()
+    )))?;
+    let mut staged = File::from(nt::create_private_at(
+        &dir.handle,
+        &temp,
+        FILE_GENERIC_WRITE | DELETE,
+    )?);
+    let publication = (|| {
+        staged.write_all(&bytes)?;
+        nt::flush(&staged)?;
+        require_current_writer(dir)?;
+        if !publication_needed(dir, &name, replace)? {
+            return Ok(false);
+        }
+        // A single-component rename with no RootDirectory stays in the staging file's
+        // directory. The stage was created relative to the held .gobby handle.
+        match nt::rename(&staged, None, &name, replace) {
+            Ok(()) => Ok(true),
+            Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => {
+                if let Some(file) = open_marker(dir, &name, 0, nt::SHARE_ALL)? {
+                    check_regular(&file)?;
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    match publication {
+        Ok(true) => {
+            drop(staged);
+            flush_changed_directory(dir)?;
+            Ok(true)
+        }
+        outcome => {
+            let cleanup = nt::delete(&staged);
+            drop(staged);
+            match (outcome, cleanup) {
+                (result, Ok(())) => result,
+                (Ok(_), Err(cleanup)) => Err(cleanup),
+                (Err(error), Err(cleanup)) => Err(io::Error::other(format!(
+                    "{error}; project marker staging cleanup failed: {cleanup}"
+                ))),
+            }
+        }
+    }
+}
+
+pub(super) fn remove_metadata(dir: &Dir) -> io::Result<()> {
+    require_current_writer(dir)?;
+    let name = nt::entry_name(OsStr::new(METADATA))?;
+    let marker = open_marker(dir, &name, DELETE, HELD_SHARE)?.ok_or(io::ErrorKind::NotFound)?;
+    check_regular(&marker)?;
+    require_current_writer(dir)?;
+    nt::delete(&marker)?;
+    drop(marker);
+    flush_changed_directory(dir)
+}
+
+fn open_marker(dir: &Dir, name: &[u16], access: u32, share: u32) -> io::Result<Option<File>> {
+    match nt::open_at(&dir.handle, name, access, share, FILE_OPEN, 0) {
+        Ok(handle) => Ok(Some(File::from(handle))),
+        Err(error) if not_found(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn publication_needed(dir: &Dir, name: &[u16], replace: bool) -> io::Result<bool> {
+    match open_marker(dir, name, 0, nt::SHARE_ALL)? {
+        Some(marker) => {
+            check_regular(&marker)?;
+            Ok(replace)
+        }
+        None if replace => Err(io::ErrorKind::NotFound.into()),
+        None => Ok(true),
+    }
+}
+
+fn check_regular(file: &File) -> io::Result<()> {
+    let info = nt::info(file)?;
+    if info.is_reparse() || info.is_directory() || info.links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "project metadata requires a regular file with one link",
+        ));
+    }
+    Ok(())
+}
+
+fn require_current_writer(dir: &Dir) -> io::Result<()> {
+    if !dir.still_held() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "project metadata directory has moved",
+        ));
+    }
+    authority::require_private_writer(&dir.handle)
+}
+
+fn flush_changed_directory(dir: &Dir) -> io::Result<()> {
+    nt::open_at(
+        &dir.handle,
+        &[],
+        GENERIC_WRITE,
+        nt::SHARE_ALL,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+    )
+    .and_then(|directory| nt::flush(&directory))
+    .map_err(|error| {
+        io::Error::other(format!(
+            "project marker changed, but directory durability is uncertain: {error}"
+        ))
+    })
 }
 
 impl Dir {

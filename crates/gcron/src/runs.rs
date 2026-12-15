@@ -13,9 +13,40 @@ const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status 
     )
     WHERE ($1::uuid IS NULL OR j.project_id = $1)";
 
+pub(crate) struct StoredOutput {
+    pub active_shell: bool,
+    pub bytes_seen: Option<i64>,
+    pub truncated: Option<bool>,
+    pub reference: Option<String>,
+}
+
 pub struct Runs;
 
 impl Runs {
+    pub(crate) async fn stored_output(
+        db: &Client,
+        project: Uuid,
+        run: Uuid,
+    ) -> Result<Option<StoredOutput>, DomainError> {
+        db.query_opt(
+            "SELECT j.action_type = 'shell' AND r.status IN ('pending', 'running'),
+                    r.output_bytes_seen, r.output_truncated, r.output_raw_ref
+             FROM cron_runs r JOIN cron_jobs j ON j.id = r.cron_job_id
+             WHERE j.project_id = $1 AND r.id = $2",
+            &[&project, &run],
+        )
+        .await
+        .map_err(storage_error)?
+        .map(|row| {
+            Ok(StoredOutput {
+                active_shell: row.try_get(0).map_err(storage_error)?,
+                bytes_seen: row.try_get(1).map_err(storage_error)?,
+                truncated: row.try_get(2).map_err(storage_error)?,
+                reference: row.try_get(3).map_err(storage_error)?,
+            })
+        })
+        .transpose()
+    }
     pub async fn fail_dispatched_pipeline(
         db: &Client,
         project_id: Uuid,

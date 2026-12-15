@@ -31,7 +31,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::common::fixture_isolation::{
-    ALLOWLIST, FixtureRoot, MACHINE_ID, TEST_HUB_PORT, assert_fixture_isolation, fixture_command,
+    ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
 use super::common::{assert_never_dialed, recording_listener};
 
@@ -425,7 +425,7 @@ fn fixture_isolation_refuses_a_leaking_command() {
 
     let other_database = FixtureRoot::new(UNDIALED_URL);
     other_database.write_bootstrap(
-        &UNDIALED_URL.replace(&format!(":{TEST_HUB_PORT}/"), ":5432/"),
+        &UNDIALED_URL.replace(":60892/", ":5432/"),
         &other_database.files_home(),
     );
     assert!(
@@ -444,6 +444,24 @@ fn fixture_isolation_refuses_a_leaking_command() {
             &fixture_command(program, outside_files.path())
         ),
         "a files_home outside the root is refused"
+    );
+}
+
+#[test]
+fn a_fixture_root_on_the_second_test_hub_writes_its_port_into_the_bootstrap() {
+    let run_url = "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test_undialed";
+    let root = FixtureRoot::new(run_url);
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(root.bootstrap_path()).expect("read the bootstrap"))
+            .expect("the bootstrap is JSON");
+    let database_url = written["database_url"]
+        .as_str()
+        .expect("the bootstrap names a database URL");
+    let parsed: postgres::Config = database_url.parse().expect("the bootstrap URL parses");
+    assert_eq!(
+        parsed.get_ports(),
+        [60893],
+        "the bootstrap keeps the second test hub's port"
     );
 }
 
@@ -512,6 +530,77 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
 }
 
 #[test]
+fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let root = FixtureRoot::new(run.url());
+    let registries = [
+        "prompts",
+        "pipeline_definitions",
+        "session_variable_defaults",
+        "detection_manifests",
+        "mcp_server_templates",
+    ];
+    let snapshot = |database: &mut postgres::Client, table: &str| -> Result<Vec<String>> {
+        let rows = database.query(
+            &format!("SELECT jsonb_build_array(t.xmin::text, to_jsonb(t))::text FROM {table} t ORDER BY 1"),
+            &[],
+        )?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    };
+    for table in registries {
+        assert!(snapshot(&mut database, table)?.is_empty(), "fresh {table}");
+    }
+
+    let start = |name| -> Result<Boot> {
+        let mut boot = boot_with(&root, name, &fixture_path(), |command| {
+            command.arg("--publish-embedded-templates");
+        });
+        assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+        let completed = root.path().join("embedded-publication-complete");
+        let started = Instant::now();
+        while !completed.exists() {
+            assert!(
+                started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
+                "the isolated boot did not finish embedded publication:\n{}",
+                boot.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::remove_file(completed)?;
+        Ok(boot)
+    };
+    let mut first = start("templates-first")?;
+    let mut published = Vec::new();
+    for table in registries {
+        let rows = snapshot(&mut database, table)?;
+        assert!(!rows.is_empty(), "off-tree boot publishes embedded {table}");
+        published.push(rows);
+    }
+    let revisions = snapshot(&mut database, "definition_revisions")?;
+    assert!(first.exited().is_none(), "the first boot is still running");
+    drop(first);
+
+    let mut second = start("templates-second")?;
+    for (table, before) in registries.into_iter().zip(published) {
+        assert_eq!(
+            snapshot(&mut database, table)?,
+            before,
+            "repeat boot rewrites {table}"
+        );
+    }
+    assert_eq!(snapshot(&mut database, "definition_revisions")?, revisions);
+    assert!(
+        second.exited().is_none(),
+        "the second boot is still running"
+    );
+    Ok(())
+}
+
+#[test]
 fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() -> Result<()> {
     let Some(run) = ready_database() else {
         return Ok(());
@@ -532,7 +621,7 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
          fixture stderr:\n{}",
         first.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_eq!(keys.len(), 1, "the machine's key exists before admission");
     assert!(session, "the system session exists before admission");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
@@ -541,7 +630,10 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     let mut second = boot(&root, "second");
     let again = wait_accept(&mut second, root.ports.http);
 
-    assert!(again.accepted, "the second boot is admitted: {again:?}");
+    assert!(
+        again.accepted,
+        "the port accepts connections on the second boot: {again:?}"
+    );
     assert_eq!(machine_row(&run)?, machine, "first_seen and ref are kept");
     assert_eq!(api_key_ids(&run)?, keys, "the key is kept");
     assert!(system_session_exists(&run)?, "the system session is kept");
@@ -606,7 +698,7 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
         "the pending hub is applied to head ({seen:?})\nfixture stderr:\n{}",
         boot.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
@@ -712,13 +804,13 @@ fn apply_time_error_exits_and_is_not_sticky() -> Result<()> {
     Ok(())
 }
 
-/// Refuses connections on `port` for `delay`, then relays each one to the test hub.
-fn relay_after(port: u16, delay: Duration) {
+/// Refuses connections on `port` for `delay`, then relays each one to the test hub on `hub_port`.
+fn relay_after(port: u16, hub_port: u16, delay: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(delay);
         let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the relay");
         for inbound in listener.incoming().flatten() {
-            let Ok(outbound) = TcpStream::connect(("127.0.0.1", TEST_HUB_PORT)) else {
+            let Ok(outbound) = TcpStream::connect(("127.0.0.1", hub_port)) else {
                 continue;
             };
             for (mut from, mut to) in [
@@ -745,7 +837,7 @@ fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
     seed(&mut baseline_only(&run)?, true)?;
     let port = ephemeral_port()?;
     let root = FixtureRoot::through(run.url(), port);
-    relay_after(port, Duration::from_millis(600));
+    relay_after(port, root.hub_port, Duration::from_millis(600));
     let mut boot = boot(&root, "boot");
 
     let seen = wait_accept(&mut boot, root.ports.http);
@@ -756,7 +848,7 @@ fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
         "the hub that came up during the delays is applied ({seen:?})\nfixture stderr:\n{}",
         boot.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 

@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
-use super::admission::is_signed_restart;
+use super::admission::is_signed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -50,16 +50,14 @@ impl KeyResolver for PostgresKeyResolver {
     fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
         Box::pin(async move {
             let client = self.pool.get().await?;
-            let row = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.query_opt(
+            let row = client
+                .query_opt(
                     "SELECT k.user_id::text, m.id::text, k.id::text FROM api_keys k \
                  JOIN machines m ON m.id = k.machine_id \
                  WHERE k.key_hash = $1 AND k.revoked_at IS NULL",
                     &[&key_hash],
-                ),
-            )
-            .await??;
+                )
+                .await?;
             // The read's checkout goes back before the touch takes its own.
             drop(client);
             let Some(row) = row else { return Ok(None) };
@@ -87,9 +85,9 @@ impl KeyResolver for PostgresKeyResolver {
                 }
             };
             if touch {
-                let touched = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.pool.transaction(None, async |txn| {
+                let touched = self
+                    .pool
+                    .transaction(None, async |txn| {
                         txn.execute(
                             "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
                              WHERE id = $1::text::uuid AND revoked_at IS NULL",
@@ -97,9 +95,8 @@ impl KeyResolver for PostgresKeyResolver {
                         )
                         .await
                         .map(drop)
-                    }),
-                )
-                .await?;
+                    })
+                    .await;
                 match touched {
                     // A standby or superseded daemon still authenticates; only the touch,
                     // a write, waits for the lease.
@@ -193,7 +190,7 @@ impl AuthState {
     ) -> Result<(), Box<Response<Body>>> {
         let path = super::request_path::of(request);
         let candidate = class_b_candidate(request.headers(), &path);
-        let signed = is_signed_restart(request.method(), &path, request.headers());
+        let signed = is_signed(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
         if candidate || signed {

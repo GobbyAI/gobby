@@ -6,6 +6,7 @@ use gobby_core::recovery_step::{RecoverySlot, StepOutput};
 use serde_json::json;
 
 use super::{BARRIER_DEGRADED, Carry, OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
+use crate::lifecycle::ownership::OwnerSelection;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{classification_params, decode_drain, decode_outcome};
 use crate::lifecycle::worker_handshake::{
@@ -30,7 +31,7 @@ impl RecoveryDriver {
         {
             Ran::Native(StepOutput::Drain(drain)) => {
                 order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
+                self.record_slot_success(order.n, slot, session);
             }
             Ran::Python(value) => {
                 let op = entry.python_op.unwrap_or(slot.name());
@@ -86,7 +87,7 @@ impl RecoveryDriver {
         };
         let carry = match carry {
             Some(carry) if carry.complete => {
-                self.progress.succeed(order.n, slot);
+                self.record_slot_success(order.n, slot, session);
                 carry
             }
             Some(carry) => {
@@ -123,6 +124,18 @@ pub async fn reclassify_fenced_runs<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
 ) -> Result<u64, WorkerCallError> {
+    // This worker-only pass has no proof for a transferred slot.
+    if [
+        RecoverySlot::HookInboxDrain,
+        RecoverySlot::HookBarrierClassification,
+        RecoverySlot::AgentRunReconciliation,
+    ]
+    .into_iter()
+    .any(|slot| matches!(driver.owner_for(slot), OwnerSelection::Native(_)))
+    {
+        return Ok(0);
+    }
+
     let fenced =
         perform_recovery_invoke(channel, session, "recovery.fenced_run_ids", json!({})).await?;
     let run_ids: Vec<String> = serde_json::from_value(fenced)

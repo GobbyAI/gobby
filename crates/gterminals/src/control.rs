@@ -97,6 +97,8 @@ pub struct Ping {
     pub host_epoch: String,
     pub version: String,
     pub host_pid: u32,
+    /// Counts the images this host epoch has run. An upgrade keeps the epoch.
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -218,6 +220,11 @@ pub enum Interrupt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEventKind {
+    ControlWrite {
+        terminal_id: String,
+        host_terminal_id: String,
+        connection_id: String,
+    },
     TerminalExited {
         terminal_id: String,
         host_terminal_id: String,
@@ -247,6 +254,11 @@ impl HostEvent {
     pub fn from_value(value: &Value) -> Result<Self, EventError> {
         let event = event_str(value, "event")?;
         let kind = match event.as_str() {
+            "control_write" => HostEventKind::ControlWrite {
+                terminal_id: event_str(value, "terminal_id")?,
+                host_terminal_id: event_str(value, "host_terminal_id")?,
+                connection_id: event_str(value, "connection_id")?,
+            },
             "terminal_exited" => HostEventKind::TerminalExited {
                 terminal_id: event_str(value, "terminal_id")?,
                 host_terminal_id: event_str(value, "host_terminal_id")?,
@@ -413,6 +425,7 @@ pub struct ControlClient<S> {
     next_id: u64,
     next_seq: u64,
     host_epoch: Option<String>,
+    capabilities: Vec<String>,
     events: VecDeque<Value>,
     event_bytes: usize,
 }
@@ -424,9 +437,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             next_id: 1,
             next_seq: 1,
             host_epoch: None,
+            capabilities: Vec::new(),
             events: VecDeque::new(),
             event_bytes: 0,
         }
+    }
+
+    /// What the host offered in its hello reply; empty before one.
+    pub fn capabilities(&self) -> &[String] {
+        &self.capabilities
     }
 
     /// Reads a bounded snapshot of one host terminal. A reply in another mode is refused.
@@ -498,6 +517,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
                 .unwrap_or_default(),
         };
         self.host_epoch = Some(hello.host_epoch.clone());
+        self.capabilities.clone_from(&hello.capabilities);
         Ok(hello)
     }
 
@@ -511,6 +531,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             host_pid: reply_u64(&reply, "host_pid")?
                 .try_into()
                 .map_err(|_| ControlError::Malformed("host_pid".into()))?,
+            generation: reply.get("generation").and_then(Value::as_u64),
         })
     }
 

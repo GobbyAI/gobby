@@ -16,7 +16,7 @@ use crate::family_start::{Disposition, disposition};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
-    services::{LIFESPAN_START_ORDER, run_worker_start},
+    services::run_worker_start,
     shutdown_intent::{IntentMarker, SpawnMarker},
     stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
@@ -24,12 +24,15 @@ use crate::lifecycle::{
     worker_exchange::StopFlag,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
-        handshake_outcome,
+        WorkerSession, handshake_outcome,
     },
     worker_ops::WorkerOps,
-    worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
+    worker_phases::{
+        RecoveryFailure, WorkerStartError, initialize_phases_with_native_owners,
+        public_refusal_reason,
+    },
 };
-use crate::startup::progress::shared;
+use crate::startup::progress::{StartupProgress, shared};
 
 const READINESS_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -170,6 +173,35 @@ impl BackendSupervisor {
         }
     }
 
+    pub(super) async fn initialize_worker<C: WorkerChannel>(
+        &self,
+        channel: &mut C,
+        session: &mut WorkerSession,
+        progress: &StartupProgress,
+    ) -> Result<(), WorkerStartError> {
+        let cron_handlers = self
+            .owners
+            .as_deref()
+            .map(|owners| owners.native_cron_handlers())
+            .unwrap_or_default();
+        initialize_phases_with_native_owners(
+            channel,
+            session,
+            CONTENT_STEPS,
+            progress,
+            self.native_templates.as_ref(),
+            &cron_handlers,
+        )
+        .await?;
+        if session.cron_install_generation() == Some(session.generation()) {
+            for handler in cron_handlers {
+                session
+                    .record_owner_skip(crate::lifecycle::ownership::OwnerKey::CronHandler(handler));
+            }
+        }
+        Ok(())
+    }
+
     async fn start_attachment(
         &self,
         attachment: &mut WorkerAttachment,
@@ -192,12 +224,17 @@ impl BackendSupervisor {
                 WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
             })?;
         let order = if let WorkerHandshake::Ready(_) = handshake {
-            initialize_phases(&mut channel, session, CONTENT_STEPS, progress).await?;
+            self.initialize_worker(&mut channel, session, progress)
+                .await?;
             run_worker_start(
                 &mut channel,
                 session,
-                self.service_list(),
-                LIFESPAN_START_ORDER,
+                if self.recovery_driver().is_some() {
+                    self.service_order
+                } else {
+                    self.service_list()
+                },
+                self.lifespan_list(),
                 self.recovery_driver(),
                 &**progress,
                 // The marker found before this spawn is cleared once its listener is bound.
@@ -242,7 +279,11 @@ impl BackendSupervisor {
             .await;
         let (stop, in_flight) = match step {
             HandshakeStep::Ready { attachment, order } => {
-                self.attach_generation(attachment, flag);
+                let startup_entries = self
+                    .recovery_driver()
+                    .map(|driver| driver.startup_entries(&attachment.session))
+                    .unwrap_or_default();
+                self.attach_generation(attachment, flag.clone());
                 // A backend without a recovery driver has no order and sends no BACK. The order
                 // has run to readiness, so this round's admission is settled: BACK goes to a
                 // round that opened, whichever non-opening step failed, as Python's runner sends
@@ -261,7 +302,10 @@ impl BackendSupervisor {
                     // Pin the notice to this generation even if the hooks outlive it.
                     let ops = WorkerOps::new(watch::channel(Some(client)).1);
                     tokio::spawn(async move {
-                        if healthy && let Err(failure) = driver.run_after_healthy().await {
+                        if healthy
+                            && !flag.is_set()
+                            && let Err(failure) = driver.run_after_healthy(&startup_entries).await
+                        {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
                         if open {

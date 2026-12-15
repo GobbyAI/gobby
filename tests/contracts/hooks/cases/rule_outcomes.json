@@ -23,6 +23,19 @@
           "permissionDecisionReason": "Rule enforced by Gobby: [synthetic-ingress-deny-recursive-remove]\nRecursive removal is not allowed here."
         }
       }
+    },
+    "codex_denial": {
+      "status": 200,
+      "body": {
+        "decision": "block",
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "Rule enforced by Gobby: [synthetic-ingress-deny-recursive-remove]\nRecursive removal is not allowed here."
+        },
+        "reason": "Rule enforced by Gobby: [synthetic-ingress-deny-recursive-remove]\nRecursive removal is not allowed here.",
+        "systemMessage": "\nGobby Session ID: synthetic-app#2 (<session>)"
+      }
     }
   }
 }

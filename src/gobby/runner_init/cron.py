@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from gobby.runner_init.project_purge import init_project_purge
 from gobby.runner_init.services import mark_service_degraded
+from gobby.worker.gate import current_native_cron_handlers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,12 +93,14 @@ def recover_feedback_cron(
 
 
 def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
-    """Initialize cron dependencies, handlers and scheduler without changing ownership."""
+    """Initialize cron dependencies, Python-owned handlers and scheduler."""
+    native_cron_handlers = current_native_cron_handlers()
     memory_dream_config = getattr(getattr(config, "memory", None), "dream", None)
     runner.cron_storage = None
     runner.cron_scheduler = None
     runner.system_automation_loop = None
     runner.feedback_review_service = None
+    runner.feedback_cron_executor = None
     try:
         try:
             from gobby.storage.cron import CronJobStorage
@@ -111,7 +114,9 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
         try:
             # Bundled schedules are wall-clock local; rows installed before that
             # converge here rather than waiting for unrelated definition drift.
-            runner.cron_storage.normalize_system_job_timezones()
+            runner.cron_storage.normalize_system_job_timezones(
+                native_owned_handlers=native_cron_handlers,
+            )
         except Exception:
             logger.exception("Failed to normalize system cron schedule timezones")
 
@@ -168,7 +173,7 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
 
         pm = LocalProjectManager(runner.database)
 
-        init_project_purge(runner, pm, runner.cron_storage, cron_executor)
+        init_project_purge(runner, pm, runner.cron_storage, cron_executor, native_cron_handlers)
 
         if memory_dream_config is None:
             logger.debug("Skipping memory dream cron registration; memory.dream config missing")
@@ -179,34 +184,45 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
             )
         else:
             try:
-                from gobby.memory.dream.cron import register_memory_dream_cron
-
-                registered = register_memory_dream_cron(
-                    cron_storage=runner.cron_storage,
-                    cron_executor=cron_executor,
-                    coordinator=runner.memory_dream_coordinator,
-                    dream_config=memory_dream_config,
-                    project_id=runner.project_id,
+                from gobby.memory.dream.cron import (
+                    MEMORY_DREAM_CRON_HANDLER,
+                    register_memory_dream_cron,
                 )
-                logger.debug("Memory dream cron handlers registered: %s", registered)
+
+                if MEMORY_DREAM_CRON_HANDLER not in native_cron_handlers:
+                    registered = register_memory_dream_cron(
+                        cron_storage=runner.cron_storage,
+                        cron_executor=cron_executor,
+                        coordinator=runner.memory_dream_coordinator,
+                        dream_config=memory_dream_config,
+                        project_id=runner.project_id,
+                    )
+                    logger.debug("Memory dream cron handlers registered: %s", registered)
             except Exception:
                 mark_service_degraded(runner, "memory_dream_cron")
                 logger.exception("Failed to register memory dream cron handler")
 
         try:
-            from gobby.agents.workspace_backups import register_agent_workspace_cron
-
-            register_agent_workspace_cron(
-                cron_storage=runner.cron_storage,
-                cron_executor=cron_executor,
+            from gobby.agents.workspace_backups import (
+                WORKSPACE_CRON_HANDLER,
+                register_agent_workspace_cron,
             )
+
+            if WORKSPACE_CRON_HANDLER not in native_cron_handlers:
+                register_agent_workspace_cron(
+                    cron_storage=runner.cron_storage,
+                    cron_executor=cron_executor,
+                )
         except Exception:
             mark_service_degraded(runner, "agent_workspace_cron")
             logger.exception("Failed to register agent workspace cron handler")
 
         try:
             from gobby.feedback.agent import FeedbackReviewerAgent
-            from gobby.feedback.cron import register_feedback_review_cron
+            from gobby.feedback.cron import (
+                FEEDBACK_REVIEW_CRON_HANDLER,
+                register_feedback_review_cron,
+            )
             from gobby.feedback.service import FeedbackReviewService
 
             feedback_review_config = config.session_feedback.review
@@ -230,17 +246,18 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
                 runner.task_manager,
             )
             runner.feedback_review_service = feedback_service
-            if getattr(runner, "worker_form", False) is True:
-                # The worker's recovery op marks and registers in its driver's order.
-                runner.feedback_cron_executor = cron_executor
-            else:
-                recover_feedback_cron(
-                    runner,
-                    service=feedback_service,
-                    cron_executor=cron_executor,
-                    config=feedback_review_config,
-                    register=register_feedback_review_cron,
-                )
+            if FEEDBACK_REVIEW_CRON_HANDLER not in native_cron_handlers:
+                if getattr(runner, "worker_form", False) is True:
+                    # The worker's recovery op marks and registers in its driver's order.
+                    runner.feedback_cron_executor = cron_executor
+                else:
+                    recover_feedback_cron(
+                        runner,
+                        service=feedback_service,
+                        cron_executor=cron_executor,
+                        config=feedback_review_config,
+                        register=register_feedback_review_cron,
+                    )
         except Exception:
             mark_service_degraded(runner, "feedback_review_cron")
             logger.exception("Failed to register feedback cron handler")
@@ -250,18 +267,20 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
         if runner.code_indexer is not None:
             try:
                 from gobby.code_index.prune import (
+                    CODE_INDEX_PRUNE_HANDLER,
                     CodeIndexPruner,
                     register_code_index_prune_cron,
                 )
 
                 runner.code_index_pruner = CodeIndexPruner(runner.code_indexer)
-                register_code_index_prune_cron(
-                    cron_storage=runner.cron_storage,
-                    cron_executor=cron_executor,
-                    pruner=runner.code_index_pruner,
-                    project_id=runner.project_id,
-                )
-                logger.debug("Code index prune cron handler registered")
+                if CODE_INDEX_PRUNE_HANDLER not in native_cron_handlers:
+                    register_code_index_prune_cron(
+                        cron_storage=runner.cron_storage,
+                        cron_executor=cron_executor,
+                        pruner=runner.code_index_pruner,
+                        project_id=runner.project_id,
+                    )
+                    logger.debug("Code index prune cron handler registered")
             except Exception as e:
                 runner.code_index_pruner = None
                 mark_service_degraded(runner, "code_index_pruner")
@@ -269,6 +288,7 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
 
             try:
                 from gobby.code_index.nightly_repair import (
+                    CODE_INDEX_NIGHTLY_REPAIR_HANDLER,
                     CodeIndexNightlyRepairer,
                     nightly_reconcile_apply_switch,
                     register_code_index_nightly_repair_cron,
@@ -278,14 +298,15 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
                     runner.code_indexer,
                     apply_enabled=nightly_reconcile_apply_switch(runner.config_runtime),
                 )
-                register_code_index_nightly_repair_cron(
-                    cron_storage=runner.cron_storage,
-                    cron_executor=cron_executor,
-                    repairer=runner.code_index_nightly_repairer,
-                    config=config.code_index,
-                    project_id=runner.project_id,
-                )
-                logger.debug("Code index nightly repair cron handler registered")
+                if CODE_INDEX_NIGHTLY_REPAIR_HANDLER not in native_cron_handlers:
+                    register_code_index_nightly_repair_cron(
+                        cron_storage=runner.cron_storage,
+                        cron_executor=cron_executor,
+                        repairer=runner.code_index_nightly_repairer,
+                        config=config.code_index,
+                        project_id=runner.project_id,
+                    )
+                    logger.debug("Code index nightly repair cron handler registered")
             except Exception as e:
                 runner.code_index_nightly_repairer = None
                 mark_service_degraded(runner, "code_index_nightly_repairer")
@@ -308,6 +329,7 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
                 executor=cron_executor,
                 capture_bundle=runner.config_runtime.capture,
                 run_db=runner.db_executor.run,
+                native_owned_handlers=native_cron_handlers,
             )
             logger.debug("CronScheduler initialized")
         except Exception:

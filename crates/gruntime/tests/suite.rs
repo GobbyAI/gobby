@@ -11,6 +11,9 @@ mod common;
 #[path = "active_credentials.rs"]
 mod active_credentials;
 
+#[path = "active_reads.rs"]
+mod active_reads;
+
 #[path = "candidate.rs"]
 mod candidate;
 
@@ -21,11 +24,22 @@ mod capabilities;
 #[cfg(unix)]
 mod challenge;
 
+#[path = "classifier.rs"]
+mod classifier;
+
 #[path = "config.rs"]
 mod config;
 
 #[path = "config_write.rs"]
 mod config_write;
+
+#[path = "embedding_switch_journal.rs"]
+mod embedding_switch_journal;
+
+#[path = "endpoint_probe.rs"]
+mod endpoint_probe;
+
+mod export;
 
 #[path = "grant.rs"]
 mod grant;
@@ -53,15 +67,30 @@ mod managed_launch;
 #[cfg(unix)]
 mod managed_rotation;
 
+#[path = "preview.rs"]
+mod preview;
+
+#[path = "prompts.rs"]
+mod prompts;
+
 #[path = "renewal.rs"]
 #[cfg(unix)]
 mod renewal;
+
+#[path = "secret_routes.rs"]
+mod secret_routes;
+
+#[path = "secret_save.rs"]
+mod secret_save;
 
 #[path = "secret_write.rs"]
 mod secret_write;
 
 #[path = "secrets.rs"]
 mod secrets;
+
+#[path = "shlex.rs"]
+mod shlex;
 
 #[path = "signed.rs"]
 #[cfg(unix)]
@@ -73,6 +102,9 @@ mod vectors_a1;
 
 #[path = "validation.rs"]
 mod validation;
+
+#[path = "validation_preview.rs"]
+mod validation_preview;
 
 #[path = "verify.rs"]
 mod verify;

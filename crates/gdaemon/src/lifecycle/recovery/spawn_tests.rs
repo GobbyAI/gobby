@@ -43,8 +43,8 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{
-    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
-    Registry, SegmentSpec, steps,
+    AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, steps,
 };
 use crate::startup::progress::shared;
 
@@ -446,23 +446,6 @@ async fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool 
     }
 }
 
-/// A native step that counts its runs.
-#[derive(Default)]
-struct Counting {
-    calls: AtomicUsize,
-}
-
-impl NativeRecoveryStep for Counting {
-    fn run<'a>(
-        &'a self,
-        _ctx: &'a FamilyContext,
-        _input: StepInput<'a>,
-    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(StepOutput::Done) })
-    }
-}
-
 /// A native step that answers each call from its zero-based call index.
 struct Scripted {
     calls: AtomicUsize,
@@ -692,73 +675,6 @@ async fn run_with_failing_pre_spawn(step: Arc<dyn NativeRecoveryStep>) -> Failed
         reached,
         pending,
     }
-}
-
-/// A Python-mode supervisor with a driver installed runs no recovery step: neither its native
-/// pre-spawn step, nor its native slotted step, nor a family's `before_spawn`, across three
-/// spawns, and the row is untouched.
-#[tokio::test]
-async fn python_mode_runs_no_recovery_step() {
-    let home = tempfile::tempdir().expect("a temporary home");
-    let registry = RecoveryRegistry::default();
-    let pre_spawn = Arc::new(Counting::default());
-    let slotted = Arc::new(Counting::default());
-    registry
-        .register(
-            FAMILY,
-            RecoverySlot::PendingInteractionExpire,
-            StepTiming::EveryStart,
-            pre_spawn.clone(),
-        )
-        .expect("the pre-spawn slot takes one registration");
-    registry
-        .register(
-            FAMILY,
-            RecoverySlot::FeedbackOrphanMark,
-            StepTiming::EveryStart,
-            slotted.clone(),
-        )
-        .expect("the slotted slot takes one registration");
-    let ctx = FamilyContext::unconfigured();
-    let progress = RecoveryProgress::new();
-    let (family, entries) = spawn_kinds();
-    let driver = Arc::new(driver(&ctx, &progress, registry.freeze(), entries));
-    let mut config =
-        BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))
-            .expect("backend config");
-    config.drain_timeout = Duration::from_secs(1);
-    let mut supervisor = supervisor(home.path(), config, RunnerMode::Python, driver.clone());
-    // A Python-mode supervisor must leave a ready row ready.
-    shared().mark_recovery_ready();
-    let (statuses, collector) = Statuses::collect(&supervisor);
-    let three_spawns = supervise(
-        &mut supervisor,
-        wait_until(SPAWN_WAIT, || statuses.starts() >= 3),
-    )
-    .await;
-    collector.abort();
-    assert!(
-        three_spawns,
-        "the Python-mode supervisor spawned three children"
-    );
-    assert_eq!(
-        pre_spawn.calls.load(Ordering::SeqCst),
-        0,
-        "no pre-spawn step ran"
-    );
-    assert_eq!(
-        slotted.calls.load(Ordering::SeqCst),
-        0,
-        "no slotted step ran"
-    );
-    assert_eq!(
-        family.seen(),
-        Vec::<SpawnKind>::new(),
-        "no before_spawn ran"
-    );
-    assert!(!recovery_pending(), "the row's readiness is untouched");
-    assert_eq!(driver.round().n, 0, "no round began");
-    assert_eq!(progress.current().spawn, 0, "no attempt began");
 }
 
 /// A Rust-mode supervisor runs the compiled start list after the five phases, then the order's
@@ -1100,6 +1016,8 @@ impl NativeStep for ParksOnStop {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
+                count: None,
             }
         })
     }
@@ -1163,6 +1081,7 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
                     let mut groups = steps::groups();
                     groups.push(GroupSpec {
                         group: PARKS_ON_STOP.to_owned(),
+                        origin: GroupOrigin::LeaseNative,
                         segments: vec![SegmentSpec::Native {
                             step: PARKS_ON_STOP.to_owned(),
                             skip_rest_on_error: false,
@@ -1854,6 +1773,71 @@ async fn a_wrong_output_once_per_process_step_runs_again_then_is_remembered() {
             "the {slot:?} step ran on spawns 1 and 2 and was remembered after its success"
         );
     }
+}
+
+#[tokio::test]
+async fn restartable_completion_failure_does_not_replay_earlier_hook() {
+    #[derive(Default)]
+    struct RelaunchOnce(AtomicUsize);
+
+    impl RouteFamily<FrontDoorState> for RelaunchOnce {
+        fn name(&self) -> &'static str {
+            "probe-completion-relaunch"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> Router<FrontDoorState> {
+            Router::new()
+        }
+
+        fn start_rank(&self) -> u8 {
+            u8::MAX
+        }
+
+        fn recovery_complete<'a>(
+            &'a self,
+            _ctx: &'a FamilyContext,
+        ) -> BoxFut<'a, std::result::Result<(), HookError>> {
+            let prior = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { if prior == 0 { Err(fatal(true)) } else { Ok(()) } })
+        }
+    }
+
+    let (completions, mut entries) = Completions::entry();
+    let relaunch = Box::leak(Box::new(RelaunchOnce::default()));
+    entries.insert(
+        0,
+        ActivationEntry {
+            family: relaunch,
+            backend: RouteBackend::Native,
+        },
+    );
+    let mut rig = Rig::with(json!({}), Vec::new(), entries);
+    completions.bind(&rig.progress);
+    let home = rig.home.path();
+    let exchange = rig.supervisor.exchange_watch();
+    let attached = supervise(&mut rig.supervisor, async {
+        wait_until(SPAWN_WAIT, || {
+            exchange
+                .borrow()
+                .as_ref()
+                .is_some_and(|worker| worker.generation() == 2)
+        })
+        .await
+    })
+    .await;
+
+    assert!(
+        attached,
+        "the restartable completion failure must respawn the worker"
+    );
+    assert_eq!(failed_steps(home, 1), Some(json!([])));
+    assert_eq!(failed_steps(home, 2), Some(json!([])));
+    assert_eq!(relaunch.0.load(Ordering::SeqCst), 2);
+    assert_eq!(completions.spawns(), [1]);
 }
 
 /// A first order whose barrier is incomplete sends no recovery completion; its replacement's

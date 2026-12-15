@@ -1,0 +1,467 @@
+//! The `gobby-tasks` writes (`tasks/_crud.py:334`, `tasks/_lifecycle_delete.py:69`,
+//! `task_dependencies.py:61-132`).
+//!
+//! The two dependency tools check no caller in Python, so they run natively. `create_task` and
+//! `delete_task` act for the calling session (its project, claim and authority checks), and
+//! no native source of caller provenance has landed yet: each refuses the whole call and
+//! names that wait rather than run a subset of Python's checks.
+//!
+//! The four operator extensions on `gobby-tasks-ops` (doctor, stats, validation history,
+//! restore) have no Python MCP equivalent and are composed by no production listing.
+
+use std::sync::Arc;
+
+use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::gobby_home;
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
+use gobby_core::postgres_pool::Pool;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::descriptors::*;
+use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
+use crate::write::backup::{self, BackupFile};
+use crate::write::dependencies::{self, DependencyType};
+use crate::write::{WriteError, claims, ops};
+
+recorded!(ClaimTask, CLAIM_TASK_SCHEMA);
+recorded!(LinkTaskToSession, LINK_TASK_TO_SESSION_SCHEMA);
+recorded!(CreateTask, CREATE_TASK_SCHEMA);
+recorded!(DeleteTask, DELETE_TASK_SCHEMA);
+recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
+recorded!(RemoveDependency, REMOVE_DEPENDENCY_SCHEMA);
+recorded!(DoctorTasks, DOCTOR_TASKS_SCHEMA);
+recorded!(GetTaskStats, GET_TASK_STATS_SCHEMA);
+recorded!(GetValidationHistory, GET_VALIDATION_HISTORY_SCHEMA);
+recorded!(RestoreTasks, RESTORE_TASKS_SCHEMA);
+recorded!(BackupTasks, BACKUP_TASKS_SCHEMA);
+
+/// The refusal of a write that needs the caller's session.
+const CALLER_WAIT: &str = "waits on S1 caller provenance: the native daemon cannot yet \
+                           establish the calling session, so this write stays with Python";
+
+/// `doctor_tasks`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn doctor(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<DoctorTasks, _, _>(
+        pool,
+        "doctor_tasks",
+        DOCTOR_TASKS_DESCRIPTION,
+        DOCTOR_TASKS_BRIEF,
+        doctor_tasks,
+    )]
+}
+
+/// `get_task_stats`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn stats(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<GetTaskStats, _, _>(
+        pool,
+        "get_task_stats",
+        GET_TASK_STATS_DESCRIPTION,
+        GET_TASK_STATS_BRIEF,
+        get_task_stats,
+    )]
+}
+
+/// `get_validation_history`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn validation_history(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<GetValidationHistory, _, _>(
+        pool,
+        "get_validation_history",
+        GET_VALIDATION_HISTORY_DESCRIPTION,
+        GET_VALIDATION_HISTORY_BRIEF,
+        get_validation_history,
+    )]
+}
+
+/// `restore_tasks`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn restore(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<RestoreTasks, _, _>(
+        pool,
+        "restore_tasks",
+        RESTORE_TASKS_DESCRIPTION,
+        RESTORE_TASKS_BRIEF,
+        restore_tasks,
+    )]
+}
+
+/// `backup_tasks` (`tasks/_backup.py:17-35`): the calling session's project, on its
+/// default hub path. Python checks no caller here.
+pub(super) fn backup(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<BackupTasks, _, _>(
+        pool,
+        "backup_tasks",
+        BACKUP_TASKS_DESCRIPTION,
+        BACKUP_TASKS_BRIEF,
+        backup_tasks,
+    )]
+}
+
+/// The refusal of an operator tool to any other caller.
+const OPERATOR_ONLY: &str = "this task operation is restricted to the operator";
+
+/// Admits only the operator: a sessionless call from an API key, the bootstrap key included,
+/// or an unconfined browser session. A context that carries a session id resolves to the
+/// session, never the operator (plan 5.1.15). Sessions, agents and daemon-owned callers, and
+/// a call with no verified caller, are refused as `forbidden` before anything is read.
+fn operator_entitled(context: &ToolContext) -> Result<(), ToolError> {
+    match (&context.session_id, &context.caller) {
+        (None, Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. })) => Ok(()),
+        _ => Err(ToolError::Failed {
+            code: DomainErrorClass::Forbidden.as_str().to_owned(),
+            message: OPERATOR_ONLY.to_owned(),
+        }),
+    }
+}
+
+fn failure(error: impl std::fmt::Display) -> Value {
+    json!({"success": false, "error": error.to_string()})
+}
+
+async fn backup_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    _: Arguments<BackupTasks>,
+) -> Result<Value, ToolError> {
+    let Some(project) = scope::context_project(&context) else {
+        return Ok(failure(
+            "project_id is required when backup_path is not provided",
+        ));
+    };
+    let project = Uuid::parse_str(project).map_err(raised)?;
+    let home = gobby_home().map_err(raised)?;
+    match backup::backup(&pool, &home, project, BackupFile::Default).await {
+        Ok(count) => Ok(json!({"success": true, "backed_up": count})),
+        Err(error @ WriteError::Backup(_)) => Ok(failure(error)),
+        Err(error) => Err(raised(error)),
+    }
+}
+
+async fn doctor_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    _: Arguments<DoctorTasks>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let report = ops::doctor(&pool).await.map_err(raised)?;
+    Ok(json!({
+        "success": report.is_clean(),
+        "orphan_dependencies": report.orphan_dependencies,
+        "invalid_projects": report.invalid_projects,
+        "cycles": report.cycles,
+    }))
+}
+
+/// The project a `{project}` argument names, or the failure answer.
+async fn named_project<R>(
+    pool: &Pool,
+    arguments: &Arguments<R>,
+) -> Result<Result<Uuid, Value>, ToolError> {
+    let reference = arguments.str("project").unwrap_or_default();
+    let client = pool.get().await.map_err(raised)?;
+    match scope::project_by_ref(&client, reference).await? {
+        Some(id) => Ok(Ok(Uuid::parse_str(&id).map_err(raised)?)),
+        None => Ok(Err(failure(format!("Project not found: {reference}")))),
+    }
+}
+
+async fn get_task_stats(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<GetTaskStats>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    match named_project(&pool, &arguments).await? {
+        Ok(project) => ops::task_stats(&pool, project).await.map_err(raised),
+        Err(failure) => Ok(failure),
+    }
+}
+
+async fn get_validation_history(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<GetValidationHistory>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let reference = arguments.str("task_id").unwrap_or_default();
+    let client = pool.get().await.map_err(raised)?;
+    let Ok(task_id) = scope::task_id(&client, &context, reference, None).await? else {
+        return Err(raised(WriteError::NotFound(reference.to_owned())));
+    };
+    drop(client);
+    ops::validation_history(&pool, &task_id)
+        .await
+        .map_err(raised)
+}
+
+async fn restore_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<RestoreTasks>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let project = match named_project(&pool, &arguments).await? {
+        Ok(project) => project,
+        Err(failure) => return Ok(failure),
+    };
+    let home = gobby_home().map_err(raised)?;
+    let count = backup::restore(&pool, &home, project, BackupFile::Default)
+        .await
+        .map_err(raised)?;
+    Ok(json!({"success": true, "restored": count}))
+}
+
+pub(super) fn crud(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<CreateTask, _, _>(
+        pool,
+        "create_task",
+        CREATE_TASK_DESCRIPTION,
+        CREATE_TASK_BRIEF,
+        |_, _, _| async { Err::<Value, _>(raised(format!("create_task {CALLER_WAIT}"))) },
+    )]
+}
+
+pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<DeleteTask, _, _>(
+        pool,
+        "delete_task",
+        DELETE_TASK_DESCRIPTION,
+        DELETE_TASK_BRIEF,
+        |_, _, _| async { Err::<Value, _>(raised(format!("delete_task {CALLER_WAIT}"))) },
+    )]
+}
+
+pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![
+        tool::<ClaimTask, _, _>(
+            pool,
+            "claim_task",
+            CLAIM_TASK_DESCRIPTION,
+            CLAIM_TASK_BRIEF,
+            claim_task,
+        ),
+        tool::<LinkTaskToSession, _, _>(
+            pool,
+            "link_task_to_session",
+            LINK_TASK_TO_SESSION_DESCRIPTION,
+            LINK_TASK_TO_SESSION_BRIEF,
+            link_task_to_session,
+        ),
+    ]
+}
+
+async fn claim_task(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<ClaimTask>,
+) -> Result<Value, ToolError> {
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Err(raised("claim_task requires a verified session"));
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(
+            "claim_task requires the verified session and project",
+        ));
+    }
+    let session_id = Uuid::parse_str(session_id).map_err(|_| raised("Invalid claim session"))?;
+    let project_id = Uuid::parse_str(project_id).map_err(|_| raised("Invalid claim project"))?;
+    if !matches!(arguments.value("force"), None | Some(Value::Bool(false))) {
+        return Err(raised(
+            "The native claim candidate accepts ordinary claims only",
+        ));
+    }
+    let reference = arguments
+        .str("task_id")
+        .ok_or_else(|| raised("task_id is required"))?;
+    let task_id = match Uuid::parse_str(reference) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            let project = project_id.to_string();
+            let client = pool.get().await.map_err(pool_failure)?;
+            match scope::task_id(&client, &context, reference, Some(&project)).await? {
+                Ok(id) => id,
+                Err(error) => return Ok(failure(error)),
+            }
+        }
+    };
+    let task = claims::claim_guarded_in_project(&pool, &task_id, session_id, project_id)
+        .await
+        .map_err(write_failure)?;
+    let reference = match task["seq_num"].as_i64() {
+        Some(seq) if seq != 0 => format!("#{seq}"),
+        _ => task_id.clone(),
+    };
+    Ok(json!({
+        "task_id": task_id,
+        "ref": reference,
+        "title": task["title"],
+        "review_fail_count": task["review_fail_count"],
+    }))
+}
+
+pub(super) fn dependency(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![
+        tool::<AddDependency, _, _>(
+            pool,
+            "add_dependency",
+            ADD_DEPENDENCY_DESCRIPTION,
+            ADD_DEPENDENCY_BRIEF,
+            add_dependency,
+        ),
+        tool::<RemoveDependency, _, _>(
+            pool,
+            "remove_dependency",
+            REMOVE_DEPENDENCY_DESCRIPTION,
+            REMOVE_DEPENDENCY_BRIEF,
+            remove_dependency,
+        ),
+    ]
+}
+
+/// Both ends resolved as `resolve_task_id_for_mcp` resolves them, or the tool's `error`.
+async fn endpoints<R>(
+    pool: &Pool,
+    context: &ToolContext,
+    arguments: &Arguments<R>,
+) -> Result<Result<(String, String), Value>, ToolError> {
+    let client = pool.get().await.map_err(pool_failure)?;
+    let mut ids = Vec::with_capacity(2);
+    for key in ["task_id", "depends_on"] {
+        let reference = arguments.str(key).unwrap_or_default();
+        match scope::task_id(&client, context, reference, None).await? {
+            Ok(id) => ids.push(id),
+            Err(error) => return Ok(Err(json!({"error": format!("Invalid {key}: {error}")}))),
+        }
+    }
+    let depends_on = ids.pop().unwrap_or_default();
+    let task_id = ids.pop().unwrap_or_default();
+    Ok(Ok((task_id, depends_on)))
+}
+
+async fn add_dependency(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<AddDependency>,
+) -> Result<Value, ToolError> {
+    let (task_id, depends_on) = match endpoints(&pool, &context, &arguments).await? {
+        Ok(ends) => ends,
+        Err(error) => return Ok(error),
+    };
+    let dep_type = match arguments.str("dep_type") {
+        Some("related") => DependencyType::Related,
+        Some("discovered-from") => DependencyType::DiscoveredFrom,
+        _ => DependencyType::Blocks,
+    };
+    match dependencies::add_dependency(&pool, &task_id, &depends_on, dep_type).await {
+        Ok(_) => Ok(json!({
+            "added": true,
+            "task_id": task_id,
+            "depends_on": depends_on,
+            "dep_type": dep_type.as_str(),
+        })),
+        // Python's `ValueError`; a cycle (`DependencyCycleError`) and a failed write raise.
+        Err(error @ (WriteError::SelfDependency | WriteError::Invalid(_))) => {
+            Ok(json!({"error": error.to_string()}))
+        }
+        Err(error) => Err(write_failure(error)),
+    }
+}
+
+async fn remove_dependency(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<RemoveDependency>,
+) -> Result<Value, ToolError> {
+    let (task_id, depends_on) = match endpoints(&pool, &context, &arguments).await? {
+        Ok(ends) => ends,
+        Err(error) => return Ok(error),
+    };
+    // Python answers `removed: true` whether or not an edge was deleted.
+    dependencies::remove_dependency(&pool, &task_id, &depends_on, DependencyType::Blocks)
+        .await
+        .map_err(write_failure)?;
+    Ok(json!({"removed": true, "task_id": task_id, "depends_on": depends_on}))
+}
+
+async fn link_task_to_session(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<LinkTaskToSession>,
+) -> Result<Value, ToolError> {
+    let target_ref = arguments.str("session_id");
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Ok(if target_ref.is_some() {
+            json!({
+                "success": false,
+                "status": "error",
+                "error": "No session context available to verify an explicit session_id. Ensure session_id is set.",
+                "error_code": "SESSION_REQUIRED",
+            })
+        } else {
+            failure("No session context available. Ensure session_id is set.")
+        });
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(
+            "link_task_to_session requires the verified session and project",
+        ));
+    }
+    if arguments.str("action") != Some("discovered") {
+        return Ok(failure(
+            "The dormant link candidate accepts only discovered links",
+        ));
+    }
+    let caller = Uuid::parse_str(session_id).map_err(raised)?;
+    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let reference = arguments
+        .str("task_id")
+        .ok_or_else(|| raised("task_id is required"))?;
+    let (task, target) = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        let task = match scope::task_id(&client, &context, reference, Some(project_id)).await? {
+            Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+            Err(error) => return Ok(failure(error)),
+        };
+        let target = if let Some(reference) = target_ref {
+            match scope::session_id(&client, &context, reference).await? {
+                Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+                Err(error) => {
+                    return Ok(failure(format!(
+                        "Invalid session_id '{reference}': {error}"
+                    )));
+                }
+            }
+        } else {
+            caller
+        };
+        (task, target)
+    };
+    match claims::link_discovered_task(&pool, project, task, caller, target).await {
+        Ok(true) => Ok(json!({})),
+        Ok(false) => {
+            let reference = target_ref.unwrap_or(session_id);
+            Ok(json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot link task to session '{reference}': linking another session requires agent-run delegation lineage with that session for this task."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "target_session": target.to_string(),
+            }))
+        }
+        Err(WriteError::NotFound(_)) => Ok(failure(format!("Task {reference} not found"))),
+        Err(error) => Err(write_failure(error)),
+    }
+}

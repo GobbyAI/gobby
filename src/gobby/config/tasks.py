@@ -15,6 +15,8 @@ Extracted from app.py using Strangler Fig pattern for code decomposition.
 import json
 import math
 import re
+from functools import cache
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -40,6 +42,7 @@ __all__ = [
     "WorkflowConfig",
     "WorkflowVariablesConfig",
     "merge_workflow_variables",
+    "workflow_tdd_skill_default",
 ]
 
 
@@ -498,9 +501,26 @@ class GobbyTasksConfig(BaseModel):
     )
 
 
+@cache
+def workflow_tdd_skill_default() -> str:
+    """Read the shipped workflow skill declaration from packaged defaults."""
+    resource = files("gobby").joinpath("data/workflow-defaults.json")
+    defaults = json.loads(resource.read_text(encoding="utf-8"))
+    tdd_skill = defaults.get("tdd_skill") if isinstance(defaults, dict) else None
+    if not isinstance(tdd_skill, str) or not tdd_skill.strip():
+        raise ValueError("workflow-defaults.json requires a nonblank tdd_skill")
+    return tdd_skill
+
+
 class WorkflowConfig(BaseModel):
     """Workflow engine configuration."""
 
+    checkout_root_cache_max_entries: int = Field(
+        default=1024,
+        strict=True,
+        gt=0,
+        description="Maximum worktree roots the rule driver caches; least recently used evicted",
+    )
     definition_regex_max_length: int = Field(
         default=2048,
         gt=0,
@@ -510,6 +530,22 @@ class WorkflowConfig(BaseModel):
     enabled: bool = Field(
         default=True,
         description="Enable workflow engine",
+    )
+    ownership_release_lock_timeout_ms: int = Field(
+        default=1000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL lock timeout in milliseconds for releasing task ownership",
+    )
+    ownership_release_statement_timeout_ms: int = Field(
+        default=5000,
+        strict=True,
+        gt=0,
+        description="PostgreSQL statement timeout in milliseconds for releasing task ownership",
+    )
+    tdd_skill: StrictStr | None = Field(
+        default_factory=workflow_tdd_skill_default,
+        description="Skill loaded for claimed tasks that require test-driven development",
     )
     timeout: float = Field(
         default=DEFAULT_WORKFLOW_TIMEOUT_SECONDS,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+from collections.abc import Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -13,6 +15,7 @@ from gobby.mcp_proxy.tools.tasks import _close_context as close_context
 from gobby.mcp_proxy.tools.tasks._close_context import capture_attribution
 from gobby.mcp_proxy.tools.tasks._context import RegistryContext
 from gobby.storage.tasks import Task
+from gobby.workflows.task_claim_state import overlapping_task_edit_paths
 
 pytestmark = pytest.mark.unit
 
@@ -194,3 +197,45 @@ async def test_ignored_checkout_ledger_paths_are_not_committable(
     )
     assert snapshot.complete
     assert snapshot.clean_checkouts == {repo_path: expected_paths}
+
+
+LARGE_LEDGER_PATH_COUNT = 6000
+
+
+@pytest.mark.asyncio
+async def test_large_ledger_comparison_runs_off_the_event_loop_thread(
+    repo_with_task_commit: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_path, commit_sha = repo_with_task_commit
+    paths = [f"src/generated/module_{index}.py" for index in range(LARGE_LEDGER_PATH_COUNT)]
+    dirty = list(reversed(paths))
+    variables: dict[str, Any] = {
+        "task_edited_files": {TASK_ID: paths},
+        "task_edited_file_checkouts": {TASK_ID: {repo_path: paths}},
+        "session_dirty_files": dirty,
+        "session_dirty_file_checkouts": {repo_path: dirty},
+    }
+    comparison_threads: list[int] = []
+
+    def record_comparison_thread(owned: Collection[str], requested: Collection[str]) -> set[str]:
+        comparison_threads.append(threading.get_ident())
+        return overlapping_task_edit_paths(owned, requested)
+
+    monkeypatch.setattr(
+        "gobby.mcp_proxy.tools.tasks._close_context.overlapping_task_edit_paths",
+        record_comparison_thread,
+        raising=False,
+    )
+
+    snapshot = await capture_attribution(
+        _ctx(variables),
+        task=_task(commits=[commit_sha]),
+        resolved_session_id="closing-session",
+        repo_path=repo_path,
+        prospective_commit_shas=(commit_sha,),
+    )
+
+    assert snapshot.complete
+    assert snapshot.clean_checkouts == {repo_path: frozenset(paths)}
+    assert len(comparison_threads) == 1
+    assert comparison_threads[0] != threading.get_ident()

@@ -10,6 +10,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use uuid::Uuid;
 
@@ -19,27 +20,49 @@ use super::{
     Identity, Published, RelName, RelPath, Unlinked, Untrusted,
 };
 
+pub(super) mod held;
+mod tree;
+
 /// The size of one streamed read or write.
 const CHUNK: usize = 64 * 1024;
 
 /// A path and the (dev, ino) it named when it was held.
 #[derive(Debug)]
-struct Anchor {
-    path: CString,
-    identity: Identity,
+pub(super) struct Anchor {
+    pub(super) path: CString,
+    pub(super) identity: Identity,
 }
 
 /// What `hold` keeps: the root descriptor, its anchor, the anchors of every ancestor from `/`
 /// down to the root's parent, and the capture directory's descriptor when it is usable.
 #[derive(Debug)]
 pub(super) struct Held {
-    root: OwnedFd,
-    root_anchor: Anchor,
-    ancestors: Vec<Anchor>,
-    capture: Option<OwnedFd>,
+    pub(super) root: OwnedFd,
+    pub(super) root_anchor: Anchor,
+    pub(super) ancestors: Vec<Anchor>,
+    /// The capture directory, once opened. An export hold opens an existing one at hold and
+    /// creates a missing one only at its first checked unlink, from `capture_source`.
+    pub(super) capture: OnceLock<Option<OwnedFd>>,
+    /// Where a missing capture directory is created on first use; `None` when the hold
+    /// resolved its capture at hold time.
+    pub(super) capture_source: Option<CaptureSource>,
+    /// The export policy: a symlink or non-regular leaf is refused before staging and again
+    /// before the rename.
+    pub(super) regular_leaf: bool,
+    /// The parent of each directory link the hold created, synced once before the first
+    /// publication.
+    pub(super) created: Mutex<Vec<OwnedFd>>,
 }
 
 /// A descendant's parent directory, reached from the root, and the leaf name below it.
+/// The parent directory, name and root device a capture directory is created with.
+#[derive(Debug)]
+pub(super) struct CaptureSource {
+    pub(super) parent: OwnedFd,
+    pub(super) name: CString,
+    pub(super) dev: u64,
+}
+
 struct Parent {
     directory: OwnedFd,
     names: Vec<CString>,
@@ -47,13 +70,14 @@ struct Parent {
 }
 
 pub(super) struct DirectoryScanState {
-    rel: RelPath,
+    /// The scanned descendant; `None` for the held root itself.
+    rel: Option<RelPath>,
     root: Identity,
     directory: Identity,
     stream: sys::DirectoryStream,
 }
 
-fn effective_uid() -> libc::uid_t {
+pub(super) fn effective_uid() -> libc::uid_t {
     // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
     unsafe { libc::geteuid() }
 }
@@ -85,10 +109,17 @@ pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(
 }
 
 /// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
-/// writer boundary on each ancestor and on the root, and opens the sibling capture directory.
+/// writer boundary on each ancestor and on the root, and, when `capture`, opens or creates the
+/// sibling capture directory. Without `capture` nothing beside the root is opened or created.
 /// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
-/// root itself is never followed.
-pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), FilesHomeError> {
+/// root itself is never followed. With `readable`, the root may carry group and other read and
+/// search bits, never their write bits.
+pub(super) fn hold(
+    path: &Path,
+    capture: bool,
+    readable: bool,
+    hooks: &Hooks,
+) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -162,7 +193,8 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
     if owner != euid {
         return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
     }
-    if status.st_mode & 0o077 != 0 {
+    let refused_bits = if readable { 0o022 } else { 0o077 };
+    if status.st_mode & refused_bits != 0 {
         return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
     }
     walked.push(name);
@@ -171,17 +203,19 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         identity: sys::identity(&status),
     };
 
-    let mut capture_name = b".".to_vec();
-    capture_name.extend_from_slice(name.as_bytes());
-    capture_name.extend_from_slice(b".gobby-capture");
-    let capture_name = sys::c_name(&capture_name)?;
-    let capture = open_capture(
-        &parent,
-        &capture_name,
-        root_anchor.identity.dev,
-        euid,
-        hooks,
-    );
+    let capture = if capture {
+        let capture_name = capture_name(name.as_bytes())?;
+        open_capture(
+            &parent,
+            &capture_name,
+            root_anchor.identity.dev,
+            euid,
+            true,
+            hooks,
+        )
+    } else {
+        None
+    };
     let parked = match &capture {
         Some(capture) => list_parked(capture),
         None => Vec::new(),
@@ -190,32 +224,47 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         root,
         root_anchor,
         ancestors,
-        capture,
+        capture: OnceLock::from(capture),
+        capture_source: None,
+        regular_leaf: false,
+        created: Mutex::new(Vec::new()),
     };
     Ok((held, parked))
+}
+
+/// The capture directory's name for a root named `root`: `.<root>.gobby-capture`, beside it.
+pub(super) fn capture_name(root: &[u8]) -> Result<CString, FilesHomeError> {
+    let mut name = b".".to_vec();
+    name.extend_from_slice(root);
+    name.extend_from_slice(b".gobby-capture");
+    Ok(sys::c_name(&name)?)
 }
 
 /// Creates the capture directory 0700 below `parent` when it is absent and opens it without
 /// following a symlink. It is usable only as a directory the effective uid owns, with no group
 /// or other bits, on the root's device; otherwise `None`, and `unlink_if` is unavailable.
-fn open_capture(
+pub(super) fn open_capture(
     parent: &OwnedFd,
     name: &CStr,
     root_dev: u64,
     euid: libc::uid_t,
+    create: bool,
     hooks: &Hooks,
 ) -> Option<OwnedFd> {
     let unusable = |why: &dyn std::fmt::Display| {
         log::warn!("files_home capture directory {name:?} is unusable: {why}");
         None
     };
-    match sys::mkdir_at(parent.as_raw_fd(), name) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return unusable(&error),
+    if create {
+        match sys::mkdir_at(parent.as_raw_fd(), name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return unusable(&error),
+        }
     }
     let capture = match sys::open_at(parent.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
         Ok(capture) => capture,
+        Err(error) if !create && error.kind() == ErrorKind::NotFound => return None,
         Err(error) => return unusable(&error),
     };
     let status = match sys::fstat(capture.as_fd()) {
@@ -244,7 +293,7 @@ fn open_capture(
 }
 
 /// The entries an interrupted `unlink_if` left in the capture directory, each logged.
-fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
+pub(super) fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
     match sys::list_directory(capture) {
         Ok(names) => names
             .into_iter()
@@ -261,7 +310,7 @@ fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
 }
 
 /// Why opening `name` below `directory` failed: a symlink is `Symlink`, anything else the error.
-fn refuse_component(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
+pub(super) fn refuse_component(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
     match sys::stat_at(directory, name) {
         Ok(status) if sys::kind(&status) == libc::S_IFLNK => FilesHomeError::Symlink,
         _ => FilesHomeError::Io(error),
@@ -370,7 +419,7 @@ impl FilesHome {
         )
         .map_err(|error| refuse_component(parent.directory.as_raw_fd(), &parent.leaf, error))?;
         let scan = DirectoryScanState {
-            rel: rel.clone(),
+            rel: Some(rel.clone()),
             root: self.held.root_anchor.identity,
             directory: sys::identity(&sys::fstat(fd.as_fd())?),
             stream: sys::DirectoryStream::open(fd)?,
@@ -384,8 +433,11 @@ impl FilesHome {
         if self.held.root_anchor.identity != scan.root {
             return Err(FilesHomeError::IdentityChanged);
         }
+        let Some(rel) = &scan.rel else {
+            return Ok(());
+        };
         let parent = self
-            .open_parent(&scan.rel)
+            .open_parent(rel)
             .map_err(|_| FilesHomeError::IdentityChanged)?;
         let status = sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf)
             .map_err(|_| FilesHomeError::IdentityChanged)?;
@@ -460,27 +512,41 @@ impl FilesHome {
     ) -> Result<Published, FilesHomeError> {
         self.revalidate()?;
         let parent = self.open_parent(rel)?;
+        self.refuse_special_leaf(&parent)?;
         let directory = parent.directory.as_raw_fd();
         let leaf = parent.leaf.to_string_lossy();
         let temp = sys::temp_name(&leaf)?;
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
         let staged = (|| {
-            stream_into(&mut file, src, limit, cancel)?;
+            super::stream_into(&mut file, src, limit, cancel, &self.hooks)?;
+            self.sync_created_links()?;
+            // Before the rename, so that a failed `fstat` publishes nothing.
+            fault!(&self.hooks, WrittenStat)?;
+            let written = sys::identity(&sys::fstat(file.as_fd())?);
             if let Some(before_publish) = before_publish {
-                let identity = sys::identity(&sys::fstat(file.as_fd())?);
-                before_publish(identity)?;
+                before_publish(written)?;
                 if cancel.is_cancelled() {
                     return Err(FilesHomeError::Cancelled);
                 }
             }
-            self.publish(&parent, &temp)
+            self.publish(&parent, &temp)?;
+            Ok(written)
         })();
-        if let Err(error) = staged {
-            if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
-                log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+        let written = match staged {
+            Ok(written) => written,
+            Err(error) => {
+                if let Err(cleanup) = self.remove_stage(directory, &temp, &file) {
+                    if self.held.regular_leaf {
+                        return Err(FilesHomeError::StageCleanup {
+                            cause: Box::new(error),
+                            cleanup: Box::new(cleanup),
+                        });
+                    }
+                    log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         pause!(&self.hooks, AfterRename);
         let durability = match fault!(&self.hooks, DirectorySync)
             .and_then(|()| sys::sync_directory(&parent.directory))
@@ -491,7 +557,6 @@ impl FilesHome {
                 Durability::Uncertain
             }
         };
-        let written = sys::identity(&sys::fstat(file.as_fd())?);
         let named = sys::stat_at(directory, &parent.leaf).map(|status| sys::identity(&status));
         if named.ok() != Some(written) {
             return Err(FilesHomeError::Replaced);
@@ -514,8 +579,78 @@ impl FilesHome {
             return Err(FilesHomeError::IdentityChanged);
         }
         pause!(&self.hooks, AfterRevalidate);
+        self.refuse_special_leaf(parent)?;
         let directory = parent.directory.as_raw_fd();
         Ok(sys::rename_at(directory, temp, directory, &parent.leaf)?)
+    }
+
+    /// Under the export policy, refuses a symlink or non-regular leaf; a missing leaf passes.
+    /// Other holds publish over any leaf.
+    fn refuse_special_leaf(&self, parent: &Parent) -> Result<(), FilesHomeError> {
+        if self.held.regular_leaf {
+            regular_leaf(parent)?;
+        }
+        Ok(())
+    }
+
+    /// Syncs the parent of every directory link the hold created, once, so a published file
+    /// is not left below a directory whose own entry may not survive a crash.
+    fn sync_created_links(&self) -> Result<(), FilesHomeError> {
+        let mut created = self
+            .held
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for directory in created.iter() {
+            fault!(&self.hooks, CreatedDirectorySync)?;
+            sys::sync_directory(directory)?;
+        }
+        created.clear();
+        Ok(())
+    }
+
+    /// The regular file at `rel` and its identity, or `None` when nothing holds the name.
+    pub(super) fn observe_unix(
+        &self,
+        rel: &RelPath,
+    ) -> Result<Option<Admitted<File>>, FilesHomeError> {
+        self.revalidate()?;
+        let parent = self.open_parent(rel)?;
+        let directory = parent.directory.as_raw_fd();
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let opened = match sys::open_at(directory, &parent.leaf, flags, 0) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(refuse_leaf(directory, &parent.leaf, error)),
+        };
+        let status = sys::fstat(opened.as_fd())?;
+        if sys::kind(&status) != libc::S_IFREG {
+            return Err(FilesHomeError::NotRegular);
+        }
+        Ok(Some(Admitted {
+            inner: File::from(opened),
+            identity: sys::identity(&status),
+            len: u64::try_from(status.st_size).unwrap_or(0),
+        }))
+    }
+
+    /// The capture directory, created from the hold's capture source on first use.
+    fn capture(&self) -> Option<&OwnedFd> {
+        self.held
+            .capture
+            .get_or_init(|| {
+                let source = self.held.capture_source.as_ref()?;
+                let euid = effective_uid();
+                open_capture(
+                    &source.parent,
+                    &source.name,
+                    source.dev,
+                    euid,
+                    true,
+                    &self.hooks,
+                )
+            })
+            .as_ref()
     }
 
     pub(super) fn unlink_if_unix(
@@ -523,12 +658,8 @@ impl FilesHome {
         rel: &RelPath,
         expected: Identity,
     ) -> Result<Unlinked, FilesHomeError> {
-        let capture = self
-            .held
-            .capture
-            .as_ref()
-            .ok_or(FilesHomeError::CaptureUnavailable)?;
         self.revalidate()?;
+        let capture = self.capture().ok_or(FilesHomeError::CaptureUnavailable)?;
         let parent = match self.open_parent(rel) {
             Ok(parent) => parent,
             Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound => {
@@ -537,20 +668,67 @@ impl FilesHome {
             Err(error) => return Err(error),
         };
         let directory = parent.directory.as_raw_fd();
+        self.unlink_captured(
+            directory,
+            &parent.leaf,
+            capture.as_raw_fd(),
+            expected,
+            false,
+        )
+    }
+
+    /// Removes this publication's stage `temp`, which holds `file`. An export hold takes the
+    /// name through the capture, so only that object is removed: an entry found there instead
+    /// is restored and refused, and an entry that takes the name after the stage left it is
+    /// never touched. The private home, whose root no other user can write, unlinks by name.
+    fn remove_stage(
+        &self,
+        directory: RawFd,
+        temp: &CStr,
+        file: &File,
+    ) -> Result<(), FilesHomeError> {
+        if !self.held.regular_leaf {
+            return Ok(sys::unlink_at(directory, temp, 0)?);
+        }
+        let staged = sys::identity(&sys::fstat(file.as_fd())?);
+        let capture = self.capture().ok_or(FilesHomeError::CaptureUnavailable)?;
+        match self.unlink_captured(directory, temp, capture.as_raw_fd(), staged, false)? {
+            Unlinked::Removed | Unlinked::Missing => Ok(()),
+            Unlinked::Changed => {
+                Err(io::Error::other("the staging name holds another object").into())
+            }
+            Unlinked::Conflict { parked } => Err(FilesHomeError::AfterCapture {
+                step: CaptureStep::Restore,
+                parked: Some(parked),
+                restored: false,
+            }),
+        }
+    }
+
+    /// Moves `leaf` below `directory` into `capture`, then removes it there only when it is the
+    /// object `expected` identifies; another object is restored to `leaf`, or parked when a
+    /// third took that name meanwhile. With `tree`, the expected directory's descendants are
+    /// removed first, bottom-up (`tree::remove_captured_tree`).
+    fn unlink_captured(
+        &self,
+        directory: RawFd,
+        leaf: &CStr,
+        capture: RawFd,
+        expected: Identity,
+        tree: bool,
+    ) -> Result<Unlinked, FilesHomeError> {
         let captured = RelName(Uuid::new_v4().simple().to_string());
         let captured_name = sys::c_name(captured.0.as_bytes())?;
-        let capture = capture.as_raw_fd();
         pause!(&self.hooks, BeforeCapture);
-        match sys::rename_at(directory, &parent.leaf, capture, &captured_name) {
+        match sys::rename_at(directory, leaf, capture, &captured_name) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Unlinked::Missing),
             Err(error) => return Err(error.into()),
         }
         pause!(&self.hooks, AfterCapture);
         let restore = || {
-            fault!(&self.hooks, CaptureRestore).and_then(|()| {
-                sys::rename_no_replace(capture, &captured_name, directory, &parent.leaf)
-            })
+            fault!(&self.hooks, CaptureRestore)
+                .and_then(|()| sys::rename_no_replace(capture, &captured_name, directory, leaf))
         };
         let recover = |step: CaptureStep, error: io::Error| {
             log::warn!("files_home unlink failed at {step:?} after capture: {error}");
@@ -580,6 +758,17 @@ impl FilesHome {
             Err(error) => return Err(recover(CaptureStep::Stat, error)),
         };
         if sys::identity(&status) == expected {
+            if tree {
+                return match self.remove_captured_tree(capture, &captured_name, &status) {
+                    Ok(()) => Ok(Unlinked::Removed),
+                    Err(tree::Removal::Untouched(step, error)) => Err(recover(step, error)),
+                    Err(tree::Removal::Partial) => Err(FilesHomeError::AfterCapture {
+                        step: CaptureStep::TreeRemove,
+                        parked: Some(captured),
+                        restored: false,
+                    }),
+                };
+            }
             let flags = if sys::kind(&status) == libc::S_IFDIR {
                 libc::AT_REMOVEDIR
             } else {
@@ -632,35 +821,16 @@ impl FilesHome {
     }
 }
 
-/// Streams `src` into `file` in chunks, refusing past `limit` bytes or once `cancel` is set, then
-/// fsyncs it.
-fn stream_into(
-    file: &mut File,
-    mut src: impl Read,
-    limit: u64,
-    cancel: &Cancel,
-) -> Result<(), FilesHomeError> {
-    let mut buffer = vec![0; CHUNK];
-    let mut total: u64 = 0;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(FilesHomeError::Cancelled);
-        }
-        let read = match src.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        total += read as u64;
-        if total > limit {
-            return Err(FilesHomeError::LimitExceeded);
-        }
-        file.write_all(&buffer[..read])?;
+/// The regular file at `parent`'s leaf, or `None` when nothing holds the name. A symlink,
+/// dangling or not, and any other non-regular entry are refused without being followed.
+fn regular_leaf(parent: &Parent) -> Result<Option<Identity>, FilesHomeError> {
+    match sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf) {
+        Ok(status) => match status.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Ok(Some(sys::identity(&status))),
+            libc::S_IFLNK => Err(FilesHomeError::Symlink),
+            _ => Err(FilesHomeError::NotRegular),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    if cancel.is_cancelled() {
-        return Err(FilesHomeError::Cancelled);
-    }
-    file.sync_all()?;
-    Ok(())
 }

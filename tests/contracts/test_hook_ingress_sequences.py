@@ -68,6 +68,7 @@ KINDS = frozenset(
     }
 )
 SESSION_ID = "3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d"
+CODEX_SESSION_ID = "019a8c2e-4b5d-7e6f-8a9b-0c1d2e3f4a5b"
 REMOTE_MACHINE_ID = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b"
 SCRUBBED_RECEIPT = "<receipt>"
 # The platform session id is minted per run; the session reference before it is stable.
@@ -118,6 +119,7 @@ def _delivery(
     hook_type: Any,
     *,
     input_data: dict[str, Any] | None = None,
+    source: str = "claude",
 ) -> Response:
     data = input_data or {"machine_id": machine_id, "message": "synthetic ingress fixture"}
     return client.post(
@@ -129,7 +131,7 @@ def _delivery(
             "critical": False,
             "response_capability": "hook-response.v1",
             "hook_type": hook_type,
-            "source": "claude",
+            "source": source,
             "input_data": data,
         },
     )
@@ -326,6 +328,21 @@ def _claude_payload(project: str, event: str, **fields: Any) -> dict[str, Any]:
     return filled
 
 
+def _codex_payload(project: str, event: str, **fields: Any) -> dict[str, Any]:
+    payload = {
+        "hook_event_name": event,
+        "session_id": CODEX_SESSION_ID,
+        "turn_id": "turn-1",
+        "transcript_path": f"<project>/.provider/rollout-{CODEX_SESSION_ID}.jsonl",
+        "cwd": "<project>",
+        "model": "gpt-5-codex",
+        "machine_id": "<machine>",
+        **fields,
+    }
+    filled: dict[str, Any] = _fill(payload, project)
+    return filled
+
+
 def _scrub_session(value: Any) -> Any:
     if isinstance(value, str):
         return PLATFORM_SESSION.sub(r"\1<session>\2", value)
@@ -364,6 +381,12 @@ class _RuleRoute:
     def deliver(self, envelope_id: str, hook_type: str, event: str, **fields: Any) -> Response:
         payload = _claude_payload(self.project, event, **fields)
         return _delivery(self.client, envelope_id, MACHINE_ID, hook_type, input_data=payload)
+
+    def deliver_codex(self, envelope_id: str, event: str, **fields: Any) -> Response:
+        payload = _codex_payload(self.project, event, **fields)
+        return _delivery(
+            self.client, envelope_id, MACHINE_ID, event, input_data=payload, source="codex"
+        )
 
     def start_session(self) -> Response:
         response = self.deliver(
@@ -473,6 +496,19 @@ def test_rule_outcomes_are_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 tool_name="Bash",
                 tool_input={"command": "rm -rf build"},
                 tool_use_id="toolu_ingress_denial",
+            )
+        )
+        codex_start = route.deliver_codex(
+            "n-1767225600000-fixture-codex-session-start", "SessionStart", source="startup"
+        )
+        assert codex_start.status_code == 200, codex_start.text
+        observed["codex_denial"] = _row(
+            route.deliver_codex(
+                "n-1767225600000-fixture-rule-codex-denial",
+                "PreToolUse",
+                tool_name="Bash",
+                tool_input={"command": "rm -rf build"},
+                tool_use_id="call_ingress_denial",
             )
         )
     assert observed == cases["rule_outcomes"], json.dumps(observed, indent=2, sort_keys=True)

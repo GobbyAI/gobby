@@ -447,7 +447,7 @@ fn record_symbol_done(
         return false;
     };
     match outcome {
-        RebuiltSymbol::Skipped => {
+        RebuiltSymbol::Skipped | RebuiltSymbol::Oversize { .. } => {
             *left = 0;
             false
         }
@@ -745,16 +745,23 @@ mod tests {
 
     #[test]
     fn rebuild_never_marks_a_file_with_a_skipped_symbol() {
-        let mut remaining = HashMap::from([("a.rs".to_string(), 2), ("b.rs".to_string(), 2)]);
-        let (upserted, skipped) = (RebuiltSymbol::Upserted, RebuiltSymbol::Skipped);
+        let upserted = RebuiltSymbol::Upserted;
+        for skipped in [
+            RebuiltSymbol::Skipped,
+            RebuiltSymbol::Oversize {
+                body_bytes: usize::MAX,
+            },
+        ] {
+            let mut remaining = HashMap::from([("a.rs".to_string(), 2), ("b.rs".to_string(), 2)]);
 
-        // Skip after an upsert, and skip before the last upsert.
-        assert!(!record_symbol_done(&mut remaining, "a.rs", upserted));
-        assert!(!record_symbol_done(&mut remaining, "a.rs", skipped));
-        assert!(!record_symbol_done(&mut remaining, "b.rs", skipped));
-        assert!(!record_symbol_done(&mut remaining, "b.rs", upserted));
-        assert!(!record_symbol_done(&mut remaining, "b.rs", upserted));
-        // A skipped file stays known, so the no-symbol pass leaves it unsynced.
-        assert!(remaining.contains_key("a.rs") && remaining.contains_key("b.rs"));
+            // Skip after an upsert, and skip before the last upsert.
+            assert!(!record_symbol_done(&mut remaining, "a.rs", upserted));
+            assert!(!record_symbol_done(&mut remaining, "a.rs", skipped));
+            assert!(!record_symbol_done(&mut remaining, "b.rs", skipped));
+            assert!(!record_symbol_done(&mut remaining, "b.rs", upserted));
+            assert!(!record_symbol_done(&mut remaining, "b.rs", upserted));
+            // A skipped file stays known, so the no-symbol pass leaves it unsynced.
+            assert!(remaining.contains_key("a.rs") && remaining.contains_key("b.rs"));
+        }
     }
 }

@@ -1,0 +1,278 @@
+//! Native live-wake decision. The terminal host binds this at activation.
+
+use gobby_core::domain_error::DomainError;
+use gobby_core::route_family::BoxFut;
+use uuid::Uuid;
+
+use crate::host::{
+    AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, GuardedWake, NodeComposer,
+    WakeEffect, WakeRoute, WakeState, WakeWrite,
+};
+
+pub const WAKE_PROMPT: &str = "[Gobby] Check messages";
+const HANDOFF_PROMPT: &str = concat!(
+    "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. ",
+    "Consuming it is allowed and required during a restart or cutover hold; ",
+    "do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed ",
+    "during the hold; keep other held task work paused. ",
+    "The previous `set_handoff` succeeded and compacted this session even if the transcript ",
+    "shows that call as cancelled; do not call `set_handoff` again unless there is new ",
+    "context pressure."
+);
+
+pub struct WakeRequest<'a> {
+    pub session: Uuid,
+    /// A daemon-selected wake prompt. Durable mailbox text is never a source of terminal input.
+    pub prompt: &'a str,
+    pub require_unread: bool,
+    pub bypass_debounce: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WakeMethod {
+    NextCallContext,
+    Terminal,
+    WebChat,
+    Sdk,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveWake {
+    Delivered(WakeMethod),
+    Deferred(Option<WakeMethod>, &'static str),
+    Failed(Option<WakeMethod>, &'static str),
+    Indeterminate(WakeMethod),
+}
+
+pub trait WebChatWake: Send + Sync {
+    fn wake_web_chat(&self, session: Uuid) -> BoxFut<'_, WakeEffect>;
+}
+
+/// Decides and attempts one live wake. The caller serializes requests to the same session.
+pub async fn dispatch_live_wake(
+    host: &dyn AttentionHost,
+    web_chat: &dyn WebChatWake,
+    request: WakeRequest<'_>,
+) -> Result<LiveWake, DomainError> {
+    let Some(state) = host.wake_state(request.session).await? else {
+        return Ok(LiveWake::Failed(None, "session_not_found"));
+    };
+    if let Some(refusal) = session_refusal(&state, &request) {
+        return Ok(refusal);
+    }
+    if state.debounced && !request.bypass_debounce {
+        let method = match state.route {
+            WakeRoute::LocalTerminal(_) | WakeRoute::NodeTerminal { .. } => WakeMethod::Terminal,
+            WakeRoute::WebChat => WakeMethod::WebChat,
+            WakeRoute::Sdk => WakeMethod::Sdk,
+            WakeRoute::Unavailable => return Ok(LiveWake::Failed(None, "no_live_wake_channel")),
+        };
+        return Ok(LiveWake::Deferred(Some(method), "debounced"));
+    }
+
+    let (method, effect) = match &state.route {
+        WakeRoute::LocalTerminal(id) => return wake_terminal(host, &request, &state, id).await,
+        WakeRoute::NodeTerminal { id, machine_id } => {
+            let reason = match host.node_composer(id, machine_id).await {
+                NodeComposer::Empty => "node_terminal_withheld",
+                NodeComposer::Draft => "composer_occupied",
+                NodeComposer::Unknown => "composer_unconfirmed",
+            };
+            return Ok(terminal_skip(reason));
+        }
+        WakeRoute::WebChat => (
+            WakeMethod::WebChat,
+            web_chat.wake_web_chat(request.session).await,
+        ),
+        WakeRoute::Sdk => (
+            WakeMethod::Sdk,
+            host.wake_sdk(request.session, request.prompt).await,
+        ),
+        WakeRoute::Unavailable => return Ok(LiveWake::Failed(None, "no_live_wake_channel")),
+    };
+    Ok(settle_wake(host, request.session, method, effect).await)
+}
+
+async fn settle_wake(
+    host: &dyn AttentionHost,
+    session: Uuid,
+    method: WakeMethod,
+    effect: WakeEffect,
+) -> LiveWake {
+    match effect {
+        WakeEffect::Delivered(sent_at) => {
+            host.record_wake(session, sent_at).await;
+            LiveWake::Delivered(method)
+        }
+        WakeEffect::Refused(reason) => LiveWake::Deferred(Some(method), reason),
+        WakeEffect::Failed(reason) => LiveWake::Failed(Some(method), reason),
+        WakeEffect::Indeterminate => LiveWake::Indeterminate(method),
+    }
+}
+
+fn confirmed_attempt(state: &WakeState) -> Option<&str> {
+    if state.status == "awaiting_handoff"
+        && matches!(state.route, WakeRoute::LocalTerminal(_))
+        && !state.handoff_pending
+    {
+        state.handoff_attempt.as_deref().filter(|id| !id.is_empty())
+    } else {
+        None
+    }
+}
+
+fn session_refusal(state: &WakeState, request: &WakeRequest<'_>) -> Option<LiveWake> {
+    let next_call = Some(WakeMethod::NextCallContext);
+    if request.require_unread && !state.unread {
+        return Some(LiveWake::Deferred(next_call, "mailbox_read"));
+    }
+    let reason = match state.status.as_str() {
+        "active" => return Some(LiveWake::Deferred(next_call, "session_active")),
+        "idle" | "paused" | "waiting" if state.handoff_pending => {
+            return Some(LiveWake::Deferred(next_call, "handoff_delivery_pending"));
+        }
+        "idle" | "paused" | "waiting" => return None,
+        "awaiting_handoff" if confirmed_attempt(state).is_some() => return None,
+        "awaiting_handoff" => "session_awaiting_handoff",
+        "awaiting_approval" => "session_awaiting_approval",
+        "awaiting_input" => "session_awaiting_input",
+        "interrupted" => "session_interrupted",
+        "expired" => "session_expired",
+        _ => "session_not_live",
+    };
+    Some(LiveWake::Deferred(None, reason))
+}
+
+fn terminal_refusal(
+    current: &WakeState,
+    request: &WakeRequest<'_>,
+    expected: &WakeState,
+) -> Option<LiveWake> {
+    if current.status == "active" || (request.require_unread && !current.unread) {
+        return session_refusal(current, request);
+    }
+    if current.route != expected.route {
+        return Some(terminal_skip("send_keys_target_unconfirmed"));
+    }
+    if confirmed_attempt(current) != confirmed_attempt(expected) {
+        return Some(LiveWake::Failed(None, "handoff_continuation_withheld"));
+    }
+    session_refusal(current, request)
+}
+
+fn terminal_skip(reason: &'static str) -> LiveWake {
+    LiveWake::Deferred(Some(WakeMethod::Terminal), reason)
+}
+
+impl<'a> GuardedWake<'a> {
+    pub fn session(&self) -> Uuid {
+        self.session
+    }
+
+    /// Releases the checked effect only while its authority is still current.
+    pub fn revalidate(
+        &self,
+        current: Option<&WakeState>,
+        activity: &ComposerActivity,
+    ) -> Result<WakeWrite<'a>, &'static str> {
+        let current = current.ok_or("session_not_found")?;
+        if self.require_unread && !current.unread {
+            return Err("mailbox_read");
+        }
+        if current.status == "active" {
+            return Err("session_active");
+        }
+        if current.route != self.state.route {
+            return Err("send_keys_target_unconfirmed");
+        }
+        if confirmed_attempt(current) != confirmed_attempt(self.state) {
+            return Err("handoff_continuation_withheld");
+        }
+        if current.handoff_pending {
+            return Err("handoff_delivery_pending");
+        }
+        if current.status != self.state.status {
+            return Err("send_keys_target_unconfirmed");
+        }
+        if self.activity != activity {
+            return Err("composer_unconfirmed");
+        }
+        Ok(self.effect)
+    }
+}
+
+async fn wake_terminal(
+    host: &dyn AttentionHost,
+    request: &WakeRequest<'_>,
+    state: &WakeState,
+    terminal_id: &str,
+) -> Result<LiveWake, DomainError> {
+    let Some(mut terminal) = host.lock_terminal(terminal_id).await else {
+        return Ok(terminal_skip("send_keys_target_unconfirmed"));
+    };
+    let Some(current) = host.wake_state(request.session).await? else {
+        return Ok(LiveWake::Failed(None, "session_not_found"));
+    };
+    if let Some(refusal) = terminal_refusal(&current, request, state) {
+        return Ok(refusal);
+    }
+
+    let activity = terminal.activity(request.session).await;
+    if !matches!(activity.state, ComposerState::Unknown) || activity.blocked_reason.is_some() {
+        terminal
+            .sync_composer_attention(request.session, activity.blocked_reason.as_deref())
+            .await;
+    }
+    if activity.open_turn_fingerprint.is_some() {
+        return Ok(terminal_skip("composer_unconfirmed"));
+    }
+    if terminal.hold_if_focused(request.session).await {
+        return Ok(terminal_skip("pane_focused"));
+    }
+    let continuation = confirmed_attempt(state).is_some();
+    let effect = match &activity.state {
+        ComposerState::Empty if activity.blocked_reason.is_none() => {
+            WakeWrite::Prompt(if continuation {
+                HANDOFF_PROMPT
+            } else {
+                request.prompt
+            })
+        }
+        ComposerState::Held {
+            text,
+            unsubmitted: true,
+        } if !continuation
+            && activity.blocked_reason.is_none()
+            && request.prompt == WAKE_PROMPT
+            && text == WAKE_PROMPT =>
+        {
+            WakeWrite::EnterOnly
+        }
+        ComposerState::Draft => return Ok(terminal_skip("composer_occupied")),
+        _ => return Ok(terminal_skip("composer_unconfirmed")),
+    };
+
+    let Some(current) = host.wake_state(request.session).await? else {
+        return Ok(LiveWake::Failed(None, "session_not_found"));
+    };
+    if let Some(refusal) = terminal_refusal(&current, request, state) {
+        return Ok(refusal);
+    }
+    let result = match terminal.foreground().await {
+        ForegroundProcess::AgentCli => {
+            terminal
+                .write(GuardedWake {
+                    session: request.session,
+                    state: &current,
+                    activity: &activity,
+                    require_unread: request.require_unread,
+                    effect,
+                })
+                .await
+        }
+        ForegroundProcess::BareShell => return Ok(terminal_skip("send_keys_target_bare_shell")),
+        ForegroundProcess::Unconfirmed => return Ok(terminal_skip("send_keys_target_unconfirmed")),
+    };
+    drop(terminal);
+    Ok(settle_wake(host, request.session, WakeMethod::Terminal, result).await)
+}

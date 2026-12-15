@@ -1,6 +1,11 @@
 mod actions;
 mod binding;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+pub(crate) mod test_support;
+
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -12,13 +17,21 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::{AdmissionDeps, GroupSpec, SegmentSpec, steps};
+use crate::periodic::{AdmissionDeps, GroupOrigin, GroupSpec, SegmentSpec, steps};
 
 pub(crate) use binding::CronLease;
 pub use binding::{CronBinding, CronSettings};
 
 const TICK_GROUP: &str = "cron-tick";
 const CLEANUP_GROUP: &str = "cron-cleanup";
+
+pub(crate) fn legacy_periodic_step(group: &str) -> Option<&'static str> {
+    match group {
+        TICK_GROUP => Some("check-due-jobs"),
+        CLEANUP_GROUP => Some("run-history-cleanup"),
+        _ => None,
+    }
+}
 
 pub struct CronRuntime {
     scheduler: Scheduler,
@@ -48,6 +61,7 @@ impl CronRuntime {
         if native {
             for group in &mut groups {
                 if matches!(group.group.as_str(), TICK_GROUP | CLEANUP_GROUP) {
+                    group.origin = GroupOrigin::LeaseNative;
                     group.segments = vec![SegmentSpec::Native {
                         step: group.group.clone(),
                         skip_rest_on_error: false,

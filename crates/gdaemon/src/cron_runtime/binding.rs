@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,8 +22,7 @@ use uuid::Uuid;
 
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, LEASE_LOSS_BOUND};
 use crate::periodic::driver::Backoff;
-use crate::periodic::registry::NativeIterationFuture;
-use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry, WorkerPort};
+use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry};
 
 use super::actions::DomainActions;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
@@ -94,10 +93,15 @@ pub(crate) struct CronLease {
     binding: Arc<CronBinding>,
     runtime: Mutex<CronRuntime>,
     stop: StopSignal,
+    worker_proof: Option<SyncMutex<Option<ExchangeClient>>>,
 }
 
 impl CronLease {
-    pub(crate) fn new(binding: Arc<CronBinding>, mut runtime: CronRuntime) -> Arc<Self> {
+    pub(crate) fn new(
+        binding: Arc<CronBinding>,
+        mut runtime: CronRuntime,
+        require_worker_proof: bool,
+    ) -> Arc<Self> {
         if let Some(files) = &binding.output_files {
             runtime.scheduler.set_output_files(files.clone());
         }
@@ -106,7 +110,31 @@ impl CronLease {
             binding,
             runtime: Mutex::new(runtime),
             stop,
+            worker_proof: require_worker_proof.then(|| SyncMutex::new(None)),
         })
+    }
+
+    pub(crate) fn set_worker_proof(&self, client: Option<ExchangeClient>) {
+        if let Some(proof) = &self.worker_proof {
+            *proof.lock().unwrap_or_else(PoisonError::into_inner) = client;
+        }
+    }
+
+    fn require_worker_proof(&self) -> Result<(), DomainError> {
+        if self.worker_proof.as_ref().is_none_or(|proof| {
+            proof
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(ExchangeClient::is_open)
+        }) {
+            Ok(())
+        } else {
+            Err(DomainError::new(
+                Class::Unavailable,
+                "Cron ownership has not been proven",
+            ))
+        }
     }
 
     pub(crate) fn successor(&self, owner_id: Uuid) -> Result<CronRuntime> {
@@ -185,6 +213,7 @@ impl CronLease {
             .await
             .context("acquire cron tick connection")?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         let claimed = runtime
             .tick(&mut db, &settings.scheduler, Utc::now())
             .await?;
@@ -209,6 +238,7 @@ impl CronLease {
             DomainError::new(Class::Unavailable, "Cron scheduler storage is unavailable")
         })?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         let admission = runtime
             .manual(&mut db, project, job, &settings.scheduler, Utc::now())
             .await?;
@@ -452,6 +482,7 @@ impl CronLease {
             .await
             .context("acquire cron history connection")?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         runtime
             .scheduler
             .cleanup(
@@ -486,16 +517,7 @@ struct CronStep {
 }
 
 impl NativeStep for CronStep {
-    fn run(&self, stop: NativeStop) -> NativeFuture {
-        let run = self.run_iteration(stop, None);
-        Box::pin(async move { run.await.0 })
-    }
-
-    fn run_iteration(
-        &self,
-        mut stop: NativeStop,
-        _worker: Option<&dyn WorkerPort>,
-    ) -> NativeIterationFuture {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
         let lease = Arc::clone(&self.lease);
         let group = self.group;
         Box::pin(async move {
@@ -516,13 +538,12 @@ impl NativeStep for CronStep {
                 () = stop.stopped() => Ok(()),
                 result = action => result,
             };
-            (
-                NativeOutcome {
-                    ok: result.is_ok(),
-                    error: result.err().map(|error| error.to_string()),
-                },
+            NativeOutcome {
+                ok: result.is_ok(),
+                error: result.err().map(|error| error.to_string()),
                 next_delay,
-            )
+                count: None,
+            }
         })
     }
 }

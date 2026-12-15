@@ -1,14 +1,18 @@
 //! Execution and cadence for one admitted periodic group.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use chrono::Utc;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::periodic::admission::PlanSegment;
-use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry};
+use crate::periodic::registry::{
+    AttemptContext, GroupSpec, LastResult, NativeStop, Registry, StepOutcome, StepResult,
+};
 
 use super::{
     Backoff, Delivered, Mode, NATIVE_STOP_BOUND, PeriodicRequest, PortError, WorkerPort, stopping,
@@ -37,6 +41,7 @@ struct SegmentEnd {
     skip_rest: bool,
     end: Instant,
     next_delay: Option<Duration>,
+    count: Option<u64>,
 }
 
 impl SegmentEnd {
@@ -48,6 +53,7 @@ impl SegmentEnd {
             skip_rest: true,
             end: Instant::now(),
             next_delay: None,
+            count: None,
         }
     }
 
@@ -59,6 +65,7 @@ impl SegmentEnd {
             skip_rest,
             end: Instant::now(),
             next_delay: None,
+            count: None,
         }
     }
 }
@@ -109,6 +116,7 @@ impl Finished {
             skip_rest: self.skip_rest,
             end: anchor + self.elapsed,
             next_delay: self.next_delay,
+            count: None,
         }
     }
 }
@@ -152,24 +160,30 @@ pub(super) struct GroupTask {
     pub(super) index: usize,
     pub(super) spec: GroupSpec,
     pub(super) mode: watch::Receiver<Mode>,
+    /// Fires at lease stop, or when this group's generation is replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
+    /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
+    pub(super) generation: Option<u64>,
+    /// The next lease-owned due time when the mapped effect must reattach to each generation.
+    pub(super) due: Option<Arc<Mutex<Instant>>>,
 }
 
 impl GroupTask {
     fn stopped(&self) -> bool {
-        *self.mode.borrow() != Mode::Run
+        *self.mode.borrow() != Mode::Run || *self.native_stop.borrow()
     }
 
-    /// Sleeps until `due`. False when the lease stopped first.
+    /// Sleeps until `due`. False when the lease or the group's generation stopped first.
     async fn sleep_until(&mut self, due: Instant) -> bool {
         tokio::select! {
             () = sleep_until(due) => true,
             _ = stopping(&mut self.mode) => false,
+            _ = self.native_stop.wait_for(|stopped| *stopped) => false,
         }
     }
 
     /// Runs one exchange. At drain an exchange already in flight may finish within its
-    /// bound; at lease loss it is dropped. `None` when the lease stopped.
+    /// bound. Lease loss and generation retirement drop it promptly.
     async fn exchange(
         &mut self,
         worker: &Worker,
@@ -183,6 +197,7 @@ impl GroupTask {
             biased;
             outcome = &mut pending => return Some(outcome),
             mode = stopping(&mut self.mode) => mode,
+            () = async { drop(self.native_stop.wait_for(|stopped| *stopped).await) } => return None,
         };
         match mode {
             Mode::Drain => {
@@ -199,8 +214,15 @@ impl GroupTask {
         first_run: Duration,
         plan: Vec<PlanSegment>,
     ) {
-        let generation = worker.as_ref().map(|worker| worker.generation);
-        let mut due = Instant::now() + first_run;
+        let generation = worker
+            .as_ref()
+            .map(|worker| worker.generation)
+            .or(self.generation);
+        self.generation = generation;
+        let mut due = self.due.as_ref().map_or_else(
+            || Instant::now() + first_run,
+            |saved| *saved.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         let mut seq: u64 = 0;
         loop {
             if !self.sleep_until(due).await {
@@ -215,9 +237,15 @@ impl GroupTask {
                 worker,
                 id: format!("{}:{}:{seq}", worker.generation, self.spec.group),
             });
-            match self.iteration(attempt.as_ref(), &plan, deadline).await {
+            let context = self.registry.capture_attempt();
+            match self
+                .iteration(attempt.as_ref(), &plan, deadline, context.as_ref())
+                .await
+            {
                 Ok(iteration) => {
-                    let delay = iteration.next_delay.unwrap_or(self.spec.cadence.next);
+                    let delay = iteration
+                        .next_delay
+                        .unwrap_or_else(|| self.cadence_delay(context.as_ref(), &iteration.result));
                     if !iteration.result.ok {
                         tracing::warn!(
                             group = %self.spec.group,
@@ -227,10 +255,19 @@ impl GroupTask {
                         );
                     }
                     self.registry.update(self.index, generation, |status| {
+                        let now = Utc::now();
+                        status.tick_count = status.tick_count.saturating_add(1);
+                        status.last_tick_at = Some(now);
+                        if iteration.result.ok {
+                            status.last_success_at = Some(now);
+                        }
                         status.last_result = Some(iteration.result);
                         status.interval = Some(delay);
                     });
                     due = iteration.finish + delay;
+                    if let Some(saved) = &self.due {
+                        *saved.lock().unwrap_or_else(PoisonError::into_inner) = due;
+                    }
                 }
                 Err(Halt::Exit) => return,
                 Err(Halt::Refused(reason)) => {
@@ -249,17 +286,36 @@ impl GroupTask {
         }
     }
 
+    /// The delay after an iteration that reported no explicit one. A group with a captured
+    /// cadence takes its interval from the attempt's epoch, and a failed run retries at the
+    /// lesser of that interval and its declared retry. Any other group keeps its fixed cadence.
+    fn cadence_delay(&self, context: Option<&AttemptContext>, result: &LastResult) -> Duration {
+        let captured = self.registry.captured_cadence(&self.spec.group);
+        let Some((interval, retry)) = captured
+            .zip(context)
+            .map(|(resolve, context)| resolve(&context.epoch))
+        else {
+            return self.spec.cadence.next;
+        };
+        match retry {
+            Some(retry) if !result.ok => interval.min(retry),
+            _ => interval,
+        }
+    }
+
     async fn iteration(
         &mut self,
         attempt: Option<&Attempt<'_>>,
         plan: &[PlanSegment],
         deadline: Option<Instant>,
+        context: Option<&AttemptContext>,
     ) -> Result<Iteration, Halt> {
         let mut result = LastResult {
             ok: true,
             error: None,
             timed_out: false,
             skipped_rest: false,
+            counts: BTreeMap::new(),
         };
         let mut finish = Instant::now();
         let mut next_delay = None;
@@ -290,9 +346,12 @@ impl GroupTask {
                     attempt,
                 ) => {
                     let worker = attempt.map(|attempt| attempt.worker.port.as_ref());
-                    let end = self.native_segment(step, deadline, worker).await?;
+                    let end = self.native_segment(step, deadline, worker, context).await?;
                     if !end.ok && !end.timed_out && *skip_rest_on_error {
                         skip_scopes.push(error_scope.clone());
+                    }
+                    if let Some(count) = end.count {
+                        result.counts.insert(step.clone(), count);
                     }
                     end
                 }
@@ -416,6 +475,14 @@ impl GroupTask {
         Ok(finished.end(anchor))
     }
 
+    fn record_native_result(&self, step: &str, elapsed: Duration, outcome: StepOutcome) {
+        self.registry.update(self.index, self.generation, |status| {
+            status
+                .native_results
+                .insert(step.to_owned(), StepResult { elapsed, outcome });
+        });
+    }
+
     /// Runs one native segment. Its failure ends only the later steps of its error scope, which
     /// the iteration skips, so the end never skips the rest unless it timed out.
     async fn native_segment(
@@ -423,23 +490,28 @@ impl GroupTask {
         step: &str,
         deadline: Option<Instant>,
         worker: Option<&dyn WorkerPort>,
+        context: Option<&AttemptContext>,
     ) -> Result<SegmentEnd, Halt> {
+        if self.stopped() {
+            return Err(Halt::Exit);
+        }
         let Some(native) = self.registry.native(step) else {
             return Ok(SegmentEnd::failed(
                 format!("native step {step} is not bound"),
                 false,
             ));
         };
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        let started = Instant::now();
+        if deadline.is_some_and(|deadline| deadline <= started) {
+            self.record_native_result(step, Duration::ZERO, StepOutcome::TimedOut);
             return Ok(SegmentEnd::timed_out(
                 "the iteration deadline passed before the segment started",
             ));
         }
-        if self.stopped() {
-            return Err(Halt::Exit);
-        }
-        let stop = NativeStop(self.native_stop.clone());
-        let mut run = native.run_iteration(stop, worker);
+        // A step gets one signal whichever scope stops first. In particular drain_by can
+        // fence the lease before the driver receives its command and stops the generation.
+        let (stop, signal) = watch::channel(false);
+        let mut run = native.run(NativeStop(signal), context, worker);
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -450,25 +522,37 @@ impl GroupTask {
         let outcome = tokio::select! {
             biased;
             outcome = &mut run => Some(outcome),
+            _ = stopping(&mut self.mode) => None,
+            () = async { drop(self.native_stop.wait_for(|stopped| *stopped).await) } => None,
             () = &mut expiry => {
+                self.record_native_result(step, started.elapsed(), StepOutcome::TimedOut);
                 return Ok(SegmentEnd::timed_out(
                     "the native step ran past the iteration deadline",
                 ));
             }
-            _ = stopping(&mut self.mode) => None,
         };
-        let Some((outcome, next_delay)) = outcome else {
-            // The step was told to stop with the lease; it gets a bounded time to do so.
+        let Some(outcome) = outcome else {
+            // The step was told to stop with the lease or its generation; it gets a bounded
+            // time to do so.
+            stop.send_replace(true);
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
         };
+        let end = Instant::now();
+        let step_outcome = if outcome.ok {
+            StepOutcome::Succeeded
+        } else {
+            StepOutcome::Failed
+        };
+        self.record_native_result(step, end - started, step_outcome);
         Ok(SegmentEnd {
             skip_rest: false,
             ok: outcome.ok,
             error: outcome.error,
             timed_out: false,
-            end: Instant::now(),
-            next_delay,
+            end,
+            next_delay: outcome.next_delay,
+            count: outcome.count,
         })
     }
 }

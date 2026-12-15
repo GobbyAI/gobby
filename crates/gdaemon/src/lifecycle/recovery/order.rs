@@ -15,6 +15,7 @@ mod cron_slot;
 
 pub use barrier::reclassify_fenced_runs;
 
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,11 +32,13 @@ use serde_json::{Value, json};
 
 use super::{OrderReport, RecoveryDriver, RecoveryRow, Round};
 use crate::front_door::worker_admission::AdmissionState;
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection};
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{
     CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
     decode_records, hold_params, queued_hold_params, session_params,
 };
+use crate::lifecycle::services::record_reported_errors;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
@@ -46,6 +49,7 @@ use crate::startup::progress::{PUBLIC_STEP_NAMES, UNNAMED_STEP};
 const BARRIER_DEGRADED: &str = "hook_replay_barrier";
 /// The prefix every recovery op name carries.
 const OP_PREFIX: &str = "recovery.";
+const UNPROVEN_OWNER_SKIP: &str = "native owner skip was not proven in this worker attempt";
 
 /// The barrier as the order holds it once the classification slot is processed.
 struct Carry {
@@ -249,7 +253,7 @@ fn describe(error: &WorkerCallError) -> String {
 }
 
 const WRONG_OUTPUT: &str = "the native step returned the wrong output";
-
+const MISSING_NATIVE_OWNER: &str = "native owner has no matching recovery registration";
 impl RecoveryDriver {
     /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
     /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
@@ -278,10 +282,25 @@ impl RecoveryDriver {
         };
         for entry in self.order.iter().filter(|entry| entry.slot.pre_spawn()) {
             let slot = entry.slot;
-            let Some(registration) = self.native.iter().find(|native| native.slot == slot) else {
-                self.progress.publish(round.n, slot);
+            let Some(registration) = self.registration_for(slot) else {
+                if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+                    self.fail_slot(round.n, slot, MISSING_NATIVE_OWNER);
+                } else {
+                    self.progress.publish(round.n, slot);
+                }
                 continue;
             };
+            // The supervisor reaches this pass only with no live predecessor. The immutable
+            // owner decision also reserves any lifespan exclusion for this worker attempt.
+            if self.owners().is_some_and(|owners| {
+                owners
+                    .native_cohort(OwnerKey::Recovery(slot))
+                    .iter()
+                    .any(|key| matches!(key, OwnerKey::Start(_) | OwnerKey::CronHandler(_)))
+            }) {
+                self.fail_slot(round.n, slot, UNPROVEN_OWNER_SKIP);
+                continue;
+            }
             if self.already_done(slot) {
                 self.progress.succeed(round.n, slot);
                 continue;
@@ -330,6 +349,14 @@ impl RecoveryDriver {
         self.progress.begin_spawn(round.n);
         let reached = self.progress.current();
         let failed = if reached.spawn == round.n {
+            for &slot in &reached.succeeded {
+                if slot.pre_spawn()
+                    && matches!(self.owner_for(slot), OwnerSelection::Native(_))
+                    && self.proved_startup_skips(slot, session)
+                {
+                    session.record_owner_skip(OwnerKey::Recovery(slot));
+                }
+            }
             reached.failed
         } else {
             Vec::new()
@@ -380,7 +407,7 @@ impl RecoveryDriver {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
                 }
-                _ if self.already_done(slot) => {
+                _ if self.already_done(slot) && self.proved_startup_skips(slot, session) => {
                     self.succeed_slot(order.n, slot, channel, session).await?;
                 }
                 _ => {
@@ -399,6 +426,10 @@ impl RecoveryDriver {
                                 let records = decode_records(&value)
                                     .map_err(|violation| undecodable(op, violation))?;
                                 record_on_row(row, &records);
+                            } else if slot == RecoverySlot::CommunicationsStart {
+                                // A failed start returns normally with its id; an older
+                                // worker's null reply names none.
+                                record_reported_errors(&value, row);
                             }
                             self.succeed_slot(order.n, slot, channel, session).await?;
                         }
@@ -439,6 +470,18 @@ impl RecoveryDriver {
         (entry.hub_only && node) || (entry.node_only && !node)
     }
 
+    fn record_slot_success(
+        &self,
+        generation: u64,
+        slot: RecoverySlot,
+        session: &mut WorkerSession,
+    ) {
+        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+            session.record_owner_skip(OwnerKey::Recovery(slot));
+        }
+        self.progress.succeed(generation, slot);
+    }
+
     async fn succeed_slot<C: WorkerChannel>(
         &self,
         generation: u64,
@@ -449,7 +492,7 @@ impl RecoveryDriver {
         if let Some(fence) = channel.start_fence() {
             return Err(WorkerStartError::from_fence(slot.name(), fence));
         }
-        self.progress.succeed(generation, slot);
+        self.record_slot_success(generation, slot, session);
         let opened = self
             .admission
             .as_ref()
@@ -516,7 +559,7 @@ impl RecoveryDriver {
                 if marked && failed_steps.is_empty() {
                     row.ready();
                     self.progress.succeed(order.n, slot);
-                    self.complete_recovery(slot).await?;
+                    self.complete_recovery(slot, session).await?;
                 } else {
                     self.progress.publish(order.n, slot);
                 }
@@ -529,21 +572,58 @@ impl RecoveryDriver {
         Ok(())
     }
 
-    /// Runs each family's recovery completion on the first order of the lease lifetime that
-    /// marked the row ready. A fatal error is returned for the supervisor to act on, and the
-    /// completion is then still owed.
-    async fn complete_recovery(&self, slot: RecoverySlot) -> Result<(), WorkerStartError> {
-        if self.completion_sent.load(Ordering::SeqCst) {
-            return Ok(());
+    /// Completes each family's hook once per lease, when recovery is ready and the current
+    /// session proves its startup omissions. A fatal error leaves that hook pending.
+    async fn complete_recovery(
+        &self,
+        slot: RecoverySlot,
+        session: &WorkerSession,
+    ) -> Result<(), WorkerStartError> {
+        let mut entries: Vec<_> = {
+            let completed = self
+                .completed_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.entries
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    !completed.contains(index) && self.startup_entry_proven(entry, session)
+                })
+                .collect()
+        };
+        // Match the lifecycle pass's rank order and preserve registry order for ties.
+        entries.sort_by_key(|(_, entry)| entry.family.start_rank());
+        for (index, entry) in entries {
+            run_recovery_complete(std::slice::from_ref(&entry), &self.ctx)
+                .await
+                .map_err(|failure| WorkerStartError::Recovery {
+                    step: slot.name(),
+                    cause: RecoveryFailure::Fatal(failure),
+                })?;
+            self.completed_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(index);
         }
-        run_recovery_complete(&self.entries, &self.ctx)
-            .await
-            .map_err(|failure| WorkerStartError::Recovery {
-                step: slot.name(),
-                cause: RecoveryFailure::Fatal(failure),
-            })?;
-        self.completion_sent.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn proved_startup_skips(&self, slot: RecoverySlot, session: &WorkerSession) -> bool {
+        self.owners().is_none_or(|owners| {
+            owners
+                .native_cohort(OwnerKey::Recovery(slot))
+                .iter()
+                .copied()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        OwnerKey::Start(_) | OwnerKey::Lifespan(_) | OwnerKey::CronHandler(_)
+                    )
+                })
+                .all(|key| session.proved_owner_skip(key))
+        })
     }
 
     /// Runs `entry`'s native registration, or else its Python op with `params`.
@@ -556,7 +636,10 @@ impl RecoveryDriver {
         params: Value,
     ) -> Result<Ran, WorkerStartError> {
         let slot = entry.slot;
-        if let Some(registration) = self.native.iter().find(|native| native.slot == slot) {
+        if let Some(registration) = self.registration_for(slot) {
+            if !self.proved_startup_skips(slot, session) {
+                return Ok(Ran::Failed(UNPROVEN_OWNER_SKIP.into()));
+            }
             let outcome = registration.step.run(&self.ctx, input).await;
             if let Some(fence) = channel.start_fence() {
                 return Err(WorkerStartError::from_fence(slot.name(), fence));
@@ -575,6 +658,10 @@ impl RecoveryDriver {
                 },
             };
         }
+        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+            return Ok(Ran::Failed(MISSING_NATIVE_OWNER.into()));
+        }
+
         let Some(op) = entry.python_op else {
             return Ok(if has_no_work(slot) {
                 Ran::Native(StepOutput::Done)

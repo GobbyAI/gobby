@@ -11,14 +11,21 @@ use super::{
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
+use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot, OwnerTableError};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
-use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
+use crate::lifecycle::services::{
+    LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
+};
 use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
+use crate::startup::sequence::NativeContentSteps;
 use anyhow::{Context, Result, ensure};
+use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
@@ -161,7 +168,12 @@ pub struct BackendSupervisor {
     recovery: Option<Arc<RecoveryDriver>>,
     /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
     /// Rust-mode supervisor reaches it, through `service_list`.
-    services: &'static [StartEntry],
+    services: Cow<'static, [StartEntry]>,
+    service_order: &'static [StartEntry],
+    lifespan: Cow<'static, [LifespanEntry]>,
+    owners: Option<Arc<OwnerSnapshot>>,
+
+    native_templates: Option<NativeContentSteps>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
     /// The one stop reservation the admin rows and the signals share.
@@ -191,14 +203,14 @@ impl BackendSupervisor {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }
 
-    /// Builds a Python-mode supervisor, which runs no worker handshake. The daemon builds its own
-    /// through [`Self::with_runner`].
+    /// Builds a Rust-mode supervisor, whose every spawn launches the marked worker and runs its
+    /// handshake.
     pub fn with_lease(
         lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
         pid_claim: PidFileClaim,
         config: BackendConfig,
     ) -> Self {
-        Self::with_runner(lease, pid_claim, config, RunnerMode::Python)
+        Self::with_runner(lease, pid_claim, config, RunnerMode::Rust)
     }
 
     /// Builds a supervisor whose worker handshake runs for `mode`.
@@ -225,7 +237,11 @@ impl BackendSupervisor {
             gate: None,
             fence: None,
             recovery: None,
-            services: SERVICE_START_ORDER,
+            services: Cow::Borrowed(SERVICE_START_ORDER),
+            service_order: SERVICE_START_ORDER,
+            lifespan: Cow::Borrowed(LIFESPAN_START_ORDER),
+            owners: None,
+            native_templates: None,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
@@ -261,6 +277,10 @@ impl BackendSupervisor {
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
         driver.monitor_readiness.set_runner_mode(self.mode);
+        if let Some(owners) = &self.owners {
+            driver.install_owners(Arc::clone(owners));
+        }
+
         self.recovery = Some(driver);
         self
     }
@@ -272,7 +292,47 @@ impl BackendSupervisor {
 
     /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
     pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
-        self.services = list;
+        self.service_order = list;
+        self.services = Cow::Borrowed(list);
+        if let Some(owners) = &self.owners {
+            self.services
+                .to_mut()
+                .retain(|&entry| !owners.native_owns(OwnerKey::Start(entry)));
+        }
+        self
+    }
+
+    /// Resolves the table against the daemon's startup activation.
+    pub fn with_owner_table<S>(
+        mut self,
+        table: &[OwnerRow],
+        activation: &[ActivationEntry<S>],
+        ctx: &FamilyContext,
+    ) -> Result<Self, OwnerTableError> {
+        if self.owners.is_some() {
+            return Err(OwnerTableError("ownership is already resolved"));
+        }
+        let owners = Arc::new(OwnerSnapshot::resolve(table, activation, ctx)?);
+        self.services
+            .to_mut()
+            .retain(|&entry| !owners.native_owns(OwnerKey::Start(entry)));
+        self.lifespan
+            .to_mut()
+            .retain(|&entry| !owners.native_owns(OwnerKey::Lifespan(entry)));
+        if let Some(driver) = &self.recovery {
+            driver.install_owners(Arc::clone(&owners));
+        }
+        self.owners = Some(owners);
+        Ok(self)
+    }
+
+    /// The startup names sent in the worker's HTTP invocation.
+    pub fn lifespan_list(&self) -> &[LifespanEntry] {
+        &self.lifespan
+    }
+
+    pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
+        self.native_templates = Some(templates);
         self
     }
 
@@ -280,7 +340,7 @@ impl BackendSupervisor {
     pub fn service_list(&self) -> &[StartEntry] {
         match self.mode {
             RunnerMode::Python => &[],
-            RunnerMode::Rust => self.services,
+            RunnerMode::Rust => &self.services,
         }
     }
 
@@ -289,13 +349,10 @@ impl BackendSupervisor {
         self.mode
     }
 
-    /// The generation source for a spawned worker: Some only in Rust mode, where each spawn
-    /// draws a generation and runs the handshake. Python spawns draw none.
+    /// The generation source for a spawned worker: each spawn draws a generation and runs the
+    /// handshake.
     fn spawn_generations(&self) -> Option<&GenerationSource> {
-        match self.mode {
-            RunnerMode::Python => None,
-            RunnerMode::Rust => Some(&self.generations),
-        }
+        Some(&self.generations)
     }
 
     /// The fencing epoch a spawned worker launches at: the admitted lifetime's. A hub or
@@ -832,6 +889,10 @@ async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "backend/ownership_tests.rs"]
+mod ownership_tests;
 
 #[cfg(test)]
 #[path = "backend/drain_tests.rs"]

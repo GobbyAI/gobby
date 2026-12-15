@@ -4,9 +4,11 @@
 //! are shared across Gobby Rust crates. Concrete service resolution is added in
 //! focused follow-up modules so this baseline crate remains small.
 
+pub mod context_delivery;
 mod daemon_source;
 mod effective_value;
 mod machine_config;
+pub mod regex_cap;
 mod resolve;
 mod runtime_contract;
 mod types;

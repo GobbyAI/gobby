@@ -1,0 +1,98 @@
+{
+  "source": "Python singleton on a POSIX host",
+  "sidecar_encoding": {
+    "normalized_field_types": {
+      "boot_id": "string",
+      "checksum": "string",
+      "generation": "integer",
+      "pid": "integer"
+    },
+    "checksum": "valid_sha256 denotes a verified checksum over the original payload",
+    "field_order": [
+      "ack",
+      "boot_id",
+      "checksum",
+      "generation",
+      "pid",
+      "reservation",
+      "role",
+      "state",
+      "version"
+    ]
+  },
+  "fresh_maintenance": {
+    "pid_file": null,
+    "sidecar": {
+      "ack": null,
+      "boot_id": "current_boot",
+      "checksum": "valid_sha256",
+      "generation": "first_generation",
+      "pid": "producer_pid",
+      "reservation": null,
+      "role": "maintenance",
+      "state": "maintenance",
+      "version": 1
+    }
+  },
+  "maintenance_to_daemon": {
+    "inherited_fields": [
+      "GOBBY_SINGLETON_LOCK_FD"
+    ],
+    "seed_generation": "2^64",
+    "adopting_child_exit": 0,
+    "fd_inheritable_after_adoption": false,
+    "independent_claim_after_parent_detach": "busy",
+    "independent_claim_after_child_exit": "acquired",
+    "pid_file": {
+      "encoding": "ASCII decimal without newline",
+      "pid": "direct_child_pid"
+    },
+    "sidecar": {
+      "ack": null,
+      "boot_id": "current_boot",
+      "checksum": "valid_sha256",
+      "generation": "seed_generation_plus_one",
+      "pid": "direct_child_pid",
+      "reservation": null,
+      "role": "daemon",
+      "state": "daemon",
+      "version": 1
+    }
+  },
+  "maintenance_consumers": {
+    "exit_convention": "Recorder subprocess exits 1 on a caught consumer error and 0 when the consumer silently skips migration.",
+    "pack_unpack_snapshot_restore_when_busy": {
+      "exit": 1,
+      "error_code": "claim",
+      "diagnostic_utf8": "cannot run while the hub daemon or another maintenance campaign is running"
+    },
+    "files_migrate_when_busy": {
+      "exit": 1,
+      "error_code": "daemon_running",
+      "diagnostic_utf8": "cannot migrate while the hub daemon or another maintenance campaign is running"
+    },
+    "hub_migration_when_busy_or_unavailable": {
+      "exit": 0,
+      "should_migrate": false,
+      "stdout": "",
+      "stderr": ""
+    }
+  },
+  "expired_reservation": {
+    "age_bound_seconds": 30,
+    "matching_nonce_removed": true,
+    "claim": "acquired",
+    "pid_file": null,
+    "sidecar": {
+      "ack": null,
+      "boot_id": "current_boot",
+      "checksum": "valid_sha256",
+      "generation": "reservation_generation_plus_one",
+      "pid": "maintenance_pid",
+      "reservation": null,
+      "role": "maintenance",
+      "state": "maintenance",
+      "version": 1
+    }
+  }
+}

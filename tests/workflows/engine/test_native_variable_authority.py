@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
@@ -85,6 +85,23 @@ def _definition(db: HubDatabase, role: str, *, granted: bool, enabled: bool = Tr
         project_id=PROJECT,
         enabled=enabled,
     )
+
+
+def test_generic_write_cannot_queue_a_step_notice_for_another_session(
+    sessions: SessionManager,
+) -> None:
+    role = "fixture-variable-writer"
+    _definition(sessions.db, role, granted=True)
+    variables = SessionVariableManager(sessions.db)
+    variables.set_variable(CALLER, "_agent_type", role)
+    _instance(sessions.db, role, "serve")
+
+    key = "_pending_step_transition_notice"
+    result = set_variable(sessions, sessions.db, key, "fixture text", OTHER)
+
+    assert result["success"] is False
+    assert f"reserved variable '{key}'" in result["error"]
+    assert key not in variables.get_variable_subset(OTHER, (key,))
 
 
 @pytest.mark.parametrize("role", ["fixture-helper", "fixture-coordinator", "custom-seat"])
@@ -396,10 +413,16 @@ def test_hook_variables_cannot_borrow_another_definition_grant(sessions: Session
 
 
 @pytest.mark.parametrize(
-    "name", ["_agent_workspace_dir", "_agent_workspace_epic_dir", "_agent_workspace_persistent"]
+    "name",
+    [
+        "_agent_workspace_dir",
+        "_agent_workspace_epic_dir",
+        "_agent_workspace_persistent",
+        "_enforcement_denial_counts",
+    ],
 )
 @pytest.mark.parametrize("scope", ["session", "step"])
-def test_native_mutation_cannot_rebind_workspace(
+def test_native_mutation_cannot_change_a_runtime_variable(
     sessions: SessionManager, name: str, scope: Literal["session", "step"]
 ) -> None:
     _definition(sessions.db, "custom-seat", granted=True)
@@ -414,3 +437,33 @@ def test_native_mutation_cannot_rebind_workspace(
     assert manager.get_variables(CALLER)[name] == "before"
     instance = instances.get_for_session(CALLER)
     assert instance is not None and instance.variables[name] == "before"
+
+
+@pytest.mark.parametrize("caller", ["granted-seat", "operator"])
+@pytest.mark.parametrize(
+    ("name", "before", "after"),
+    [
+        ("_agent_blocked_tools", ["Edit"], []),
+        ("_agent_blocked_mcp_tools", ["notes:*"], []),
+        ("is_subagent", True, False),
+        ("subagent_count", 1, 0),
+        ("is_spawned_agent", False, "x"),
+    ],
+)
+def test_set_variable_cannot_change_what_tool_checks_trust(
+    sessions: SessionManager, caller: str, name: str, before: Any, after: Any
+) -> None:
+    """Only the daemon writes the values that tool checks and safety rules read."""
+    manager = SessionVariableManager(sessions.db)
+    if caller == "granted-seat":
+        _definition(sessions.db, "custom-seat", granted=True)
+        manager.set_variable(CALLER, "_agent_type", "custom-seat")
+    manager.set_variable(CALLER, name, before)
+    # The caller may write variables, so a refusal below comes from the name.
+    assert set_variable(sessions, sessions.db, "sample", 1, CALLER)["success"] is True
+
+    result = set_variable(sessions, sessions.db, name, after, CALLER)
+
+    assert result["success"] is False
+    assert name in str(result["error"])
+    assert manager.get_variables(CALLER)[name] == before

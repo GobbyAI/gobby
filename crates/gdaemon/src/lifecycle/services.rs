@@ -10,11 +10,17 @@
 //! crash: the child is ended and respawned, and the recovery order never runs. Once the listener
 //! is bound, a failed entry is recorded and ends the list there; the start goes on to the
 //! recovery order. A lost reply or a missed deadline at any entry is a crash.
+//!
+//! A reply may carry an optional `errors` member naming the subsystems whose tracked start
+//! failed. Only ids in [`REPORTED_SUBSYSTEMS`] reach the startup row, each once, with the row's
+//! fixed reason; the worker's text stays in its log. Anything else in the member is ignored.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 
+use super::ownership::OwnerKey;
 use super::recovery::driver::{OrderReport, RecoveryDriver, RecoveryRow};
 use super::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_invoke,
@@ -26,96 +32,21 @@ const STEP: &str = "start_list";
 /// The prefix of every start entry's op name.
 const OP_PREFIX: &str = "services.start.";
 
-/// One entry of the worker start list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StartEntry {
-    MessageProcessor,
-    OwnerLoopBindings,
-    CoordinationWaits,
-    HttpServe,
-    WebChatRuntime,
-    GenerationEndpointHealth,
-    TerminalHost,
-    WebsocketServer,
-    McpConnections,
-    CodeIndexBm25,
-    EmbeddingCheck,
-    ExpansionCleanup,
-    VectorStore,
-    CodeIndexTasks,
-    UiDevelopmentServer,
-    StartupReady,
-}
-
-impl StartEntry {
-    /// The entry's id, as the start list contract and its worker op name it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::MessageProcessor => "message_processor",
-            Self::OwnerLoopBindings => "owner_loop_bindings",
-            Self::CoordinationWaits => "coordination_waits",
-            Self::HttpServe => "http_serve",
-            Self::WebChatRuntime => "web_chat_runtime",
-            Self::GenerationEndpointHealth => "generation_endpoint_health",
-            Self::TerminalHost => "terminal_host",
-            Self::WebsocketServer => "websocket_server",
-            Self::McpConnections => "mcp_connections",
-            Self::CodeIndexBm25 => "code_index_bm25",
-            Self::EmbeddingCheck => "embedding_check",
-            Self::ExpansionCleanup => "expansion_cleanup",
-            Self::VectorStore => "vector_store",
-            Self::CodeIndexTasks => "code_index_tasks",
-            Self::UiDevelopmentServer => "ui_development_server",
-            Self::StartupReady => "startup_ready",
-        }
-    }
-}
-
-/// A lifespan start that `http_serve`'s params can switch off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LifespanEntry {
-    PendingInteractionExpire,
-    InteractiveAttentionMonitor,
-    SessionLivenessMonitor,
-}
-
-impl LifespanEntry {
-    /// The lifespan start's id, as the start list contract names it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::PendingInteractionExpire => "pending_interaction_expire",
-            Self::InteractiveAttentionMonitor => "interactive_attention_monitor",
-            Self::SessionLivenessMonitor => "session_liveness_monitor",
-        }
-    }
-}
-
-/// The compiled start order, in Python's service start order.
-pub const SERVICE_START_ORDER: &[StartEntry] = &[
-    StartEntry::MessageProcessor,
-    StartEntry::OwnerLoopBindings,
-    StartEntry::CoordinationWaits,
-    StartEntry::HttpServe,
-    StartEntry::WebChatRuntime,
-    StartEntry::GenerationEndpointHealth,
-    StartEntry::TerminalHost,
-    StartEntry::WebsocketServer,
-    StartEntry::McpConnections,
-    StartEntry::CodeIndexBm25,
-    StartEntry::EmbeddingCheck,
-    StartEntry::ExpansionCleanup,
-    StartEntry::VectorStore,
-    StartEntry::CodeIndexTasks,
-    StartEntry::UiDevelopmentServer,
-    StartEntry::StartupReady,
+/// The subsystem ids a start reply's `errors` member may name: the tracked starts whose
+/// failure Python mode recorded before its reply. Each is a public step name.
+pub(crate) const REPORTED_SUBSYSTEMS: &[&str] = &[
+    "mcp_servers",
+    "embeddings",
+    "terminal_host",
+    "code_index_bm25",
+    "code_index_tasks",
+    "ui_development_server",
+    "communications",
 ];
 
-/// The lifespan starts the compiled list lets run, in lifespan order.
-pub const LIFESPAN_START_ORDER: &[LifespanEntry] = &[
-    LifespanEntry::PendingInteractionExpire,
-    LifespanEntry::InteractiveAttentionMonitor,
-    LifespanEntry::SessionLivenessMonitor,
-];
+pub use super::service_inventory::{
+    LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
+};
 
 /// What one start entry did.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,16 +82,27 @@ pub async fn run_start_list<C: WorkerChannel>(
     list: &[StartEntry],
     lifespan: &[LifespanEntry],
 ) -> Result<StartListOutcome, WorkerStartError> {
-    run_start_list_with_bind(channel, session, list, lifespan, None, &|| {}).await
+    run_start_list_with_bind(channel, session, list, lifespan, None, &NoRow, &|| {}).await
 }
 
-/// `on_bound` runs once the listener reports bound, before `driver` opens admission.
+/// The row of a start list run without a startup row: it records nothing.
+struct NoRow;
+
+impl RecoveryRow for NoRow {
+    fn pending(&self) {}
+    fn ready(&self) {}
+    fn record(&self, _name: &'static str, _outcome: StepOutcome) {}
+}
+
+/// `on_bound` runs once the listener reports bound, before `driver` opens admission. `row`
+/// takes each reported subsystem failure.
 async fn run_start_list_with_bind<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
     list: &[StartEntry],
     lifespan: &[LifespanEntry],
     driver: Option<&RecoveryDriver>,
+    row: &dyn RecoveryRow,
     on_bound: &(dyn Fn() + Sync),
 ) -> Result<StartListOutcome, WorkerStartError> {
     let mut outcome = StartListOutcome {
@@ -170,12 +112,18 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
         order: None,
     };
     let mut bm25_ready = false;
+    let owners = driver.and_then(RecoveryDriver::owners);
     for &entry in list {
+        let key = OwnerKey::Start(entry);
+        if owners.is_some_and(|owners| owners.native_owns(key)) {
+            session.record_owner_skip(key);
+            continue;
+        }
         if entry == StartEntry::CodeIndexTasks && !bm25_ready {
             continue;
         }
         let op = format!("{OP_PREFIX}{}", entry.name());
-        let value = match perform_invoke(channel, session, &op, params(entry, lifespan)).await {
+        let mut value = match perform_invoke(channel, session, &op, params(entry, lifespan)).await {
             Ok(value) => value,
             Err(error) => {
                 // The worker answered: the entry failed. Any other call error is a crash.
@@ -199,8 +147,9 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
                 return Ok(outcome);
             }
         };
-        let (ran, result) = decode_reply(entry, value)
+        let (ran, result) = decode_reply(entry, &mut value)
             .map_err(|violation| call_failed(WorkerCallError::Protocol(violation)))?;
+        record_reported_errors(&value, row);
         match entry {
             StartEntry::HttpServe if !(ran && result["bound"] == Value::Bool(true)) => {
                 return Err(before_bind(entry));
@@ -208,6 +157,14 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
             StartEntry::HttpServe => {
                 outcome.bound = true;
                 outcome.bound_ms = Some(now_ms());
+                if let Some(owners) = owners {
+                    for &entry in LIFESPAN_START_ORDER {
+                        let key = OwnerKey::Lifespan(entry);
+                        if owners.native_owns(key) && !lifespan.contains(&entry) {
+                            session.record_owner_skip(key);
+                        }
+                    }
+                }
                 on_bound();
                 if let Some(driver) = driver {
                     driver.listener_bound();
@@ -240,9 +197,9 @@ fn params(entry: StartEntry, lifespan: &[LifespanEntry]) -> Value {
 }
 
 /// Decodes a start op's `{entry, ran, result}` reply into `ran` and `result`. The reply must
-/// name `entry`; a missing `result` is null, and any other member is ignored.
-fn decode_reply(entry: StartEntry, value: Value) -> Result<(bool, Value), ProtocolViolation> {
-    let Value::Object(mut fields) = value else {
+/// name `entry`; a missing `result` is null, and any other member is left in place.
+fn decode_reply(entry: StartEntry, value: &mut Value) -> Result<(bool, Value), ProtocolViolation> {
+    let Value::Object(fields) = value else {
         return Err(ProtocolViolation::Malformed);
     };
     if fields.get("entry").and_then(Value::as_str) != Some(entry.name()) {
@@ -253,6 +210,27 @@ fn decode_reply(entry: StartEntry, value: Value) -> Result<(bool, Value), Protoc
         .and_then(Value::as_bool)
         .ok_or(ProtocolViolation::Malformed)?;
     Ok((ran, fields.remove("result").unwrap_or(Value::Null)))
+}
+
+/// Records on `row`, as failed, each [`REPORTED_SUBSYSTEMS`] id that `reply`'s `errors` list
+/// names, once each. Only the list's first items, as many as the set holds, are read; a
+/// missing or non-list member, a non-string item and an undeclared id are ignored.
+pub(crate) fn record_reported_errors(reply: &Value, row: &dyn RecoveryRow) {
+    let Some(items) = reply.get("errors").and_then(Value::as_array) else {
+        return;
+    };
+    let mut recorded: Vec<&'static str> = Vec::new();
+    for item in items.iter().take(REPORTED_SUBSYSTEMS.len()) {
+        let declared = item
+            .as_str()
+            .and_then(|text| REPORTED_SUBSYSTEMS.iter().copied().find(|id| *id == text));
+        if let Some(id) = declared
+            && !recorded.contains(&id)
+        {
+            recorded.push(id);
+            row.record(id, StepOutcome::Failed);
+        }
+    }
 }
 
 /// A crash-class call error at the start list.
@@ -298,7 +276,7 @@ pub async fn run_worker_start<C: WorkerChannel>(
     on_bound: &(dyn Fn() + Sync),
 ) -> Result<StartListOutcome, WorkerStartError> {
     let mut outcome =
-        run_start_list_with_bind(channel, session, list, lifespan, driver, on_bound).await?;
+        run_start_list_with_bind(channel, session, list, lifespan, driver, row, on_bound).await?;
     let Some(bound_ms) = outcome.bound_ms.filter(|_| outcome.bound) else {
         return Err(before_bind(StartEntry::HttpServe));
     };

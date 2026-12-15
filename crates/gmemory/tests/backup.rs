@@ -1,0 +1,688 @@
+//! Ordinary JSONL round-trip probes using private files and migrated databases.
+
+use std::{
+    fs,
+    future::ready,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+
+use gobby_core::route_family::RouteFamily;
+use gobby_memory::{BackupFixtureError, MemoryFamily};
+use gobby_test_support::database::{RunDatabase, new_run_suffix};
+use serde_json::{Value, json};
+
+use super::{MEMORY, PROJECT, context, database, execute, get, pool};
+
+pub(super) struct BackupFile(PathBuf);
+
+impl BackupFile {
+    pub(super) fn new() -> Self {
+        let directory = std::env::temp_dir().join(format!("memory-backup-{}", new_run_suffix()));
+        fs::create_dir(&directory).unwrap();
+        Self(directory)
+    }
+
+    pub(super) fn path(&self) -> PathBuf {
+        self.0.join("memories.jsonl")
+    }
+}
+
+impl Drop for BackupFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn family(db: &RunDatabase) -> MemoryFamily {
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    family
+}
+
+async fn seed_project(db: &RunDatabase) {
+    execute(
+        db,
+        format!("INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'backup test')"),
+    )
+    .await;
+}
+
+fn python_update(url: &str) {
+    const SCRIPT: &str = r#"
+import os
+import sys
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory(prefix="memory-backup-oracle-") as state:
+    os.environ["GOBBY_HOME"] = state
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from gobby.storage.memories import LocalMemoryManager
+
+    database = PostgresHubDatabase(os.environ["DATABASE_URL"])
+    try:
+        LocalMemoryManager(database).update_memory(sys.argv[1], content="Changed after first page.")
+    finally:
+        database.close()
+"#;
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("uv")
+        .args(["run", "--no-sync", "python", "-c", SCRIPT, MEMORY])
+        .current_dir(&repository)
+        .env("PYTHONPATH", repository.join("src"))
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("DATABASE_URL", url)
+        .output()
+        .expect("run real Python memory update");
+    assert!(
+        output.status.success(),
+        "Python update failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn backup_snapshot_contains_each_live_id_once_and_restores() {
+    let source = database(true).await;
+    execute(&source, format!(
+        "INSERT INTO memories (id,project_id,is_global,memory_type,content,source_type,created_at,updated_at)
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text,12,'0'))::uuid, '{PROJECT}', false,
+                'fact', 'Snapshot row ' || n, 'user', '2026-01-01', '2026-01-01'
+         FROM generate_series(1,1001) AS n;
+         INSERT INTO memories (id,project_id,memory_type,content,deleted_at)
+         VALUES ('11111111-0000-4000-8000-000000000001','{PROJECT}','fact','Archived row',now());"
+    )).await;
+    let source_family = family(&source).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    assert_eq!(
+        source_family
+            .backup_file_fixture(&path, Some(PROJECT), async {
+                let url = source.url().to_owned();
+                tokio::task::spawn_blocking(move || python_update(&url))
+                    .await
+                    .unwrap();
+            })
+            .await,
+        Ok(1002)
+    );
+    let content = fs::read_to_string(&path).unwrap();
+    let records: Vec<Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ids: Vec<&str> = records
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 1002);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    for (index, id) in ids[..1001].iter().enumerate() {
+        assert_eq!(*id, format!("00000000-0000-4000-8000-{:012}", index + 1));
+    }
+    assert_eq!(ids[1001], MEMORY);
+    assert_eq!(
+        records[1001]["content"],
+        "Corpus memory for the get ok case."
+    );
+    assert_eq!(records[1001]["type"], "fact");
+    assert_eq!(records[1001]["source"], "user");
+    assert_eq!(
+        content.lines().last().unwrap(),
+        concat!(
+            "{\"content\": \"Corpus memory for the get ok case.\", ",
+            "\"created_at\": \"2026-01-01T00:00:00+00:00\", \"created_by_agent\": null, ",
+            "\"id\": \"a1c532a9-91d3-55d0-8bd2-534f4e767e42\", \"is_global\": false, ",
+            "\"project_id\": \"00000000-0000-0000-0000-000000000e2e\", ",
+            "\"rationale\": \"Recorded by the memory corpus.\", \"source\": \"user\", ",
+            "\"source_id\": null, \"source_task_id\": null, \"tags\": [], ",
+            "\"type\": \"fact\", \"updated_at\": \"2026-01-01T00:00:00+00:00\"}"
+        )
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let (_, updated) = get(&source_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(updated["content"], "Changed after first page.");
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(
+        destination_family.restore_file_fixture(&path).await,
+        Ok(1002)
+    );
+    let (_, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["content"], records[1001]["content"]);
+    let (status, list) = get(&destination_family, "/api/memories?limit=2000").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(list["total_memories"], 1002);
+    let mut restored_ids: Vec<_> = list["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    restored_ids.sort_unstable();
+    assert_eq!(restored_ids, ids);
+}
+
+#[tokio::test]
+async fn empty_export_keeps_existing_backup() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    fs::write(&path, b"previous snapshot\n").unwrap();
+    assert_eq!(
+        family
+            .backup_file_fixture(&path, Some(PROJECT), ready(()))
+            .await,
+        Ok(0)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+}
+
+async fn assert_trusted_target_round_trip(path: &Path, project: Option<&str>) {
+    let source = database(true).await;
+    let source_family = family(&source).await;
+    assert_eq!(
+        source_family
+            .backup_file_fixture(path, project, ready(()))
+            .await,
+        Ok(1)
+    );
+    let content = fs::read_to_string(path).unwrap();
+    let record: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(record["id"], MEMORY);
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(path).await, Ok(1));
+    let (status, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(restored["content"], record["content"]);
+    assert_eq!(restored["project_id"], record["project_id"]);
+}
+
+#[tokio::test]
+async fn trusted_project_target() {
+    let daemon_home = BackupFile::new();
+    let daemon_working_directory = BackupFile::new();
+    let project = uuid::Uuid::parse_str(PROJECT).unwrap();
+    let expected = daemon_home
+        .0
+        .join("backups")
+        .join(PROJECT)
+        .join("memories.jsonl");
+    let actual = MemoryFamily::default_backup_path_fixture(
+        &daemon_home.0,
+        &daemon_working_directory.0,
+        Some(project),
+    );
+    assert_eq!(actual.as_ref(), Ok(&expected), "default project target");
+    assert_trusted_target_round_trip(&actual.unwrap(), Some(PROJECT)).await;
+}
+
+#[tokio::test]
+async fn trusted_daemon_target() {
+    let daemon_home = BackupFile::new();
+    let daemon_working_directory = BackupFile::new();
+    let expected = daemon_working_directory
+        .0
+        .join(".gobby")
+        .join("memories.jsonl");
+    let actual = MemoryFamily::default_backup_path_fixture(
+        &daemon_home.0,
+        &daemon_working_directory.0,
+        None,
+    );
+    assert_eq!(actual.as_ref(), Ok(&expected), "default daemon target");
+    assert_trusted_target_round_trip(&actual.unwrap(), None).await;
+}
+
+#[cfg(unix)]
+struct PythonLock(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for PythonLock {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn atomic_export_and_python_sidecar_lock() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        time::Duration,
+    };
+
+    const SCRIPT: &str = r#"
+import sys
+from pathlib import Path
+from gobby.sync.jsonl_io import export_file_lock
+
+with export_file_lock(Path(sys.argv[1])):
+    print('ready', flush=True)
+    sys.stdin.read()
+"#;
+    let db = database(true).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let lock_path = path.with_file_name(".memories.jsonl.lock");
+    fs::write(&path, b"previous snapshot\n").unwrap();
+    fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+    let write_open = fs::OpenOptions::new().write(true).open(&lock_path);
+    assert_eq!(
+        write_open.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut holder = PythonLock(
+        Command::new("uv")
+            .args(["run", "--no-sync", "python", "-c", SCRIPT])
+            .arg(&path)
+            .current_dir(&repository)
+            .env("PYTHONPATH", repository.join("src"))
+            .env("GOBBY_HOME", &backup.0)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("DATABASE_URL", db.url())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = holder.0.stdout.take().unwrap();
+    let python_ready = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        line
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), python_ready)
+            .await
+            .unwrap()
+            .unwrap(),
+        "ready\n"
+    );
+
+    let mut export = Box::pin(family.backup_file_fixture(&path, Some(PROJECT), ready(())));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut export).await;
+    assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+    drop(holder.0.stdin.take());
+    let status = holder.0.wait().unwrap();
+    assert!(status.success());
+    assert!(
+        early.is_err(),
+        "export must wait on the Python lock: {early:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), export)
+            .await
+            .unwrap(),
+        Ok(1)
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    let row: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(row["id"], MEMORY);
+}
+
+fn incoming(id: &str, content: &str) -> Value {
+    json!({
+        "id": id, "project_id": PROJECT, "is_global": false, "type": "fact",
+        "content": content, "source": "user", "tags": ["new", "old"],
+        "source_id": "00000000-0000-4000-8000-000000000011",
+        "source_task_id": "00000000-0000-4000-8000-000000000012",
+        "rationale": "Restored rationale", "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2100-01-01T00:00:00Z"
+    })
+}
+
+#[tokio::test]
+async fn restore_upsert_matches_python() {
+    let db = database(true).await;
+    execute(
+        &db,
+        format!(
+            "UPDATE memories SET tags='[\"old\"]', access_count=4, surfaced_count=3,
+                deleted_at=now(), dream_action='review', last_dreamed_at=now() WHERE id='{MEMORY}'"
+        ),
+    )
+    .await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    fs::write(
+        &path,
+        format!("{}\n", incoming(&MEMORY.to_uppercase(), "Restored content")),
+    )
+    .unwrap();
+    assert_eq!(family.restore_file_fixture(&path).await, Ok(1));
+    let (_, restored) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["content"], "Restored content");
+    assert_eq!(restored["rationale"], "Restored rationale");
+    assert_eq!(restored["tags"], json!(["old", "new"]));
+    assert_eq!(restored["access_count"], 4);
+    assert_eq!(restored["surfaced_count"], 3);
+    assert_eq!(restored["source_session_id"], Value::Null);
+    assert_eq!(restored["source_task_id"], Value::Null);
+    assert_eq!(restored["deleted_at"], Value::Null);
+    assert_eq!(restored["dream_action"], Value::Null);
+    assert_eq!(restored["last_dreamed_at"], Value::Null);
+    assert_eq!(restored["vector_needs_reindex"], true);
+}
+
+#[tokio::test]
+async fn restore_rejects_malformed_or_missing_owner_without_writes() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let valid = incoming(MEMORY, "Valid first row");
+    fs::write(&path, format!("{valid}\n{{\n")).unwrap();
+    assert_eq!(
+        family.restore_file_fixture(&path).await,
+        Err(BackupFixtureError::Failed)
+    );
+    let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    let mut missing_owner = incoming(
+        "00000000-0000-4000-8000-000000000013",
+        "Ordinary missing owner",
+    );
+    missing_owner["project_id"] = json!("00000000-0000-4000-8000-000000000014");
+    fs::write(&path, format!("{valid}\n{missing_owner}\n")).unwrap();
+    assert_eq!(
+        family.restore_file_fixture(&path).await,
+        Err(BackupFixtureError::Failed)
+    );
+    let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn restore_rejects_non_exporter_timestamp_forms_atomically() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let valid = incoming(MEMORY, "Valid first row");
+    for timestamp in [
+        "2026-01-01T00:00",
+        "2026-01-01T00",
+        "20260101T000000Z",
+        "2026-01-01X00:00:00",
+        "2026-01-01T00:00:00,5",
+        "2026-01-01T00:00:00+0000",
+    ] {
+        let mut second = incoming("00000000-0000-4000-8000-000000000013", "Second row");
+        second["updated_at"] = json!(timestamp);
+        fs::write(&path, format!("{valid}\n{second}\n")).unwrap();
+        assert_eq!(
+            family.restore_file_fixture(&path).await,
+            Err(BackupFixtureError::Failed),
+            "hand-edited timestamp: {timestamp}"
+        );
+        let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn restore_rejects_non_exporter_jsonl_forms_atomically() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let valid = incoming(MEMORY, "Valid first row");
+    let second = incoming("00000000-0000-4000-8000-000000000013", "Second row");
+    let duplicate = incoming(&MEMORY.to_uppercase(), "Case variant duplicate");
+    let mut nonstring_rationale = second.clone();
+    nonstring_rationale["rationale"] = json!(123);
+    let mut nonstring_agent = second.clone();
+    nonstring_agent["created_by_agent"] = json!(true);
+    let second_text = second.to_string();
+    let prefix = second_text.strip_suffix('}').unwrap();
+    let cases = [
+        ("lone CR", format!("{valid}\r{second}\r")),
+        ("case variant duplicate", format!("{valid}\n{duplicate}\n")),
+        (
+            "nonstring rationale",
+            format!("{valid}\n{nonstring_rationale}\n"),
+        ),
+        ("nonstring agent", format!("{valid}\n{nonstring_agent}\n")),
+        (
+            "ignored NaN",
+            format!("{valid}\n{prefix},\"extra\":NaN}}\n"),
+        ),
+        (
+            "ignored Infinity",
+            format!("{valid}\n{prefix},\"extra\":Infinity}}\n"),
+        ),
+        (
+            "ignored negative Infinity",
+            format!("{valid}\n{prefix},\"extra\":-Infinity}}\n"),
+        ),
+    ];
+    for (label, contents) in cases {
+        fs::write(&path, contents).unwrap();
+        assert_eq!(
+            family.restore_file_fixture(&path).await,
+            Err(BackupFixtureError::Failed),
+            "hand-edited JSONL: {label}"
+        );
+        let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn export_restore_preserves_unicode_separators_and_microseconds() {
+    let source = database(true).await;
+    let content = "NEL\u{85}LS\u{2028}PS\u{2029}end";
+    execute(
+        &source,
+        format!(
+            "UPDATE memories SET content='{content}', created_at='2026-01-01T00:00:00.123456Z',
+                updated_at='2026-01-01T00:00:00.654321Z' WHERE id='{MEMORY}'"
+        ),
+    )
+    .await;
+    let source_family = family(&source).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    assert_eq!(
+        source_family
+            .backup_file_fixture(&path, Some(PROJECT), ready(()))
+            .await,
+        Ok(1)
+    );
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(bytes.contains(content));
+    let record: Value = serde_json::from_str(bytes.trim_end_matches('\n')).unwrap();
+    assert_eq!(record["created_at"], "2026-01-01T00:00:00.123456+00:00");
+    assert_eq!(record["updated_at"], "2026-01-01T00:00:00.654321+00:00");
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(&path).await, Ok(1));
+    let (_, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["content"], content);
+    assert_eq!(restored["created_at"], record["created_at"]);
+    assert_eq!(restored["updated_at"], record["updated_at"]);
+}
+
+#[tokio::test]
+async fn restore_leap_second_uses_native_timestamp_normalization() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let mut row = incoming(MEMORY, "Leap second timestamp");
+    row["created_at"] = json!("2016-12-31T23:59:60Z");
+    fs::write(&path, format!("{row}\n")).unwrap();
+    assert_eq!(family.restore_file_fixture(&path).await, Ok(1));
+    let (_, restored) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["created_at"], "2017-01-01T00:00:00+00:00");
+}
+
+#[tokio::test]
+async fn restore_reconciles_only_committed_winning_outcomes() {
+    const REACTIVATED: &str = "00000000-0000-4000-8000-000000000013";
+    const CREATED: &str = "00000000-0000-4000-8000-000000000014";
+    const KEPT: &str = "00000000-0000-4000-8000-000000000015";
+    let db = Arc::new(database(true).await);
+    execute(
+        &db,
+        format!(
+            "INSERT INTO memories (id, project_id, memory_type, content, updated_at,
+                                    deleted_at, vector_needs_reindex)
+             VALUES ('{REACTIVATED}', '{PROJECT}', 'fact', 'Archived content',
+                     '2026-01-01', now(), TRUE),
+                    ('{KEPT}', '{PROJECT}', 'fact', 'Newer stored content',
+                     '2026-01-01', NULL, TRUE)"
+        ),
+    )
+    .await;
+    let (context, _transport) = super::writes::vector_projection_context(&db).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let mut kept = incoming(KEPT, "Stale backup content");
+    kept["updated_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n{}\n{kept}\n",
+            incoming(MEMORY, "Winning update"),
+            incoming(REACTIVATED, "Winning reactivation"),
+            incoming(CREATED, "Winning creation"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    for (id, content) in [
+        (MEMORY, "Winning update"),
+        (REACTIVATED, "Winning reactivation"),
+        (CREATED, "Winning creation"),
+    ] {
+        let (status, row) = get(&family, &format!("/api/memories/{id}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(row["content"], content);
+        assert!(row["deleted_at"].is_null());
+        assert_eq!(row["vector_needs_reindex"], false, "reconciled {id}");
+    }
+    let (_, kept) = get(&family, &format!("/api/memories/{KEPT}")).await;
+    assert_eq!(kept["content"], "Newer stored content");
+    assert_eq!(
+        kept["vector_needs_reindex"], true,
+        "no projection for skipped row"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_restore_finishes_owned_projection() {
+    // Same global projection key and bounded waiter protocol as the write-store fixture.
+    const PROJECTION_FENCE: i64 = 4_607_187_217_790_855_201;
+    const FIXTURE_BUDGET: Duration = Duration::from_secs(5);
+    let db = Arc::new(database(false).await);
+    seed_project(&db).await;
+    let (context, _transport) = super::writes::vector_projection_context(&db).await;
+    let family = Arc::new(MemoryFamily::record_fixture());
+    RouteFamily::<()>::start(family.as_ref(), &context)
+        .await
+        .unwrap();
+    let backup = BackupFile::new();
+    let path = backup.path();
+    fs::write(&path, format!("{}\n", incoming(MEMORY, "Owned restore"))).unwrap();
+    let (client, connection) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    client
+        .query_one("SELECT pg_advisory_lock($1)", &[&PROJECTION_FENCE])
+        .await
+        .unwrap();
+
+    let caller_family = Arc::clone(&family);
+    let caller = tokio::spawn(async move { caller_family.restore_file_fixture(&path).await });
+    let waiting = tokio::time::timeout(FIXTURE_BUDGET, async {
+        loop {
+            let count: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_locks holder JOIN pg_locks waiter
+                       USING (locktype, database, classid, objid, objsubid)
+                     WHERE holder.pid = pg_backend_pid() AND holder.locktype = 'advisory'
+                       AND holder.granted AND NOT waiter.granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if count == 1 || caller.is_finished() {
+                break count;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    caller.abort();
+    let cancelled = caller.await;
+    let released: bool = client
+        .query_one("SELECT pg_advisory_unlock($1)", &[&PROJECTION_FENCE])
+        .await
+        .unwrap()
+        .get(0);
+    drop(client);
+    connection.await.unwrap().unwrap();
+    assert!(released);
+    assert_eq!(waiting.unwrap(), 1, "restore reached the transaction fence");
+    assert!(cancelled.unwrap_err().is_cancelled());
+
+    let projected = tokio::time::timeout(FIXTURE_BUDGET, async {
+        loop {
+            let (status, row) = get(family.as_ref(), &format!("/api/memories/{MEMORY}")).await;
+            if status == axum::http::StatusCode::OK && row["vector_needs_reindex"] == false {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        projected.is_ok(),
+        "owned projection must finish after caller cancellation"
+    );
+    assert_eq!(projected.unwrap()["content"], "Owned restore");
+}

@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::recovery_step::{RecoverySlot, StepOutput};
+use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::ManualService;
 use gobby_cron::protection::ProtectedService;
 use serde_json::json;
@@ -13,6 +14,7 @@ use serde_json::json;
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
 use crate::admin_lifecycle::bindings::RUNS_WAIT;
 use crate::cron_runtime::CronLease;
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection};
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::cron::{
     CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output,
@@ -132,7 +134,18 @@ impl RecoveryDriver {
             self.progress.publish(order.n, slot);
             return Ok(());
         }
-        if let Some(lease) = self.cron_lease() {
+        let owner = self.owner_for(slot);
+        let native_cron = matches!(owner, OwnerSelection::Native(family) if family == RouteFamily::<()>::name(&gobby_cron::family::CRON));
+        if (matches!(owner, OwnerSelection::Legacy) || native_cron)
+            && let Some(lease) = self.cron_lease()
+        {
+            let handlers_proven = self.owners().is_none_or(|owners| {
+                owners.cron_handlers_proven(session.generation(), session.owner_proof())
+            });
+            if !handlers_proven || !self.proved_startup_skips(slot, session) {
+                self.fail(order, slot, super::UNPROVEN_OWNER_SKIP);
+                return Ok(());
+            }
             match lease.recover().await {
                 Ok(report) => {
                     self.record_cron_held(
@@ -148,6 +161,9 @@ impl RecoveryDriver {
                                 .collect(),
                         }),
                     );
+                    if native_cron {
+                        session.record_owner_skip(OwnerKey::Recovery(slot));
+                    }
                     self.progress.succeed(order.n, slot);
                 }
                 Err(error) => self.fail(order, slot, &error.to_string()),
@@ -162,7 +178,12 @@ impl RecoveryDriver {
             .run_slot(&entry, channel, session, order.input(), json!({}))
             .await?
         {
-            Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
+            Ran::Native(StepOutput::Done) => {
+                if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+                    session.record_owner_skip(OwnerKey::Recovery(slot));
+                }
+                self.progress.succeed(order.n, slot);
+            }
             Ran::Python(value) => match decode_cron_output(&value) {
                 Ok(output) => {
                     self.record_cron_held(order, slot, output.held);

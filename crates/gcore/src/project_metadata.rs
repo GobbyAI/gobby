@@ -45,6 +45,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// A committed project.json object.
 pub type Metadata = Map<String, Value>;
 
+#[derive(Clone, Copy)]
+enum ExistingMarker {
+    Keep,
+    Replace,
+}
+
 /// Why project metadata cannot be read; no variant stands for missing metadata or `{}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataRefusal {
@@ -78,12 +84,33 @@ pub struct MetadataGuard {
 }
 
 impl MetadataGuard {
+    /// Checks that this guard still holds the checkout's current metadata directory.
+    #[cfg(unix)]
+    pub fn is_current_in(&self, checkout: &File) -> Result<bool, MetadataRefusal> {
+        platform::is_current_gobby(checkout, &self.dir)
+    }
+
     /// Reads project.json under the held lock: `Ok(None)` when it is absent.
     pub fn read(&self) -> Result<Option<Metadata>, MetadataRefusal> {
         match platform::read_metadata(&self.dir)? {
             None => Ok(None),
             Some(bytes) => classify_bytes(&bytes).map(Some),
         }
+    }
+
+    /// Publish a marker if absent. Returns false when a marker already exists.
+    pub fn publish(&self, metadata: &Metadata) -> io::Result<bool> {
+        platform::store_metadata(&self.dir, metadata, ExistingMarker::Keep)
+    }
+
+    /// Replace the marker. Validate the current marker under this guard before replacing it.
+    pub fn replace(&self, metadata: &Metadata) -> io::Result<()> {
+        platform::store_metadata(&self.dir, metadata, ExistingMarker::Replace).map(|_| ())
+    }
+
+    /// Remove the marker. Verify ownership of the current marker under this guard first.
+    pub fn remove(&self) -> io::Result<()> {
+        platform::remove_metadata(&self.dir)
     }
 
     /// `<root>/.gobby/project.json`.
@@ -111,6 +138,31 @@ pub fn lock(project_root: &Path, remaining: Duration) -> Result<MetadataGuard, M
         Opened::Absent => Err(MetadataRefusal::Unreadable(io::ErrorKind::NotFound)),
         Opened::Present(gobby_dir, dir) => lock_opened(gobby_dir, dir, deadline),
     }
+}
+
+/// Creates or opens `.gobby` beneath an already-validated checkout directory and locks it.
+/// The path is retained for diagnostics. Directory access uses only the held checkout.
+#[cfg(unix)]
+pub fn lock_or_create_in(
+    checkout: &File,
+    project_root: &Path,
+    remaining: Duration,
+) -> Result<MetadataGuard, MetadataRefusal> {
+    let deadline = lock_deadline(Instant::now(), remaining);
+    let dir = platform::create_or_open_gobby(checkout)?;
+    lock_opened(project_root.join(".gobby"), dir, deadline)
+}
+
+/// Locks the existing metadata directory relative to a held checkout.
+#[cfg(unix)]
+pub fn lock_in(
+    checkout: &File,
+    project_root: &Path,
+    remaining: Duration,
+) -> Result<MetadataGuard, MetadataRefusal> {
+    let deadline = lock_deadline(Instant::now(), remaining);
+    let dir = platform::open_writable_gobby_in(checkout)?;
+    lock_opened(project_root.join(".gobby"), dir, deadline)
 }
 
 /// Locks, reads and releases in one call. An absent `.gobby` is `Ok(None)` without locking.

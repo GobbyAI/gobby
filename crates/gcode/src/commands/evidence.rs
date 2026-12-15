@@ -139,9 +139,10 @@ pub(crate) fn run(
     output_debug_files: bool,
 ) -> anyhow::Result<()> {
     let request = prepared.request;
-    // Evidence bundles the reconciled worktree, so it keeps the unbudgeted reconcile:
-    // a deferred read would bundle rows the worktree has already moved past.
-    crate::freshness::ensure_fresh(ctx, crate::freshness::FreshnessScope::Project)?;
+    // A commit-bound read answers from Git blobs, so the worktree's staleness is moot.
+    if !prepared.commit_bound {
+        warn_if_stale(ctx);
+    }
     let facts = Arc::new(CodewikiFacts::from_context(ctx.clone()));
     let mut library = EvidenceLibrary::new(&ctx.project_root, request.binding.clone(), facts)
         .map_err(cli_error)?;
@@ -169,6 +170,34 @@ pub(crate) fn run(
         crate::debug_output::write_debug("evidence", &serde_json::to_value(&response)?);
     }
     output::print_json(&response)
+}
+
+/// Evidence never refreshes the index, so a read stays bounded by the stale scan
+/// alone. Rows the worktree moved past fail typed through the library's hash checks;
+/// this warning names them and the command the owning checkout runs to catch up.
+/// A failed scan only loses the warning; the read then reports its own typed error.
+fn warn_if_stale(ctx: &Context) {
+    if ctx.quiet {
+        return;
+    }
+    let stale = crate::db::connect_readonly(&ctx.database_url)
+        .and_then(|mut conn| crate::freshness::stale_served_paths(&mut conn, ctx, None));
+    let stale = match stale {
+        Ok(stale) => stale,
+        Err(error) => {
+            log::debug!("evidence stale-index scan failed: {error:#}");
+            return;
+        }
+    };
+    if !stale.is_empty() {
+        log::warn!(
+            "warning: gcode index is stale for {} path(s) ({}); evidence never refreshes \
+             the index, so reads of them fail as stale until `gcode index` runs in {}",
+            stale.len(),
+            crate::freshness::summarize_paths(&stale),
+            ctx.project_root.display()
+        );
+    }
 }
 
 struct NativeHybridSearch {
@@ -263,10 +292,16 @@ fn cli_error(error: EvidenceError) -> CliError {
         EvidenceError::ContinuationMismatch => {
             "reuse a continuation only with the canonical request that produced it"
         }
-        EvidenceError::InvalidSelector { .. }
-        | EvidenceError::StaleRange { .. }
-        | EvidenceError::UnsafePath { .. } => "correct or narrow the request selector and retry",
-        EvidenceError::FactMismatch { .. } => "refresh the caller index before retrying",
+        EvidenceError::InvalidSelector { .. } => {
+            "correct or narrow the request selector and retry; a path added since the last index is citable only after the owning checkout runs `gcode index` (evidence never refreshes it)"
+        }
+        EvidenceError::UnsafePath { .. } => "correct or narrow the request selector and retry",
+        EvidenceError::StaleRange { .. } => {
+            "the working tree moved past the index: the owning checkout runs `gcode index` (evidence never refreshes it), then retry; otherwise correct the selector"
+        }
+        EvidenceError::FactMismatch { .. } => {
+            "the owning checkout runs `gcode index` (evidence never refreshes it), then retry"
+        }
         EvidenceError::Git { .. } => {
             "fetch or select the exact Git commit object, then rebuild the request binding"
         }

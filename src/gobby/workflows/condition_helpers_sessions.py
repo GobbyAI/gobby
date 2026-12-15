@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from gobby.hooks._path_scope import resolve_tool_path
 from gobby.storage.agents import LocalAgentRunManager
-from gobby.storage.definitions.agents import AgentDefinitionManager
+from gobby.storage.definitions.agents import AgentDefinitionManager, lock_agent_definition_name
 from gobby.storage.session_resolution import is_session_uuid
 from gobby.storage.terminals import TerminalManager
 from gobby.terminals.actor_scope import SESSION_ACTOR_PREFIX, ActorScopeError, resolve_actor_scope
 from gobby.terminals.composer_ledger import read_composer
+from gobby.terminals.session_pane import bound_pane_tab_id
 from gobby.workflows.agent_models import AgentDefinitionBody
 from gobby.workflows.agent_resolver import (
     AgentResolutionError,
@@ -35,8 +36,10 @@ from gobby.workflows.workspace_read_targets import (
 )
 
 if TYPE_CHECKING:
+    from gobby.storage.hub.protocol import Transaction
     from gobby.storage.session_models import Session
     from gobby.storage.sessions import SessionManager
+    from gobby.storage.workspaces import WorkspaceManager
 
 
 def session_refs_equal(
@@ -256,27 +259,108 @@ def own_seat_resume(
         return False
 
 
-def own_team_tab(session_manager: SessionManager, caller_ref: Any, agent: Any) -> str | None:
-    """The caller's admitted team tab for a target its installed definition may spawn.
+def spawner_tab(
+    session_manager: SessionManager,
+    workspaces: WorkspaceManager,
+    caller_ref: Any,
+    agent: Any,
+    fence: Transaction | None = None,
+) -> str | None:
+    """The tab a spawned caller may place ``agent`` into: the one holding its own pane.
 
-    The caller must be a running declared team manager. Admission owns the tab title;
-    placement makes no assumptions about the team's task type or worker roster.
+    The caller must be a spawned session whose running run is bound to it, and its
+    enabled installed definition must list ``agent`` among its spawnable agents. Only a
+    terminal bound to the caller proves its pane. Anything else answers None.
+
+    With ``fence``, the rows that decide the answer are locked in that transaction first,
+    so the answer holds until it commits: a concurrent change either commits before the
+    locks, and is read, or waits for the fence.
     """
-    from gobby.agents.team_lifecycle import seat_team
-
     if not isinstance(agent, str) or not agent:
         return None
+    locked: _LockedAuthority | None = None
     try:
         caller, agent_name = _spawn_caller(session_manager, caller_ref)
+        if fence is not None:
+            locked = _lock_spawn_authority(fence, caller.id)
+            caller, agent_name = _spawn_caller(session_manager, caller_ref)
+            if (locked.run_id, locked.agent_name, locked.project_id) != (
+                caller.agent_run_id,
+                agent_name,
+                caller.project_id,
+            ):
+                return None
     except (ValueError, AgentResolutionError):
         return None
-    definition = _running_team_manager_definition(session_manager, caller, agent_name)
+    definition = _running_definition(session_manager, caller, agent_name)
     if definition is None or not definition.may_spawn(agent):
         return None
-    team = seat_team(session_manager.db, caller.id)
-    if team is None:
-        return None
-    return team.tab_title
+    return bound_pane_tab_id(
+        workspaces, caller, among=locked.pane_bindings if locked is not None else None
+    )
+
+
+class _LockedAuthority(NamedTuple):
+    """What a spawned caller's admission reads, as its share-locked rows hold it."""
+
+    run_id: str | None
+    agent_name: str | None
+    project_id: str | None
+    pane_bindings: frozenset[tuple[str, str]]
+
+
+def _lock_spawn_authority(fence: Transaction, session_id: str) -> _LockedAuthority:
+    """Share-lock the rows a spawned caller's admission reads, for the rest of ``fence``.
+
+    In order: the caller's session row, the run it binds, the guard on the run's
+    definition name and that name's live project and global rows, the caller's
+    terminals, then the panes holding them. The definition row is the whole grant: its
+    body names the spawnable agents and no parent row is read. Answers the run, name,
+    project and the (terminal id, pane id) bindings as the locked rows hold them. A
+    terminal with no pane at the lock point has no locked binding, so it is never one.
+    """
+    session = fence.execute(
+        "SELECT agent_run_id, project_id FROM sessions WHERE id = %s FOR SHARE", (session_id,)
+    ).fetchone()
+    run_id = str(session["agent_run_id"]) if session and session["agent_run_id"] else None
+    project_id = str(session["project_id"]) if session and session["project_id"] else None
+    run = (
+        fence.execute(
+            "SELECT agent_name FROM agent_runs WHERE id = %s FOR SHARE", (run_id,)
+        ).fetchone()
+        if run_id
+        else None
+    )
+    agent_name = str(run["agent_name"]) if run and run["agent_name"] else None
+    if agent_name is not None:
+        lock_agent_definition_name(fence, agent_name, shared=True)
+        fence.execute(
+            "SELECT id FROM agent_definitions WHERE name = %s AND deleted_at IS NULL"
+            " AND (project_id = %s OR project_id IS NULL) FOR SHARE",
+            (agent_name, project_id),
+        ).fetchall()
+    terminals = fence.execute(
+        "SELECT id FROM terminals WHERE session_id = %s FOR SHARE", (session_id,)
+    ).fetchall()
+    terminal_ids = {str(row["id"]) for row in terminals}
+    # A terminal holds at most one pane, so moving its binding updates this row first.
+    panes = fence.execute(
+        "SELECT pane.id, pane.terminal_id FROM workspace_panes pane JOIN terminals terminal"
+        " ON terminal.id = pane.terminal_id WHERE terminal.session_id = %s"
+        " FOR SHARE OF pane",
+        (session_id,),
+    ).fetchall()
+    return _LockedAuthority(
+        run_id,
+        agent_name,
+        project_id,
+        # A terminal bound to the session after its lock is never one of the bindings.
+        frozenset(
+            (str(row["terminal_id"]), str(row["id"]))
+            for row in panes
+            if str(row["terminal_id"]) in terminal_ids
+        ),
+    )
 
 
 def _running_team_manager_definition(
@@ -287,23 +371,27 @@ def _running_team_manager_definition(
     The definition must set the ``team_manager`` variable, so a session variable alone
     never grants it. The caller's running run must be bound to the caller.
     """
+    definition = _running_definition(session_manager, caller, agent_name)
+    if definition is None or definition.workflows.variables.get("team_manager") is not True:
+        return None
+    return definition
+
+
+def _running_definition(
+    session_manager: SessionManager, caller: Session, agent_name: str | None
+) -> AgentDefinitionBody | None:
+    """The caller's enabled installed definition, if its running run is bound to the caller."""
     if agent_name is None:
         return None
     found = resolve_agent_with_row(agent_name, session_manager.db, project_id=caller.project_id)
     if found is None or not found[1].enabled:
         return None
-    if found[0].workflows.variables.get("team_manager") is not True:
-        return None
-    manager_run = (
+    run = (
         LocalAgentRunManager(session_manager.db).get(caller.agent_run_id)
         if caller.agent_run_id
         else None
     )
-    if (
-        manager_run is None
-        or manager_run.status != "running"
-        or manager_run.child_session_id != caller.id
-    ):
+    if run is None or run.status != "running" or run.child_session_id != caller.id:
         return None
     return found[0]
 

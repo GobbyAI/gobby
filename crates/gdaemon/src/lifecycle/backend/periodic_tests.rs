@@ -9,6 +9,9 @@
 //! group whose step counts its runs, and op groups named for the slot that gates them. The
 //! startup row is the process's shared row; nextest runs each test in its own process.
 
+#[path = "periodic_tests/cron_ownership.rs"]
+mod cron_ownership;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,8 +49,8 @@ use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use crate::periodic::runtime_rotation::ROTATION_STEP;
 use crate::periodic::{
-    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
-    Registry, SegmentSpec, Statuses,
+    AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, Statuses,
 };
 use crate::startup::progress::shared;
 use gobby_core::family::lifecycle::SpawnKind;
@@ -110,6 +113,7 @@ fn gated(slot: RecoverySlot) -> BTreeSet<String> {
 fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
     GroupSpec {
         group: name.to_owned(),
+        origin: GroupOrigin::WorkerRow,
         segments: vec![SegmentSpec::Python {
             steps: vec![format!("{name}-step")],
         }],
@@ -124,9 +128,11 @@ fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
     }
 }
 
+/// A lease-owned native group: it runs under the lease lifetime, whatever its generations.
 fn native_group() -> GroupSpec {
     GroupSpec {
         group: NATIVE_GROUP.to_owned(),
+        origin: GroupOrigin::LeaseNative,
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,
@@ -167,7 +173,7 @@ fn gated_groups() -> Vec<GroupSpec> {
 fn op_groups(groups: &[GroupSpec]) -> Vec<String> {
     groups
         .iter()
-        .filter(|group| !group.is_native_only())
+        .filter(|group| group.origin == GroupOrigin::WorkerRow)
         .map(|group| group.group.clone())
         .collect()
 }
@@ -203,6 +209,8 @@ impl NativeStep for ProbeNative {
                 NativeOutcome {
                     ok: true,
                     error: None,
+                    next_delay: None,
+                    count: None,
                 }
             })
         }
@@ -768,53 +776,9 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
 // The real supervisor over the fixture worker.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame() {
-    let python_home = tempfile::tempdir().expect("a temporary home");
+async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
     let probe = LeaseProbe::new(free_groups());
     let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
-    let mut python = fixture_supervisor(
-        python_home.path(),
-        &script,
-        RunnerMode::Python,
-        &probe,
-        Vec::new(),
-    );
-    let (clients, client_collector) = Clients::collect(&python);
-    let home = python_home.path().to_path_buf();
-    let (booted, any_op) = supervise(&mut python, async {
-        let booted = wait_until(SPAWN_WAIT, || !boots(&home).is_empty()).await;
-        let any_op = wait_until(QUIET, || !records(&home).is_empty()).await;
-        (booted, any_op)
-    })
-    .await;
-    client_collector.abort();
-    assert!(booted, "the Python-mode backend booted");
-    assert!(
-        !any_op,
-        "nothing was sent to the Python-mode backend while it ran"
-    );
-    assert_eq!(
-        boots(&home),
-        [false],
-        "a Python-mode backend serves no worker"
-    );
-    assert!(
-        records(&home).is_empty(),
-        "no op of any kind reached the backend"
-    );
-    assert_eq!(
-        probe.builds(),
-        0,
-        "Python mode builds no registry and binds no native"
-    );
-    assert_eq!(probe.runs(), 0, "Python mode starts no periodic driver");
-    assert!(
-        clients.published().is_empty(),
-        "Python mode creates no exchange driver: {:?}",
-        clients.list()
-    );
-
-    // The positive control: the same probe under a Rust-mode supervisor.
     let rust_home = tempfile::tempdir().expect("a temporary home");
     let mut rust = fixture_supervisor(
         rust_home.path(),
@@ -1849,6 +1813,9 @@ async fn the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag() 
 #[path = "stop_tests/mod.rs"]
 mod stop_tests;
 
+#[path = "periodic_tests/construct.rs"]
+mod construct;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -1904,13 +1871,20 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, false);
+    let (registry, deps) = super::daemon_lease(
+        home,
+        NATIVE_STEPS,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
-        .iter()
-        .filter(|spec| !spec.is_native_only())
-        .cloned()
+        .into_iter()
+        .filter(|spec| spec.origin == GroupOrigin::WorkerRow)
         .collect();
     let hub_only = op_specs
         .iter()
@@ -1936,6 +1910,7 @@ async fn daemon_lease_under(home: &Path) -> DaemonLease {
             started: Arc::clone(&started),
         }),
         succeeded,
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     let admitted = wait_until(ADMIT_WAIT, || !lock(&started).is_empty()).await;
@@ -2017,6 +1992,8 @@ fn unused() -> NativeContext<'static> {
         database_url: "postgresql://unused",
         home: Path::new("/unused"),
         fence: None,
+        family: None,
+        clock: None,
     }
 }
 
@@ -2028,32 +2005,810 @@ fn probe_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeS
     }))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_bind_failure_withholds_unreached_owner() {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::ActivationEntry;
+
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
+    use crate::lifecycle::service_inventory::StartEntry;
+
+    const GROUP: &str = "mcp-oauth-keepalive";
+    const STEP: &str = "oauth-keepalive";
+    let ctx = FamilyContext::unconfigured();
+    let activation = [ActivationEntry {
+        family: &GATED_FAMILY,
+        backend: RouteBackend::Native,
+    }];
+    let cut = OwnerRow {
+        keys: &[
+            OwnerKey::Start(StartEntry::ExpansionCleanup),
+            OwnerKey::PeriodicStep(STEP),
+        ],
+        family: GATED_FAMILY.0,
+        cut: |_| true,
+    };
+    let mut observed = Vec::new();
+    for failed in [false, true] {
+        let mut mapped = python_group(GROUP, Vec::new());
+        mapped.segments = vec![SegmentSpec::Python {
+            steps: vec![STEP.to_owned()],
+        }];
+        let registry = Arc::new(Registry::new(vec![
+            mapped,
+            python_group(FREE_A, Vec::new()),
+        ]));
+        let runs = Arc::new(AtomicUsize::new(0));
+        registry
+            .bind_native(
+                STEP,
+                Arc::new(ProbeNative {
+                    runs: Arc::clone(&runs),
+                    stubborn: false,
+                    ended: Arc::default(),
+                }),
+            )
+            .expect("bind the mapped native probe");
+        let mut script = json!({SCHEDULE: {"reply": {"groups": [
+            {"group": GROUP, "first_run_ms": 0,
+                "segments": [{"segment": 0, "kind": "native", "step": STEP}]},
+            {"group": FREE_A, "first_run_ms": 0,
+                "segments": [{"segment": 0, "kind": "python"}]}
+        ]}}});
+        if failed {
+            script["services.start.embedding_check"] = json!({"op_failed": "fixture failure"});
+        }
+        let home = tempfile::tempdir().expect("temporary worker home");
+        let build = Arc::clone(&registry);
+        let mut supervisor = BackendSupervisor::with_runner(
+            None,
+            claim(home.path()),
+            fixture_config(home.path(), &script),
+            RunnerMode::Rust,
+        )
+        .with_recovery(recovery_driver(Vec::new()))
+        .with_periodic(move || Arc::clone(&build), HUB)
+        .with_owner_table(std::slice::from_ref(&cut), &activation, &ctx)
+        .expect("valid startup and periodic ownership claim");
+        let settled = supervise(&mut supervisor, async {
+            if !ready_ran(home.path(), 1).await {
+                return false;
+            }
+            wait_until(ADMIT_WAIT, || {
+                started_groups(home.path(), 1).contains(FREE_A)
+                    && registry
+                        .statuses()
+                        .group(GROUP)
+                        .is_some_and(|row| row.last_result.is_some() || row.withheld.is_some())
+            })
+            .await
+        })
+        .await;
+
+        assert!(
+            settled,
+            "the worker control completes admission, failed={failed}"
+        );
+        let ops = records(home.path());
+        assert!(
+            ops.iter()
+                .any(|row| row["name"] == "services.start.http_serve")
+        );
+        assert!(
+            ops.iter()
+                .all(|row| row["name"] != "services.start.expansion_cleanup")
+        );
+        assert!(!started_groups(home.path(), 1).contains(GROUP));
+        observed.push(runs.load(Ordering::SeqCst));
+    }
+    assert_eq!(
+        observed,
+        [1, 0],
+        "a bound listener cannot prove an unreached omission"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_complete_waits_for_current_start_omission_across_respawn() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::ActivationEntry;
+
+    use crate::front_door::FrontDoorState;
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
+    use crate::lifecycle::service_inventory::StartEntry;
+
+    #[derive(Default)]
+    struct CompletionProbe(AtomicUsize);
+    impl gobby_core::route_family::RouteFamily<FrontDoorState> for CompletionProbe {
+        fn name(&self) -> &'static str {
+            "probe-recovery-completion"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> axum::Router<FrontDoorState> {
+            axum::Router::new()
+        }
+
+        fn recovery_complete<'a>(
+            &'a self,
+            _ctx: &'a FamilyContext,
+        ) -> BoxFut<'a, Result<(), HookError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    const EMBEDDING: &str = "services.start.embedding_check";
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let script = json!({"by_spawn": {
+        "1": {EMBEDDING: {"op_failed": "fixture failure"}},
+        "2": {EMBEDDING: {"park": true}},
+    }});
+    let probe = Box::leak(Box::new(CompletionProbe::default()));
+    let activation = [ActivationEntry {
+        family: probe,
+        backend: RouteBackend::Native,
+    }];
+    let ctx = FamilyContext::unconfigured();
+    let cut = OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::ExpansionCleanup)],
+        family: "probe-recovery-completion",
+        cut: |_| true,
+    };
+    let recovery = Arc::new(RecoveryDriver::new(
+        RECOVERY_ORDER,
+        Vec::new(),
+        activation.to_vec(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        BIND_MS,
+    ));
+    let mut supervisor = BackendSupervisor::with_runner(
+        None,
+        claim(path),
+        fixture_config(path, &script),
+        RunnerMode::Rust,
+    )
+    .with_recovery(Arc::clone(&recovery))
+    .with_owner_table(&[cut], &activation, &ctx)?;
+    let client = supervisor.exchange_watch();
+    let observed = supervise(&mut supervisor, async {
+        assert!(ready_ran(path, 1).await);
+        assert!(wait_until(ADMIT_WAIT, || client.borrow().is_some()).await);
+        let first = probe.0.load(Ordering::SeqCst);
+        let current = client.borrow().clone().expect("first worker attached");
+        let reply = current
+            .try_request(ambiguous_lend())
+            .expect("submit retirement request to the first worker");
+        assert_eq!(reply.await.err(), Some(ExchangeError::Unknown));
+
+        assert!(wait_until(ADMIT_WAIT, || path.join("op-parked").exists()).await);
+        let parked = probe.0.load(Ordering::SeqCst);
+        std::fs::write(path.join("op-release"), "")?;
+        assert!(ready_ran(path, 2).await);
+        assert!(
+            wait_until(ADMIT_WAIT, || client
+                .borrow()
+                .as_ref()
+                .is_some_and(|attached| attached.generation() == 2))
+            .await
+        );
+        Ok::<_, anyhow::Error>([first, parked, probe.0.load(Ordering::SeqCst)])
+    })
+    .await?;
+
+    let trace = records(path);
+    let start_calls = |spawn: u64, op: &str| {
+        trace
+            .iter()
+            .filter(|record| {
+                record["kind"] == "start" && record["spawn"] == spawn && record["name"] == op
+            })
+            .count()
+    };
+    assert_eq!(start_calls(1, "services.start.http_serve"), 1);
+    assert_eq!(start_calls(2, EMBEDDING), 1);
+    assert_eq!(start_calls(1, "services.start.expansion_cleanup"), 0);
+    assert_eq!(start_calls(2, "services.start.expansion_cleanup"), 0);
+    assert_eq!(observed, [0, 0, 1]);
+    Ok(())
+}
+
 /// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
 fn gated_lease() -> (Registry, [NativeEntry; 2]) {
-    let mut ungated = native_group();
-    ungated.group = "probe-ungated".to_owned();
-    ungated.segments = vec![SegmentSpec::Native {
-        step: UNGATED_STEP.to_owned(),
+    fn ungated_group() -> GroupSpec {
+        let mut ungated = native_group();
+        ungated.group = "probe-ungated".to_owned();
+        ungated.segments = vec![SegmentSpec::Native {
+            step: UNGATED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        }];
+        ungated
+    }
+    let entries = [
+        NativeEntry::generation(
+            NATIVE_GROUP,
+            NATIVE_STEP,
+            Some(GATED_FAMILY.0),
+            false,
+            native_group,
+            probe_native,
+        )
+        .cut(PROBE_CUT, |id, context| {
+            id == PROBE_CUT && context.home == Path::new("/unused")
+        }),
+        NativeEntry::generation(
+            "probe-ungated",
+            UNGATED_STEP,
+            None,
+            false,
+            ungated_group,
+            probe_native,
+        ),
+    ];
+    (
+        Registry::new(vec![native_group(), ungated_group()]),
+        entries,
+    )
+}
+
+const STAGED_GROUP: &str = "probe-staged";
+const STAGED_A: &str = "probe-staged-a";
+const STAGED_B: &str = "probe-staged-b";
+const STAGED_SINGLE: &str = "probe-staged-single";
+const STAGED_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_GROUP, STAGED_B)];
+
+fn refused_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+    Err(std::io::Error::other("fixture constructor refused"))
+}
+
+/// An atomic row contains only A and B; an explicit cohort leaves the independent
+/// singleton in the same row, so it can bind even when the pair cannot.
+fn staged_fixture(
+    atomic_row: bool,
+    second: Option<crate::periodic::natives::Construct>,
+) -> (Registry, Vec<NativeEntry>) {
+    let mut group = python_group(STAGED_GROUP, Vec::new());
+    let mut steps = vec![STAGED_A.to_owned(), STAGED_B.to_owned()];
+    let single_group = if atomic_row {
+        STAGED_SINGLE
+    } else {
+        STAGED_GROUP
+    };
+    if !atomic_row {
+        steps.push(STAGED_SINGLE.to_owned());
+    }
+    group.segments = vec![SegmentSpec::Python { steps }];
+    let mut groups = vec![group];
+    if atomic_row {
+        let mut single = python_group(single_group, Vec::new());
+        single.segments = vec![SegmentSpec::Python {
+            steps: vec![STAGED_SINGLE.to_owned()],
+        }];
+        groups.push(single);
+    }
+    let stage = |entry: NativeEntry| {
+        if atomic_row {
+            entry.atomic_row()
+        } else {
+            entry.cohort(STAGED_KEYS)
+        }
+    };
+    let mut entries = vec![stage(NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_A,
+        None,
+        false,
+        probe_native,
+    ))];
+    if let Some(construct) = second {
+        entries.push(stage(NativeEntry::existing(
+            STAGED_GROUP,
+            STAGED_B,
+            None,
+            false,
+            construct,
+        )));
+    }
+    entries.push(NativeEntry::existing(
+        single_group,
+        STAGED_SINGLE,
+        None,
+        false,
+        probe_native,
+    ));
+    (Registry::new(groups), entries)
+}
+
+#[test]
+fn missing_cohort_member_keeps_all_python() {
+    for atomic_row in [false, true] {
+        for second in [
+            None,
+            Some(refused_native as crate::periodic::natives::Construct),
+        ] {
+            let (registry, entries) = staged_fixture(atomic_row, second);
+            super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+
+            assert_eq!(
+                registry.bound_natives(),
+                [STAGED_SINGLE.to_owned()],
+                "a missing or refused member must leave the entire pair in Python"
+            );
+            let groups = registry.groups();
+            assert_eq!(
+                groups[0].segments[0],
+                SegmentSpec::Python {
+                    steps: vec![STAGED_A.to_owned(), STAGED_B.to_owned()],
+                }
+            );
+            assert_eq!(
+                registry.statuses().refused_bindings,
+                [format!("{STAGED_GROUP}:cohort_incomplete")],
+                "record one fixed cohort refusal, with no constructor error detail"
+            );
+        }
+    }
+}
+
+#[test]
+fn staged_group_binds_all_once() {
+    for atomic_row in [false, true] {
+        let (registry, entries) = staged_fixture(atomic_row, Some(probe_native));
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        assert_eq!(
+            registry.bound_natives(),
+            [
+                STAGED_A.to_owned(),
+                STAGED_B.to_owned(),
+                STAGED_SINGLE.to_owned()
+            ]
+        );
+        let projected: Vec<String> = registry
+            .groups()
+            .into_iter()
+            .flat_map(|group| group.segments)
+            .map(|segment| match segment {
+                SegmentSpec::Native { step, .. } => step,
+                SegmentSpec::Python { steps } => panic!("unexpected Python stages: {steps:?}"),
+            })
+            .collect();
+        assert_eq!(projected, [STAGED_A, STAGED_B, STAGED_SINGLE]);
+        assert!(registry.statuses().refused_bindings.is_empty());
+    }
+}
+
+/// Observe both the advertised bindings and the actual row projection, along with the
+/// fixed status reason. Every red below compares this state at its own assertion.
+fn staged_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    (
+        registry.bound_natives(),
+        registry.groups().remove(0).segments,
+        registry.statuses().refused_bindings,
+    )
+}
+
+fn refused_staged_state(
+    reason: &str,
+    singleton_claimed: bool,
+) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let mut python = vec![STAGED_A.to_owned(), STAGED_B.to_owned()];
+    let (bound, segments) = if singleton_claimed {
+        python.push(STAGED_SINGLE.to_owned());
+        (Vec::new(), vec![SegmentSpec::Python { steps: python }])
+    } else {
+        (
+            vec![STAGED_SINGLE.to_owned()],
+            vec![
+                SegmentSpec::Python { steps: python },
+                SegmentSpec::Native {
+                    step: STAGED_SINGLE.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned(),
+                },
+            ],
+        )
+    };
+    (bound, segments, vec![format!("{STAGED_GROUP}:{reason}")])
+}
+
+#[test]
+fn hub_ineligible_cohort_records_one_refusal() {
+    for all_ineligible in [true, false] {
+        let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+        entries[0].hub_only = all_ineligible;
+        entries[1].hub_only = true;
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), false);
+        assert_eq!(
+            staged_state(&registry),
+            refused_staged_state("cohort_incomplete", false),
+            "hub selection: all_ineligible={all_ineligible}"
+        );
+    }
+}
+
+#[test]
+fn family_ineligible_cohort_records_one_refusal() {
+    for all_ineligible in [true, false] {
+        let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+        entries[0].family = all_ineligible.then_some(FAMILY);
+        entries[1].family = Some(FAMILY);
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        assert_eq!(
+            staged_state(&registry),
+            refused_staged_state("cohort_incomplete", false),
+            "family selection: all_ineligible={all_ineligible}"
+        );
+    }
+}
+
+#[test]
+fn repeated_cohort_member_key_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries.insert(
+        1,
+        NativeEntry::existing(STAGED_GROUP, STAGED_A, None, false, probe_native)
+            .cohort(STAGED_KEYS),
+    );
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn cohort_member_under_wrong_group_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[1].group = "probe-wrong-group";
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn singleton_in_atomic_row_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].cohort = Some(crate::periodic::natives::CohortPolicy::AtomicRow);
+    entries[1].cohort = Some(crate::periodic::natives::CohortPolicy::AtomicRow);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", true)
+    );
+}
+
+#[test]
+fn cohort_with_two_ready_owners_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].ready = Some(|_| true);
+    entries[1].ready = Some(|_| false);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn cohort_with_two_cadence_owners_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].cadence = Some(|_| (Duration::from_secs(1), None));
+    entries[1].cadence = Some(|_| (Duration::from_secs(2), None));
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn cohort_binding_after_start_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries.truncate(2); // No independent registration; the whole declared row remains Python.
+    registry.close_bindings();
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_started", true)
+    );
+}
+
+#[test]
+fn cohort_failed_preflight_records_invalid() {
+    let (registry, entries) = staged_fixture(false, Some(probe_native));
+    registry
+        .bind_native(STAGED_B, probe_native(&unused()).expect("probe constructs"))
+        .expect("fixture member binds before the staged pass");
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        (
+            vec![STAGED_B.to_owned(), STAGED_SINGLE.to_owned()],
+            vec![
+                SegmentSpec::Python {
+                    steps: vec![STAGED_A.to_owned()]
+                },
+                SegmentSpec::Native {
+                    step: STAGED_B.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned()
+                },
+                SegmentSpec::Native {
+                    step: STAGED_SINGLE.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned()
+                },
+            ],
+            vec![format!("{STAGED_GROUP}:cohort_invalid")],
+        )
+    );
+}
+
+#[test]
+fn empty_cohort_list_is_invalid() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    for entry in &mut entries[..2] {
+        entry.cohort = Some(crate::periodic::natives::CohortPolicy::Members(&[]));
+    }
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+const STAGED_OTHER_ROW: &str = "probe-staged-other-row";
+const CROSS_ROW_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_OTHER_ROW, STAGED_B)];
+
+#[test]
+fn cohort_list_across_rows_is_invalid() {
+    let mut first = python_group(STAGED_GROUP, Vec::new());
+    first.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_A.to_owned()],
+    }];
+    let mut second = python_group(STAGED_OTHER_ROW, Vec::new());
+    second.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_B.to_owned()],
+    }];
+    let original = vec![first, second];
+    let registry = Registry::new(original.clone());
+    let entries = [
+        NativeEntry::existing(STAGED_GROUP, STAGED_A, None, false, probe_native)
+            .cohort(CROSS_ROW_KEYS),
+        NativeEntry::existing(STAGED_OTHER_ROW, STAGED_B, None, false, probe_native)
+            .cohort(CROSS_ROW_KEYS),
+    ];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.bound_natives(),
+            registry.groups(),
+            registry.statuses().refused_bindings
+        ),
+        (
+            Vec::<String>::new(),
+            original,
+            vec![format!("{STAGED_GROUP}:cohort_invalid")]
+        )
+    );
+}
+
+const ABSENT_STEP: &str = "probe-absent-step";
+const ABSENT_STEP_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_GROUP, ABSENT_STEP)];
+
+#[test]
+fn cohort_list_names_step_its_row_lacks() {
+    let (registry, mut entries) = staged_fixture(false, None);
+    entries[0].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+        ABSENT_STEP_KEYS,
+    ));
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+const ABSENT_ROW: &str = "probe-absent-row";
+const ABSENT_ROW_KEYS: &[(&str, &str)] = &[(ABSENT_ROW, STAGED_A), (ABSENT_ROW, STAGED_B)];
+
+#[test]
+fn cohort_list_names_absent_row() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    for entry in &mut entries[..2] {
+        entry.group = ABSENT_ROW;
+        entry.cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+            ABSENT_ROW_KEYS,
+        ));
+    }
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let mut expected = refused_staged_state("cohort_invalid", false);
+    expected.2 = vec![format!("{ABSENT_ROW}:cohort_invalid")];
+    assert_eq!(staged_state(&registry), expected);
+}
+
+const OVERLAP_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_B), (STAGED_GROUP, STAGED_SINGLE)];
+
+#[test]
+fn overlapping_cohorts_are_both_invalid() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+        OVERLAP_KEYS,
+    ));
+    entries.push(
+        NativeEntry::existing(STAGED_GROUP, STAGED_B, None, false, probe_native)
+            .cohort(OVERLAP_KEYS),
+    );
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let mut expected = refused_staged_state("cohort_invalid", true);
+    expected.2.push(format!("{STAGED_GROUP}:cohort_invalid"));
+    assert_eq!(staged_state(&registry), expected);
+}
+
+#[test]
+fn singleton_absent_from_declared_row_is_refused() {
+    let (registry, _) = staged_fixture(true, Some(probe_native));
+    let original = registry.groups();
+    // Both row and step exist, but not as this (group, step) pair.
+    let entries = [NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_SINGLE,
+        None,
+        false,
+        probe_native,
+    )];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.bound_natives(),
+            registry.groups(),
+            registry.statuses().refused_bindings
+        ),
+        (
+            Vec::<String>::new(),
+            original,
+            vec![STAGED_SINGLE.to_owned()]
+        )
+    );
+}
+
+const STAGED_INDEPENDENT: &str = "probe-staged-independent";
+const THIRD_MEMBER_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_SINGLE)];
+
+/// Either declarer may be independent or a separately declared cohort. The fourth
+/// registration declares neither setting and must bind even when the others conflict.
+fn row_setting_fixture(
+    first_is_cohort: bool,
+    third_is_cohort: bool,
+) -> (Registry, Vec<NativeEntry>) {
+    let (base, mut entries) = staged_fixture(false, Some(probe_native));
+    let mut groups = base.groups();
+    let SegmentSpec::Python { steps } = &mut groups[0].segments[0] else {
+        panic!("fixture row is Python")
+    };
+    steps.push(STAGED_INDEPENDENT.to_owned());
+    if !first_is_cohort {
+        entries[0].cohort = None;
+        entries[1].cohort = None;
+    }
+    if third_is_cohort {
+        entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+            THIRD_MEMBER_KEYS,
+        ));
+    }
+    entries.push(NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_INDEPENDENT,
+        None,
+        false,
+        probe_native,
+    ));
+    (Registry::new(groups), entries)
+}
+
+fn row_setting_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let mut state = staged_state(registry);
+    state.2.sort();
+    state
+}
+
+fn refused_row_setting_state(
+    first_is_cohort: bool,
+    third_is_cohort: bool,
+) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let refusal = |is_cohort, step: &str| {
+        if is_cohort {
+            format!("{STAGED_GROUP}:cohort_invalid")
+        } else {
+            step.to_owned()
+        }
+    };
+    let mut reasons = vec![
+        refusal(first_is_cohort, STAGED_A),
+        refusal(third_is_cohort, STAGED_SINGLE),
+    ];
+    reasons.sort();
+    let native = |step: &str| SegmentSpec::Native {
+        step: step.to_owned(),
         skip_rest_on_error: false,
         error_scope: "pass".to_owned(),
-    }];
-    let entries = [
-        NativeEntry {
-            step: NATIVE_STEP,
-            group: NATIVE_GROUP,
-            family: Some(GATED_FAMILY.0),
-            hub_only: false,
-            construct: probe_native,
-        },
-        NativeEntry {
-            step: UNGATED_STEP,
-            group: "probe-ungated",
-            family: None,
-            hub_only: false,
-            construct: probe_native,
-        },
-    ];
-    (Registry::new(vec![native_group(), ungated]), entries)
+    };
+    let python = |steps: &[&str]| SegmentSpec::Python {
+        steps: steps.iter().map(|step| (*step).to_owned()).collect(),
+    };
+    let (bound, segments) = if first_is_cohort {
+        (
+            vec![STAGED_INDEPENDENT.to_owned()],
+            vec![
+                python(&[STAGED_A, STAGED_B, STAGED_SINGLE]),
+                native(STAGED_INDEPENDENT),
+            ],
+        )
+    } else {
+        (
+            vec![STAGED_B.to_owned(), STAGED_INDEPENDENT.to_owned()],
+            vec![
+                python(&[STAGED_A]),
+                native(STAGED_B),
+                python(&[STAGED_SINGLE]),
+                native(STAGED_INDEPENDENT),
+            ],
+        )
+    };
+    (bound, segments, reasons)
+}
+
+#[test]
+fn row_with_conflicting_ready_owners_refuses_all_declarers() {
+    for first_is_cohort in [true, false] {
+        for third_is_cohort in [false, true] {
+            for reverse in [false, true] {
+                let (registry, mut entries) = row_setting_fixture(first_is_cohort, third_is_cohort);
+                entries[0].ready = Some(|_| true);
+                entries[2].ready = Some(|_| false);
+                if reverse {
+                    entries.reverse();
+                }
+                super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+                assert_eq!(
+                    row_setting_state(&registry),
+                    refused_row_setting_state(first_is_cohort, third_is_cohort),
+                    "first_is_cohort={first_is_cohort}, third_is_cohort={third_is_cohort}, reverse={reverse}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn row_with_conflicting_cadence_owners_refuses_all_declarers() {
+    for first_is_cohort in [true, false] {
+        for third_is_cohort in [false, true] {
+            for reverse in [false, true] {
+                let (registry, mut entries) = row_setting_fixture(first_is_cohort, third_is_cohort);
+                entries[0].cadence = Some(|_| (Duration::from_secs(1), None));
+                entries[2].cadence = Some(|_| (Duration::from_secs(2), None));
+                if reverse {
+                    entries.reverse();
+                }
+                super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+                assert_eq!(
+                    row_setting_state(&registry),
+                    refused_row_setting_state(first_is_cohort, third_is_cohort),
+                    "first_is_cohort={first_is_cohort}, third_is_cohort={third_is_cohort}, reverse={reverse}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2108,6 +2863,62 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
     }
 }
 
+#[tokio::test]
+async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::write_fence::WriteFence;
+
+    const DATABASE_URL: &str = "postgresql://127.0.0.1:1/retention_test";
+    let home = tempfile::tempdir().expect("a temporary bootstrap directory");
+    for (mode, backend, expected) in [
+        ("node", RouteBackend::Native, false),
+        ("hub", RouteBackend::Proxy, false),
+        ("hub", RouteBackend::Compare, false),
+        ("hub", RouteBackend::Native, true),
+    ] {
+        let mode_fields = if mode == "node" {
+            "datastore_mode: remote\nhub_daemon_url: https://example.invalid"
+        } else {
+            "datastore_mode: local\nhub: true"
+        };
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("{mode_fields}\ndatabase_url: {DATABASE_URL}\n"),
+        )
+        .expect("write the isolated bootstrap");
+        let families = if backend == RouteBackend::Native {
+            BTreeSet::from(["templates"])
+        } else {
+            BTreeSet::new()
+        };
+        let fence = expected.then(|| WriteFence::new("retention-fixture", 1));
+        let family = fence.as_ref().map(|fence| {
+            let pool = crate::native_pools::build_serve(DATABASE_URL)
+                .expect("construct a lazy shared pool")
+                .with_fence(fence.clone());
+            construct::family(home.path(), false, Some(Arc::new(pool)))
+        });
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            fence.as_ref(),
+            family.as_ref(),
+            false,
+            None,
+        );
+        assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|step| step == "soft-deleted-definition-purge"),
+            expected,
+            "unexpected purge availability in {mode} {backend:?}",
+        );
+    }
+}
+
 static RUNTIME_FAMILY: NamedFamily = NamedFamily("runtime");
 const LEASE_DATABASE_URL: &str = "postgresql://lease-test@127.0.0.1:1/lease_test";
 const HUB_BOOTSTRAP: &str = "";
@@ -2124,6 +2935,115 @@ fn lease_home(mode: &str) -> tempfile::TempDir {
     home
 }
 
+const SESSION_EXPIRY_STEPS: [&str; 5] = [
+    "idle-inactive-sessions",
+    "expire-orphaned-handoffs",
+    "expire-stale-sessions",
+    "expire-empty-sessions",
+    "prune-empty-sessions",
+];
+
+fn assert_session_expiry_bindings(registry: &Registry, expected: bool, case: &str) {
+    let bound = registry.bound_natives();
+    assert!(
+        bound.iter().all(|step| step != "expired-session-variables"),
+        "{case}: expired-session-variables must stay unbound"
+    );
+    for step in SESSION_EXPIRY_STEPS {
+        assert_eq!(
+            bound.iter().any(|name| name == step),
+            expected,
+            "{case}: native binding for {step}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn job_runs_only_when_native_and_single_owner() {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::ActivationEntry;
+
+    static SESSIONS: NamedFamily = NamedFamily("sessions");
+    let home = lease_home("datastore_mode: local\nhub: true\n");
+    let family = construct::family(home.path(), false, None);
+    for backend in [
+        RouteBackend::Proxy,
+        RouteBackend::Compare,
+        RouteBackend::Native,
+    ] {
+        let families = super::native_families(&[ActivationEntry {
+            family: &SESSIONS,
+            backend,
+        }]);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+            None,
+        );
+        assert!(deps.hub, "read the hub bootstrap");
+        assert_session_expiry_bindings(
+            &registry,
+            backend == RouteBackend::Native,
+            &format!("{backend:?}"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
+    let families = BTreeSet::from(["sessions"]);
+    for (mode, bootstrap, expected_hub) in [
+        (RunMode::Node, NODE_BOOTSTRAP, false),
+        (RunMode::Hub, "datastore_mode: local\nhub: true\n", true),
+        (
+            RunMode::Standalone,
+            "datastore_mode: local\nhub: false\n",
+            true,
+        ),
+    ] {
+        let home = lease_home(bootstrap);
+        let configured = gobby_core::bootstrap::read_hub_database_bootstrap_file(
+            &home.path().join("bootstrap.yaml"),
+        )
+        .expect("read the isolated bootstrap")
+        .expect("the bootstrap exists");
+        assert_eq!(configured.mode, mode);
+        let family = construct::family(home.path(), false, None);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+            None,
+        );
+        assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
+        assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
+    }
+}
+
+#[tokio::test]
+async fn sessions_expiry_stays_unbound_without_family_context() {
+    let home = lease_home("datastore_mode: local\nhub: true\n");
+    let families = BTreeSet::from(["sessions"]);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
+    assert!(deps.hub, "read the hub bootstrap");
+    assert_session_expiry_bindings(&registry, false, "no family context");
+}
+
 /// Whether the daemon's own lease under `mode` is a hub, and whether it binds the credential
 /// rotation while the runtime family runs `backend`.
 fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (bool, bool) {
@@ -2132,7 +3052,15 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) = super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2162,6 +3090,70 @@ fn credential_rotation_unbound_under_compare() {
 }
 
 #[test]
+fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+
+    let pool = Arc::new(
+        Pool::build(
+            LEASE_DATABASE_URL,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-loop-progress-cleanup-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("lazy serve pool"),
+    );
+    let step = crate::periodic::natives::LOOP_PROGRESS_CLEANUP;
+    for (mode, elected, available, native) in [
+        (HUB_BOOTSTRAP, true, true, true),
+        (HUB_BOOTSTRAP, false, true, false),
+        (HUB_BOOTSTRAP, true, false, false),
+        (NODE_BOOTSTRAP, true, true, false),
+    ] {
+        let home = lease_home(mode);
+        let families = if elected {
+            BTreeSet::from(["sessions"])
+        } else {
+            BTreeSet::new()
+        };
+        let family = construct::family(home.path(), false, available.then(|| Arc::clone(&pool)));
+        let (registry, _) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+            None,
+        );
+        let groups = registry.groups();
+        let group = groups
+            .iter()
+            .find(|group| group.group == step)
+            .expect("loop progress cleanup group");
+        let segment = if native {
+            SegmentSpec::Native {
+                step: step.to_owned(),
+                skip_rest_on_error: false,
+                error_scope: "pass".to_owned(),
+            }
+        } else {
+            SegmentSpec::Python {
+                steps: vec![step.to_owned()],
+            }
+        };
+        assert_eq!(group.segments, [segment]);
+        assert_eq!(
+            registry.bound_natives().iter().any(|name| name == step),
+            native
+        );
+        assert_eq!(group.cadence.first_run, Duration::ZERO);
+        assert_eq!(group.cadence.next, Duration::from_secs(86_400));
+    }
+}
+
+#[test]
 fn credential_rotation_binds_under_native_on_hub_and_node() {
     let backend = gobby_core::bootstrap::RouteBackend::Native;
     assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, true));
@@ -2176,14 +3168,23 @@ fn native_context_carries_lease_home() {
         probe_native(context)
     }
     let home = lease_home(HUB_BOOTSTRAP);
-    let entries = [NativeEntry {
-        step: NATIVE_STEP,
-        group: NATIVE_GROUP,
-        family: None,
-        hub_only: false,
-        construct: recording,
-    }];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false);
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        NATIVE_STEP,
+        None,
+        false,
+        native_group,
+        recording,
+    )];
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -2199,14 +3200,656 @@ fn native_context_carries_lease_fence() {
         probe_native(context)
     }
     let home = lease_home(HUB_BOOTSTRAP);
-    let entries = [NativeEntry {
-        step: NATIVE_STEP,
-        group: NATIVE_GROUP,
-        family: None,
-        hub_only: false,
-        construct: recording,
-    }];
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        NATIVE_STEP,
+        None,
+        false,
+        native_group,
+        recording,
+    )];
     let fence = WriteFence::new("fedcba9876543210", 42);
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), Some(&fence), false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        Some(&fence),
+        None,
+        false,
+        None,
+    );
     assert_eq!(lock(&SEEN).take(), Some(fence));
+}
+#[test]
+fn spec_declared_row_admits_only_its_declaring_entry() {
+    const BORROWED_STEP: &str = "probe-borrowed-step";
+    static BUILT: AtomicBool = AtomicBool::new(false);
+    fn declaring_group() -> GroupSpec {
+        let mut declared = native_group();
+        declared.segments.push(SegmentSpec::Native {
+            step: BORROWED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        });
+        declared
+    }
+    fn borrowing(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        BUILT.store(true, Ordering::SeqCst);
+        probe_native(context)
+    }
+    let registry = Registry::new(Vec::new());
+    let entries = [
+        NativeEntry::generation(
+            NATIVE_GROUP,
+            NATIVE_STEP,
+            None,
+            false,
+            declaring_group,
+            probe_native,
+        ),
+        NativeEntry::existing(NATIVE_GROUP, BORROWED_STEP, None, false, borrowing),
+    ];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.statuses().refused_bindings,
+            BUILT.load(Ordering::SeqCst)
+        ),
+        (vec![BORROWED_STEP.to_owned()], false),
+        "only the entry whose spec declares the row may use it; any other entry gets the \
+         table-only refusal before construction"
+    );
+}
+#[test]
+fn table_row_outranks_an_entrys_own_spec_row() {
+    const UNDECLARED_STEP: &str = "probe-undeclared-step";
+    static BUILT: AtomicBool = AtomicBool::new(false);
+    fn contradicting_group() -> GroupSpec {
+        let mut declared = native_group();
+        declared.segments.push(SegmentSpec::Native {
+            step: UNDECLARED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        });
+        declared
+    }
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        BUILT.store(true, Ordering::SeqCst);
+        probe_native(context)
+    }
+    let registry = Registry::new(vec![native_group()]);
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        UNDECLARED_STEP,
+        None,
+        false,
+        contradicting_group,
+        recording,
+    )];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.statuses().refused_bindings,
+            BUILT.load(Ordering::SeqCst)
+        ),
+        (vec![UNDECLARED_STEP.to_owned()], false),
+        "a table row for the group keeps its refusal whatever the entry's own spec declares"
+    );
+}
+
+/// A simulated worker with a one-step row. The schedule reply is the partition the
+/// worker would build from the generation's expected advertised ownership.
+struct SingletonReadinessWorker {
+    native: bool,
+    starts: AtomicUsize,
+}
+
+impl crate::periodic::WorkerPort for SingletonReadinessWorker {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest};
+        let reply = match request {
+            PeriodicRequest::Schedule { .. } => {
+                let segment = if self.native {
+                    json!({"segment": 0, "kind": "native", "step": STAGED_SINGLE})
+                } else {
+                    json!({"segment": 0, "kind": "python"})
+                };
+                json!({"groups": [{
+                    "group": STAGED_GROUP, "first_run_ms": 0, "segments": [segment]
+                }]})
+            }
+            PeriodicRequest::Start { .. } => {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                json!({"status": "started", "start_wait_ms": 0})
+            }
+            PeriodicRequest::Poll { segment, .. } => json!({
+                "status": "finished", "segment": segment, "ok": true, "error": null,
+                "elapsed_ms": 0, "next_delay_ms": 3_600_000, "skip_rest": false,
+                "timed_out": false
+            }),
+        };
+        Box::pin(async move {
+            Ok(Delivered {
+                reply,
+                dispatched_at: Instant::now(),
+                received_at: Instant::now(),
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn singleton_ready_receipt_gates_its_own_step_per_generation() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let mut row = python_group(STAGED_GROUP, Vec::new());
+    row.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_SINGLE.to_owned()],
+    }];
+    let registry = Arc::new(Registry::new(vec![row]));
+    let entry = NativeEntry::existing(STAGED_GROUP, STAGED_SINGLE, None, false, probe_native)
+        .ready(|generation| generation == 2);
+    super::bind_natives(&registry, &[entry], &unused(), &BTreeSet::new(), true);
+    assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
+    assert!(registry.statuses().refused_bindings.is_empty());
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), HUB)
+        .expect("start the driver");
+    let mut observed = Vec::new();
+    for (generation, native) in [(1, false), (2, true)] {
+        let worker = Arc::new(SingletonReadinessWorker {
+            native,
+            starts: AtomicUsize::new(0),
+        });
+        handle.attach(crate::periodic::Attachment {
+            generation,
+            port: worker.clone(),
+            succeeded: BTreeSet::new(),
+            owner_proof: None,
+            held: BTreeMap::new(),
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let statuses = registry.statuses();
+        let row = statuses.group(STAGED_GROUP).expect("fixture row");
+        observed.push((
+            registry.advertised_natives(generation),
+            worker.starts.load(Ordering::SeqCst),
+            row.enabled,
+            row.last_result.as_ref().map(|result| result.ok),
+        ));
+    }
+    handle.drain().await;
+    assert_eq!(
+        observed,
+        [
+            (vec![], 1, true, Some(true)),
+            (vec![STAGED_SINGLE.to_owned()], 0, true, Some(true)),
+        ],
+    );
+}
+
+#[test]
+fn ready_receipt_gates_only_its_members_cohort_not_a_second_cohort() {
+    const OTHER_KEYS: &[(&str, &str)] = &[
+        (STAGED_GROUP, STAGED_SINGLE),
+        (STAGED_GROUP, STAGED_INDEPENDENT),
+    ];
+    for reverse in [false, true] {
+        let (registry, mut entries) = row_setting_fixture(true, false);
+        entries[0].ready = Some(|generation| generation == 2);
+        entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(OTHER_KEYS));
+        entries[3].cohort = Some(crate::periodic::natives::CohortPolicy::Members(OTHER_KEYS));
+        if reverse {
+            entries.reverse();
+        }
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        let all = [STAGED_A, STAGED_B, STAGED_SINGLE, STAGED_INDEPENDENT];
+        assert_eq!(registry.bound_natives(), all);
+        assert!(registry.statuses().refused_bindings.is_empty());
+        assert_eq!(
+            [1, 2, 3].map(|generation| registry.advertised_natives(generation)),
+            [
+                [STAGED_SINGLE, STAGED_INDEPENDENT]
+                    .map(str::to_owned)
+                    .to_vec(),
+                all.map(str::to_owned).to_vec(),
+                [STAGED_SINGLE, STAGED_INDEPENDENT]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ],
+            "the readiness owner is the first cohort in either registration order"
+        );
+    }
+}
+
+#[test]
+fn ready_cohort_keeps_independent_singleton_advertised() {
+    // CONTROL: a non-cohort sibling in the same row remains eligible in every generation.
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].ready = Some(|generation| generation == 2);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let all = [STAGED_A, STAGED_B, STAGED_SINGLE];
+    assert_eq!(registry.bound_natives(), all);
+    assert!(registry.statuses().refused_bindings.is_empty());
+    assert_eq!(
+        [1, 2, 3].map(|generation| registry.advertised_natives(generation)),
+        [
+            vec![STAGED_SINGLE.to_owned()],
+            all.map(str::to_owned).to_vec(),
+            vec![STAGED_SINGLE.to_owned()],
+        ],
+    );
+}
+
+const PROBE_CUT: &str = "probe-cut";
+
+fn fixture_cut_active(id: &str, context: &NativeContext<'_>) -> bool {
+    // Only a synthetic startup locator is inspected, never any connection information.
+    id == PROBE_CUT && context.home == Path::new("/probe-cut-active")
+}
+
+fn cut_worker_row(cut: Option<&'static str>, active_context: bool) -> Registry {
+    let mut row = python_group(STAGED_GROUP, Vec::new());
+    row.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_SINGLE.to_owned()],
+    }];
+    let registry = Registry::new(vec![row]);
+    let entry = NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_SINGLE,
+        Some(GATED_FAMILY.0),
+        false,
+        probe_native,
+    );
+    let entry = match cut {
+        Some(id) => entry.cut(id, fixture_cut_active),
+        None => entry,
+    };
+    let mut context = unused();
+    context.home = if active_context {
+        Path::new("/probe-cut-active")
+    } else {
+        Path::new("/probe-cut-inactive")
+    };
+    super::bind_natives(
+        &registry,
+        &[entry],
+        &context,
+        &BTreeSet::from([GATED_FAMILY.0]),
+        true,
+    );
+    registry
+}
+
+fn cut_row_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>) {
+    (
+        registry.bound_natives(),
+        registry.groups()[0].segments.clone(),
+    )
+}
+
+fn python_cut_row() -> (Vec<String>, Vec<SegmentSpec>) {
+    (
+        Vec::new(),
+        vec![SegmentSpec::Python {
+            steps: vec![STAGED_SINGLE.to_owned()],
+        }],
+    )
+}
+
+#[test]
+fn claim_sweep_binds_only_for_native_tasks_on_hub() {
+    use crate::periodic::claim_sweep::{CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+    use gobby_core::bootstrap::RouteBackend;
+
+    static TASKS_FAMILY: NamedFamily = NamedFamily("tasks");
+    for (mode, backend, hub, bound) in [
+        (HUB_BOOTSTRAP, RouteBackend::Native, true, true),
+        (HUB_BOOTSTRAP, RouteBackend::Proxy, true, false),
+        (HUB_BOOTSTRAP, RouteBackend::Compare, true, false),
+        (NODE_BOOTSTRAP, RouteBackend::Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &TASKS_FAMILY,
+            backend,
+        }]);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(deps.hub, hub);
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|name| name == CLAIM_SWEEP_STEP),
+            bound
+        );
+        let spec = registry
+            .groups()
+            .into_iter()
+            .find(|spec| spec.group == CLAIM_SWEEP_GROUP)
+            .expect("system automation group");
+        assert_eq!(
+            spec.native_error_rule(CLAIM_SWEEP_STEP),
+            bound.then_some((true, "tick"))
+        );
+        if !bound {
+            assert!(spec.segments.iter().any(|segment| {
+                matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|step| step == CLAIM_SWEEP_STEP))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_captures_the_current_config_epoch_per_attempt() {
+    use gobby_core::family::ConfigEpoch;
+
+    let home = lease_home(HUB_BOOTSTRAP);
+    let family = FamilyContext::unconfigured();
+    let (registry, _) = super::daemon_lease(
+        home.path(),
+        &[],
+        &BTreeSet::new(),
+        None,
+        Some(&family),
+        false,
+        None,
+    );
+    let before = registry.capture_attempt().expect("first lease capture");
+    let epoch = ConfigEpoch {
+        revision: 42,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "synthetic.flag".to_owned(),
+            json!(false),
+        )])),
+    };
+    family
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch.clone()) })
+        .await
+        .expect("publish the new epoch");
+    assert_ne!(before.epoch, epoch);
+    assert_eq!(
+        registry
+            .capture_attempt()
+            .expect("next lease capture")
+            .epoch,
+        epoch
+    );
+}
+
+#[test]
+fn inactive_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(Some(PROBE_CUT), false);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn unknown_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(Some("probe-unknown-cut"), true);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn missing_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(None, true);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn active_step_cut_in_a_native_family_binds() {
+    // CONTROL: a known cut with an active owner still admits the native step.
+    let registry = cut_worker_row(Some(PROBE_CUT), true);
+    assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
+    assert!(registry.statuses().refused_bindings.is_empty());
+}
+
+const CHAT_SWEEP_GROUP: &str = "chat-attachment-cleanup";
+const CHAT_SWEEP_STEP: &str = "chat-attachment-sweep";
+
+fn chat_sweep_inventory() -> (GroupSpec, &'static NativeEntry) {
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == CHAT_SWEEP_GROUP)
+        .expect("the existing worker row");
+    let entry = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == CHAT_SWEEP_STEP)
+        .expect("the CHAT native registration");
+    (row, entry)
+}
+
+#[test]
+fn chat_sweep_cut_selects_native_only_on_the_admitted_hub() -> anyhow::Result<()> {
+    let (row, entry) = chat_sweep_inventory();
+    let cut = entry.cut.as_ref().expect("the CHAT cut");
+    let unknown_cut = NativeEntry::existing(
+        entry.group,
+        entry.step,
+        entry.family,
+        entry.hub_only,
+        entry.construct,
+    )
+    .cut("unadmitted-cut-fixture", cut.active);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let context = chat_sweep_context(home.path(), &family);
+    let native_chat = BTreeSet::from(["chat"]);
+    for (label, candidate, families, hub, native) in [
+        ("admitted hub", entry, &native_chat, true, true),
+        ("proxy hub", entry, &BTreeSet::new(), true, false),
+        ("native node", entry, &native_chat, false, false),
+        ("other cut", &unknown_cut, &native_chat, true, false),
+    ] {
+        let registry = Registry::new(vec![row.clone()]);
+        super::bind_natives(
+            &registry,
+            std::slice::from_ref(candidate),
+            &context,
+            families,
+            hub,
+        );
+        let groups = registry.groups();
+        if native {
+            assert_eq!(registry.advertised_natives(1), [CHAT_SWEEP_STEP], "{label}");
+            assert!(
+                matches!(
+                    groups[0].segments.as_slice(),
+                    [SegmentSpec::Native { step, .. }] if step == CHAT_SWEEP_STEP
+                ),
+                "{label}"
+            );
+        } else {
+            assert!(registry.advertised_natives(1).is_empty(), "{label}");
+            assert_eq!(
+                groups[0].segments,
+                [SegmentSpec::Python {
+                    steps: vec![CHAT_SWEEP_STEP.to_owned()]
+                }],
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn chat_sweep_family(home: &Path) -> FamilyContext {
+    use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
+
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    })
+}
+
+fn chat_sweep_context<'a>(home: &'a Path, family: &'a FamilyContext) -> NativeContext<'a> {
+    NativeContext {
+        // This lazy pool is never opened: the temporary family home has no files home.
+        database_url: "postgresql://gobby_daemon_runtime@127.0.0.1:9/gobby",
+        home,
+        fence: None,
+        family: Some(family),
+        clock: None,
+    }
+}
+
+#[derive(Default)]
+struct ChatSweepWorker {
+    python_requests: AtomicUsize,
+}
+
+impl crate::periodic::WorkerPort for ChatSweepWorker {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest, PortError};
+
+        let answer = match request {
+            PeriodicRequest::Schedule { bound_natives, .. } => {
+                assert_eq!(bound_natives, [CHAT_SWEEP_STEP]);
+                Ok(Delivered {
+                    reply: json!({"groups": [{
+                        "group": CHAT_SWEEP_GROUP,
+                        "first_run_ms": 0,
+                        "segments": [{"segment": 0, "kind": "native", "step": CHAT_SWEEP_STEP}]
+                    }]}),
+                    dispatched_at: Instant::now(),
+                    received_at: Instant::now(),
+                })
+            }
+            PeriodicRequest::Start { .. } | PeriodicRequest::Poll { .. } => {
+                self.python_requests.fetch_add(1, Ordering::SeqCst);
+                Err(PortError::Closed)
+            }
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use gobby_core::family::ConfigEpoch;
+    use gobby_core::periodic::AttemptContext;
+
+    let (row, entry) = chat_sweep_inventory();
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let epoch = |revision, minutes| ConfigEpoch {
+        revision,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "chat.attachment_gc_interval_minutes".to_owned(),
+            json!(minutes),
+        )])),
+    };
+    let publisher = family.config_publisher();
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(1, 7)) })
+        .await?;
+    let first_delay = Duration::from_secs(7 * 60);
+    let second_delay = Duration::from_secs(19 * 60);
+    let began = Arc::new(Mutex::new(Vec::new()));
+    let capture = {
+        let family = family.clone();
+        let began = Arc::clone(&began);
+        move || {
+            lock(&began).push(Instant::now());
+            AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }
+        }
+    };
+    let registry = Arc::new(Registry::new(vec![row]).with_attempt_capture(capture));
+    let context = chat_sweep_context(home.path(), &family);
+    super::bind_natives(
+        &registry,
+        std::slice::from_ref(entry),
+        &context,
+        &BTreeSet::from(["chat"]),
+        true,
+    );
+    let native = registry
+        .native(CHAT_SWEEP_STEP)
+        .expect("the admitted CHAT sweep");
+    let (_stop, stop) = watch::channel(false);
+    let outcome = native
+        .run(
+            NativeStop(stop),
+            Some(&AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }),
+            None,
+        )
+        .await;
+    assert!(outcome.ok);
+    assert_eq!(outcome.next_delay, Some(first_delay));
+
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), HUB)
+        .expect("start the driver");
+    let worker = Arc::new(ChatSweepWorker::default());
+    let origin = Instant::now();
+    assert!(lock(&began).is_empty());
+    handle.attach(crate::periodic::Attachment {
+        generation: 1,
+        port: worker.clone(),
+        succeeded: BTreeSet::new(),
+        owner_proof: None,
+        held: BTreeMap::new(),
+    });
+    let tick = Duration::from_secs(1);
+    tokio::time::sleep(tick).await;
+    assert_eq!(*lock(&began), [origin]);
+    let statuses = registry.statuses();
+    let row = statuses
+        .group(CHAT_SWEEP_GROUP)
+        .expect("the CHAT worker row");
+    assert!(row.last_result.as_ref().is_some_and(|result| result.ok));
+    assert_eq!(row.interval, Some(first_delay));
+
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(2, 19)) })
+        .await?;
+    tokio::time::sleep(first_delay - 2 * tick).await;
+    assert_eq!(
+        *lock(&began),
+        [origin],
+        "the new epoch cannot move a scheduled pass"
+    );
+    tokio::time::sleep(2 * tick).await;
+    let starts = [origin, origin + first_delay];
+    assert_eq!(*lock(&began), starts);
+    assert_eq!(
+        registry
+            .statuses()
+            .group(CHAT_SWEEP_GROUP)
+            .unwrap()
+            .interval,
+        Some(second_delay)
+    );
+    handle.drain().await;
+    tokio::time::sleep(second_delay).await;
+    assert_eq!(
+        *lock(&began),
+        starts,
+        "a drained driver cannot start a new pass"
+    );
+    assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
+    Ok(())
 }

@@ -1406,6 +1406,83 @@ async fn a_native_registration_runs_in_its_slot_and_suppresses_the_python_op() {
 }
 
 #[tokio::test]
+async fn mapped_barrier_slots_require_bindings_and_prove_current_omissions() {
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
+
+    struct BarrierFamily;
+
+    impl RouteFamily<FrontDoorState> for BarrierFamily {
+        fn name(&self) -> &'static str {
+            FAMILY
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> Router<FrontDoorState> {
+            Router::new()
+        }
+    }
+
+    const DRAIN_SLOT: RecoverySlot = RecoverySlot::HookInboxDrain;
+    const CLASSIFY_SLOT: RecoverySlot = RecoverySlot::HookBarrierClassification;
+    const KEYS: &[OwnerKey; 2] = &[
+        OwnerKey::Recovery(DRAIN_SLOT),
+        OwnerKey::Recovery(CLASSIFY_SLOT),
+    ];
+    let registrations = [(DRAIN_SLOT, Gives::Drain), (CLASSIFY_SLOT, Gives::Outcome)];
+    let mut proof_by_binding = Vec::new();
+    for bound in [false, true] {
+        let natives = if bound { registrations.as_slice() } else { &[] };
+        let fx = Fixture::new(RECOVERY_ORDER, natives, RunMode::Standalone);
+        let owners = OwnerSnapshot::resolve(
+            &[OwnerRow {
+                keys: KEYS,
+                family: FAMILY,
+                cut: |_| true,
+            }],
+            &[ActivationEntry {
+                family: &BarrierFamily,
+                backend: RouteBackend::Native,
+            }],
+            &fx.ctx,
+        )
+        .expect("valid synthetic barrier ownership row");
+        fx.driver.install_owners(Arc::new(owners));
+
+        let sent = if bound {
+            order_without(&[DRAIN, CLASSIFY])
+        } else {
+            order_without(&[DRAIN, CLASSIFY, WAKE, COMPLETION, CRON])
+        };
+        let mut channel = fx.channel(replies(&sent, [(READY, ready(bound))]));
+        let row = FakeRow::default();
+        let mut session = WorkerSession::new(GENERATION).expect("nonzero test generation");
+        let result = fx
+            .driver
+            .run_order(&mut channel, &mut session, first_round(), PHASES_MS, &row)
+            .await;
+        let reached = fx.progress.current();
+        assert_eq!(ops(&channel), sent);
+        assert_eq!(row.count("ready"), if bound { 1 } else { 0 });
+        assert_eq!(reached.succeeded.contains(&DRAIN_SLOT), bound);
+        assert_eq!(reached.succeeded.contains(&CLASSIFY_SLOT), bound);
+        if bound {
+            assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+            assert_eq!(fx.probe(DRAIN_SLOT).calls(), 1);
+            assert_eq!(fx.probe(CLASSIFY_SLOT).calls(), 1);
+        } else {
+            assert_eq!(incomplete_step(&result), Some("hook_inbox_drain"));
+            assert_eq!(reached.failed, [DRAIN_SLOT]);
+            assert!(fx.probes.is_empty());
+        }
+        proof_by_binding.push(KEYS.map(|key| session.proved_owner_skip(key)));
+    }
+    assert_eq!(proof_by_binding, [[false, false], [true, true]]);
+}
+
+#[tokio::test]
 async fn a_native_drain_feeds_the_python_classification() {
     let fx = Fixture::new(
         RECOVERY_ORDER,
@@ -2352,6 +2429,44 @@ async fn a_suffixed_pipeline_record_is_recorded_under_the_base_name() {
         "a project's pipeline record takes the base name, and an unknown name is unnamed: {:?}",
         row.calls()
     );
+}
+
+/// A communications start failure reaches the row as its declared id. A null reply, which an
+/// older worker sends for every outcome, records nothing, and an undeclared id, a non-string
+/// or a non-list `errors` is ignored; none of them fails the slot.
+#[tokio::test]
+async fn a_communications_start_failure_reaches_the_row_as_its_declared_id() {
+    let clean_records = [
+        format!("record {MONITOR_STEP} completed"),
+        format!("record {PIPELINE_STEP} completed"),
+    ];
+    let mut replies = Replies::complete(clean());
+    replies.communications = Some(Answer::Result(
+        json!({"errors": ["communications", "probe id", 7, "communications"]}),
+    ));
+    let (_fx, _channel, row, result) = run_replies(replies).await;
+    let mut expected = vec!["record communications failed".to_owned()];
+    expected.extend(clean_records.iter().cloned());
+    assert_eq!(row_records(&row), expected, "{:?}", row.calls());
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+
+    for reply in [
+        Value::Null,
+        json!({"errors": "communications"}),
+        json!({"errors": [{"id": "communications"}]}),
+        json!({"errors": ["mcp_servers_typo"]}),
+    ] {
+        let mut replies = Replies::complete(clean());
+        replies.communications = Some(Answer::Result(reply.clone()));
+        let (_fx, _channel, row, result) = run_replies(replies).await;
+        assert_eq!(
+            row_records(&row),
+            clean_records,
+            "{reply}: {:?}",
+            row.calls()
+        );
+        assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }), "{reply}");
+    }
 }
 
 #[tokio::test]

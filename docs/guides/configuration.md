@@ -291,6 +291,43 @@ surfaces the front door claims itself are always `native`, whatever the map says
   `gdaemon compare-report --since <unix seconds>`, which exits 1 on any difference,
   native error or mismatch, and on an empty window.
 
+##### First activation: the runtime family
+
+The runtime family (`/api/runtime` and `/api/config`, A1) is the first family to
+activate, and every later family repeats these steps with its own names.
+
+- Dormant carrier. `RuntimeFamily` in `crates/gruntime/src/lib.rs` overrides no
+  `default_backend`, so it takes the trait default, `proxy`, and a daemon with no
+  `front_door.routes.runtime` entry proxies every runtime route to Python.
+- Harness mode selection. Tests pick the backend in a temporary home only, by
+  writing `front_door.routes.runtime` as `proxy`, `compare` or `native` into that
+  home's `bootstrap.yaml` and restarting the isolated gdaemon with the same
+  binaries. `crates/gdaemon/tests/a1_native_replay.rs` replays every A1 corpus case
+  natively with the backend down, and its `dormant_leg_replays_unchanged` replays
+  every case on the compiled default.
+- Compare smoke. `tests/e2e/test_runtime_family.py` runs the family in `compare` on
+  an isolated daemon, exercises its routes, and passes only when
+  `gdaemon compare-report` exits 0 over that window.
+- Backend-kill evidence. The same module routes the family `native`, kills the
+  Python backend, and checks that the runtime routes still answer while a route no
+  family claims returns the typed backend-down 503. With the backend killed, a
+  managed challenge, a first handshake and a rotating second handshake still serve.
+- Cuts. Each ready family is its own checkpoint (ruling 49 in
+  `docs/port/rulings.md`). The port coordinator cuts it once its dormant code has
+  landed, its activation dependencies are met and its proof is green. Its activation
+  commit changes `default_backend` to `native`, and the change reaches the live
+  daemon only through `gobby cutover`. D13 once required a live Compare day before
+  each native cut; for ready-family cuts ruling 49 drops it, so a family goes live
+  the day it is ready. Non-family checkpoint cuts stay under the operator's authority.
+  Compare stays an isolated proof: the Compare smoke above, the corpus replay and the
+  forward rehearsal still run before the cut.
+- The way back to Proxy. Before a cut, clearing a test home's entry returns the
+  family to its compiled default, Proxy, which is the dormancy proof the E2E
+  asserts. After a cut, a misbehaving family takes a fix forward: a new commit,
+  which may set the compiled default back to Proxy, ships through the next
+  `gobby cutover`. Restoring a retained generation is an unrehearsed recovery that
+  runs only on the operator's word.
+
 ## Nodes
 
 Enroll a machine with `gobby auth login` using the
@@ -850,10 +887,16 @@ session_lifecycle:
   transcript_processing_interval_minutes: 5
   transcript_processing_batch_size: 10
   transcript_archive_dir: null  # unset uses <GOBBY_HOME>/session_transcripts
+  # Where each CLI keeps its transcripts. Only the native daemon reads these five keys.
+  claude_transcript_dir: null  # unset uses ~/.claude/projects
+  codex_transcript_dir: null  # unset uses ~/.codex/sessions
+  droid_transcript_dir: null  # unset uses ~/.factory/sessions
+  grok_transcript_dir: null  # unset uses ~/.grok/sessions
+  agy_transcript_dir: null  # unset uses ~/.gemini/antigravity-cli/brain
 
 context_handoff:
   warn_tokens: 200000
-  block_tokens: 256000
+  block_tokens: 225000
   small_window_tokens: 256000
   small_window_warn_ratio: 0.50
   small_window_block_ratio: 0.75

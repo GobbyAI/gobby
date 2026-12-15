@@ -1,0 +1,498 @@
+//! Native agent tool contracts through the production MCP registry.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gobby_core::family::Extensions;
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+
+use crate::fixture_database::migrated_database;
+
+const PROJECT: &str = "a3100000-0000-4000-8000-000000000001";
+const OTHER_PROJECT: &str = "a3100000-0000-4000-8000-000000000002";
+const SESSION: &str = "a3200000-0000-4000-8000-000000000001";
+const MISSING_SESSION: &str = "a3200000-0000-4000-8000-000000000002";
+const RECIPIENT: &str = "a3200000-0000-4000-8000-000000000003";
+const BYSTANDER: &str = "a3200000-0000-4000-8000-000000000004";
+const PROJECT_NAME: &str = "fixture-definition-project";
+const DEFINITION: &str = "fixture-mcp-definition";
+
+#[test]
+fn send_attachment_persists_one_document_through_native_mcp() {
+    const DOCUMENT: &str = "Résumé\n";
+
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+
+        // Invoke only the native registry so a Python fallback cannot satisfy the test.
+        let response = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "session",
+                    "target_id": RECIPIENT,
+                    "content": "Attached notes",
+                    "filename": "notes.md",
+                    "document": DOCUMENT,
+                    "wake": false
+                }),
+            )
+            .await;
+        assert!(
+            matches!(&response, Ok(answer) if answer["success"] == true),
+            "native send_attachment must succeed: {response:?}"
+        );
+        let answer = response.expect("successful attachment response");
+        assert_eq!(answer["target"], "session");
+        assert_eq!(answer["target_id"], RECIPIENT);
+        assert_eq!(answer["recipient_count"], 1);
+        assert_eq!(answer["delivery_status"], "sent");
+        assert_eq!(answer["attachment"]["filename"], "notes.md");
+        assert_eq!(answer["attachment"]["media_type"], "text/markdown");
+        assert_eq!(answer["attachment"]["size_bytes"], DOCUMENT.len());
+        assert!(answer["attachment"].get("content").is_none());
+
+        let ids = answer["message_ids"].as_array().expect("message IDs");
+        assert_eq!(ids.len(), 1);
+        let id = ids[0].as_str().expect("message ID");
+        let rows = pool
+            .get()
+            .await
+            .expect("read committed attachment connection")
+            .query(
+                "SELECT a.message_id::text, m.from_session::text, m.to_session::text,
+                        a.content, m.metadata_json ->> 'wake_requested', a.sha256
+                   FROM inter_session_attachments a
+                   JOIN inter_session_messages m ON m.id = a.message_id",
+                &[],
+            )
+            .await
+            .expect("read committed attachments");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get::<_, String>(0), id);
+        assert_eq!(row.get::<_, String>(1), SESSION);
+        assert_eq!(row.get::<_, String>(2), RECIPIENT);
+        assert_eq!(row.get::<_, String>(3), DOCUMENT);
+        assert_eq!(row.get::<_, String>(4), "false");
+        assert_eq!(answer["attachment"]["sha256"], row.get::<_, String>(5));
+
+        let expected = json!({"success": true, "attachment": {
+            "message_id": id, "filename": "notes.md", "media_type": "text/markdown",
+            "size_bytes": DOCUMENT.len(), "sha256": answer["attachment"]["sha256"], "content": DOCUMENT,
+        }});
+        for participant in [SESSION, RECIPIENT] {
+            assert_eq!(
+                get_attachment(&registry, attachment_context(participant), id).await,
+                expected
+            );
+        }
+        let not_found = json!({
+            "success": false,
+            "error": "No attachment for that message ID is readable by this session.",
+            "error_code": "attachment_not_found",
+        });
+        let mut mismatch = attachment_context(BYSTANDER);
+        mismatch.session_id = Some(RECIPIENT.into());
+        for (context, message_id) in [
+            (mismatch, id),
+            (attachment_context(BYSTANDER), id),
+            (attachment_context(SESSION), "not-a-uuid"),
+            (attachment_context(SESSION), MISSING_SESSION),
+        ] {
+            assert_eq!(
+                get_attachment(&registry, context, message_id).await,
+                not_found
+            );
+        }
+        assert_eq!(
+            get_attachment(&registry, ToolContext::default(), id).await,
+            json!({"success": false, "error": "No calling session is available for attachment retrieval.",
+                "error_code": "missing_session_context"}),
+        );
+    });
+}
+
+#[test]
+fn send_attachment_reports_a_non_live_recipient_when_wake_is_requested() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "expired").await;
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "session", "target_id": RECIPIENT, "content": "Attached notes",
+                    "filename": "notes.md", "document": "notes", "wake": true,
+                }),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(answer["success"], true);
+        assert_eq!(answer["delivery_status"], "sent_recipient_not_live");
+        assert_eq!(answer["recipient_status"], "expired");
+        let id = answer["message_ids"][0]
+            .as_str()
+            .expect("committed message ID");
+        assert_eq!(
+            get_attachment(&registry, attachment_context(RECIPIENT), id).await["success"],
+            true
+        );
+    });
+}
+
+#[test]
+fn send_attachment_project_fanout_has_one_copy_per_message() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+        let result = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "project", "content": "Attached notes", "filename": "notes.txt",
+                    "document": "notes", "media_type": "text/plain", "brief": false,
+                }),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(result["success"], true);
+        assert_eq!(
+            result["recipient_session_ids"],
+            json!([RECIPIENT, BYSTANDER])
+        );
+        assert_eq!(result["message"], Value::Null);
+        assert_eq!(result["wake_results"], json!([]));
+        let ids = result["message_ids"]
+            .as_array()
+            .expect("fanout message IDs");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        for (id, session) in ids.iter().zip([RECIPIENT, BYSTANDER]) {
+            let id = id.as_str().expect("fanout message ID");
+            let answer = get_attachment(&registry, attachment_context(session), id).await;
+            assert_eq!(answer["attachment"]["message_id"], id);
+            assert_eq!(answer["attachment"]["content"], "notes");
+        }
+    });
+}
+
+#[test]
+fn send_attachment_refuses_the_default_empty_draft_before_sending() {
+    fixture(async |pool, registry| {
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({}),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "attachment_invalid_filename");
+        let row = pool.get().await.expect("read mailbox connection").query_one(
+            "SELECT (SELECT count(*) FROM inter_session_messages), (SELECT count(*) FROM inter_session_attachments)",
+            &[],
+        ).await.expect("read mailbox counts");
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+    });
+}
+
+fn attachment_context(session: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.into(),
+            user_id: None,
+            project_id: PROJECT.into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+async fn seed_attachment_seat(pool: &Pool, id: &str, seq: i32, status: &str) {
+    pool.get()
+        .await
+        .expect("seed recipient connection")
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             SELECT $1::text::uuid, $1::text, machine_id, source, project_id, $3::int, $4
+               FROM sessions WHERE id = $2::text::uuid",
+            &[&id, &SESSION, &seq, &status],
+        )
+        .await
+        .expect("seed attachment recipient");
+}
+
+async fn get_attachment(registry: &ToolRegistry, context: ToolContext, id: &str) -> Value {
+    registry
+        .call(
+            "gobby-agents",
+            "get_attachment",
+            context,
+            json!({"message_id": id}),
+        )
+        .await
+        .expect("attachment read answer")
+}
+
+fn registry(pool: Arc<Pool>) -> ToolRegistry {
+    production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool,
+        services: &mut Extensions::new(),
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    })
+    .expect("production MCP registry")
+}
+
+fn fixture(test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry)) {
+    let url = database_url_for_tests().expect("isolated hub URL");
+    let guard =
+        check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");
+    let database = migrated_database(&guard).expect("migrate definition activation fixture");
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-apply-definition".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("definition activation fixture pool"),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("definition activation fixture runtime")
+        .block_on(async {
+            seed(&pool).await;
+            let registry = registry(Arc::clone(&pool));
+            test(pool, registry).await;
+        });
+    database
+        .teardown()
+        .expect("drop definition activation fixture");
+}
+
+async fn seed(pool: &Pool) {
+    let client = pool.get().await.expect("definition fixture connection");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+               VALUES ('a3400000-0000-4000-8000-000000000001', 'definition@example.test', 'Synthetic', 'synthetic');
+             INSERT INTO machines (id, hostname, owner_user_id)
+               VALUES ('a3500000-0000-4000-8000-000000000001', 'definition-fixture', 'a3400000-0000-4000-8000-000000000001');
+             INSERT INTO projects (id, name)
+               VALUES ('{PROJECT}', '{PROJECT_NAME}'), ('{OTHER_PROJECT}', 'fixture-other-project');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+               VALUES ('{SESSION}', 'definition-session', 'a3500000-0000-4000-8000-000000000001', 'claude', '{PROJECT}', 1, 'active');
+             INSERT INTO tasks (id, project_id, title, seq_num)
+               VALUES ('a3300000-0000-4000-8000-000000000001', '{PROJECT}', 'Session project task', 7);"
+        ))
+        .await
+        .expect("seed projects, session and task");
+    let body = json!({
+        "provider": "inherit",
+        "surfaces": ["persona"],
+        "prompts": {"persona": "Fixture definition."},
+        "persistent_workspace": true,
+        "workflows": {"rule_selectors": {}}
+    });
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+             VALUES ('a3600000-0000-4000-8000-000000000001', $1, true, $2, 'custom')",
+            &[&DEFINITION, &body],
+        )
+        .await
+        .expect("seed synthetic definition");
+}
+
+async fn apply(registry: &ToolRegistry, ctx: ToolContext, args: Value) -> Value {
+    registry
+        .call("gobby-agents", "apply_agent_definition", ctx, args)
+        .await
+        .expect("apply_agent_definition answer")
+}
+
+fn isolated_home(test_name: &str) -> Option<PathBuf> {
+    const CHILD_HOME: &str = "GOBBY_APPLY_DEFINITION_TEST_CHILD_HOME";
+    if let Some(base) = std::env::var_os(CHILD_HOME) {
+        let expected = PathBuf::from(base).join(".gobby");
+        let actual = gobby_core::gobby_home().expect("resolve isolated Gobby home");
+        assert_eq!(actual, expected);
+        return Some(actual);
+    }
+    let temp = tempfile::tempdir().expect("temporary definition activation home");
+    let (_, module) = module_path!().split_once("::").expect("test module path");
+    let name = format!("{module}::{test_name}");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD_HOME, temp.path())
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .env("GOBBY_HOME", temp.path().join(".gobby"))
+        .env_remove("GOBBY_HUB_REHEARSAL_PROFILE")
+        .output()
+        .expect("run isolated definition activation case");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "isolated definition activation {name}:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[tokio::test]
+async fn apply_agent_definition_requires_session_context() {
+    let registry = registry(super::lazy_pool());
+    let answer = apply(
+        &registry,
+        ToolContext::default(),
+        json!({"agent": DEFINITION}),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        json!({"success": false, "error_code": "session_unavailable", "error": "No session context"})
+    );
+}
+
+#[test]
+fn apply_agent_definition_creates_and_stores_the_workspace() {
+    let Some(home) = isolated_home("apply_agent_definition_creates_and_stores_the_workspace")
+    else {
+        return;
+    };
+    fixture(async |pool, registry| {
+        let answer = apply(
+            &registry,
+            ToolContext {
+                session_id: Some(SESSION.into()),
+                project_id: Some(OTHER_PROJECT.into()),
+                ..ToolContext::default()
+            },
+            json!({"agent": DEFINITION, "task_id": "#7", "variables": {"fixture_color": "blue"}}),
+        )
+        .await;
+        assert!(answer.get("success").is_none(), "{answer}");
+        assert_eq!(answer["status"], "applied");
+        assert_eq!(answer["agent"], DEFINITION);
+
+        let expected = home
+            .join("agents_workspaces")
+            .join(PROJECT_NAME)
+            .join(DEFINITION)
+            .join("current");
+        let client = pool.get().await.expect("read activation variables");
+        let row = client
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&SESSION],
+            )
+            .await
+            .expect("activated session variables");
+        let variables: Value = row.get(0);
+        assert_eq!(variables["_agent_type"], DEFINITION);
+        assert_eq!(variables["assigned_task_id"], "#7");
+        assert_eq!(variables["fixture_color"], "blue");
+        assert_eq!(
+            variables["_agent_workspace_dir"].as_str(),
+            Some(expected.to_str().expect("UTF-8 temporary workspace path"))
+        );
+        assert!(expected.is_dir(), "persistent workspace must exist on disk");
+    });
+}
+
+#[test]
+fn apply_agent_definition_refuses_a_task_without_a_session_project() {
+    fixture(async |_, registry| {
+        let answer = apply(
+            &registry,
+            ToolContext {
+                session_id: Some(MISSING_SESSION.into()),
+                project_id: Some(PROJECT.into()),
+                ..ToolContext::default()
+            },
+            json!({"agent": DEFINITION, "task_id": "#7"}),
+        )
+        .await;
+        assert_eq!(
+            answer,
+            json!({"success": false, "error_code": "task_unresolved", "error": "The activation task could not be resolved"})
+        );
+    });
+}
+
+#[test]
+fn apply_agent_definition_returns_the_fixed_workspace_refusal() {
+    let Some(home) = isolated_home("apply_agent_definition_returns_the_fixed_workspace_refusal")
+    else {
+        return;
+    };
+    fs::create_dir_all(&home).expect("create temporary Gobby home");
+    let blocked = home.join("agents_workspaces");
+    fs::write(&blocked, "existing file").expect("block workspace creation inside temporary home");
+    fixture(async |_, registry| {
+        let answer = apply(
+            &registry,
+            ToolContext {
+                session_id: Some(SESSION.into()),
+                ..ToolContext::default()
+            },
+            json!({"agent": DEFINITION}),
+        )
+        .await;
+        assert_eq!(
+            answer,
+            json!({"success": false, "error_code": "workspace_unavailable", "error": "Agent workspace is unavailable"})
+        );
+    });
+    assert_eq!(
+        fs::read_to_string(blocked).expect("read blocker"),
+        "existing file"
+    );
+}
+
+#[tokio::test]
+async fn apply_agent_definition_hides_the_unavailable_hub_endpoint() {
+    let registry = registry(super::lazy_pool());
+    let error = registry
+        .call(
+            "gobby-agents",
+            "apply_agent_definition",
+            ToolContext {
+                session_id: Some(SESSION.into()),
+                ..ToolContext::default()
+            },
+            json!({"agent": DEFINITION}),
+        )
+        .await
+        .expect_err("unavailable hub must fail the call");
+    let ToolError::Failed { code, message } = error else {
+        panic!("expected ToolError::Failed, got {error:?}");
+    };
+    assert_eq!(code, "EXECUTION_ERROR");
+    assert_eq!(message, "The Gobby PostgreSQL hub is unavailable");
+}

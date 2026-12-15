@@ -1,0 +1,117 @@
+//! Caller-facing driver declarations; no driver implementation or route activation.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::FactReads;
+use super::pass::Outcome;
+use super::receipt_effects::StagedEffects;
+use super::tool_class::ToolClassPolicy;
+use crate::condition::helpers::sessions::HelperQueries;
+use crate::event::{HookEvent, HookResponse};
+
+/// Verified caller scope, never derived from event metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassProject {
+    GlobalOnly,
+    Project(Uuid),
+}
+
+/// The admission owner supplies an idempotent release handle and retains finalization ownership.
+pub trait AdmissionRelease: Send + Sync {
+    fn release(&mut self);
+}
+
+pub struct DriverInput<'a> {
+    pub event: &'a mut HookEvent,
+    /// Trusted caller capability for rendering model context on this delivery.
+    pub supports_model_context: bool,
+    /// Verified internal session identity. Absence permits no session writes.
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    /// Machine scope verified at admission, independent of the hook payload.
+    pub checkout_origin: EpochScope,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub deadline: Instant,
+    pub admission: &'a mut dyn AdmissionRelease,
+    /// The before-tool ownership reads of this delivery. Absent, neither ownership fact is
+    /// computed.
+    pub ownership: Option<DeliveryOwnership<'a>>,
+    /// The session reads this delivery's condition helpers answer from. Absent, each session
+    /// helper answers that its reader is unavailable.
+    pub session_queries: Option<&'a mut (dyn HelperQueries + Send)>,
+}
+
+/// Ownership reads the caller built for one delivery, only after the project's checkout row
+/// admitted the path.
+pub struct DeliveryOwnership<'a> {
+    pub reads: &'a dyn FactReads,
+    /// The admitted checkout: the row's root, or its registered overlay spelling. It is kept
+    /// apart from the event's `metadata.project_path`.
+    pub project_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverError {
+    DeadlineExceeded,
+    DefinitionsUnavailable,
+    StopLoadFailure,
+    InputUnavailable,
+    SeamUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleResult {
+    Allow,
+    Block,
+}
+
+/// Rule-evaluation telemetry in the existing line schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleAuditRecord {
+    pub rule_name: String,
+    pub result: RuleResult,
+    pub event: String,
+    pub session_id: String,
+    pub latency_ms: f64,
+}
+
+pub struct DriverOutcome {
+    pub response: HookResponse,
+    pub eager_changes: Map<String, Value>,
+    pub staged_effects: StagedEffects,
+    pub outcome: Outcome,
+    pub audit_records: Vec<RuleAuditRecord>,
+    /// The task id a claim observer saw this event (observers.py:256), for the persistence
+    /// fence (hooks.py:849).
+    pub observed_claim_task_id: Option<String>,
+}
+
+/// DR8's mutually exclusive per-event outcome counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeCounts {
+    pub zero_match: u64,
+    pub matched_allow: u64,
+    pub mutating: u64,
+    pub block: u64,
+}
+
+/// Aggregate counts keyed by the event's stable wire value.
+pub type OutcomeSnapshot = BTreeMap<String, OutcomeCounts>;
+
+pub trait RuleDriver: Send + Sync {
+    /// Run one pass. Implementations must discard staged updates and release their FIFO
+    /// ownership on cancellation, including when the returned future is dropped.
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot;
+}

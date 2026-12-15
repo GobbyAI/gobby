@@ -1,0 +1,1072 @@
+//! Parity tests for the Tasks family's MCP read surface: the 15 read descriptors and their
+//! handlers' results against recorded Python cases, the ordered composition of
+//! fragments into the three public servers, and the 14000-byte compact page.
+//!
+//! Oracles: descriptors, briefs and listing order come from the recorded
+//! `tasks_mcp_schema_<tool>` and `tasks_mcp_list_tools_<server>` discovery cases; handler
+//! output from the recorded REST cases. A handler returns the tool's bare result, which Python's
+//! `/mcp` answers as it is, so the test wraps it as the REST route does ([`rest_payload`]) and
+//! compares the whole recorded response; the compact page from
+//! `fixtures/compact_vectors.json`, which Python's own `compact_tasks` printed
+//! (`B0-READ/evidence/compact_oracle.py`). Server descriptions have no recorded oracle and
+//! cite their Python declarations.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use gobby_core::mcp::{
+    RegistryError, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
+use gobby_tasks::mcp::{
+    CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
+    compose, read_fragments, write_fragments,
+};
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use tokio_postgres::{Client, NoTls};
+
+const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
+/// The hub case's peer project, `uuid5(<recorder namespace>, "<case>/peer")`.
+const HUB_PEER: &str = "4f5968af-5650-5aa3-a186-82556bab850b";
+
+/// Run `test` against an empty migrated run database on the isolated test hub, with its URL
+/// for the pool. Hub reads span every project, so no shared rows are seeded.
+fn with_database_url(test: impl AsyncFnOnce(String, Client) -> Result<()>) -> Result<()> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+            let connection = tokio::spawn(connection);
+            let result = test(database.url().to_owned(), client).await;
+            connection.await??;
+            result
+        });
+    database.teardown()?;
+    result
+}
+
+const TASKS: &str = "gobby-tasks";
+const OPS: &str = "gobby-tasks-ops";
+const HUB: &str = "gobby-hub";
+
+/// The owned read tools per server.
+const OWNED: [(&str, &[&str]); 3] = [
+    (
+        TASKS,
+        &[
+            "get_task",
+            "list_tasks",
+            "get_session_tasks",
+            "get_task_sessions",
+            "search_tasks",
+            "get_dependency_tree",
+            "check_dependency_cycles",
+            "list_ready_tasks",
+            "list_blocked_tasks",
+            "suggest_next_task",
+            "get_task_diff",
+        ],
+    ),
+    (HUB, &["list_cross_project_tasks"]),
+    (
+        OPS,
+        &["get_affected_files", "find_file_overlaps", "get_artifacts"],
+    ),
+];
+
+macro_rules! contract {
+    ($name:literal) => {
+        include_str!(concat!("../../../tests/contracts/v3/", $name, ".json"))
+    };
+}
+
+macro_rules! seeded {
+    ($name:literal, $project:literal) => {
+        Case {
+            name: $name,
+            project: $project,
+            json: contract!($name),
+            sql: include_str!(concat!("../../../tests/contracts/v3/seeds/", $name, ".sql")),
+        }
+    };
+}
+
+/// Not-found and refusal cases record no seed: only the case project exists.
+macro_rules! unseeded {
+    ($name:literal, $project:literal) => {
+        Case {
+            name: $name,
+            project: $project,
+            json: contract!($name),
+            sql: "",
+        }
+    };
+}
+
+/// A recorded REST call case. `project` is the recorder's case project,
+/// `uuid5(5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80, name)` (`tests/contracts/recorder_v3`).
+struct Case {
+    name: &'static str,
+    project: &'static str,
+    json: &'static str,
+    sql: &'static str,
+}
+
+fn parsed(json: &str) -> Value {
+    serde_json::from_str(json).expect("recorded case")
+}
+
+fn structured(json: &str) -> Value {
+    parsed(json)["response"]["result"]["structuredContent"].clone()
+}
+
+/// The recorded descriptor of one tool: name, description and inputSchema.
+fn recorded_schema(tool: &str) -> Value {
+    let json = match tool {
+        "create_task" => contract!("tasks_mcp_schema_create_task"),
+        "delete_task" => contract!("tasks_mcp_schema_delete_task"),
+        "add_dependency" => contract!("tasks_mcp_schema_add_dependency"),
+        "remove_dependency" => contract!("tasks_mcp_schema_remove_dependency"),
+        "get_task" => contract!("tasks_mcp_schema_get_task"),
+        "list_tasks" => contract!("tasks_mcp_schema_list_tasks"),
+        "get_session_tasks" => contract!("tasks_mcp_schema_get_session_tasks"),
+        "get_task_sessions" => contract!("tasks_mcp_schema_get_task_sessions"),
+        "search_tasks" => contract!("tasks_mcp_schema_search_tasks"),
+        "get_dependency_tree" => contract!("tasks_mcp_schema_get_dependency_tree"),
+        "check_dependency_cycles" => contract!("tasks_mcp_schema_check_dependency_cycles"),
+        "list_ready_tasks" => contract!("tasks_mcp_schema_list_ready_tasks"),
+        "list_blocked_tasks" => contract!("tasks_mcp_schema_list_blocked_tasks"),
+        "suggest_next_task" => contract!("tasks_mcp_schema_suggest_next_task"),
+        "get_task_diff" => contract!("tasks_mcp_schema_get_task_diff"),
+        "backup_tasks" => contract!("tasks_mcp_schema_backup_tasks"),
+        "list_cross_project_tasks" => contract!("tasks_mcp_schema_list_cross_project_tasks"),
+        "get_affected_files" => contract!("tasks_mcp_schema_get_affected_files"),
+        "find_file_overlaps" => contract!("tasks_mcp_schema_find_file_overlaps"),
+        "get_artifacts" => contract!("tasks_mcp_schema_get_artifacts"),
+        "list_attestations" => contract!("tasks_mcp_schema_list_attestations"),
+        other => panic!("no recorded schema for {other}"),
+    };
+    structured(json)["tool"].clone()
+}
+
+/// The recorded `list_tools` entries of one server.
+fn recorded_listing(server: &str) -> Vec<Value> {
+    let json = match server {
+        TASKS => contract!("tasks_mcp_list_tools_gobby_tasks"),
+        OPS => contract!("tasks_mcp_list_tools_gobby_tasks_ops"),
+        HUB => contract!("tasks_mcp_list_tools_gobby_hub"),
+        other => panic!("no recorded listing for {other}"),
+    };
+    structured(json)["tools"]
+        .as_array()
+        .expect("recorded tools")
+        .clone()
+}
+
+fn pool(url: &str) -> Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-gtasks-mcp-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?))
+}
+
+fn registry(fragments: Vec<Fragment>) -> std::result::Result<ToolRegistry, RegistryError> {
+    ToolRegistry::new(compose(fragments))
+}
+
+fn names<'a>(registry: &'a ToolRegistry, server: &str) -> Vec<&'a str> {
+    registry.tools(server).map(|tool| tool.name()).collect()
+}
+
+/// Seed the machine the recorded `reader` sessions run on.
+async fn seed_machine(client: &Client) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "WITH owner AS (
+                INSERT INTO users (id, email, name, password_hash)
+                VALUES (gen_random_uuid(), 'gtasks-mcp@example.invalid', 'gtasks mcp', 'unused')
+                RETURNING id
+             )
+             INSERT INTO machines (id, hostname, owner_user_id)
+             SELECT '{MACHINE}'::uuid, 'current', owner.id FROM owner;"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Seed the case project, replay its recorded seed SQL, and build the caller context of the
+/// recorded call: the case project and the current machine. The recorder creates the
+/// credential's session itself, outside the seed, and no read case's answer names it.
+async fn replay(client: &Client, case: &Case) -> Result<ToolContext> {
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&case.project, &case.name],
+        )
+        .await?;
+    let name = case.name;
+    let reader = format!("(SELECT machine_id FROM sessions WHERE external_id = '{name}/reader')");
+    client
+        .batch_execute(&case.sql.replace(&reader, &format!("'{MACHINE}'")))
+        .await?;
+    Ok(ToolContext {
+        project_id: Some(case.project.to_owned()),
+        machine_id: Some(MACHINE.to_owned()),
+        ..ToolContext::default()
+    })
+}
+
+/// The recorded REST call cases for the 15 read tools, with the endpoint-specific
+/// not-found and refusal payloads.
+fn call_cases() -> Vec<Case> {
+    vec![
+        seeded!(
+            "tasks_mcp_get_task_ok",
+            "33cc44b3-da14-5cc0-ba5e-658f8fdf132d"
+        ),
+        unseeded!(
+            "tasks_mcp_get_task_not_found",
+            "84585b42-a3c8-55b1-817d-3afd42ae38fa"
+        ),
+        seeded!(
+            "tasks_mcp_list_tasks_ok",
+            "b29d0556-695b-5d07-9e33-1f4c9a30a270"
+        ),
+        unseeded!(
+            "tasks_mcp_list_tasks_bad_filter",
+            "c43ba4e0-43fb-544d-a2a4-7450d9269b13"
+        ),
+        seeded!(
+            "tasks_mcp_get_session_tasks_ok",
+            "fe6174d8-2c4a-57f6-a867-6d14f5bbefed"
+        ),
+        unseeded!(
+            "tasks_mcp_get_session_tasks_unknown_session_ref",
+            "57f2ea52-4915-5733-b419-db96fec1fcae"
+        ),
+        seeded!(
+            "tasks_mcp_get_task_sessions_ok",
+            "5a56f158-f4a5-59da-97f4-4f7e5811570a"
+        ),
+        unseeded!(
+            "tasks_mcp_get_task_sessions_not_found",
+            "27537f31-b31d-5519-a080-b90b2bff034f"
+        ),
+        seeded!(
+            "tasks_mcp_search_tasks_ok",
+            "de09ef85-2e27-55ea-bfd1-a54d996df175"
+        ),
+        unseeded!(
+            "tasks_mcp_search_tasks_bad_query",
+            "85134d4f-2286-5b2a-ae0c-8ca08649e91c"
+        ),
+        seeded!(
+            "tasks_mcp_get_dependency_tree_ok",
+            "54f10220-091d-52c3-ab69-ca8af9499ba8"
+        ),
+        unseeded!(
+            "tasks_mcp_get_dependency_tree_not_found",
+            "758ebda3-d91e-5dd5-8f43-526db6114c32"
+        ),
+        seeded!(
+            "tasks_mcp_check_dependency_cycles_ok",
+            "829a2518-0cc6-5a08-a7ae-e676923fc6cb"
+        ),
+        seeded!(
+            "tasks_mcp_list_ready_tasks_ok",
+            "ca242fb9-35af-5865-9b4c-dfbd032edbfa"
+        ),
+        unseeded!(
+            "tasks_mcp_list_ready_tasks_bad_filter",
+            "9fe86564-a886-5aa1-ad4e-fff967291587"
+        ),
+        seeded!(
+            "tasks_mcp_list_blocked_tasks_ok",
+            "1a268f00-98a9-5c48-9d98-7fb676282748"
+        ),
+        unseeded!(
+            "tasks_mcp_list_blocked_tasks_bad_filter",
+            "84ad9bd8-000f-5260-bb8d-a3869b50c5a2"
+        ),
+        seeded!(
+            "tasks_mcp_suggest_next_task_ok",
+            "da5768aa-fdab-52ab-83a0-a11818c9e9d9"
+        ),
+        unseeded!(
+            "tasks_mcp_suggest_next_task_bad_filter",
+            "89577218-3ff5-575e-ac3d-b2409ed3a022"
+        ),
+        // The diff of a linked commit needs a Git checkout; `detail.rs` pins that body.
+        unseeded!(
+            "tasks_mcp_get_task_diff_not_found",
+            "e0318540-d7f0-504f-8543-11b591ce6e97"
+        ),
+        unseeded!(
+            "tasks_mcp_list_cross_project_tasks_refused",
+            "1b85ca6f-ec36-5d38-969c-971f82c86a20"
+        ),
+        seeded!(
+            "tasks_ops_get_affected_files_ok",
+            "fb45fe63-df56-53c7-9ef5-11066231c3f0"
+        ),
+        seeded!(
+            "tasks_ops_find_file_overlaps_ok",
+            "85086757-20f0-5af7-aee5-6f888a95d90c"
+        ),
+        seeded!(
+            "tasks_ops_get_artifacts_ok",
+            "7b387ac7-8bf4-5b01-aaa5-6d85e282382e"
+        ),
+    ]
+}
+
+/// The answer of Python's REST tool route to a tool's bare `result`: a failed mapping is
+/// flattened with `success: false`, and a success is wrapped unless it already reports
+/// `success: true` (`servers/routes/mcp/endpoints/execution.py:79-92`, `:141-193`).
+fn rest_payload(result: Value) -> Value {
+    let failed = classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed;
+    match result {
+        Value::Object(mut map) if failed => {
+            map.insert("success".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
+        result if failed => panic!("a failed result that is no mapping: {result}"),
+        result if result.get("success") == Some(&Value::Bool(true)) => result,
+        result => serde_json::json!({"success": true, "result": result}),
+    }
+}
+
+/// Call the case's tool as recorded and compare the whole recorded response, then its text: an
+/// agent reads the answer as JSON text, so the key order is part of it.
+async fn call(registry: &ToolRegistry, case: &Case, context: ToolContext) -> Result<()> {
+    let recorded = parsed(case.json);
+    let invocation = &recorded["invocation"];
+    let server = invocation["server"].as_str().expect("server");
+    let tool = invocation["tool"].as_str().expect("tool");
+    let output = registry
+        .call(server, tool, context, invocation["arguments"].clone())
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", case.name))?;
+    let answer = rest_payload(output);
+    assert_eq!(answer, recorded["response"], "{}", case.name);
+    assert_eq!(
+        answer.to_string(),
+        recorded["response"].to_string(),
+        "{}",
+        case.name
+    );
+    Ok(())
+}
+
+/// Replay one recorded call case alone and compare its answer and the answer's text.
+fn assert_recorded_text(name: &str) -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_machine(&client).await?;
+        let case = call_cases()
+            .into_iter()
+            .find(|case| case.name == name)
+            .expect("a recorded call case");
+        let context = replay(&client, &case).await?;
+        call(&registry(read_fragments(pool(&url)?))?, &case, context).await
+    })
+}
+
+#[test]
+fn the_task_card_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_get_task_ok")?;
+    Ok(())
+}
+
+#[test]
+fn the_ready_list_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")?;
+    Ok(())
+}
+
+#[test]
+fn the_search_page_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_search_tasks_ok")?;
+    Ok(())
+}
+
+#[test]
+fn file_overlaps_keep_pythons_key_order() -> Result<()> {
+    let recorded = parsed(contract!("tasks_ops_find_file_overlaps_ok"));
+    let overlaps = &recorded["response"]["result"]["overlaps"];
+    assert!(
+        overlaps.as_array().is_some_and(|pairs| !pairs.is_empty()),
+        "{overlaps}"
+    );
+    assert_recorded_text("tasks_ops_find_file_overlaps_ok")
+}
+
+/// Python's syntax refusal (`mcp_proxy/tools/tasks/_search.py:94-101`, message from
+/// `search/keyword.py:24-29`). No sanitized query is known to reach pg_search's parse error,
+/// so the run database puts a view in place of `tasks` whose rows raise pg_search's message
+/// while the search runs.
+#[test]
+fn a_search_syntax_error_keeps_pythons_key_order() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_machine(&client).await?;
+        let case = seeded!(
+            "tasks_mcp_search_tasks_ok",
+            "de09ef85-2e27-55ea-bfd1-a54d996df175"
+        );
+        let context = replay(&client, &case).await?;
+        client
+            .batch_execute(
+                "ALTER TABLE tasks RENAME TO parsed_tasks;
+                 CREATE FUNCTION unparsable_tasks() RETURNS SETOF parsed_tasks
+                    LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'could not parse query string: alpha'; END $$;
+                 CREATE VIEW tasks AS SELECT * FROM unparsable_tasks();",
+            )
+            .await?;
+        let answer = registry(read_fragments(pool(&url)?))?
+            .call(TASKS, "search_tasks", context, json!({"query": "alpha"}))
+            .await
+            .map_err(|error| anyhow::anyhow!("search_tasks: {error}"))?;
+        let expected = json!({
+            "error": "Search query could not be parsed: 'alpha'. \
+                      Simplify the query to plain words and retry.",
+            "error_code": "SEARCH_QUERY_SYNTAX_ERROR",
+            "tasks": [],
+            "count": 0,
+            "query": "alpha",
+        });
+        assert_eq!(answer, expected);
+        assert_eq!(answer.to_string(), expected.to_string());
+        Ok(())
+    })
+}
+
+#[test]
+fn tasks_mcp_read_descriptors_and_projection_match() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_machine(&client).await?;
+        let mut cases = Vec::new();
+        for case in call_cases() {
+            let context = replay(&client, &case).await?;
+            cases.push((case, context));
+        }
+        let registry = registry(read_fragments(pool(&url)?))?;
+
+        // Server descriptions (`tasks/_factory.py:63-66`, `tasks/_ops_factory.py:69-72`,
+        // `hub.py:43-46`), in the registry's public-name order.
+        assert_eq!(
+            registry.servers().collect::<Vec<_>>(),
+            [
+                (
+                    HUB,
+                    "Hub (cross-project) queries and system info - get_machine_id, \
+                     list_all_projects (for cross-project task creation), \
+                     list_cross_project_tasks, list_cross_project_sessions, hub_stats",
+                ),
+                (TASKS, "Task management - CRUD, dependencies and backup"),
+                (OPS, "Task operations - expansion, affected files, reindex"),
+            ],
+        );
+
+        for (server, owned) in OWNED {
+            // Listing order is the recorded listing filtered to the owned rows.
+            let listing = recorded_listing(server);
+            let expected: Vec<&str> = listing
+                .iter()
+                .filter_map(|entry| entry["name"].as_str())
+                .filter(|name| owned.contains(name))
+                .collect();
+            assert_eq!(names(&registry, server), expected, "{server}");
+            for tool in owned {
+                let registered = registry
+                    .tool(server, tool)
+                    .unwrap_or_else(|| panic!("{server}/{tool} is not registered"));
+                let schema = recorded_schema(tool);
+                assert_eq!(registered.description(), schema["description"], "{tool}");
+                assert_eq!(registered.input_schema(), &schema["inputSchema"], "{tool}");
+                let brief = listing
+                    .iter()
+                    .find(|entry| entry["name"] == *tool)
+                    .map(|entry| entry["brief"].clone());
+                assert_eq!(registered.brief().map(Value::from), brief, "{tool}");
+                assert!(registered.read_only(), "{tool}");
+            }
+        }
+
+        for (case, context) in cases {
+            call(&registry, &case, context).await?;
+        }
+        Ok(())
+    })?;
+
+    // Hub reads span every project, so the hub case runs alone in its own database, with
+    // the peer project the recorder aliased.
+    with_database_url(async |url, client| {
+        let hub = seeded!(
+            "tasks_mcp_list_cross_project_tasks_ok",
+            "f20958f8-d2cf-5f2f-817c-70220fe19c6f"
+        );
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+                &[&HUB_PEER, &format!("{}/peer", hub.name)],
+            )
+            .await?;
+        let context = replay(&client, &hub).await?;
+        call(&registry(read_fragments(pool(&url)?))?, &hub, context).await
+    })
+}
+
+#[test]
+fn list_attestations_fragment_is_dormant() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let pool = pool(&url)?;
+        let mut fragments = read_fragments(Arc::clone(&pool));
+        fragments.extend(write_fragments(pool));
+        let registry = registry(fragments)?;
+        assert!(registry.tool(TASKS, "list_attestations").is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn list_attestations_descriptor_matches_recording() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        let tool = registry
+            .tool(TASKS, "list_attestations")
+            .expect("dormant fragment supplies list_attestations");
+        let schema = recorded_schema("list_attestations");
+        assert_eq!(tool.description(), schema["description"]);
+        assert_eq!(tool.input_schema(), &schema["inputSchema"]);
+        let brief = recorded_listing(TASKS)
+            .into_iter()
+            .find(|entry| entry["name"] == "list_attestations")
+            .expect("recorded listing includes task evidence");
+        assert_eq!(tool.brief().map(Value::from), Some(brief["brief"].clone()));
+        assert!(tool.read_only());
+        assert_eq!(names(&registry, TASKS), ["list_attestations"]);
+        Ok(())
+    })
+}
+
+fn replay_list_attestations(case: Case) -> Result<()> {
+    with_database_url(async |url, client| {
+        const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
+        seed_machine(&client).await?;
+        let mut context = replay(&client, &case).await?;
+        let external_id = format!("{}/reader", case.name);
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
+                 VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
+                &[&READER, &external_id, &MACHINE, &case.project],
+            )
+            .await?;
+        context.session_id = Some(READER.to_owned());
+        context.caller = Some(ToolCaller::Session {
+            session_id: READER.to_owned(),
+            project_id: case.project.to_owned(),
+            user_id: None,
+        });
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        call(&registry, &case, context).await
+    })
+}
+
+#[test]
+fn list_attestations_matches_recorded_history() -> Result<()> {
+    replay_list_attestations(seeded!(
+        "tasks_mcp_list_attestations_ok",
+        "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn list_attestations_matches_recorded_not_found() -> Result<()> {
+    replay_list_attestations(unseeded!(
+        "tasks_mcp_list_attestations_not_found",
+        "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let mut fragments = write_fragments(Arc::clone(&pool));
+    fragments.push(backup_candidate_fragment(Arc::clone(&pool)));
+    fragments.extend(read_fragments(pool));
+    let registry = registry(fragments)?;
+    let writes = [
+        "create_task",
+        "delete_task",
+        "add_dependency",
+        "remove_dependency",
+        "backup_tasks",
+    ];
+    let listing = recorded_listing(TASKS);
+    let reads = OWNED
+        .iter()
+        .find_map(|(server, names)| (*server == TASKS).then_some(*names))
+        .expect("task read tools");
+    let expected: Vec<&str> = listing
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .filter(|name| writes.contains(name) || reads.contains(name))
+        .collect();
+    assert_eq!(names(&registry, TASKS), expected);
+    for name in writes {
+        let registered = registry.tool(TASKS, name).expect("write tool in listing");
+        let schema = recorded_schema(name);
+        let listed = listing
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("write tool in recording");
+        assert_eq!(registered.description(), schema["description"], "{name}");
+        assert_eq!(registered.input_schema(), &schema["inputSchema"], "{name}");
+        assert_eq!(
+            registered.brief().map(Value::from),
+            Some(listed["brief"].clone()),
+            "{name}"
+        );
+        assert!(!registered.read_only(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tasks_mcp_dependency_writes_preserve_refusals_and_repeat_remove() -> Result<()> {
+    with_database_url(async |url, client| {
+        let project = "d3000000-0000-4000-8000-000000000001";
+        let task = "d3000000-0000-4000-8000-000000000002";
+        let blocker = "d3000000-0000-4000-8000-000000000003";
+        let missing = "d3000000-0000-4000-8000-000000000004";
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'edge-write')",
+                &[&project],
+            )
+            .await?;
+        for (id, seq) in [(task, 1), (blocker, 2)] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num) VALUES
+                     ($1::text::uuid, $2::text::uuid, 'task fixture', $3)",
+                    &[&id, &project, &seq],
+                )
+                .await?;
+        }
+        let registry = registry(write_fragments(pool(&url)?))?;
+        let call = |tool: &'static str, task, blocker| {
+            registry.call(
+                TASKS,
+                tool,
+                ToolContext::default(),
+                json!({"task_id": task, "depends_on": blocker}),
+            )
+        };
+        for (left, right, message) in [
+            (
+                missing,
+                blocker,
+                format!("Invalid task_id: Task {missing} not found"),
+            ),
+            (
+                task,
+                missing,
+                format!("Invalid depends_on: Task {missing} not found"),
+            ),
+            (task, task, "Task cannot depend on itself".into()),
+        ] {
+            assert_eq!(
+                call("add_dependency", left, right).await?,
+                json!({"error": message})
+            );
+        }
+        assert_eq!(
+            call("add_dependency", task, blocker).await?,
+            json!({"added": true, "task_id": task, "depends_on": blocker, "dep_type": "blocks"})
+        );
+        let error = call("add_dependency", blocker, task)
+            .await
+            .expect_err("opposite edge must raise");
+        let message = format!("Adding dependency {blocker} blocks {task} would create a cycle");
+        assert!(error.to_string().contains(&message), "{error}");
+        let count = async || -> Result<i64> {
+            Ok(client
+                .query_one("SELECT count(*) FROM task_dependencies", &[])
+                .await?
+                .get(0))
+        };
+        assert_eq!(count().await?, 1);
+        for _ in 0..2 {
+            assert_eq!(
+                call("remove_dependency", task, blocker).await?,
+                json!({"removed": true, "task_id": task, "depends_on": blocker})
+            );
+            assert_eq!(count().await?, 0);
+        }
+        Ok(())
+    })
+}
+
+/// The gateway relays a suggestion that arrives with a `session_id`, but a policy rewrite can
+/// add one after that check. The handler refuses it before it reads anything: this pool
+/// reaches no server.
+#[test]
+fn a_session_suggestion_is_refused_before_any_read() -> Result<()> {
+    let registry = registry(read_fragments(pool("postgresql://test@127.0.0.1:1/test")?))?;
+    let arguments = serde_json::json!({"session_id": "#7"});
+    let refused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(registry.call(
+            TASKS,
+            "suggest_next_task",
+            ToolContext::default(),
+            arguments,
+        ));
+    let error = refused.expect_err("a session suggestion").to_string();
+    assert!(error.contains("is not served natively"), "{error}");
+    Ok(())
+}
+
+/// A synthetic contribution at one slot.
+struct Synthetic {
+    server: &'static str,
+    description: &'static str,
+    tools: &'static [&'static str],
+}
+
+impl ToolFamily for Synthetic {
+    fn server(&self) -> ToolServer {
+        let tools = self
+            .tools
+            .iter()
+            .map(|name| {
+                ToolDefinition::new::<Value, _, _>(name, "synthetic", |_, _| async {
+                    Ok(Value::Null)
+                })
+            })
+            .collect();
+        ToolServer::new(self.server, self.description, tools)
+    }
+}
+
+fn synthetic(slot: Slot, server: &'static str, tools: &'static [&'static str]) -> Fragment {
+    let description = match server {
+        TASKS => "Task management - CRUD, dependencies and backup",
+        OPS => "Task operations - expansion, affected files, reindex",
+        _ => {
+            "Hub (cross-project) queries and system info - get_machine_id, list_all_projects \
+             (for cross-project task creation), list_cross_project_tasks, \
+             list_cross_project_sessions, hub_stats"
+        }
+    };
+    Fragment {
+        slot,
+        family: Box::new(Synthetic {
+            server,
+            description,
+            tools,
+        }),
+    }
+}
+
+#[test]
+fn tasks_descriptor_fragments_keep_python_order_and_conflict_errors() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let pool = pool(&url)?;
+        // Siblings at intervening slots, contributed in reverse slot order after the read
+        // fragments: listing order follows the slot (`tasks/_factory.py:68-117`,
+        // `tasks/_ops_factory.py:74-89`, `hub.py` declaration order), and a second
+        // contribution to a slot follows the first.
+        let mut fragments = read_fragments(pool.clone());
+        fragments.extend([
+            synthetic(Slot::HubStats, HUB, &["synthetic_stats"]),
+            synthetic(Slot::HubIdentity, HUB, &["synthetic_identity"]),
+            synthetic(Slot::OpsReindex, OPS, &["synthetic_reindex"]),
+            synthetic(Slot::OpsExpansion, OPS, &["synthetic_expansion"]),
+            synthetic(Slot::TasksTeamProgress, TASKS, &["synthetic_team"]),
+            synthetic(Slot::TasksSession, TASKS, &["synthetic_session"]),
+            synthetic(Slot::TasksLifecycle, TASKS, &["synthetic_lifecycle"]),
+        ]);
+        let composed = registry(fragments)?;
+        assert_eq!(
+            names(&composed, TASKS),
+            [
+                "get_task",
+                "list_tasks",
+                "synthetic_lifecycle",
+                "get_session_tasks",
+                "get_task_sessions",
+                "synthetic_session",
+                "synthetic_team",
+                "search_tasks",
+                "get_dependency_tree",
+                "check_dependency_cycles",
+                "list_ready_tasks",
+                "list_blocked_tasks",
+                "suggest_next_task",
+                "get_task_diff",
+            ],
+        );
+        assert_eq!(
+            names(&composed, OPS),
+            [
+                "synthetic_expansion",
+                "get_affected_files",
+                "find_file_overlaps",
+                "get_artifacts",
+                "synthetic_reindex",
+            ],
+        );
+        assert_eq!(
+            names(&composed, HUB),
+            [
+                "synthetic_identity",
+                "list_cross_project_tasks",
+                "synthetic_stats"
+            ],
+        );
+
+        let mut duplicate = read_fragments(pool.clone());
+        duplicate.push(synthetic(Slot::TasksSearch, TASKS, &["search_tasks"]));
+        assert_eq!(
+            registry(duplicate).err(),
+            Some(RegistryError::DuplicateTool {
+                server: TASKS.into(),
+                tool: "search_tasks".into(),
+            }),
+        );
+
+        let mut conflicting = read_fragments(pool);
+        conflicting.push(Fragment {
+            slot: Slot::HubStats,
+            family: Box::new(Synthetic {
+                server: HUB,
+                description: "Hub statistics",
+                tools: &["synthetic_stats"],
+            }),
+        });
+        assert_eq!(
+            registry(conflicting).err(),
+            Some(RegistryError::ConflictingServerDescription { server: HUB.into() }),
+        );
+        Ok(())
+    })
+}
+
+/// A string the oracle squeezed, `<c*n>`, back to `n` copies of `c`.
+fn expand(value: &Value) -> Value {
+    match value {
+        Value::String(text) => text
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .and_then(|inner| {
+                let mut chars = inner.chars();
+                let unit = chars.next()?;
+                let count = chars.as_str().strip_prefix('*')?.parse::<usize>().ok()?;
+                Some(Value::String(unit.to_string().repeat(count)))
+            })
+            .unwrap_or_else(|| value.clone()),
+        Value::Array(items) => Value::Array(items.iter().map(expand).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), expand(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The oracle's squeeze: a string of 64 or more copies of one character prints `<c*n>`.
+fn squeeze(value: &Value) -> Value {
+    match value {
+        Value::String(text) => {
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(unit) if chars.all(|c| c == unit) && text.chars().count() >= 64 => {
+                    Value::String(format!("<{unit}*{}>", text.chars().count()))
+                }
+                _ => value.clone(),
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(squeeze).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), squeeze(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn tasks_compact_14000_byte_boundary() {
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/compact_vectors.json")).expect("vectors");
+    assert_eq!(vectors.len(), 15);
+    for vector in vectors {
+        let name = vector["name"].as_str().expect("name");
+        let rows = vector["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| CompactRow {
+                task_id: row["task_id"].as_str().expect("task_id").to_owned(),
+                row: expand(&row["row"]).as_array().expect("row").clone(),
+            })
+            .collect();
+        let offset = vector["offset"].as_u64().expect("offset") as usize;
+        let ref_errors = vector["ref_errors"]
+            .as_array()
+            .map(|errors| errors.iter().map(expand).collect());
+        let total = vector["total"].as_i64();
+        let page = compact_page(rows, offset, ref_errors, total);
+        assert_eq!(squeeze(&page), vector["page"], "{name}");
+    }
+}
+
+#[test]
+fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> Result<()> {
+    use gobby_tasks::mcp::claim_candidate_fragments;
+
+    with_database_url(async |url, client| {
+        let project = "d4000000-0000-4000-8000-000000000001";
+        let parent = "d4000000-0000-4000-8000-000000000002";
+        let child = "d4000000-0000-4000-8000-000000000003";
+        let unrelated = "d4000000-0000-4000-8000-000000000004";
+        let task = "d4000000-0000-4000-8000-000000000005";
+        let other_task = "d4000000-0000-4000-8000-000000000006";
+        seed_machine(&client).await?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'link-fixture')",
+                &[&project],
+            )
+            .await?;
+        for (id, seq) in [(parent, 1), (child, 2), (unrelated, 3)] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                    &[&id, &MACHINE, &project, &seq],
+                )
+                .await?;
+        }
+        for (id, seq) in [(task, 1), (other_task, 2)] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                     VALUES ($1::text::uuid, $2::text::uuid, 'link fixture', $3, $4::text::uuid)",
+                    &[&id, &project, &seq, &unrelated],
+                )
+                .await?;
+        }
+        let run: String = client
+            .query_one(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, status, prompt, task_id)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid,
+                         'codex', 'running', 'fixture', $4::text::uuid) RETURNING id::text",
+                &[&MACHINE, &parent, &child, &task],
+            )
+            .await?
+            .get(0);
+        let registry = registry(claim_candidate_fragments(pool(&url)?))?;
+        let call = |caller: &str, target: Option<&str>, task_ref: &str| {
+            let context = ToolContext {
+                session_id: Some(caller.to_owned()),
+                project_id: Some(project.to_owned()),
+                caller: Some(ToolCaller::Session {
+                    session_id: caller.to_owned(),
+                    project_id: project.to_owned(),
+                    user_id: None,
+                }),
+                ..Default::default()
+            };
+            let mut args = json!({"task_id": task_ref, "action": "discovered"});
+            if let Some(target) = target {
+                args["session_id"] = json!(target);
+            }
+            registry.call(TASKS, "link_task_to_session", context, args)
+        };
+        assert_eq!(call(parent, None, "#1").await?, json!({}));
+        assert_eq!(call(parent, Some("#2"), "#1").await?, json!({}));
+        assert_eq!(call(child, Some(parent), "#1").await?, json!({}));
+        for (target, task_ref) in [(unrelated, "#1"), (child, "#2")] {
+            let refused = call(parent, Some(target), task_ref).await?;
+            assert_eq!(refused["error_code"], "TASK_CLAIM_CONFLICT", "{refused}");
+            assert_eq!(refused["target_session"], target);
+        }
+        client
+            .execute(
+                "UPDATE agent_runs SET status = 'failed' WHERE id::text = $1",
+                &[&run],
+            )
+            .await?;
+        let inactive = call(parent, Some(child), "#1").await?;
+        assert_eq!(inactive["error_code"], "TASK_CLAIM_CONFLICT", "{inactive}");
+        assert_eq!(inactive["target_session"], child);
+
+        let links: Vec<(String, String)> = client
+            .query(
+                "SELECT task_id::text, session_id::text FROM session_tasks
+                 WHERE action = 'discovered' ORDER BY task_id, session_id",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (task.to_owned(), parent.to_owned()),
+                (task.to_owned(), child.to_owned()),
+            ]
+        );
+        let owner: String = client
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&task],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner, unrelated);
+        Ok(())
+    })
+}
