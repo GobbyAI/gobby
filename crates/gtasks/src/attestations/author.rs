@@ -14,30 +14,13 @@ use uuid::Uuid;
 
 use super::AppendError;
 use super::admission::{AuthorshipDeclaration, authorship_refusal, supersession_refusal};
+use crate::admission::{AdmissionPolicy, PolicyError};
 
 const AGENT_TYPE: &str = "_agent_type";
 /// Parent body keys the step workflow row replaces.
 const STEP_BODY_KEYS: [&str; 4] = ["steps", "step_variables", "exit_condition", "step_workflow"];
 const REGISTERED: &str = "attestation author must be a registered session in this project";
 const NO_DEFINITION: &str = "attestation author requires an enabled installed definition";
-
-/// One selected closure rule's split between the implementation kind and the maker kinds.
-pub(super) struct Declaration {
-    pub(super) rule: String,
-    pub(super) implementation_kind: String,
-    pub(super) maker_kinds: Vec<String>,
-}
-
-/// The trusted definition model an append consults.
-pub(super) trait AdmissionPolicy: Send + Sync {
-    /// The capabilities of `definition`, a stored body carrying its row name, or `None` when
-    /// it is not a valid definition.
-    fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>>;
-
-    /// Whether `definition` waives authorship, and the declarations of the closure rules it
-    /// selects from `rules`, the project's effective rule rows in order.
-    fn authorship(&self, definition: &Value, rules: &[Value]) -> (bool, Vec<Declaration>);
-}
 
 /// The registered session and enabled definition an appended record is attributed to.
 pub(super) struct Author {
@@ -209,7 +192,9 @@ pub(super) async fn admit_fresh(
     policy: &dyn AdmissionPolicy,
 ) -> Result<(), AppendError> {
     let rules = effective_rules(tx, project_id).await?;
-    let (waived, declarations) = policy.authorship(&author.body, &rules);
+    let (waived, declarations) = policy
+        .authorship(&author.body, &rules)
+        .map_err(|PolicyError(text)| AppendError::Refused(text))?;
     let declarations: Vec<_> = declarations
         .iter()
         .map(|declaration| AuthorshipDeclaration {

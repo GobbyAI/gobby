@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use super::{AdmissionPolicy, Declaration};
-use crate::attestations::append_attestation;
+use crate::admission::{AdmissionPolicy, Declaration, PolicyError};
 use crate::attestations::tests::{at, submission, task_updated_at};
+use crate::attestations::{AppendError, append_attestation};
 use crate::commits::test_support::{FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
 pub(in crate::attestations) const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
@@ -19,6 +19,8 @@ const NO_DEFINITION: &str = "attestation author requires an enabled installed de
 const AUTHORSHIP: &str = "synthetic-closure rule: this session already recorded review on \
     this task, so it cannot record 'implementation-kind'. Route the implementation to a \
     seat that did not review it.";
+/// What an append that the definition model could not evaluate reports, before its reason.
+const POLICY: &str = "attestation admission could not be evaluated: ";
 /// sha256 of Python's `json.dumps(sort_keys=True, separators=(",", ":"))` of `vector_body`.
 const VECTOR_DIGEST: &str = "b20b5957c7903c4e5657e921b798d2b65a2301e41b45529ae44e8f871eb8212d";
 /// The same digest of `hydrated_body()`.
@@ -35,6 +37,7 @@ const RETIRED: [&str; 4] = ["skills", "steps", "step_variables", "exit_condition
 pub(in crate::attestations) struct FixturePolicy {
     pub(in crate::attestations) waived: bool,
     pub(in crate::attestations) declares: bool,
+    pub(in crate::attestations) erring: bool,
     pub(in crate::attestations) requests: Mutex<Vec<(Value, Vec<Value>)>>,
     pub(in crate::attestations) judged: Mutex<Vec<Value>>,
 }
@@ -61,17 +64,26 @@ impl AdmissionPolicy for FixturePolicy {
             .collect()
     }
 
-    fn authorship(&self, definition: &Value, rules: &[Value]) -> (bool, Vec<Declaration>) {
+    fn authorship(
+        &self,
+        definition: &Value,
+        rules: &[Value],
+    ) -> Result<(bool, Vec<Declaration>), PolicyError> {
         self.requests
             .lock()
             .expect("fixture requests")
             .push((definition.clone(), rules.to_vec()));
+        if self.erring {
+            return Err(PolicyError(
+                "synthetic-closure rule body is invalid".to_owned(),
+            ));
+        }
         let declarations = self.declares.then(|| Declaration {
             rule: "synthetic-closure".to_owned(),
             implementation_kind: "implementation-kind".to_owned(),
             maker_kinds: vec!["maker-kind".to_owned()],
         });
-        (self.waived, declarations.into_iter().collect())
+        Ok((self.waived, declarations.into_iter().collect()))
     }
 }
 
@@ -549,6 +561,50 @@ fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn a_policy_that_cannot_evaluate_writes_nothing_and_is_no_refusal() -> Result<()> {
+    with_authors(async |mut client| {
+        let task: Uuid = ROOT.parse()?;
+        let erring = FixturePolicy {
+            erring: true,
+            ..FixturePolicy::default()
+        };
+        let before = task_updated_at(&client, task).await?;
+        let tx = client.transaction().await?;
+        let failed = append_attestation(
+            &tx,
+            task,
+            AUTHOR_SESSION,
+            kinded("implementation-kind", None)?,
+            at("2026-02-01T12:00:00Z")?,
+            &erring,
+        )
+        .await;
+        tx.commit().await?;
+        assert_eq!(
+            crate::detail::attestations(&client, ROOT).await?,
+            Vec::<Value>::new()
+        );
+        assert_eq!(task_updated_at(&client, task).await?, before);
+        assert_eq!(erring.requested().len(), 1, "rules were requested once");
+        assert!(
+            matches!(
+                &failed,
+                Err(AppendError::Policy(text)) if text == "synthetic-closure rule body is invalid"
+            ),
+            "{failed:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_policy_failure_reads_as_its_controlled_message() {
+    let failure = AppendError::Policy("synthetic reason".to_owned());
+    assert_eq!(failure.to_string(), format!("{POLICY}synthetic reason"));
+    assert!(std::error::Error::source(&failure).is_none());
 }
 
 #[test]

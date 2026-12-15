@@ -8,7 +8,8 @@ use uuid::Uuid;
 mod admission;
 mod author;
 
-use author::{AdmissionPolicy, admit_fresh, resolve_author};
+use crate::admission::AdmissionPolicy;
+use author::{admit_fresh, resolve_author};
 
 struct AttestationRow<'a> {
     id: Uuid,
@@ -80,6 +81,8 @@ enum AppendError {
     MissingTask,
     DifferentEvidence,
     Refused(String),
+    /// The definition model could not evaluate the author's definition or a rule it selects.
+    Policy(String),
     History(crate::detail::ReadError),
     Database(tokio_postgres::Error),
 }
@@ -92,6 +95,12 @@ impl std::fmt::Display for AppendError {
                 formatter.write_str("idempotency key already names different evidence")
             }
             Self::Refused(text) => formatter.write_str(text),
+            Self::Policy(text) => {
+                write!(
+                    formatter,
+                    "attestation admission could not be evaluated: {text}"
+                )
+            }
             Self::History(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
         }
@@ -101,7 +110,9 @@ impl std::fmt::Display for AppendError {
 impl std::error::Error for AppendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) => None,
+            Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) | Self::Policy(_) => {
+                None
+            }
             Self::History(error) => Some(error),
             Self::Database(error) => Some(error),
         }
