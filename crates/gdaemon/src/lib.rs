@@ -46,3 +46,4 @@ mod terminal_tools;
 pub mod tree_adoption;
 pub mod ui_serving;
 pub mod websocket;
+mod workspace_effects;

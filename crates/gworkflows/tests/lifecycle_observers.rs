@@ -8469,6 +8469,7 @@ mod eval_context {
                 lock_ms: 1000,
                 statement_ms: 5000,
             },
+            checkout_root_cache_max_entries: 1024,
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
@@ -8484,9 +8485,12 @@ mod eval_context {
                 statement_ms: 750,
             }
         );
+        // So is the root cache bound, a count of entries.
+        let roots = "workflow.checkout_root_cache_max_entries";
+        assert_eq!(read(json!({roots: 3})).checkout_root_cache_max_entries, 3);
         for value in [json!(0), json!(-5), json!(2.5), json!("250"), json!(null)] {
             assert_eq!(
-                read(json!({lock: value, statement: value})),
+                read(json!({lock: value, statement: value, roots: value})),
                 defaults,
                 "{value}"
             );

@@ -587,7 +587,11 @@ def test_daemon_main_renders_root_records_plainly_before_services_start(
         (runner, "_force_exit_after_expired_settlement", lambda: None),
         (runner_backend, "take_supervisor_fd", lambda: None),
         (runner_backend, "take_front_door_secret", lambda: None),
-        (channel, "take_worker_boot", lambda: None),
+        (
+            channel,
+            "take_worker_boot",
+            lambda: channel.WorkerBoot(channel_fd=3, fencing_epoch=1, credential="test-worker"),
+        ),
         (spawn, "seal_inherited_descriptors", lambda: None),
         (dev, "worktree_daemon_refusal", lambda: None),
     ):

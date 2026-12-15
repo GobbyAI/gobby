@@ -19,6 +19,9 @@ use super::adapter::owned::{ChildSpec, OwnedChild, OwnerLoss, StdioSpec, Watchdo
 use super::adapter::{EnvPolicy, ProviderEnvironment};
 use super::one_shot::Reports;
 
+#[path = "staged.rs"]
+mod staged;
+
 /// A synthetic secret the driver receives through its environment and must never print.
 const SENTINEL_KEY: &str = "GOBBY_S13_FAKE_SENTINEL";
 const SENTINEL: &str = "s13-fake-sentinel-7f3a";
@@ -111,6 +114,41 @@ mod records {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn reply_json_correlates_one_synthetic_line() {
+        let case = Case::new(
+            "launch *\nreply-json {\"type\":\"reply\",\"request_id\":\"$request_id\",\"payload\":\"fixture\"}\nread-stdin\nexit 0\n",
+        );
+        let spec = case
+            .spec([OsString::from("run")])
+            .stdin(StdioSpec::Piped)
+            .stdout(StdioSpec::Piped)
+            .stderr(StdioSpec::Piped);
+        let mut child = OwnedChild::spawn(spec, case.reap_tree())
+            .await
+            .expect("synthetic driver launch");
+        let mut stdin = child.take_stdin().expect("piped stdin");
+        let written = stdin
+            .write_all(b"{\"request_id\":\"fixture-\\\"id\",\"payload\":\"hello\"}\nremaining synthetic input\n")
+            .await;
+        drop(stdin);
+        let stdout = child.take_stdout().expect("piped stdout");
+        let stderr = child.take_stderr().expect("piped stderr");
+        let (out, err) = tokio::join!(read_all(stdout), read_all(stderr));
+        let status = child.wait().await.expect("driver status");
+        assert_eq!(status.code(), Some(0), "generic reply step should succeed");
+        written.expect("write synthetic input");
+        let reply = serde_json::from_slice::<serde_json::Value>(&out).expect("one JSON reply");
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"reply","request_id":"fixture-\"id","payload":"fixture"})
+        );
+        assert_eq!(out.iter().filter(|byte| **byte == b'\n').count(), 1);
+        assert!(err.is_empty());
+        let record = case.record(1);
+        assert!(record.stdin.as_deref() == Some(b"remaining synthetic input\n"));
+    }
 
     /// One launch records its arguments, working directory, environment and input, and plays its
     /// script: lines on each stream (the rest of the line verbatim, spaces kept), a file written

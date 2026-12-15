@@ -4376,6 +4376,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "voice.tts_crane_reference_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "voice.tts_crane_reply_queue_capacity",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "voice.tts_crane_url",
       "public": "plain",
       "removed": false

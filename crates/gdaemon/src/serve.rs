@@ -535,7 +535,6 @@ where
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
-                mode: supervisor.runner_mode(),
                 hub: &hub,
                 config: &reader,
                 probes: &probes,

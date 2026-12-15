@@ -692,6 +692,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "voice",
             "webhooks",
             "ui",
         ]
@@ -849,6 +850,7 @@ fn families_list_holds_no_surface() {
             "templates",
             "terminal_ws",
             "ui",
+            "voice",
             "webhooks",
         ]
     );
@@ -1357,6 +1359,7 @@ fn activation_plan_excludes_surfaces() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "voice",
             "webhooks",
             "ui",
         ],
@@ -1411,6 +1414,7 @@ async fn composition_preserves_startup() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "voice",
             "webhooks",
             "ui",
         ],
@@ -1453,6 +1457,7 @@ async fn composition_preserves_startup() {
                 "startup_progress",
                 "templates",
                 "terminal_ws",
+                "voice",
                 "webhooks",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.

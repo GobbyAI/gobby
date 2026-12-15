@@ -288,29 +288,6 @@ async fn rust_mode_supervisor_drains_with_the_rust_mode_drain() -> anyhow::Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn python_mode_drain_keeps_seventeen_second_sleep() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    assert_eq!(
-        shell_config(home.path(), "exit 0").drain_timeout,
-        Duration::from_secs(17),
-        "Python mode's drain timeout is unchanged"
-    );
-    let drain_timeout = Duration::from_millis(300);
-    let supervisor = supervisor(home.path(), RunnerMode::Python, drain_timeout);
-    let mut backend = spawn_shell(home.path(), TERM_EXITS).await?;
-    written_pid(&home.path().join("ready")).await?;
-    let started = Instant::now();
-    let drained = timeout(DRAIN_CAP, supervisor.drain_child(&mut backend, || {})).await;
-    let elapsed = started.elapsed();
-    assert!(matches!(drained, Ok(Ok(_))), "the drain ends: {drained:?}");
-    assert!(
-        elapsed >= drain_timeout,
-        "Python mode sleeps its whole drain timeout even after the leader exits: {elapsed:?}"
-    );
-    Ok(())
-}
-
 /// Ignores SIGTERM and leaves a holder of its stderr in a session of its own, outside the group,
 /// so the stderr settle runs its whole bound after the sweep.
 const STDERR_ESCAPES: &str = r#"trap '' TERM; perl -e 'use POSIX; POSIX::setsid(); sleep 60' & echo $! > "$GOBBY_HOME/holder"; echo $$ > "$GOBBY_HOME/ready"; exec sleep 60"#;

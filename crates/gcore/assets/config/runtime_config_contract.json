@@ -6873,6 +6873,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine.",
+      "key": "voice.tts_crane_reference_max_bytes",
+      "machineExport": false,
+      "namespace": "voice",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1,
+      "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine.",
+      "key": "voice.tts_crane_reply_queue_capacity",
+      "machineExport": false,
+      "namespace": "voice",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "http://127.0.0.1:8080",
       "description": "Base URL of the manually managed Crane TTS service.",
       "key": "voice.tts_crane_url",

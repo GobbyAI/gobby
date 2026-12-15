@@ -11,8 +11,7 @@ use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::{
-    Drain, Leg, assert_clean, case, gobby_cli, http_stop_frame_failures, start, test_hub,
-    wait_until,
+    Drain, assert_clean, case, gobby_cli, http_stop_frame_failures, start, test_hub, wait_until,
 };
 
 /// The two sessions a message goes between, both live.
@@ -125,9 +124,9 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         &["sessions", "session_inbox"],
         json!({"park": {"step": "stop_hook_grace", "mode": "yield", "release": true}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -213,7 +212,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             drain.boots()
         ));
     }
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             for (label, kind, wanted) in [
                 ("peer", "message", 1),
@@ -252,9 +251,9 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
         &["sessions", "session_inbox"],
         json!({"park": {"step": "admission_closed", "mode": "yield", "release": true}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -284,7 +283,7 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
     if let Err(failure) = join(stop) {
         failures.push(failure);
     }
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             let observed = inbox_count(&snapshot, "peer", "message");
             if observed != Some(0) {
@@ -312,9 +311,9 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         &["sessions", "session_inbox"],
         json!({"path": node}),
     );
-    let drain = start(&drain, Leg::Rust).expect("start");
+    let drain = start(&drain).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -350,7 +349,7 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
     if let Err(failure) = join(restart) {
         failures.push(failure);
     }
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     }
     let reopened = drain.generation();
@@ -373,7 +372,7 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         .filter(|frame| frame["pid"] == json!(worker))
         .collect();
     failures.extend(http_stop_frame_failures(&retired));
-    match drain.snapshot(Leg::Rust) {
+    match drain.snapshot() {
         Ok(snapshot) => {
             for label in ["listener", "peer"] {
                 let observed = inbox_count(&snapshot, label, "daemon_hold");
