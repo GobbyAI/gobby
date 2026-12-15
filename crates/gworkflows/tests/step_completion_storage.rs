@@ -159,6 +159,42 @@ async fn session_variables(pool: &Pool) -> Value {
 }
 
 #[test]
+fn dropped_response_keeps_step_notice_for_retry() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), SESSION);
+    let pool = Arc::new(fixture_pool(db.url()));
+    let id = Uuid::from_u128(624);
+    let queue = json!([{"id": id, "text": NOTICE}]);
+    let (first, retry, stored) = fixture_runtime().block_on(async {
+        seed_policy(
+            &pool,
+            json!([{"name": "collecting"}]),
+            json!({}),
+            json!({"is_spawned_agent": true, (PENDING): queue}),
+        )
+        .await;
+        let reject_merge = AtomicBool::new(false);
+        let driver = driver(&pool, &reject_merge);
+        let first = deliver(&driver, HookEventType::BeforeAgent).await;
+        let retry = deliver(&driver, HookEventType::BeforeAgent).await;
+        (first, retry, session_variables(&pool).await)
+    });
+    drop(pool);
+    db.teardown().expect("remove isolated receipt fixture");
+
+    for outcome in [first, retry] {
+        let outcome = outcome.expect("evaluate a model-context hook");
+        assert_eq!(outcome.response.context.as_deref(), Some(NOTICE));
+        let staged = serde_json::to_value(outcome.staged_effects).expect("encode staged receipt");
+        assert_eq!(staged["session_id"], json!(SESSION));
+        assert_eq!(staged["step_transition_notice_ids"], json!([id]));
+    }
+    assert_eq!(stored[PENDING], queue);
+}
+
+#[test]
 fn committed_notice_survives_eager_merge_failures_until_model_delivery() {
     let Some(db) = migrated_database() else {
         return;

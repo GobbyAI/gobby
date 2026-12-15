@@ -298,3 +298,30 @@ fn store_error(error: anyhow::Error) -> DispatchError {
 fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn carried_receipt_drops_notice_ids_without_rerender() -> anyhow::Result<()> {
+        let old = json!({
+            "step_transition_notice_ids": ["00000000-0000-0000-0000-000000000001"],
+            "session_variables": {"fixture": true}
+        });
+        let carried = staged_payload(Some(&old.to_string()), &StagedEffects::default())?
+            .expect("the receipt carries ordinary variable effects");
+        let carried: Value = serde_json::from_str(&carried)?;
+        assert_eq!(carried, json!({"session_variables": {"fixture": true}}));
+
+        let rendered = json!(["00000000-0000-0000-0000-000000000002"]);
+        let current = serde_json::from_value(json!({"step_transition_notice_ids": rendered}))?;
+        let carried = staged_payload(Some(&old.to_string()), &current)?
+            .expect("the current render stages a notice");
+        let carried: Value = serde_json::from_str(&carried)?;
+        assert_eq!(carried["step_transition_notice_ids"], rendered);
+        assert_eq!(carried["session_variables"], old["session_variables"]);
+        Ok(())
+    }
+}
