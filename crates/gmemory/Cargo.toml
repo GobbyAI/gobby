@@ -31,8 +31,10 @@ uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+gobby-ai = { path = "../gai" }
+gobby-runtime = { path = "../gruntime" }
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[test]]
@@ -46,3 +48,7 @@ path = "tests/mem2_reads.rs"
 [[test]]
 name = "maintenance"
 path = "tests/maintenance.rs"
+
+[[test]]
+name = "graph_writes"
+path = "tests/graph_writes.rs"

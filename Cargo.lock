@@ -3010,7 +3010,9 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
+ "gobby-ai",
  "gobby-core",
+ "gobby-runtime",
  "gobby-test-support",
  "log",
  "reqwest",

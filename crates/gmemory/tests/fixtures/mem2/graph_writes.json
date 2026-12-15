@@ -1,0 +1,33 @@
+{
+  "content": "Mira and Ren assemble a telescope.",
+  "prompts": [
+    {
+      "path": "memory/extract_entities",
+      "body": "{{ prefix }}: {{ content }}\n",
+      "variables": {"prefix": {"type": "string", "default": "Synthetic entities"}},
+      "rendered": "Synthetic entities: \"Mira and Ren assemble a telescope.\""
+    },
+    {
+      "path": "memory/extract_relations",
+      "body": "Synthetic relations: {{ content }}\n"
+    },
+    {
+      "path": "memory/delete_relations",
+      "body": "Synthetic relation selection.\n"
+    }
+  ],
+  "unsupported_template": "{{ content | upper }}\n",
+  "entities": {
+    "entities": [
+      {"entity": "Mira", "entity_type": "person"},
+      {"entity": "Ren", "entity_type": "person"}
+    ]
+  },
+  "relations": {
+    "relations": [
+      {"source": "Mira", "relationship": "COLLABORATES_WITH", "destination": "Ren"}
+    ]
+  },
+  "non_object": ["synthetic reply body must stay private"],
+  "non_object_type_error": "memory.kg.extract_entities expected call_json_feature to return dict for MemoryKnowledgeGraphConfig, got list"
+}
