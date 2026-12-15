@@ -142,7 +142,7 @@ impl MemoryFamily {
     pub async fn read_tool_fixture(
         &self,
         tool: &str,
-        project_id: &str,
+        project_id: Option<&str>,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
         use mcp::read_requests::ReadTool;
@@ -153,7 +153,7 @@ impl MemoryFamily {
             _ => return None,
         };
         let store = self.state().get().filter(|_| self.records_bound)?;
-        Some(mcp::reads::invoke(store, tool, project_id, arguments).await)
+        Some(mcp::reads::invoke(store, tool, project_id?, arguments).await)
     }
 
     /// Invoke an isolated write tool for a verified caller context.
