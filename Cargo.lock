@@ -365,6 +365,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
  "sha1",
@@ -2640,6 +2641,7 @@ dependencies = [
  "gobby-runtime",
  "gobby-test-support",
  "http-body-util",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2891,6 +2893,7 @@ dependencies = [
  "gobby-core",
  "gobby-cron",
  "gobby-ingress",
+ "gobby-memory",
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
@@ -2998,6 +3001,25 @@ dependencies = [
  "tokio",
  "ureq",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-memory"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "tower",
  "uuid",
 ]
 

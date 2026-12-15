@@ -303,7 +303,7 @@ pub(crate) mod sys;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(any(windows, test))]
 mod windows_grammar;
 #[cfg(all(unix, feature = "route-family"))]

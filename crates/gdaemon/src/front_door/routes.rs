@@ -79,14 +79,22 @@ pub fn terminal_route_latch(
     } else {
         WsRoutes::Registered
     };
-    RouteLatch::new(terminal_route(routes), ws)
+    RouteLatch::new(terminal_host_route(routes), ws)
 }
 
-pub fn terminal_route(routes: &BTreeMap<String, RouteBackend>) -> RouteBackend {
+pub(crate) fn terminal_host_route(routes: &BTreeMap<String, RouteBackend>) -> RouteBackend {
+    host_route_for_family(routes, &TerminalFamily)
+}
+
+fn host_route_for_family(
+    routes: &BTreeMap<String, RouteBackend>,
+    family: &dyn RouteFamily<FrontDoorState>,
+) -> RouteBackend {
+    // Activating the front door must not transfer ownership of the terminal host.
     routes
-        .get(TerminalFamily.name())
+        .get(family.name())
         .copied()
-        .unwrap_or_else(|| TerminalFamily.default_backend())
+        .unwrap_or(RouteBackend::Proxy)
 }
 
 /// A claim row together with the family that declared it.
@@ -584,6 +592,23 @@ mod tests {
         assert!(claims("/api/health", "/api/health"));
         assert!(claims("/api/health", "/api/health/deep"));
         assert!(!claims("/api/health", "/api/healthz"));
+    }
+
+    #[test]
+    fn terminal_host_default_is_independent_of_native_front_door() {
+        let family = NativeByDefaultFamily;
+        let routes = BTreeMap::new();
+        assert_eq!(family.default_backend(), RouteBackend::Native);
+        assert_eq!(host_route_for_family(&routes, &family), RouteBackend::Proxy);
+
+        for explicit in [
+            RouteBackend::Proxy,
+            RouteBackend::Compare,
+            RouteBackend::Native,
+        ] {
+            let routes = BTreeMap::from([(family.name().to_owned(), explicit)]);
+            assert_eq!(host_route_for_family(&routes, &family), explicit);
+        }
     }
 
     #[test]

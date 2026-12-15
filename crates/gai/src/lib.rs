@@ -20,8 +20,9 @@ use std::sync::Arc;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::watch;
 
-pub use families::{AI, AI_EMBEDDING_SWITCH, AiFamily, DormantFamily};
+pub use families::{AI, AiFamily, DormantFamily};
 pub use providers::{PROVIDERS, ProvidersFamily};
+pub use switch::AI_EMBEDDING_SWITCH;
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
@@ -93,6 +94,11 @@ impl AiState {
     /// The configuration snapshot published most recently, if one has been captured.
     pub fn config(&self) -> Option<Arc<AiConfigSnapshot>> {
         self.config.borrow().clone()
+    }
+
+    /// A receiver of every configuration snapshot published after its own last read.
+    pub(crate) fn config_updates(&self) -> watch::Receiver<Option<Arc<AiConfigSnapshot>>> {
+        self.config.clone()
     }
 
     pub fn secrets(&self) -> &dyn SecretSource {

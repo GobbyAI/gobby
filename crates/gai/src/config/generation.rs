@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::LazyLock;
 
 use gobby_runtime::json::Json;
@@ -126,6 +127,29 @@ impl AiConfigSnapshot {
             return Err(BindingError::Unresolved { key });
         }
         self.secret_value(&key, secrets).await
+    }
+
+    /// An opaque identity of the named endpoint's API key binding, keyed by `keys` so it
+    /// compares only under the same keys. It changes when the literal key, the reference or
+    /// its sealed binding changes, and never opens a secret.
+    pub(crate) fn generation_endpoint_key_identity(&self, name: &str, keys: &RandomState) -> u64 {
+        let key = format!("ai.generation.endpoints.{name}.api_key");
+        let mut hasher = keys.build_hasher();
+        if let Some(literal) = self.literals.get(&key) {
+            (0_u8, literal).hash(&mut hasher);
+        } else if let Some(reference) = self.references.get(&key) {
+            let binding = reference.binding.as_ref().map(|binding| {
+                (
+                    &binding.reference,
+                    &binding.fingerprint,
+                    binding.sealed.as_deref(),
+                )
+            });
+            (1_u8, &self.deployment_token, &reference.reference, binding).hash(&mut hasher);
+        } else {
+            2_u8.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 }
 

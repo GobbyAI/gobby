@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from gobby.workflows.agent_models import AgentDefinitionBody
-from gobby.workflows.definitions import RuleDefinitionBody, RuleEffect
+from gobby.workflows.definitions import (
+    PYTHON_SCHEMA_ONLY_RULE_EFFECT_TYPES,
+    RuleDefinitionBody,
+    RuleEffect,
+)
 from tests.contracts import pilot_family, pilot_scan
 
 FAMILY = "hooks"
@@ -45,7 +49,11 @@ def _cases() -> list[dict[str, Any]]:
 
 
 def _effect_types() -> tuple[str, ...]:
-    return tuple(str(name) for name in typing.get_args(RuleEffect.model_fields["type"].annotation))
+    declared = tuple(
+        str(name) for name in typing.get_args(RuleEffect.model_fields["type"].annotation)
+    )
+    assert PYTHON_SCHEMA_ONLY_RULE_EFFECT_TYPES <= set(declared)
+    return tuple(name for name in declared if name not in PYTHON_SCHEMA_ONLY_RULE_EFFECT_TYPES)
 
 
 def _input_data(case: Mapping[str, Any]) -> Mapping[str, Any]:

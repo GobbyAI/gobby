@@ -30,6 +30,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tower_service::Service;
 
+#[path = "startup/composition.rs"]
+mod composition;
+
 const BASE: &str = "http://127.0.0.1:9/v1";
 const LMS: &str = "http://127.0.0.1:1234/v1";
 

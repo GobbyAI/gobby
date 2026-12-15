@@ -10,9 +10,10 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::AiState;
-use crate::config::{DecisionKind, SystemOneEndpoint};
+use crate::config::{DecisionEndpoint, DecisionKind, DecisionWire};
 use crate::host::{HostRequest, HostTimeouts, TransportError};
 
+mod openrouter;
 mod systemone;
 
 const MAX_QUESTIONS: usize = 64;
@@ -28,10 +29,10 @@ struct Cooldown {
     opened: Instant,
 }
 
-// Only ordinary SystemOne endpoints reach this path. Wire, credential,
-// identity mode and long-context settings are fixed by endpoint selection.
+// Credential, identity and long-context settings are fixed by endpoint selection.
 #[derive(PartialEq)]
 struct EndpointSettings {
+    wire: DecisionWire,
     timeout: Duration,
     max_input_tokens: u32,
     max_request_bytes: Option<u32>,
@@ -40,9 +41,10 @@ struct EndpointSettings {
     cooldown_seconds: f64,
 }
 
-impl From<&SystemOneEndpoint<'_>> for EndpointSettings {
-    fn from(endpoint: &SystemOneEndpoint<'_>) -> Self {
+impl From<&DecisionEndpoint<'_>> for EndpointSettings {
+    fn from(endpoint: &DecisionEndpoint<'_>) -> Self {
         Self {
+            wire: endpoint.wire,
             timeout: endpoint.timeout,
             max_input_tokens: endpoint.max_input_tokens,
             max_request_bytes: endpoint.max_request_bytes,
@@ -54,20 +56,20 @@ impl From<&SystemOneEndpoint<'_>> for EndpointSettings {
 }
 
 impl Cooldown {
-    fn matches(&self, endpoint: &SystemOneEndpoint<'_>, settings: &EndpointSettings) -> bool {
+    fn matches(&self, endpoint: &DecisionEndpoint<'_>, settings: &EndpointSettings) -> bool {
         self.base == endpoint.base && self.model == endpoint.model && &self.settings == settings
     }
 }
 
 impl Cooldowns {
-    fn active(&self, endpoint: &SystemOneEndpoint<'_>) -> bool {
+    fn active(&self, endpoint: &DecisionEndpoint<'_>) -> bool {
         let settings = EndpointSettings::from(endpoint);
         self.live()
             .iter()
             .any(|entry| entry.matches(endpoint, &settings))
     }
 
-    fn open(&self, endpoint: &SystemOneEndpoint<'_>) -> bool {
+    fn open(&self, endpoint: &DecisionEndpoint<'_>) -> bool {
         let settings = EndpointSettings::from(endpoint);
         if settings.cooldown_seconds <= 0.0 {
             return false;
@@ -102,10 +104,11 @@ struct Question<'a> {
     index: usize,
     name: &'a str,
     payload: Value,
+    image_path: Option<&'a str>,
 }
 
 struct Group<'a> {
-    endpoint: SystemOneEndpoint<'a>,
+    endpoint: DecisionEndpoint<'a>,
     questions: Vec<Question<'a>>,
 }
 
@@ -163,7 +166,7 @@ pub async fn evaluate(
         };
         let Some(endpoint) = config
             .as_deref()
-            .and_then(|config| config.systemone_decision_endpoint(kind))
+            .and_then(|config| config.decision_endpoint(kind))
         else {
             let question_type = input["type"].as_str().unwrap_or_default();
             outcomes[index] = Failure::new(
@@ -173,10 +176,17 @@ pub async fn evaluate(
             .outcome(&input["type"]);
             continue;
         };
+        let image_path = input["image_path"].as_str().filter(|path| !path.is_empty());
+        if kind == DecisionKind::Box && image_path.is_none() {
+            outcomes[index] = Failure::new("invalid_request", "Box requires an image path")
+                .outcome(&input["type"]);
+            continue;
+        }
         let question = Question {
             index,
             name,
             payload,
+            image_path: image_path.filter(|_| kind == DecisionKind::Box),
         };
         if let Some(group) = groups
             .iter_mut()
@@ -191,14 +201,15 @@ pub async fn evaluate(
         }
     }
 
-    // Choice, noul and score select at most three distinct SystemOne endpoints.
+    // Each decision kind selects one endpoint, shared by kinds with equal settings.
     let mut groups = groups.into_iter();
-    let (first, second, third) = tokio::join!(
+    let (first, second, third, fourth) = tokio::join!(
+        settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
         settle(ai, state, groups.next()),
     );
-    for (index, outcome) in first.into_iter().chain(second).chain(third) {
+    for (index, outcome) in first.into_iter().chain(second).chain(third).chain(fourth) {
         outcomes[index] = outcome;
     }
 
@@ -303,7 +314,17 @@ async fn request(
         .iter()
         .map(|question| (question.name.to_owned(), question.payload.clone()))
         .collect();
-    let body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let mut body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let images = if endpoint.wire == DecisionWire::OpenRouter {
+        body["provider"] = json!({"zdr": true, "data_collection": "deny"});
+        let images = openrouter::prepare_box_images(group).await?;
+        for (name, image) in &images {
+            image.attach_envelope(&mut body["questions"][*name]);
+        }
+        images
+    } else {
+        Vec::new()
+    };
     let estimated = estimate_tokens(&body);
     if estimated > endpoint.max_input_tokens as usize {
         return Err(Failure::new(
@@ -316,11 +337,14 @@ async fn request(
         .filter(|&limit| estimated > limit as usize)
     {
         for question in &group.questions {
-            let branch = json!({
+            let mut branch = json!({
                 "model": endpoint.model,
                 "state": state,
-                "questions": {(question.name): question.payload},
+                "questions": {(question.name): body["questions"][question.name]},
             });
+            if endpoint.wire == DecisionWire::OpenRouter {
+                branch["provider"] = body["provider"].clone();
+            }
             if estimate_tokens(&branch) > limit as usize {
                 return Err(Failure::new(
                     "oversize",
@@ -328,6 +352,9 @@ async fn request(
                 ));
             }
         }
+    }
+    for (name, image) in images {
+        image.attach_data(&mut body["questions"][name]);
     }
     let body = serde_json::to_vec(&body)
         .map_err(|_| Failure::new("invalid_request", "cannot serialize decision input"))?;
@@ -368,7 +395,12 @@ async fn dial(
     let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let url = format!("{}/v1/systemone", endpoint.base.trim_end_matches('/'));
+    let base = endpoint.base.trim_end_matches('/');
+    let url = match endpoint.wire {
+        DecisionWire::SystemOne => format!("{base}/v1/systemone"),
+        DecisionWire::OpenRouter => format!("{base}/alpha/decisions"),
+        DecisionWire::Workers => format!("{base}/ai/run/@cf/cloudflare/{}", endpoint.model),
+    };
     let body = Bytes::from(body);
     let request = || HostRequest {
         method: Method::POST,

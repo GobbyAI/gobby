@@ -1,6 +1,7 @@
 pub mod admission;
 pub mod attachments;
 pub mod mailbox;
+pub mod wake;
 
 /// The hub fixture shared by the mailbox and attachment storage tests.
 #[cfg(test)]

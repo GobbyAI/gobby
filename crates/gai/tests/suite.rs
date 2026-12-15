@@ -1,3 +1,7 @@
+#[path = "composition_guards.rs"]
+mod composition_guards;
+#[path = "composition_retirement.rs"]
+mod composition_retirement;
 #[path = "config.rs"]
 mod config;
 #[path = "embed.rs"]

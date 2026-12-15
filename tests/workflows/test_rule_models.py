@@ -652,3 +652,14 @@ class TestRuleDefinitionBody:
 
         with pytest.raises(ValidationError):
             RuleDefinitionBody(event=RuleTriggerEvent.BEFORE_TOOL)
+
+
+def test_parses_explicit_tool_scope_restriction() -> None:
+    from gobby.workflows.definitions import RuleDefinitionBody
+
+    effect = {"type": "set_tool_scope", "scope": "restrict"}
+    body = RuleDefinitionBody.model_validate({"event": "before_tool", "effects": [effect]})
+
+    normalized = body.model_dump(mode="json")["effects"][0]
+    assert normalized["type"] == effect["type"]
+    assert normalized["scope"] == effect["scope"]

@@ -117,7 +117,7 @@ impl Repo<'_> {
     }
 
     /// `_read_git`.
-    async fn read(&self, args: Vec<OsString>) -> Result<Vec<u8>, DiffError> {
+    pub(super) async fn read(&self, args: Vec<OsString>) -> Result<Vec<u8>, DiffError> {
         let mut output = Vec::new();
         self.run(args, |chunk| output.extend_from_slice(chunk), true)
             .await?;
@@ -135,7 +135,7 @@ impl Repo<'_> {
     }
 }
 
-fn args<I: IntoIterator<Item = S>, S: Into<OsString>>(items: I) -> Vec<OsString> {
+pub(super) fn args<I: IntoIterator<Item = S>, S: Into<OsString>>(items: I) -> Vec<OsString> {
     items.into_iter().map(Into::into).collect()
 }
 
@@ -246,7 +246,7 @@ impl Mask {
 }
 
 /// `CommitGraph`: ancestor masks restricted to the linked commits.
-struct CommitGraph {
+pub(super) struct CommitGraph {
     parents: HashMap<String, Vec<String>>,
     members: HashMap<String, Mask>,
     reachable: HashMap<String, Mask>,
@@ -254,7 +254,7 @@ struct CommitGraph {
 
 impl CommitGraph {
     /// `CommitGraph.load`; `None` when either Git read or the history parse fails.
-    async fn load(repo: &Repo<'_>, refs: &[String]) -> Option<Self> {
+    pub(super) async fn load(repo: &Repo<'_>, refs: &[String]) -> Option<Self> {
         if refs.is_empty() {
             return None;
         }
@@ -312,7 +312,11 @@ impl CommitGraph {
         })
     }
 
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+    pub(super) fn parents(&self, sha: &str) -> &[String] {
+        self.parents.get(sha).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
         match (self.reachable.get(descendant), self.members.get(ancestor)) {
             (Some(reachable), Some(member)) => reachable.intersects(member),
             _ => false,
@@ -320,8 +324,8 @@ impl CommitGraph {
     }
 
     /// `is_sync_merge`: first-parent or post-merge proof, and no second-parent-only work.
-    fn is_sync_merge(&self, sha: &str, linked: &[String]) -> bool {
-        let Some([first, second, ..]) = self.parents.get(sha).map(Vec::as_slice) else {
+    pub(super) fn is_sync_merge(&self, sha: &str, linked: &[String]) -> bool {
+        let [first, second, ..] = self.parents(sha) else {
             return false;
         };
         let mut first_parent_work = false;

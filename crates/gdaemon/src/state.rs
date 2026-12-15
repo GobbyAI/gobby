@@ -234,11 +234,12 @@ impl RuntimeState {
         config.front_door_secret = Some(secret.to_owned());
         // The route serve.rs latched from this bootstrap; the backend refuses a
         // bootstrap that names another route as restart-required.
-        let route = match crate::front_door::routes::terminal_route(&bootstrap.front_door.routes) {
-            RouteBackend::Proxy => "proxy",
-            RouteBackend::Native => "native",
-            RouteBackend::Compare => "compare",
-        };
+        let route =
+            match crate::front_door::routes::terminal_host_route(&bootstrap.front_door.routes) {
+                RouteBackend::Proxy => "proxy",
+                RouteBackend::Native => "native",
+                RouteBackend::Compare => "compare",
+            };
         config
             .environment
             .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());

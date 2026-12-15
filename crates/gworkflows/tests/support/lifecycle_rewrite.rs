@@ -270,11 +270,13 @@ pub fn pass(
     };
     response.modified_input = modified_input;
     PassOutcome {
+        tool_scope: None,
         outcome,
         response,
         matched: vec![Uuid::from_u128(1)],
         audit_order: vec![Uuid::from_u128(1)],
         eager_changes: Map::new(),
+        receipt_variables: Map::new(),
         proxy_hooks,
         gates,
     }
@@ -283,11 +285,13 @@ pub fn pass(
 /// The block-only replay result: gates only, no response effects of its own.
 pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
     PassOutcome {
+        tool_scope: None,
         outcome: Outcome::ZeroMatch,
         response: HookResponse::default(),
         matched: Vec::new(),
         audit_order: Vec::new(),
         eager_changes: Map::new(),
+        receipt_variables: Map::new(),
         proxy_hooks: Vec::new(),
         gates,
     }

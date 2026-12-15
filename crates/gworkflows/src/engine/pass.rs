@@ -17,7 +17,7 @@ use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
-use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
@@ -25,6 +25,7 @@ use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::RenderError;
 
 use super::PassError;
+use super::agent_tools::is_reserved;
 use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
@@ -51,6 +52,8 @@ mod tool_outcomes_tests;
 #[cfg(test)]
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
+
+pub mod tool_scope;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -249,13 +252,16 @@ pub struct PassOutcome {
     pub response: HookResponse,
     /// Rules that applied an effect or blocked, in evaluation order.
     pub matched: Vec<Uuid>,
-    /// Variables `set_variable` wrote, for the caller to persist.
+    /// Final pass-local values, including writes held for receipt delivery.
     pub eager_changes: Map<String, Json>,
+    /// Values explicitly staged by `set_variable` for acknowledgement of this receipt.
+    pub receipt_variables: Map<String, Json>,
     pub audit_order: Vec<Uuid>,
     /// Proxy hooks deferred until the original input's denials pass, in rule order.
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
+    pub tool_scope: Option<ToolScope>,
 }
 
 pub(super) struct AllowEvaluation {
@@ -350,9 +356,11 @@ impl PassDriver {
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
+            receipt_variables: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
             proxy_hooks: Vec::new(),
+            tool_scope: None,
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -382,9 +390,11 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
+    pub(super) receipt_variables: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
+    pub(super) tool_scope: Option<ToolScope>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -480,14 +490,21 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         } else {
             Outcome::ZeroMatch
         };
+        let tool_scope = if gates.is_empty() {
+            self.tool_scope
+        } else {
+            None
+        };
         PassOutcome {
             outcome,
             response: self.response,
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
+            receipt_variables: self.receipt_variables,
             proxy_hooks: self.proxy_hooks,
             gates,
+            tool_scope,
         }
     }
 
@@ -513,9 +530,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             rule_name: rule.name.clone(),
             reason,
             condition: combined_condition(rule.body.when.as_deref(), metadata.when.as_deref()),
-            acknowledge_variable: delivery
-                .then(|| metadata.acknowledge_variable.clone())
-                .flatten(),
+            acknowledge_variable: metadata
+                .acknowledge_variable
+                .as_ref()
+                .filter(|name| !name.is_empty())
+                .filter(|name| delivery && (!is_reserved(name) || rule.is_internal()))
+                .cloned(),
             delivery: if delivery {
                 metadata.delivery
             } else {

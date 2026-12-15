@@ -499,7 +499,7 @@ fn origin(api_base: &str) -> String {
 }
 
 /// `_vllm_origin` (providers/capabilities/local_context_vllm.py:52-60).
-fn vllm_origin(api_base: &str) -> String {
+pub(crate) fn vllm_origin(api_base: &str) -> String {
     let base = strip(api_base).trim_end_matches('/');
     match base.strip_suffix("/v1") {
         Some(base) => base.trim_end_matches('/').to_owned(),

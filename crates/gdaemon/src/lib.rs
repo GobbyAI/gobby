@@ -25,6 +25,7 @@ pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
 pub mod hook_startup_registration;
+pub mod hook_summary;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
