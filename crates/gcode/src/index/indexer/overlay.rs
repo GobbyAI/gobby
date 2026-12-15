@@ -322,14 +322,12 @@ pub(super) fn index_overlay_files(
     timings.phase("overlay.files");
     let indexing_start = Instant::now();
     let mut adopted_paths = Vec::new();
-    let mut cut_by_deadline = false;
     for rel in rels {
         // Past the deadline the remaining files stay stale for a later run.
         if options
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            cut_by_deadline = true;
             break;
         }
         let abs = root_path.join(&rel);
@@ -485,10 +483,14 @@ pub(super) fn index_overlay_files(
         // Candidate-only runs never walk the tree, so they know no eligible total.
         (!candidate_only).then_some(ast_by_rel.len() + content_by_rel.len()),
         None,
-        // A path-scoped run reconciles only its filter, and a run the deadline cut
-        // left files unreconciled. Advancing the watermark would hide those
-        // changes from the freshness pre-gate.
-        request.explicit_files.is_empty() && request.path_filter.is_none() && !cut_by_deadline,
+        // A path-scoped run reconciles only its filter, and a run past its deadline
+        // may have left files stale or calls pending. Advancing the watermark would
+        // hide those from the freshness pre-gate.
+        request.explicit_files.is_empty()
+            && request.path_filter.is_none()
+            && !options
+                .deadline
+                .is_some_and(|deadline| stats_start >= deadline),
     )?;
     outcome.durations.stats_ms = stats_start.elapsed().as_millis() as u64;
     outcome.durations.total_ms = start.elapsed().as_millis() as u64;

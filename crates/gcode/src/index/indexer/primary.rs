@@ -320,17 +320,19 @@ pub(crate) fn apply_primary(
         head_blobs: &head_blobs,
         machine_id,
     };
-    let whole = scope.reconciles_project();
+    // A scoped run reconciles only its filter, and a run past its deadline may have
+    // left calls pending. Advancing the watermark would hide either from the
+    // freshness pre-gate.
+    let reconciled =
+        scope.reconciles_project() && !deadline.is_some_and(|deadline| Instant::now() >= deadline);
     refresh_project_stats(
         conn,
         machine_id,
         target,
         started.elapsed().as_millis() as u64,
         Some(batch.eligible_files),
-        (full && whole).then_some(env!("CARGO_PKG_VERSION")),
-        // A scoped run reconciles only its filter. Advancing the watermark would hide
-        // unreconciled changes from the freshness pre-gate.
-        whole,
+        (full && reconciled).then_some(env!("CARGO_PKG_VERSION")),
+        reconciled,
     )?;
     outcome.durations.stats_ms = post_started.elapsed().as_millis() as u64;
     refresh_communities(conn, ctx, &mut outcome);
