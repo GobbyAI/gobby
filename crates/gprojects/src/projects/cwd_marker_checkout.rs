@@ -446,27 +446,21 @@ impl From<MetadataRefusal> for Refresh {
 }
 
 /// Change only the name on the matching marker read under the write guard.
+#[cfg(unix)]
 fn refresh_marker_expected_id(
     checkout: &ValidatedCheckout,
     expected: &str,
     name: &str,
 ) -> Result<(), Refresh> {
-    #[cfg(unix)]
-    let guard = {
-        if !checkout_is_current(&checkout.root, &checkout.directory)? {
-            return Err(Refresh::Mismatch);
-        }
-        project_metadata::lock_in(&checkout.directory, &checkout.root, MAX_LOCK_WAIT)?
-    };
-    // Windows supplies a read guard until its descriptor-relative writer lands.
-    #[cfg(not(unix))]
-    let guard = project_metadata::lock(&checkout.root, MAX_LOCK_WAIT)?;
+    if !checkout_is_current(&checkout.root, &checkout.directory)? {
+        return Err(Refresh::Mismatch);
+    }
+    let guard = project_metadata::lock_in(&checkout.directory, &checkout.root, MAX_LOCK_WAIT)?;
     let mut payload = guard
         .read()?
         .filter(|marker| marker_id_matches(marker, expected))
         .ok_or(Refresh::Mismatch)?;
     payload.insert("name".into(), Value::String(name.to_owned()));
-    #[cfg(unix)]
     if !checkout_is_current(&checkout.root, &checkout.directory)?
         || !guard.is_current_in(&checkout.directory)?
     {
@@ -474,6 +468,21 @@ fn refresh_marker_expected_id(
     }
     guard.replace(&payload)?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn refresh_marker_expected_id(
+    checkout: &ValidatedCheckout,
+    expected: &str,
+    _name: &str,
+) -> Result<(), Refresh> {
+    let guard = project_metadata::lock(&checkout.root, MAX_LOCK_WAIT)?;
+    guard
+        .read()?
+        .filter(|marker| marker_id_matches(marker, expected))
+        .ok_or(Refresh::Mismatch)?;
+    // Registration carries a held checkout on Unix. Windows needs that binding before it writes.
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(all(test, unix))]

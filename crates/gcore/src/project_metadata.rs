@@ -45,6 +45,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// A committed project.json object.
 pub type Metadata = Map<String, Value>;
 
+#[derive(Clone, Copy)]
+enum ExistingMarker {
+    Keep,
+    Replace,
+}
+
 /// Why project metadata cannot be read; no variant stands for missing metadata or `{}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataRefusal {
@@ -93,39 +99,18 @@ impl MetadataGuard {
     }
 
     /// Publish a marker if absent. Returns false when a marker already exists.
-    #[cfg(unix)]
     pub fn publish(&self, metadata: &Metadata) -> io::Result<bool> {
-        unix::store_metadata(&self.dir, metadata, unix::ExistingMarker::Keep)
-    }
-
-    /// The Windows guard currently supports reads only.
-    #[cfg(windows)]
-    pub fn publish(&self, _metadata: &Metadata) -> io::Result<bool> {
-        Err(io::ErrorKind::Unsupported.into())
+        platform::store_metadata(&self.dir, metadata, ExistingMarker::Keep)
     }
 
     /// Replace the marker. Validate the current marker under this guard before replacing it.
-    #[cfg(unix)]
     pub fn replace(&self, metadata: &Metadata) -> io::Result<()> {
-        unix::store_metadata(&self.dir, metadata, unix::ExistingMarker::Replace).map(|_| ())
-    }
-
-    /// The Windows guard currently supports reads only.
-    #[cfg(windows)]
-    pub fn replace(&self, _metadata: &Metadata) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+        platform::store_metadata(&self.dir, metadata, ExistingMarker::Replace).map(|_| ())
     }
 
     /// Remove the marker. Verify ownership of the current marker under this guard first.
-    #[cfg(unix)]
     pub fn remove(&self) -> io::Result<()> {
-        unix::remove_metadata(&self.dir)
-    }
-
-    /// The Windows guard currently supports reads only.
-    #[cfg(windows)]
-    pub fn remove(&self) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+        platform::remove_metadata(&self.dir)
     }
 
     /// `<root>/.gobby/project.json`.

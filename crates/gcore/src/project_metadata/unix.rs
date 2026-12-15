@@ -13,7 +13,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::ptr::NonNull;
 
-use super::{Metadata, MetadataRefusal, classify_entries};
+use super::{ExistingMarker, Metadata, MetadataRefusal, classify_entries};
 
 /// The admitted `.gobby` directory descriptor.
 pub(super) type Dir = File;
@@ -190,12 +190,6 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
     file.read_to_end(&mut bytes)
         .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
     Ok(Some(bytes))
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ExistingMarker {
-    Keep,
-    Replace,
 }
 
 pub(super) fn store_metadata(
