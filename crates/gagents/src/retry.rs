@@ -104,14 +104,15 @@ fn pending_action(text: &str) -> Option<TerminalAction> {
     }
 }
 
-/// Ends one candidate, then hands its completion off once if this call ended it.
+/// Ends one candidate, then hands its completion off once if this call ended it. `None` when
+/// the run is no longer the candidate that was selected.
 pub async fn retry_termination(
     pool: &Pool,
     terminal: &dyn RunTerminal,
     delivery: &dyn CompletionDelivery,
     sessions: StatusSink,
     retry: &TerminationRetry<'_>,
-) -> Result<EndedRun, StopFailure> {
+) -> Result<Option<EndedRun>, StopFailure> {
     let run_id = retry.candidate.run_id;
     let action = retry
         .candidate
@@ -158,5 +159,5 @@ pub async fn retry_termination(
             })
             .await;
     }
-    Ok(ended)
+    Ok(Some(ended))
 }
