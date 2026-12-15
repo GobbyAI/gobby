@@ -622,6 +622,26 @@ fn process_interval(minutes: i64) -> ConfigEpoch {
 }
 
 #[test]
+fn processing_cadence_keeps_its_default_outside_one_to_1440_minutes() {
+    let cadence = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == PROCESS_STEP)
+        .and_then(|entry| entry.cadence)
+        .expect("the processing cadence");
+    assert_eq!(
+        cadence(&process_interval(24 * 60)),
+        (Duration::from_secs(86_400), None)
+    );
+    for minutes in [0, -1, 24 * 60 + 1, i64::MAX] {
+        assert_eq!(
+            cadence(&process_interval(minutes)),
+            (Duration::from_secs(300), None),
+            "{minutes} minutes falls back to the default"
+        );
+    }
+}
+
+#[test]
 fn processing_adapter_preserves_config_and_single_owner() {
     // The Proxy inventory still leaves transcript processing with Python.
     let groups = steps::groups();
