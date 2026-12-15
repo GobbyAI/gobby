@@ -825,3 +825,184 @@ fn a_claim_moved_during_the_probe_refuses_as_stale() -> Result<()> {
         Ok(())
     })
 }
+
+// The final authorization is a point in time inside the write transaction, after the
+// recipient, task-row and session-variable transfer locks: participant identity read there
+// is held through commit and the acting session's newest active run is read there. A
+// revocation committed while the transfer waits on the transfer lock refuses it. The cases
+// below pin that order only: a second transaction holds the holder's transfer key, the
+// exact backend blocked on it is observed, and the revocation commits with the lock release.
+
+/// The advisory key `SessionVariableTransfer` takes for `session` (gcore
+/// session_variables.rs:30-31), locked with `pg_advisory_xact_lock(hashtext(key))`.
+fn transfer_key(session: &str) -> String {
+    format!("session_variable:{session}")
+}
+
+/// The one backend of this database waiting on `key` and blocked by this session.
+async fn blocked_backend(client: &Client, key: &str) -> Result<i32> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = client
+            .query(
+                "SELECT l.pid FROM pg_locks l
+                 WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND l.classid = ((hashtext($1)::bigint >> 32) & 4294967295)::oid
+                   AND l.objid = (hashtext($1)::bigint & 4294967295)::oid",
+                &[&key],
+            )
+            .await?;
+        if let [row] = rows.as_slice() {
+            let pid: i32 = row.get(0);
+            let blocked: bool = client
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&pid],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                blocked,
+                "the waiting backend is not blocked by the key holder"
+            );
+            return Ok(pid);
+        }
+        ensure!(
+            rows.len() <= 1,
+            "{} backends wait on the transfer key",
+            rows.len()
+        );
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no backend waited on the transfer key"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Run `op` while `holder`'s transfer key is held; once its backend waits on the key, commit
+/// `revoke` with the key's release. The transfer must refuse and leave the task, its links,
+/// every session's variables (the claim projections) and the lifecycle events unchanged.
+async fn refused_after_revocation(
+    client: &Client,
+    pool: &Pool,
+    acting: &ActingAuthority<'_>,
+    op: Op<'_>,
+    holder: &str,
+    revoke: &str,
+) -> Result<()> {
+    let before = snapshot(client).await?;
+    let key = transfer_key(holder);
+    client.batch_execute("BEGIN").await?;
+    client
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+        .await?;
+    let clean = scripted(CheckoutState::Clean);
+    let blocker = async {
+        let revoked = match blocked_backend(client, &key).await {
+            Ok(_) => client
+                .batch_execute(revoke)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(error) => Err(error),
+        };
+        let end = if revoked.is_ok() {
+            "COMMIT"
+        } else {
+            "ROLLBACK"
+        };
+        client.batch_execute(end).await?;
+        revoked
+    };
+    let (result, revoked) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(run(pool, acting, op, Some(&clean)), blocker)
+    })
+    .await
+    .context("the transfer and its revocation did not finish")?;
+    revoked?;
+    assert!(
+        refused_with(&result, &TransferRefusal::ClaimAuthorityRequired),
+        "transfer after revocation: {result:?}"
+    );
+    let after = snapshot(client).await?;
+    for table in ["tasks", "links", "variables", "events"] {
+        assert_eq!(
+            after[table], before[table],
+            "the refused transfer wrote {table}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hand_off_authorizes_after_waiting_on_the_transfer_lock() -> Result<()> {
+    with_transfers(async |client, pool| {
+        seed_claim(&client, ROOT, FIRST).await?;
+        let scope = ClaimScope::default();
+        refused_after_revocation(
+            &client,
+            &pool,
+            &acting(ACTOR, &scope),
+            Op::HandOff(hand_off(ROOT, FIRST, SECOND)),
+            FIRST,
+            &format!("UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{ACTOR}'"),
+        )
+        .await?;
+        assert_eq!(owner(&client, ROOT).await?.as_deref(), Some(FIRST));
+        Ok(())
+    })
+}
+
+#[test]
+fn hand_off_reads_the_newest_assigned_run_after_waiting_on_the_transfer_lock() -> Result<()> {
+    with_transfers(async |client, pool| {
+        seed_claim(&client, ROOT, FIRST).await?;
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status, prompt, task_id)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid, 'codex', 'running', 'fixture', $4::text::uuid)",
+                &[&MACHINE, &SECOND, &ACTOR, &ROOT],
+            )
+            .await?;
+        let scope = ClaimScope {
+            assigned_only: true,
+            ..ClaimScope::default()
+        };
+        refused_after_revocation(
+            &client,
+            &pool,
+            &acting(ACTOR, &scope),
+            Op::HandOff(hand_off(ROOT, FIRST, SECOND)),
+            FIRST,
+            &format!(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, status, prompt, task_id, created_at)
+                 VALUES (gen_random_uuid(), '{MACHINE}', '{SECOND}', '{ACTOR}', 'codex', 'queued',
+                         'fixture', '{CHILD}', clock_timestamp() + interval '1 minute')"
+            ),
+        )
+        .await?;
+        assert_eq!(owner(&client, ROOT).await?.as_deref(), Some(FIRST));
+        Ok(())
+    })
+}
+
+#[test]
+fn release_authorizes_after_waiting_on_the_transfer_lock() -> Result<()> {
+    with_transfers(async |client, pool| {
+        seed_claim(&client, ROOT, FIRST).await?;
+        let scope = ClaimScope::default();
+        refused_after_revocation(
+            &client,
+            &pool,
+            &acting(ACTOR, &scope),
+            Op::Release(release(ROOT, FIRST)),
+            FIRST,
+            &format!("UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{ACTOR}'"),
+        )
+        .await?;
+        assert_eq!(owner(&client, ROOT).await?.as_deref(), Some(FIRST));
+        Ok(())
+    })
+}
