@@ -241,24 +241,6 @@ def _spawn_caller(session_manager: SessionManager, caller_ref: Any) -> tuple[Ses
     return caller, run.agent_name
 
 
-def own_seat_resume(
-    session_manager: SessionManager, caller_ref: Any, agent: Any, resume_session_id: Any
-) -> bool:
-    """Whether the caller is a team manager resuming a seat of its own team.
-
-    Admission and placement both decide through this check, so an autonomous caller
-    passes placement only where admission already allowed the same resume. A caller
-    that does not resolve is not an own-seat resume; the actor scope still refuses it.
-    """
-    try:
-        caller, agent_name = _spawn_caller(session_manager, caller_ref)
-        return _manager_resumes_own_seat(
-            session_manager, caller, agent_name, agent, resume_session_id
-        )
-    except (ValueError, AgentResolutionError):
-        return False
-
-
 def spawner_tab(
     session_manager: SessionManager,
     workspaces: WorkspaceManager,
@@ -396,55 +378,6 @@ def _running_definition(
     return found[0]
 
 
-def _manager_resumes_own_seat(
-    session_manager: SessionManager,
-    caller: Session,
-    agent_name: str | None,
-    agent: Any,
-    resume_session_id: Any,
-) -> bool:
-    """Whether a running team manager resumes a seat of its own team as the seat's type.
-
-    The caller's enabled installed definition must set the ``team_manager`` variable,
-    so a session variable alone never grants it. The caller's running run must be
-    bound to the caller, and the seat's run to the seat. The definition must list
-    the seat in resumable_team_agents. It must share the caller's project and machine, launched
-    by a runbook of the caller's admitted team. The resume must name the seat's stored
-    type, so a resume cannot re-type it. A fresh spawn has no resume reference.
-    """
-    from gobby.agents.team_lifecycle import seat_team
-    from gobby.workflows.state_manager import SessionVariableManager
-
-    if not isinstance(resume_session_id, str) or not resume_session_id:
-        return False
-    definition = _running_team_manager_definition(session_manager, caller, agent_name)
-    if definition is None:
-        return False
-    runs = LocalAgentRunManager(session_manager.db)
-    team = seat_team(session_manager.db, caller.id)
-    if team is None:
-        return False
-    seat = session_manager.get(
-        session_manager.resolve_session_reference(resume_session_id, caller.project_id)
-    )
-    if seat is None or seat.project_id != caller.project_id or seat.machine_id != caller.machine_id:
-        return False
-    seat_type = (
-        SessionVariableManager(session_manager.db)
-        .get_variable_subset(seat.id, ("_agent_type",))
-        .get("_agent_type")
-    )
-    if seat_type not in definition.resumable_team_agents or agent != seat_type:
-        return False
-    seat_run = runs.get(seat.agent_run_id) if seat.agent_run_id else None
-    if seat_run is None or seat_run.child_session_id != seat.id:
-        return False
-    seat_binding = seat_team(session_manager.db, seat.id)
-    return seat_binding is not None and (
-        seat_binding.team_id == team.team_id or seat_binding.parent_team_id == team.team_id
-    )
-
-
 def spawn_target_allowed(
     session_manager: SessionManager | None,
     caller_ref: Any,
@@ -461,8 +394,8 @@ def spawn_target_allowed(
     Spawned callers are verified against their agent run. Every effective target must
     be allowed. Without a resolved target project, a before_tool rule checks
     only requested names. Admission passes the launch's target project to check
-    its fallback chain as well. A team manager may also resume an existing seat of
-    its own team, which is the one spawn its definition does not list. A pipeline
+    its fallback chain as well. ``resume_session_id`` is accepted and ignored: a
+    resume needs the same ``spawnable_agents`` grant as a fresh spawn. A pipeline
     session spawns with its launcher's authority. Anything unresolvable raises and
     fails closed.
     """
@@ -481,8 +414,6 @@ def spawn_target_allowed(
         agent_name = stored[0].name
     if tool_name != "spawn_agent":
         raise ValueError(f"spawn target scope does not cover tool {tool_name!r}")
-    if _manager_resumes_own_seat(session_manager, caller, agent_name, agent, resume_session_id):
-        return True
     body = resolve_agent(agent_name, session_manager.db, project_id=caller.project_id)
     if body is None:
         raise ValueError(f"Agent definition {agent_name!r} not found")

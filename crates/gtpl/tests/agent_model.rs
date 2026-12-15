@@ -213,7 +213,6 @@ fn document_body_matches_python_order_and_optional_field_projection() {
         },
         "enabled": true,
         "spawnable_agents": [],
-        "resumable_team_agents": [],
         "reviews": [],
         "blocked_tools": [],
         "blocked_mcp_tools": [],
