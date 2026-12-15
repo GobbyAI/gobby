@@ -320,13 +320,25 @@ async fn compare_mcp(
     differences: &mut Vec<String>,
 ) {
     let invocation = &fixture["invocation"];
+    // The v3 REST corpus records proxy replies. The supplemental capture and
+    // native fixture both observe the direct tool payload.
     let actual = gobby_memory::graph::read_tool_fixture(
         context,
         project,
         invocation["tool"].as_str().expect("recorded tool name"),
         &invocation["arguments"],
     )
-    .await;
+    .await
+    .map(|mut response| {
+        if invocation["transport"] == "rest"
+            && response["success"] == true
+            && let Some(payload) = response.as_object_mut()
+        {
+            payload.remove("success");
+            return json!({"success": true, "result": payload});
+        }
+        response
+    });
     let expected = &fixture["response"];
     if actual.as_ref() != Some(expected) {
         differences.push(format!(

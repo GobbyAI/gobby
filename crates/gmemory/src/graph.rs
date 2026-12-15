@@ -1,3 +1,6 @@
+pub(crate) mod crossrefs;
+pub(crate) mod reads;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -152,7 +155,8 @@ pub(crate) const VECTOR_QUERY: &str = "MATCH (node:_Entity)
     WITH node, vec.cosineDistance(node.embedding, vecf32($embedding)) AS distance
     WHERE (1.0 - distance) >= $min_score
     RETURN node.entity_key AS entity_key, node.name AS name,
-           node.project_id AS project_id, (1.0 - distance) AS score
+           node.project_id AS project_id, (1.0 - distance) AS score,
+           node.entity_type AS entity_type, labels(node) AS labels
     ORDER BY distance ASC LIMIT $limit";
 
 pub(crate) const DIRECT_LINKS: &str = "UNWIND $entity_keys AS entity_key
@@ -557,10 +561,32 @@ fn edge_decay(row: &Value, half_life: f64) -> f64 {
 /// Invoke a graph read tool against an isolated fixture context before gateway registration.
 #[doc(hidden)]
 pub async fn read_tool_fixture(
-    _context: &gobby_core::family::FamilyContext,
-    _project_id: &str,
-    _tool: &str,
-    _arguments: &Value,
+    context: &gobby_core::family::FamilyContext,
+    project_id: &str,
+    tool: &str,
+    arguments: &Value,
 ) -> Option<Value> {
-    None
+    let store = crate::store::MemoryStore::new(context.serve_pool()?, context.clone());
+    match tool {
+        "get_related_memories" => Some(
+            crossrefs::related(
+                &store,
+                project_id,
+                arguments["memory_id"].as_str()?,
+                arguments["limit"].as_i64().unwrap_or(5),
+                arguments["min_similarity"].as_f64().unwrap_or(0.0),
+            )
+            .await,
+        ),
+        "search_knowledge_graph" => Some(
+            reads::search(
+                &store,
+                project_id,
+                arguments["query"].as_str()?,
+                arguments["limit"].as_i64().unwrap_or(10),
+            )
+            .await,
+        ),
+        _ => None,
+    }
 }

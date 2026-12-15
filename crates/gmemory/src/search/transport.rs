@@ -221,7 +221,7 @@ pub(crate) fn remove_memory_node(
     Ok(())
 }
 
-fn open_graph(
+pub(crate) fn open_graph(
     config: &GraphRead,
     connect_timeout: Duration,
 ) -> Result<GraphClient, GraphQueryError> {
@@ -234,7 +234,7 @@ fn open_graph(
     .map_err(|error| graph_error(&error))
 }
 
-fn run_cypher(
+pub(crate) fn run_cypher(
     client: &mut GraphClient,
     cypher: &str,
     params: &Value,

@@ -1,3 +1,4 @@
+mod graph_reads;
 mod writes;
 
 use std::sync::{Arc, OnceLock};
@@ -44,6 +45,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
         .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one))
         .merge(writes::router())
+        .merge(graph_reads::router())
         .with_state(state)
 }
 
