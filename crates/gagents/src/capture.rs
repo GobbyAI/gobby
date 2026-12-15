@@ -262,7 +262,7 @@ async fn end_run(
     let Some(row) = tx
         .query_opt(
             "SELECT status, terminal_id, result, error, terminal_reason, task_id, child_session_id,
-                    started_at
+                    started_at, termination_requested_at
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&intent.run_id],
         )
@@ -283,9 +283,15 @@ async fn end_run(
     let terminal_id: Option<Uuid> = row.get(1);
     if let Some(admitted) = admitted {
         let started_at: Option<SystemTime> = row.get(7);
-        if started_at != Some(admitted.started_at)
-            || stored.child_session_id != Some(admitted.child_session)
-            || terminal_id != Some(admitted.terminal_id)
+        let requested_at: Option<SystemTime> = row.get(8);
+        if terminal_id != admitted.terminal_id
+            || started_at != admitted.started_at
+            || admitted
+                .child_session
+                .is_some_and(|admitted| stored.child_session_id != admitted)
+            || admitted
+                .requested_at
+                .is_some_and(|admitted| requested_at != admitted)
         {
             return Ok(Some((status, false, stored)));
         }
