@@ -993,7 +993,11 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     let resolve_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
     let started = tokio::time::timeout(
         WATCHDOG,
-        coordinator.start_request(request(Some("vllm"), Some(MODEL)), captured, &resolve_host),
+        coordinator.start_request(
+            request(Some("vllm"), Some(MODEL)),
+            captured.clone(),
+            &resolve_host,
+        ),
     )
     .await
     .expect("start resolves within the watchdog")
@@ -1049,4 +1053,18 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     assert_eq!(document.phase, SwitchPhase::Staging);
     assert_eq!(document.error.as_deref(), Some("DimensionMismatch"));
     assert_eq!(document.target_model, MODEL);
+
+    let second_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
+    let refused = coordinator
+        .start_request(request(Some("vllm"), Some(MODEL)), captured, &second_host)
+        .await;
+    assert_eq!(
+        second_host.paths(),
+        Vec::<String>::new(),
+        "a persisted switch must be reported before a provider request",
+    );
+    assert!(
+        refused.is_err(),
+        "the persisted switch blocks a second start"
+    );
 }
