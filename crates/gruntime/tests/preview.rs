@@ -21,11 +21,11 @@ use tracing::{Event, Level, Metadata, Subscriber};
 
 use super::common::{api_key_admission, call, claims, database_case, family, json_body};
 
-const PREVIEW: &str = "/api/config/validation-detection/preview";
+pub(super) const PREVIEW: &str = "/api/config/validation-detection/preview";
 
 /// Every key of an active configuration that answers differently from the defaults: pytest
 /// is not recognized, and `synthetic-check` is, alone and behind two synthetic wrappers.
-fn active_values() -> Value {
+pub(super) fn active_values() -> Value {
     json!({
         "validation_detection.enabled": true,
         "validation_detection.builtin_matchers_enabled": true,
@@ -71,7 +71,7 @@ fn matched(id: &str, label: &str, categories: &[&str], languages: &[&str]) -> (S
 }
 
 /// The answer for the active configuration's own matcher.
-fn synthetic_check() -> (StatusCode, Value) {
+pub(super) fn synthetic_check() -> (StatusCode, Value) {
     matched(
         "synthetic-check",
         "Synthetic check",
@@ -89,11 +89,11 @@ fn ruff() -> (StatusCode, Value) {
     )
 }
 
-fn pytest() -> (StatusCode, Value) {
+pub(super) fn pytest() -> (StatusCode, Value) {
     matched("python-tests", "Python tests", &["test"], &["python"])
 }
 
-fn unmatched() -> (StatusCode, Value) {
+pub(super) fn unmatched() -> (StatusCode, Value) {
     (StatusCode::OK, json!({"matched": false}))
 }
 
@@ -130,7 +130,10 @@ async fn preview_as(
     Ok(answer(family, builder.body(Body::from(body.into()))?).await)
 }
 
-async fn preview(family: &RuntimeFamily, body: impl Into<Vec<u8>>) -> Result<(StatusCode, Value)> {
+pub(super) async fn preview(
+    family: &RuntimeFamily,
+    body: impl Into<Vec<u8>>,
+) -> Result<(StatusCode, Value)> {
     preview_as(family, Some("application/json"), body).await
 }
 

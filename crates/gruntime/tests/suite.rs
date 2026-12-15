@@ -103,6 +103,9 @@ mod vectors_a1;
 #[path = "validation.rs"]
 mod validation;
 
+#[path = "validation_preview.rs"]
+mod validation_preview;
+
 #[path = "verify.rs"]
 mod verify;
 
