@@ -828,3 +828,61 @@ async fn configured_tool_scope_reaches_the_typed_pass_result() {
 
     assert_eq!(result.tool_scope, Some(ToolScope::Restrict));
 }
+
+#[tokio::test]
+async fn tool_scope_classification_preserves_default_and_restriction() {
+    let bounded = json!({"type": "set_tool_scope", "scope": "visible_global"});
+    let restriction = json!({"type": "set_tool_scope", "scope": "restrict"});
+    let cases = [
+        (
+            "ordinary effect",
+            vec![json!({"type": "inject_context", "template": "fixture"})],
+            None,
+        ),
+        (
+            "bounded scope",
+            vec![bounded.clone()],
+            Some(ToolScope::VisibleGlobal),
+        ),
+        (
+            "restriction first",
+            vec![restriction.clone(), bounded.clone()],
+            Some(ToolScope::Restrict),
+        ),
+        (
+            "restriction last",
+            vec![bounded.clone(), restriction],
+            Some(ToolScope::Restrict),
+        ),
+        (
+            "blocked pass",
+            vec![
+                bounded,
+                json!({"type": "block", "reason": "fixture denial"}),
+            ],
+            None,
+        ),
+        (
+            "unmatched condition",
+            vec![json!({"type": "set_tool_scope", "scope": "restrict", "when": "False"})],
+            None,
+        ),
+    ];
+
+    for (label, effects, expected) in cases {
+        let rule = row(
+            1,
+            "fixture-scope",
+            10,
+            None,
+            json!({"event": "before_tool", "effects": effects}),
+        );
+        let mut repo = Repository::new(vec![rule]);
+        let result = subject()
+            .evaluate(&mut repo, &PassInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(result.tool_scope, expected, "{label}");
+    }
+}
