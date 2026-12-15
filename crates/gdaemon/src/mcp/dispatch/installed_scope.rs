@@ -84,6 +84,16 @@ fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
+async fn resolve_installed_scope(
+    _session: AdmittedScopeSession,
+    _read_revision: impl AsyncFnMut() -> Result<RevisionVector, PolicyError>,
+    _read_effective_definition: impl AsyncFnOnce(
+        AdmittedScopeSession,
+    ) -> Result<EffectiveAgentDefinition, PolicyError>,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    Err(PolicyError::Unavailable)
+}
+
 fn fixture(
     variables: Value,
 ) -> (
@@ -196,5 +206,35 @@ fn admitted_installed_scope_snapshot_refuses_non_string_audience() {
     assert_eq!(
         project_installed_scope(session, definition, revision, revision),
         Err(PolicyError::Refused)
+    );
+}
+
+#[tokio::test]
+async fn admitted_installed_scope_resolution_brackets_the_effective_definition_read() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let identity = definition.identity.clone();
+    let reads = std::cell::RefCell::new(Vec::new());
+    let definition_reads = &reads;
+    let snapshot = resolve_installed_scope(
+        session,
+        async || {
+            reads.borrow_mut().push("revision");
+            Ok(revision)
+        },
+        async move |admitted_session| {
+            assert_eq!(admitted_session, session);
+            definition_reads.borrow_mut().push("effective definition");
+            Ok(definition)
+        },
+    )
+    .await
+    .expect("a stable admitted scope with an effective installed definition resolves");
+
+    assert_eq!(snapshot.session, session);
+    assert_eq!(snapshot.definition, identity);
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(
+        reads.into_inner(),
+        ["revision", "effective definition", "revision"]
     );
 }
