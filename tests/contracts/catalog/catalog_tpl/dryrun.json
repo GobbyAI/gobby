@@ -707,7 +707,7 @@
             {
               "field": "event",
               "code": "schema",
-              "message": "Input should be 'turn_start', 'turn_end', 'session_start', 'session_end', 'setup', 'before_agent', 'after_agent', 'stop', 'user_prompt_expansion', 'before_tool', 'after_tool', 'before_tool_selection', 'post_tool_batch', 'before_model', 'after_model', 'pre_model_switch', 'post_model_switch', 'pre_compact', 'post_compact', 'subagent_start', 'subagent_stop', 'permission_request', 'permission_denied', 'notification', 'message_display', 'directory_added', 'stop_failure', 'task_created', 'task_close', 'task_land', 'task_completed', 'teammate_idle', 'instructions_loaded', 'config_change', 'cwd_changed', 'file_changed', 'worktree_create', 'worktree_remove', 'elicitation' or 'elicitation_result'",
+              "message": "Input should be 'turn_start', 'turn_end', 'session_start', 'session_end', 'setup', 'before_agent', 'after_agent', 'stop', 'user_prompt_expansion', 'before_tool', 'after_tool', 'before_tool_selection', 'post_tool_batch', 'before_model', 'after_model', 'pre_model_switch', 'post_model_switch', 'pre_compact', 'post_compact', 'subagent_start', 'subagent_stop', 'permission_request', 'permission_denied', 'notification', 'message_display', 'directory_added', 'stop_failure', 'task_created', 'task_close', 'task_land', 'task_completed', 'teammate_idle', 'instructions_loaded', 'config_change', 'config_patch_authorization', 'cwd_changed', 'file_changed', 'worktree_create', 'worktree_remove', 'elicitation' or 'elicitation_result'",
               "level": "error"
             }
           ],

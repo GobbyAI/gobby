@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -17,11 +17,54 @@ mod roster;
 
 pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
 
+/// Read the stored turn start for the exact session, including legacy UTC timestamps.
 pub async fn turn_started_at(
-    _pool: &Pool,
-    _session_id: Uuid,
+    pool: &Pool,
+    session_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>, DomainError> {
-    Ok(None)
+    let entry_id = format!("session:{session_id}");
+    let timestamp = pool
+        .read_snapshot::<_, TransactionError, _>(async |tx| {
+            let row = tx
+                .query_opt(
+                    "SELECT payload #> '{turn_lifecycle,started_at}'
+                     FROM attention_states WHERE entry_id = $1",
+                    &[&entry_id],
+                )
+                .await?;
+            match row {
+                Some(row) => Ok(row.try_get::<_, Option<Value>>(0)?),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    Ok(timestamp
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(parse_turn_start))
+}
+
+fn parse_turn_start(timestamp: &str) -> Option<DateTime<Utc>> {
+    if let Ok(aware) = DateTime::parse_from_rfc3339(timestamp) {
+        return Some(aware.to_utc());
+    }
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(timestamp, format) {
+            return Some(naive.and_utc());
+        }
+    }
+    Some(
+        NaiveDate::parse_from_str(timestamp, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
