@@ -124,6 +124,7 @@ impl Rewrite<'_> {
             )
             .await?;
         state.absorb(replay.eager_changes);
+        state.receipt_variables.extend(replay.receipt_variables);
         Ok(Recheck::Replayed(replay.gates))
     }
 
