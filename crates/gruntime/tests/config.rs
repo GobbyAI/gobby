@@ -677,6 +677,120 @@ async fn config_document_write_compare_verifies_without_writing() -> Result<()> 
     }).await
 }
 
+#[test]
+fn config_patch_compare_claims_only_operators_without_native_marker() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let path = "/api/config/values";
+    let mut operator = parts(Method::PATCH, path, Some(caller_of(CallerClass::ApiKey)));
+    operator.extensions.remove::<NativeConfigPatch>();
+    assert!(
+        claims(&family, &operator),
+        "Compare must claim the admitted operator's PATCH"
+    );
+
+    let mut agent = parts(Method::PATCH, path, Some(caller_of(CallerClass::Agent)));
+    agent.extensions.remove::<NativeConfigPatch>();
+    assert!(!claims(&family, &agent));
+    agent.extensions.insert(NativeConfigPatch);
+    assert!(claims(&family, &agent));
+
+    let mut unadmitted = parts(Method::PATCH, path, None);
+    unadmitted.extensions.remove::<NativeConfigPatch>();
+    unadmitted
+        .headers
+        .insert("x-gobby-key-id", "unverified".parse()?);
+    assert!(!claims(&family, &unadmitted));
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_patch_compare_verifies_public_values_without_writing() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let revision = super::common::CONFIG_REVISION + 1;
+        let client = pool.get().await?;
+        client.execute("UPDATE config_state SET revision = $1", &[&revision]).await?;
+        client.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ('logging.level', $1, 'user', $2)",
+            &[&r#""debug""#, &revision],
+        ).await?;
+        drop(client);
+        let before = document_store(&pool).await?;
+        let mut parts = parts(Method::PATCH, "/api/config/values", Some(caller_of(CallerClass::ApiKey)));
+        parts.extensions.remove::<NativeConfigPatch>();
+        parts.headers.insert(CONTENT_TYPE, "application/json".parse()?);
+        for (expected, values, unset, reported, changed, verdict) in [
+            (revision - 1, json!({"logging": {"level": "debug"}}), json!([]), revision, json!(["logging.level"]), ProxiedCheck::Verified),
+            (revision, json!({"logging": {"level": "error"}}), json!([]), revision, json!([]), ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision, json!({}), json!(["logging.backup_count"]), revision, json!([]), ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision - 1, json!({}), json!([]), revision, json!(["logging.level"]), ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision - 1, json!({"logging.level": "debug"}), json!([]), revision, json!([]), ProxiedCheck::Mismatch("/revision".into())),
+            (revision - 2, json!({"logging.level": "debug"}), json!([]), revision - 1, json!(["logging.level"]), ProxiedCheck::Skipped),
+            (revision - 1, json!({"logging.level": "debug"}), json!(["logging.max_size_mb"]), revision, json!(["logging.level", "logging.max_size_mb"]), ProxiedCheck::Skipped),
+            (revision, json!({"logging.level": "debug"}), json!([]), revision, json!([]), ProxiedCheck::Verified),
+        ] {
+            let body = serde_json::to_vec(&json!({"expected_revision": expected, "values": values, "unset": unset}))?;
+            let response = serde_json::to_vec(&json!({"committed": true, "revision": reported, "changed_keys": changed}))?;
+            let actual = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &body, StatusCode::OK, &response,
+            ).await;
+            assert_eq!(actual, verdict, "values {values}, unset {unset}, keys {changed}, revision {reported}");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn config_patch_compare_verifies_validation_refusal_without_writing() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let before = document_store(&pool).await?;
+        let mut parts = parts(
+            Method::PATCH,
+            "/api/config/values",
+            Some(caller_of(CallerClass::ApiKey)),
+        );
+        parts.extensions.remove::<NativeConfigPatch>();
+        parts
+            .headers
+            .insert(CONTENT_TYPE, "application/json".parse()?);
+        let request = serde_json::to_vec(&json!({
+            "expected_revision": before.0,
+            "values": {"logging": {"missing_fixture_key": 1}},
+        }))?;
+        for (message, verdict) in [
+            ("Unknown configuration key", ProxiedCheck::Verified),
+            (
+                "Wrong diagnostic",
+                ProxiedCheck::Mismatch("/error/message".into()),
+            ),
+        ] {
+            let response = serde_json::to_vec(&json!({"error": {
+                "code": "validation_error", "message": message,
+                "path": ["values", "logging", "missing_fixture_key"], "retryable": false,
+            }}))?;
+            let actual = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family,
+                &parts,
+                &request,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &response,
+            )
+            .await;
+            assert_eq!(actual, verdict);
+            assert_eq!(document_store(&pool).await?, before);
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn unresolved_values_are_omitted() -> Result<()> {
     database_case(async |db| {
