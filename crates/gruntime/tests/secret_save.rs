@@ -14,6 +14,9 @@ use super::secret_routes::{BAD_NAME, Hub, bad_category};
 
 const SECRETS: &str = "/api/config/secrets";
 
+/// `(label, content type, body, Python's status, Python's body)`.
+type Case<'a> = (&'a str, Option<&'a str>, &'a [u8], StatusCode, &'a Value);
+
 /// The family's check of Python's answer `(status, response)` to an API-key save of
 /// `body`, declared as `content_type`.
 async fn check_save(
@@ -66,7 +69,7 @@ async fn proxied_saves_are_checked() -> Result<()> {
         let (_, category) = bad_category("nope");
         let save = br#"{"name": "saved_key", "value": "kept"}"#.as_slice();
         let fresh = br#"{"name": "fresh_key", "value": "lost"}"#.as_slice();
-        let rows: [(&str, Option<&str>, &[u8], StatusCode, &Value); 15] = [
+        let rows: [Case; 15] = [
             ("saved", json_type, save, StatusCode::OK, &ok),
             (
                 "name normalized",
