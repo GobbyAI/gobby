@@ -3,6 +3,7 @@
 //! (workflows/engine/core.py:717-729, evaluation.py:293-380, block_audit.py:34-63).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use gobby_core::hook_ledger::EpochScope;
@@ -81,6 +82,78 @@ fn proxy_hook_block_writes_its_audit_row() -> Result<()> {
         "one row for the proxy block, named for the proxy stage"
     );
     Ok(())
+}
+
+/// Control: a proxy hook that leaves the call unchanged lets it through, and no block row is
+/// written under the proxy stage's name or any other.
+#[test]
+fn proxy_hook_pass_through_writes_no_audit_row() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        RULE,
+        10,
+        json!({"event": "before_tool", "effects": [{"type": "proxy_hook", "handler": GATE}]}),
+    )?;
+    let proxy = Arc::new(PassesThrough::default());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            proxies: Arc::clone(&proxy) as Arc<dyn ProxyHooks>,
+            ..seams(&hub)
+        },
+    );
+    let port = adapter_execution(context(
+        &hub,
+        &Arc::default(),
+        &Arc::default(),
+        passes.hook,
+    )?);
+
+    let glob = run(
+        &port,
+        &Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub)).header(SESSION),
+    )?
+    .map_err(|error| anyhow!("the Glob delivery failed: {error:?}"))?;
+    assert!(glob.evaluated, "the pass evaluated the Glob call");
+    assert_eq!(
+        proxy.runs.load(Ordering::SeqCst),
+        1,
+        "the deferred proxy hook ran"
+    );
+    assert!(
+        glob.response.get("hookSpecificOutput").is_none(),
+        "the unchanged call is allowed: {:?}",
+        glob.response
+    );
+    assert_eq!(
+        audit_rows(&hub)?,
+        Vec::new(),
+        "an allowed call writes no block row"
+    );
+    Ok(())
+}
+
+/// Proxy hooks that leave every call unchanged, counting their runs.
+#[derive(Default)]
+struct PassesThrough {
+    runs: AtomicUsize,
+}
+
+impl ProxyHooks for PassesThrough {
+    fn run<'a>(
+        &'a self,
+        _hooks: &'a [DeferredProxyHook],
+        _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        Box::pin(async move {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ProxyResult::Unchanged)
+        })
+    }
 }
 
 /// Proxy hooks that deny every call they run on.
