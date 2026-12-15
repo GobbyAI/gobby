@@ -7,6 +7,11 @@ pub mod agent_effects;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
 pub mod agent_workspaces;
+#[cfg(test)]
+mod ai_transport;
+#[cfg(test)]
+#[path = "ai_transport/tests.rs"]
+mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
 pub mod completion_delivery;
