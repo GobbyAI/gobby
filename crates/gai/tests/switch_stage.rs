@@ -852,20 +852,18 @@ async fn stage_validation_matches_python() {
                 .and_then(|x| x.to_str().ok())
                 == Some(format!("Bearer {KEY}").as_str())
         }));
-        let inputs: Vec<Value> = calls
+        let inputs: Vec<String> = calls[1..]
             .iter()
-            .map(|call| serde_json::from_slice::<Value>(&call.body).unwrap()["input"].clone())
+            .map(|call| {
+                let body: Value = serde_json::from_slice(&call.body).unwrap();
+                let [Value::String(input)] = body["input"].as_array().unwrap().as_slice() else {
+                    panic!("expected exactly one text in the embedding request");
+                };
+                input.clone()
+            })
             .collect();
-        assert!(
-            inputs[1]
-                .as_str()
-                .is_some_and(|input| input.starts_with(PROMPT))
-        );
-        assert!(inputs[2..].iter().all(|input| {
-            input
-                .as_str()
-                .is_some_and(|input| !input.starts_with(PROMPT))
-        }));
+        assert!(inputs[0].starts_with(PROMPT));
+        assert!(inputs[1..].iter().all(|input| !input.starts_with(PROMPT)));
     }
     let wrong_dim = FixtureHost::new([embedding(2, 0)]);
     assert_eq!(
