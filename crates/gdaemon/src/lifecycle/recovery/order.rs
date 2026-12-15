@@ -470,6 +470,18 @@ impl RecoveryDriver {
         (entry.hub_only && node) || (entry.node_only && !node)
     }
 
+    fn record_slot_success(
+        &self,
+        generation: u64,
+        slot: RecoverySlot,
+        session: &mut WorkerSession,
+    ) {
+        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+            session.record_owner_skip(OwnerKey::Recovery(slot));
+        }
+        self.progress.succeed(generation, slot);
+    }
+
     async fn succeed_slot<C: WorkerChannel>(
         &self,
         generation: u64,
@@ -480,10 +492,7 @@ impl RecoveryDriver {
         if let Some(fence) = channel.start_fence() {
             return Err(WorkerStartError::from_fence(slot.name(), fence));
         }
-        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
-            session.record_owner_skip(OwnerKey::Recovery(slot));
-        }
-        self.progress.succeed(generation, slot);
+        self.record_slot_success(generation, slot, session);
         let opened = self
             .admission
             .as_ref()
@@ -563,9 +572,8 @@ impl RecoveryDriver {
         Ok(())
     }
 
-    /// Runs each family's recovery completion on the first order of the lease lifetime that
-    /// marked the row ready. A fatal error is returned for the supervisor to act on, and the
-    /// completion is then still owed.
+    /// Completes each family's hook once per lease, when recovery is ready and the current
+    /// session proves its startup omissions. A fatal error leaves that hook pending.
     async fn complete_recovery(
         &self,
         slot: RecoverySlot,
