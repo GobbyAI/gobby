@@ -33,6 +33,7 @@ struct Cooldown {
 #[derive(PartialEq)]
 struct EndpointSettings {
     wire: DecisionWire,
+    long_context: bool,
     timeout: Duration,
     max_input_tokens: u32,
     max_request_bytes: Option<u32>,
@@ -45,6 +46,7 @@ impl From<&DecisionEndpoint<'_>> for EndpointSettings {
     fn from(endpoint: &DecisionEndpoint<'_>) -> Self {
         Self {
             wire: endpoint.wire,
+            long_context: endpoint.long_context,
             timeout: endpoint.timeout,
             max_input_tokens: endpoint.max_input_tokens,
             max_request_bytes: endpoint.max_request_bytes,
@@ -395,6 +397,12 @@ async fn dial(
     let endpoint = &group.endpoint;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if endpoint.long_context {
+        headers.insert(
+            "typesafe-danger-zone-long-context",
+            HeaderValue::from_static("true"),
+        );
+    }
     let base = endpoint.base.trim_end_matches('/');
     let url = match endpoint.wire {
         DecisionWire::SystemOne => format!("{base}/v1/systemone"),
