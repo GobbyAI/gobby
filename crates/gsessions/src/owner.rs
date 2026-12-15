@@ -3,9 +3,10 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::SessionRow;
@@ -116,4 +117,37 @@ pub struct OwnerUnavailable;
 /// a tool's `error`.
 pub fn owner_unavailable_message(session_id: Uuid, machine_id: Uuid) -> String {
     format!("Session {session_id} is owned by machine {machine_id}, which is unavailable")
+}
+
+/// A session another known machine owns: this machine knows its own identity and the row
+/// names a different, real owner. Its request goes to the owner channel; every other
+/// mismatch stays the local refusal.
+pub(crate) fn remote_owned(row: &SessionRow, local: Option<Uuid>) -> bool {
+    local.is_some_and(|local| !local.is_nil() && local != row.machine_id)
+        && !row.machine_id.is_nil()
+}
+
+/// What an HTTP route answers for a remote owner: the owner's final status and body, else
+/// a 503 naming the owner. No channel, an unreachable owner and a status that is no final
+/// response (informational, or outside 200..=599) are all no answer from it.
+pub(crate) fn http_answer(
+    reply: Option<Result<OwnerReply, OwnerUnavailable>>,
+    row: &SessionRow,
+) -> (StatusCode, Value) {
+    match reply.and_then(Result::ok) {
+        Some(OwnerReply { status, body }) if (200..=599).contains(&status) => {
+            match StatusCode::from_u16(status) {
+                Ok(status) => (status, body),
+                Err(_) => unavailable_detail(row),
+            }
+        }
+        _ => unavailable_detail(row),
+    }
+}
+
+fn unavailable_detail(row: &SessionRow) -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": owner_unavailable_message(row.id, row.machine_id)}),
+    )
 }

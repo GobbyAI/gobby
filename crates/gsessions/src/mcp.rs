@@ -467,13 +467,15 @@ async fn get_session_commits(
     let project = id(ctx.project_id.as_deref())?;
     let machine = (tools.machine)().map_err(failed)?;
     let machine = Uuid::try_parse(&machine).map_err(failed)?;
-    let commits = git_views::get_session_commits(
+    let channel = tools.owner_channel().map(|port| &*port.0);
+    let commits = git_views::session_commits(
         &tools.pool,
         &args.session_id,
         project,
         machine,
         args.max_commits,
         &*tools.checkouts,
+        channel,
     )
     .await
     .map_err(domain_failed)?;

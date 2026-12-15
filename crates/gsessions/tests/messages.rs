@@ -1220,3 +1220,47 @@ fn session_commits_refuse_an_unreachable_owner() -> Result<()> {
         Ok(())
     })
 }
+
+/// The caller's project is the authority the owner would be asked under. A remote row in
+/// another project, however it is named, is refused here and never reaches the owner.
+#[test]
+fn session_commits_refuse_a_foreign_project_owner() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home, "foreign-remote.jsonl")?;
+        seed_owned(
+            &pool,
+            FOREIGN_REMOTE_ID,
+            11,
+            REMOTE,
+            FOREIGN_PROJECT,
+            &probe,
+        )
+        .await?;
+        let pool = Arc::new(pool);
+        let channel = Arc::new(OwnerDouble {
+            commits_reply: Some(json!({"success": true, "commits": [], "count": 0})),
+            ..OwnerDouble::default()
+        });
+        let registry = owner_tools(Arc::clone(&pool), Some(Arc::clone(&channel)))?;
+        // The canonical id, a unique id prefix, and the project-qualified number.
+        for reference in [
+            FOREIGN_REMOTE_ID,
+            &FOREIGN_REMOTE_ID[..30],
+            "synthetic-foreign#11",
+        ] {
+            assert_eq!(
+                tool(
+                    &registry,
+                    "get_session_commits",
+                    json!({"session_id": reference})
+                )
+                .await,
+                json!({"success": false, "error": format!("Session {reference} not found")}),
+                "{reference} is outside the caller's project"
+            );
+        }
+        assert!(channel.commits().is_empty(), "the owner was never asked");
+        Ok(())
+    })
+}
