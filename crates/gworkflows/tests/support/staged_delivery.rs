@@ -170,3 +170,50 @@ async fn user_rule_cannot_acknowledge_into_runtime_managed_state() {
     );
     assert_eq!(persisted["project_policy"], json!({"fixture": true}));
 }
+
+async fn run_load_skill(when: &str) -> DriverOutcome {
+    let case = recorded("synthetic-onreceipt-stage");
+    let mut definition = case["rules"][0].clone();
+    definition["effects"].as_array_mut().unwrap().extend([
+        json!({"type": "inject_context", "template": "Keep this context"}),
+        json!({"type": "load_skill", "skill": "sample-skill", "when": when}),
+    ]);
+    let (outcome, persisted) = run(&case, definition, HookEventType::BeforeTool, Map::new()).await;
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    assert_recorded_payload(&outcome, &case);
+    assert!(!persisted.contains_key("synthetic_staged"));
+    outcome
+}
+
+#[tokio::test]
+async fn load_skill_attributes_the_exact_directive_alongside_context_and_receipt() {
+    let outcome = run_load_skill("variables.get('synthetic_staged') == 1").await;
+    let directive = concat!(
+        r#"Load and fully read the skill in its own outer tool result: call_tool("gobby-skills", "#,
+        r#""get_skill", {"name":"sample-skill"}). Then continue."#,
+    );
+    let contributors = outcome.response.context_contributors();
+    assert_eq!(
+        contributors
+            .get(1)
+            .map(|(label, text)| (label.as_str(), text.as_str())),
+        Some(("skill:sample-skill", directive)),
+        "LoadSkill must produce its own exact directive fragment"
+    );
+    assert_eq!(contributors.len(), 2);
+    assert_eq!(contributors[0].1, "Keep this context");
+    assert_eq!(
+        outcome.response.context.as_deref(),
+        Some(format!("Keep this context\n\n{directive}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn load_skill_false_condition_keeps_unrelated_context_and_receipt() {
+    let outcome = run_load_skill("variables.get('synthetic_staged') == 2").await;
+    assert_eq!(
+        outcome.response.context.as_deref(),
+        Some("Keep this context")
+    );
+    assert_eq!(outcome.response.context_contributors().len(), 1);
+}
