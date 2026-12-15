@@ -1,5 +1,5 @@
 //! Non-block effect application (`effects.py`). External effects (`mcp_call`, `run_command`,
-//! `load_skill`, `proxy_hook`, `observe`) are pair 3 and are not executed here.
+//! `proxy_hook`, `observe`) are pair 3 and are not executed here.
 
 use serde_json::{Map, Value as Json};
 
@@ -11,6 +11,7 @@ use super::agent_tools::is_reserved;
 use super::compiled::{CompiledEffect, CompiledRule};
 use super::pass::{DeferredProxyHook, Run};
 use super::selection::tool_input;
+use super::skill_loading::single_directive;
 
 /// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
 const TOOL_INPUT_FIELD_ALIASES: [(&str, &str); 6] = [
@@ -56,6 +57,14 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                     return Ok(false);
                 }
                 self.context.push((format!("rule:{}", rule.name), text));
+                Ok(true)
+            }
+            EffectType::LoadSkill => {
+                let Some(skill) = effect.skill.as_deref().filter(|skill| !skill.is_empty()) else {
+                    return Ok(false);
+                };
+                self.context
+                    .push((format!("skill:{skill}"), single_directive(skill)));
                 Ok(true)
             }
             EffectType::SetDisplayContent => {
@@ -138,7 +147,6 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             EffectType::Block
             | EffectType::McpCall
             | EffectType::Observe
-            | EffectType::LoadSkill
             | EffectType::RunCommand => Ok(false),
         }
     }
