@@ -762,6 +762,7 @@ impl NativeStep for CaptureProbe {
             ok: true,
             error: None,
             next_delay: None,
+            count: None,
         });
         Box::pin(async move { outcome })
     }
@@ -772,6 +773,7 @@ fn failure(error: &str) -> NativeOutcome {
         ok: false,
         error: Some(error.to_owned()),
         next_delay: None,
+        count: None,
     }
 }
 
@@ -944,6 +946,7 @@ impl NativeStep for GenerationProbe {
                 ok: !first,
                 error: first.then(|| "outgoing synthetic result".to_owned()),
                 next_delay: None,
+                count: None,
             }
         })
     }
@@ -1481,6 +1484,7 @@ async fn timed_results_are_per_native_step() {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             },
             failure("synthetic native failure"),
         ],
@@ -1891,6 +1895,7 @@ impl NativeStep for HeldWorkerNative {
                     ok: true,
                     error: None,
                     next_delay: None,
+                    count: None,
                 }
             }
         })

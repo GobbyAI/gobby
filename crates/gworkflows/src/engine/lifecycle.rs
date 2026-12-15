@@ -19,6 +19,7 @@ mod state;
 mod triggers;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::step_instances::ActiveStepInstance;
@@ -147,12 +148,23 @@ pub enum ProxyResult {
     Block(Box<HookResponse>),
 }
 
+/// What the deferred proxy hooks see of their event.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyContext<'a> {
+    pub source: SessionSource,
+    pub cwd: Option<&'a str>,
+    /// The delivery came from a node's checkout. Its command passes through unchanged.
+    pub node_origin: bool,
+    pub deadline: Instant,
+}
+
 /// Runs the proxy hooks the first pass deferred (core.py:717-721).
 pub trait ProxyHooks: Send + Sync {
     fn run<'a>(
         &'a self,
         hooks: &'a [DeferredProxyHook],
         data: &'a Map<String, Value>,
+        context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>>;
 }
 
@@ -200,7 +212,7 @@ impl NativeLifecycle {
     ) -> Result<DriverOutcome, DriverError> {
         let event = context.event;
         let mut data = event.data.clone();
-        let mut state = State::new(context.variables.clone(), &data);
+        let mut state = State::new(context.variables.clone(), &data, context.session_id);
         if let Some(reader) = self.active_step.as_deref() {
             current_step::inject(reader, &context, &mut state).await?;
         }
@@ -323,6 +335,7 @@ impl NativeLifecycle {
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
         state.absorb(first.eager_changes);
+        state.receipt_variables.extend(first.receipt_variables);
         let mut response = first.response;
         let mut modified_input = response.modified_input.take();
         let mut gates = first.gates;
@@ -380,7 +393,7 @@ impl NativeLifecycle {
                 gates: &gates,
                 // evaluation.py:864-866 reads the raw event, not the bypassed triggers.
                 turn_end_event: triggers::is_turn_end(event.event_type),
-                variables: &state.vars,
+                state: &mut state,
                 tool_name: &tool_name,
                 mcp_calls,
             },
@@ -423,10 +436,19 @@ fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> Driver
     state
         .eager
         .retain(|key, value| state.step_baseline.get(key) != Some(value));
+    let staged_effects = if state.receipt_variables.is_empty() {
+        Default::default()
+    } else {
+        super::receipt_effects::StagedEffects {
+            session_id: Some(serde_json::json!(state.session_id)),
+            session_variables: Some(Value::Object(state.receipt_variables)),
+            ..Default::default()
+        }
+    };
     DriverOutcome {
         response,
         eager_changes: state.eager,
-        staged_effects: Default::default(),
+        staged_effects,
         outcome,
         audit_records: Vec::new(),
         observed_claim_task_id: state.observed_claim,

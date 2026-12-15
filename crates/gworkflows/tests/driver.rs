@@ -1015,7 +1015,7 @@ impl DriverLifecycle for MatchesWritePath {
             };
             let answer = pass.checkout().map(|checkout| {
                 checkout
-                    .call(None, context.variables, "write_paths_match", args)
+                    .call(None, None, context.variables, "write_paths_match", args)
                     .expect("the matcher answers")
                     .to_json()
             });

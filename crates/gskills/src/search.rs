@@ -1,12 +1,12 @@
-//! Scoped skill search, ported from Python's `search_skills` tool over its local
-//! keyword scorer (`skills/search.py`). No embedding backend is wired in this
-//! crate, so the embedding-preferred mode takes Python's keyword fallback. Rows are
-//! read live from the database on every call, so a committed change is searchable at
-//! once and an uncommitted one is not.
+//! Scoped skill search over committed rows, with optional caller-supplied embeddings.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::future::Future;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::TransactionError;
+use gobby_core::search::keyword::{FittedIndex, TableSpec, search_async_in};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -14,11 +14,47 @@ use crate::registry::{Failure, Registry};
 
 /// Python `search_skills` indexes `list_skills(..., limit=10_000)`.
 const INDEX_LIMIT: i64 = 10_000;
+const EMBEDDING_BATCH_SIZE: usize = 64;
+const RRF_RANK_CONSTANT: f64 = 60.0;
+const SKILLS: TableSpec = TableSpec {
+    name: "skills",
+    aliases: &[],
+    columns: &["name", "description", "content"],
+    tie_break: &["id"],
+    active_column: None,
+};
+const VISIBLE_CANDIDATES: &str = "SELECT id, name, description, metadata::text FROM (
+     SELECT DISTINCT ON (name) id, name, description, metadata FROM skills
+      WHERE deleted_at IS NULL AND enabled
+        AND (project_id IS NULL OR ($1::uuid IS NOT NULL AND project_id = $1::uuid))
+      ORDER BY name, (project_id IS NOT NULL) DESC
+ ) AS visible ORDER BY name LIMIT $2";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchMode {
     Keyword,
     EmbeddingPreferred,
+    Embedding,
+    Hybrid {
+        keyword_weight: f64,
+        embedding_weight: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingIntent {
+    Document,
+    Query,
+}
+
+/// A caller-supplied embedding service for already scoped search inputs.
+pub trait Embedder {
+    /// Return a finite vector of the same dimension for each input, in input order.
+    fn embed(
+        &self,
+        texts: &[&str],
+        intent: EmbeddingIntent,
+    ) -> impl Future<Output = Result<Vec<Vec<f32>>, DomainError>> + Send;
 }
 
 #[derive(Debug)]
@@ -49,37 +85,121 @@ struct Candidate {
     internal: bool,
 }
 
+type RankedSkill = (Uuid, f64);
+type Ranking = Vec<RankedSkill>;
+
 impl Registry {
+    /// Rank visible skills using the supplied embedder when the mode permits it.
+    pub async fn search_with_embedder(
+        &self,
+        project: Option<Uuid>,
+        query: SearchQuery<'_>,
+        embedder: &impl Embedder,
+    ) -> Result<Vec<SearchHit>, DomainError> {
+        if query.mode == SearchMode::Keyword {
+            return self.search(project, query).await;
+        }
+        validate_query(&query)?;
+        let window = search_window(&query).1;
+        if let SearchMode::Hybrid {
+            keyword_weight,
+            embedding_weight,
+        } = query.mode
+        {
+            let backend_limit = window.saturating_mul(2);
+            let (candidates, keyword) = self
+                .search_candidates(project, Some((query.query, backend_limit)))
+                .await?;
+            let embedding =
+                embedding_scores(embedder, &candidates, query.query, backend_limit).await;
+            let ranked = (embedding.is_ok() || !keyword.is_empty()).then(|| {
+                fuse_rankings([
+                    (&keyword, keyword_weight),
+                    (embedding.as_deref().unwrap_or_default(), embedding_weight),
+                ])
+            });
+            return Ok(search_hits(candidates, ranked, &query));
+        }
+
+        let (candidates, _) = self.search_candidates(project, None).await?;
+        match embedding_scores(embedder, &candidates, query.query, window).await {
+            Ok(ranked) => Ok(search_hits(candidates, Some(ranked), &query)),
+            Err(_) if query.mode == SearchMode::EmbeddingPreferred => {
+                self.search(project, query).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Python `search_skills`: enabled live skills in the caller's scope, one per name
-    /// with the project row first, ranked by the keyword scorer.
+    /// with the project row first, ranked within that visible set.
     pub async fn search(
         &self,
         project: Option<Uuid>,
         query: SearchQuery<'_>,
     ) -> Result<Vec<SearchHit>, DomainError> {
-        if query.query.trim().is_empty() {
+        validate_query(&query)?;
+        if query.mode == SearchMode::Embedding {
             return Err(DomainError::new(
-                DomainErrorClass::Validation,
-                "Query is required and cannot be empty",
+                DomainErrorClass::Unavailable,
+                "Skill embeddings are unavailable",
             ));
         }
-        let rows = self
-            .pool()
-            .transaction(None, async |tx| -> Result<_, Failure> {
-                Ok(tx
-                    .query(
-                        "SELECT id, name, description, metadata::text FROM (
-                             SELECT DISTINCT ON (name) id, name, description, metadata FROM skills
-                              WHERE deleted_at IS NULL AND enabled
-                                AND (project_id IS NULL
-                                     OR ($1::uuid IS NOT NULL AND project_id = $1::uuid))
-                              ORDER BY name, (project_id IS NOT NULL) DESC
-                         ) AS visible ORDER BY name LIMIT $2",
-                        &[&project, &INDEX_LIMIT],
-                    )
-                    .await?)
-            })
-            .await?;
+        let window = search_window(&query).1;
+        let keyword = match query.mode {
+            SearchMode::Keyword | SearchMode::Embedding => None,
+            SearchMode::EmbeddingPreferred => Some((query.query, window)),
+            SearchMode::Hybrid { .. } => Some((query.query, window.saturating_mul(2))),
+        };
+        let (candidates, mut ranked) = self.search_candidates(project, keyword).await?;
+        if let SearchMode::Hybrid { keyword_weight, .. } = query.mode {
+            ranked = fuse_rankings([(&ranked, keyword_weight), (&[], 0.0)]);
+        }
+        let ranked = (!ranked.is_empty()).then_some(ranked);
+        Ok(search_hits(candidates, ranked, &query))
+    }
+
+    async fn search_candidates(
+        &self,
+        project: Option<Uuid>,
+        keyword: Option<(&str, usize)>,
+    ) -> Result<(Vec<Candidate>, Ranking), DomainError> {
+        let (rows, scores) = if let Some((query, window)) = keyword {
+            async {
+                let mut client = self.pool().get().await.map_err(TransactionError::from)?;
+                let tx = client.transaction().await.map_err(TransactionError::from)?;
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .await
+                    .map_err(TransactionError::from)?;
+                let rows = tx
+                    .query(VISIBLE_CANDIDATES, &[&project, &INDEX_LIMIT])
+                    .await
+                    .map_err(TransactionError::from)?;
+                let ids: Vec<String> = rows
+                    .iter()
+                    .map(|row| row.get::<_, Uuid>(0).to_string())
+                    .collect();
+                let allowed: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let limit = i64::try_from(window).unwrap_or(i64::MAX);
+                let scores = search_async_in(&tx, &SKILLS, query, limit, &[], Some(&allowed)).await;
+                if scores.is_ok() {
+                    tx.commit().await.map_err(TransactionError::from)?;
+                }
+                // Dropping the transaction after a backend error rolls it back.
+                Ok::<_, Failure>((rows, scores))
+            }
+            .await?
+        } else {
+            let rows = self
+                .pool()
+                .transaction(None, async |tx| -> Result<_, Failure> {
+                    Ok(tx
+                        .query(VISIBLE_CANDIDATES, &[&project, &INDEX_LIMIT])
+                        .await?)
+                })
+                .await?;
+            (rows, Ok(Vec::new()))
+        };
         let candidates = rows
             .into_iter()
             .map(|row| {
@@ -97,8 +217,164 @@ impl Registry {
                 ))
             })
             .collect::<Result<Vec<_>, DomainError>>()?;
-        Ok(rank(candidates, &query))
+        let scores = scores.unwrap_or_else(|_| {
+            keyword.map_or_else(Vec::new, |(query, window)| {
+                fitted_scores(&candidates, query, window)
+            })
+        });
+        let ranked = scores
+            .into_iter()
+            .filter_map(|(id, score)| Some((Uuid::parse_str(&id).ok()?, score)))
+            .collect();
+        Ok((candidates, ranked))
     }
+}
+
+fn validate_query(query: &SearchQuery<'_>) -> Result<(), DomainError> {
+    if query.query.trim().is_empty() {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "Query is required and cannot be empty",
+        ));
+    }
+    if let SearchMode::Hybrid {
+        keyword_weight,
+        embedding_weight,
+    } = query.mode
+        && [keyword_weight, embedding_weight]
+            .iter()
+            .any(|weight| !(0.0..=1.0).contains(weight))
+    {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "Search weights must be between 0 and 1",
+        ));
+    }
+    Ok(())
+}
+
+fn search_hits(
+    candidates: Vec<Candidate>,
+    ranked: Option<Ranking>,
+    query: &SearchQuery<'_>,
+) -> Vec<SearchHit> {
+    let (wanted, window, filtered) = search_window(query);
+    let scored = match ranked {
+        None => rank_local(candidates, query.query),
+        Some(ranked) => {
+            let mut candidates: HashMap<Uuid, Candidate> = candidates
+                .into_iter()
+                .map(|candidate| (candidate.id, candidate))
+                .collect();
+            ranked
+                .into_iter()
+                .filter_map(|(id, score)| {
+                    candidates.remove(&id).map(|candidate| (score, candidate))
+                })
+                .collect()
+        }
+    };
+    scored
+        .into_iter()
+        .take(window)
+        .filter(|(_, candidate)| !filtered || admits(candidate, query))
+        .take(wanted)
+        .filter(|(_, candidate)| query.include_internal || !candidate.internal)
+        .take(query.top_k)
+        .map(|(score, candidate)| SearchHit {
+            skill_id: candidate.id,
+            skill_name: candidate.name,
+            score,
+        })
+        .collect()
+}
+
+async fn embedding_scores(
+    embedder: &impl Embedder,
+    candidates: &[Candidate],
+    query: &str,
+    limit: usize,
+) -> Result<Ranking, DomainError> {
+    if candidates.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let query_vectors = embedder.embed(&[query], EmbeddingIntent::Query).await?;
+    let [query_vector] = query_vectors.as_slice() else {
+        return Err(invalid_embeddings());
+    };
+    if query_vector.is_empty() || query_vector.iter().any(|value| !value.is_finite()) {
+        return Err(invalid_embeddings());
+    }
+    let query_magnitude = magnitude(query_vector);
+    let mut ranked = Vec::new();
+    for batch in candidates.chunks(EMBEDDING_BATCH_SIZE) {
+        let texts: Vec<_> = batch
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        let vectors = embedder.embed(&texts, EmbeddingIntent::Document).await?;
+        if vectors.len() != batch.len() {
+            return Err(invalid_embeddings());
+        }
+        for (candidate, vector) in batch.iter().zip(vectors) {
+            if vector.len() != query_vector.len() || vector.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_embeddings());
+            }
+            let denominator = query_magnitude * magnitude(&vector);
+            if denominator == 0.0 {
+                continue;
+            }
+            let dot: f64 = query_vector
+                .iter()
+                .zip(vector)
+                .map(|(&query_value, value)| f64::from(query_value) * f64::from(value))
+                .sum();
+            if dot > 0.0 {
+                ranked.push((candidate.id, (dot / denominator).min(1.0)));
+            }
+        }
+    }
+    // Stable sort retains the candidate order for equal cosine scores.
+    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    ranked.truncate(limit);
+    Ok(ranked)
+}
+
+fn invalid_embeddings() -> DomainError {
+    DomainError::new(
+        DomainErrorClass::Internal,
+        "Embedding service returned invalid vectors",
+    )
+}
+
+fn magnitude(vector: &[f32]) -> f64 {
+    vector
+        .iter()
+        .map(|&value| f64::from(value).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn fuse_rankings(rankings: [(&[RankedSkill], f64); 2]) -> Ranking {
+    let active = rankings.iter().filter(|(ranking, _)| !ranking.is_empty());
+    let total_weight: f64 = active.clone().map(|(_, weight)| weight).sum();
+    let active_count = active.clone().count();
+    let mut combined = HashMap::new();
+    for (ranking, weight) in active {
+        let weight = if total_weight > 0.0 {
+            weight / total_weight
+        } else {
+            1.0 / active_count as f64
+        };
+        for (index, &(id, _)) in ranking.iter().enumerate() {
+            let rank = index as f64 + 1.0;
+            let score = (RRF_RANK_CONSTANT + 1.0) / (RRF_RANK_CONSTANT + rank);
+            *combined.entry(id).or_insert(0.0) += weight * score;
+        }
+    }
+    let mut ranked: Ranking = combined.into_iter().collect();
+    ranked.sort_unstable_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
+    ranked
 }
 
 fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Candidate {
@@ -127,7 +403,7 @@ fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Can
     };
     Candidate {
         id,
-        text: text.to_lowercase(),
+        text,
         name,
         category,
         tags,
@@ -135,10 +411,9 @@ fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Can
     }
 }
 
-/// Python's pipeline: score and order, apply the category, tag and name filters over
-/// an over-fetch, then drop internal skills over a second over-fetch.
-fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
-    let lowered = query.query.to_lowercase();
+/// Rank local keyword matches with Python's lexical tie break.
+fn rank_local(candidates: Vec<Candidate>, query: &str) -> Vec<(f64, Candidate)> {
+    let lowered = query.to_lowercase();
     let terms: Vec<String> = lowered
         .replace('-', " ")
         .split_whitespace()
@@ -157,6 +432,25 @@ fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
+    scored
+}
+
+fn fitted_scores(candidates: &[Candidate], query: &str, limit: usize) -> Vec<(String, f64)> {
+    let items: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.id.to_string(), candidate.text.as_str()))
+        .collect();
+    let items: Vec<_> = items
+        .iter()
+        .map(|(id, text)| (id.as_str(), *text))
+        .collect();
+    let mut index = FittedIndex::default();
+    index.fit(&items);
+    index.search(query, limit)
+}
+
+/// Over-fetch first for internal skills and again for category, tag and name filters.
+fn search_window(query: &SearchQuery<'_>) -> (usize, usize, bool) {
     let wanted = if query.include_internal {
         query.top_k
     } else {
@@ -172,26 +466,15 @@ fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
     } else {
         wanted
     };
-    scored
-        .into_iter()
-        .take(window)
-        .filter(|(_, candidate)| !filtered || admits(candidate, query))
-        .take(wanted)
-        .filter(|(_, candidate)| query.include_internal || !candidate.internal)
-        .take(query.top_k)
-        .map(|(score, candidate)| SearchHit {
-            skill_id: candidate.id,
-            skill_name: candidate.name,
-            score,
-        })
-        .collect()
+    (wanted, window, filtered)
 }
 
 /// Python's local scorer: term coverage, name coverage, and the whole query.
 fn score(candidate: &Candidate, terms: &[String], lowered: &str) -> Option<f64> {
+    let text = candidate.text.to_lowercase();
     let matched = terms
         .iter()
-        .filter(|term| candidate.text.contains(term.as_str()))
+        .filter(|term| text.contains(term.as_str()))
         .count();
     if terms.is_empty() || matched == 0 {
         return None;
@@ -202,11 +485,7 @@ fn score(candidate: &Candidate, terms: &[String], lowered: &str) -> Option<f64> 
         .filter(|term| name.contains(term.as_str()))
         .count();
     let total = terms.len() as f64;
-    let whole = if candidate.text.contains(lowered) {
-        0.1
-    } else {
-        0.0
-    };
+    let whole = if text.contains(lowered) { 0.1 } else { 0.0 };
     Some((0.75 * (matched as f64 / total) + 0.15 * (named as f64 / total) + whole).min(1.0))
 }
 

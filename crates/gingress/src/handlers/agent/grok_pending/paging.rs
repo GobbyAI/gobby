@@ -61,13 +61,20 @@ pub fn stage_component(
         if pages.is_empty() {
             return Err(ContextError::Unpageable("pending context".to_owned()));
         }
-        pieces.extend(pages);
+        let is_plan_contributor = component
+            .plan_directive
+            .as_deref()
+            .is_some_and(|directive| PendingComponent::is_plan_contributor(part, body, directive));
+        if is_plan_contributor && pages.len() != 1 {
+            return Err(ContextError::Unpageable("plan directive".to_owned()));
+        }
+        pieces.extend(pages.into_iter().map(|piece| (piece, is_plan_contributor)));
     }
     let total = pieces.len();
     Ok(pieces
         .into_iter()
         .enumerate()
-        .map(|(index, piece)| {
+        .map(|(index, (piece, is_plan_contributor))| {
             let number = index + 1;
             let id = if total == 1 {
                 component.id.clone()
@@ -94,6 +101,13 @@ pub fn stage_component(
                 } else {
                     Default::default()
                 },
+                // The final page keeps the marker so its flag can be rechecked
+                // even after the directive page has been acknowledged.
+                plan_directive: if is_plan_contributor || number == total {
+                    component.plan_directive.clone()
+                } else {
+                    None
+                },
             }
         })
         .collect())
@@ -106,6 +120,8 @@ struct BudgetView<'a> {
     message_ids: &'a [String],
     #[serde(skip_serializing_if = "Map::is_empty")]
     staged_effects: &'a Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_directive: Option<&'a str>,
 }
 
 fn budget_size(component: &PendingComponent) -> Result<usize, ContextError> {
@@ -114,6 +130,7 @@ fn budget_size(component: &PendingComponent) -> Result<usize, ContextError> {
         text: &component.text,
         message_ids: &component.message_ids,
         staged_effects: &component.staged_effects,
+        plan_directive: component.plan_directive.as_deref(),
     })
     .map(|bytes| bytes.len())
     .map_err(|_| ContextError::Effect("invalid pending context budget".to_owned()))

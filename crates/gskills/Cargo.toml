@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 fancy-regex = "=0.11.0"
-gobby-core = { path = "../gcore", features = ["route-family"] }
+gobby-core = { path = "../gcore", features = ["route-family", "search"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 rustix = { version = "=1.1.4", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }

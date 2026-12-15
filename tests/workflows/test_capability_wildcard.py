@@ -65,6 +65,12 @@ def test_wildcard_caller_is_admitted_by_any_spawner_requirement() -> None:
     assert _body().admits_spawner([])
 
 
+def test_spawner_guard_admits_a_caller_holding_any_listed_capability() -> None:
+    target = _body(spawner_capabilities=["synthetic_guard_a", "synthetic_guard_b"])
+    assert target.admits_spawner(["synthetic_guard_b"])
+    assert not target.admits_spawner(["synthetic_unlisted"])
+
+
 def test_wildcard_caller_contains_every_target() -> None:
     assert capabilities_contain([ALL_CAPABILITIES], ["stop_any_seat", "send_keys"])
     assert capabilities_contain([ALL_CAPABILITIES], [ALL_CAPABILITIES])

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::*;
+use crate::adapters::grok::GrokAdapter;
 use crate::handlers::agent::grok_pending::state::BRIEFING_VARIABLE;
 use crate::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 
@@ -136,12 +137,30 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
             assert_eq!(queued["unrelated"], true);
 
             let mut tool = event(HookEventType::BeforeTool, "live-tool");
+            let adapter = GrokAdapter::new(EpochScope::Local);
+            let unexpected_effect = |effect| Err(format!("unexpected paging effect: {effect:?}"));
             let mut denied = HookResponse {
                 decision: HookDecision::Deny,
                 ..HookResponse::default()
             };
             owner.flush_response(&mut tool, &mut denied).await?;
             assert!(denied.context.is_none());
+            let refused = adapter
+                .render_with_context(
+                    "pre_tool_use",
+                    &denied,
+                    None,
+                    ADDITIONAL_CONTEXT_LIMIT,
+                    unexpected_effect,
+                )
+                .expect("render the denied response without paging");
+            assert_eq!(refused["decision"], "deny");
+            assert!(
+                refused
+                    .get("hookSpecificOutput")
+                    .and_then(|output| output.get("additionalContext"))
+                    .is_none()
+            );
             assert_eq!(variables(&pool).await?, queued);
 
             let mut allowed = HookResponse::default();
@@ -151,6 +170,24 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
                     .context
                     .as_deref()
                     .is_some_and(|text| text.contains("queued context"))
+            );
+            let rendered = adapter
+                .render_with_context(
+                    "pre_tool_use",
+                    &allowed,
+                    None,
+                    ADDITIONAL_CONTEXT_LIMIT,
+                    unexpected_effect,
+                )
+                .expect("frame the staged page without paging it again");
+            assert_eq!(rendered["continue"], true);
+            assert_eq!(
+                rendered["hookSpecificOutput"]["hookEventName"],
+                "pre_tool_use"
+            );
+            assert_eq!(
+                rendered["hookSpecificOutput"]["additionalContext"].as_str(),
+                allowed.context.as_deref(),
             );
             assert_eq!(
                 allowed.metadata[STAGED_EFFECTS]["grok_context_ids"],
@@ -184,4 +221,153 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
             assert_eq!(variables(&pool).await?, malformed);
             Ok(())
         })
+}
+
+const DIRECTIVE: &str = "Load the fixture plan guide.";
+
+#[test]
+fn grok_plan_filter_preserves_other_contributors_and_effects() -> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-ingress-grok-plan-filter-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let owner = GrokPendingOwner::new(&pool);
+            for (plan_mode, delivered, count) in
+                [(false, false, 1), (true, false, 2), (true, true, 1)]
+            {
+                let state = json!({
+                    "plan_mode": plan_mode,
+                    "plan_skill_directive_delivered": delivered,
+                    "unrelated": true,
+                    (BRIEFING_VARIABLE): [
+                        {
+                            "id": "mixed",
+                            "text": format!("{DIRECTIVE}\n\nKeep the notes.\n\n{DIRECTIVE}"),
+                            "parts": [
+                                ["skill:fixture-plan-guide", DIRECTIVE],
+                                ["notes", "Keep the notes."],
+                                ["quoted text", DIRECTIVE]
+                            ],
+                            "plan_directive": DIRECTIVE,
+                            "staged_effects": {"session_variables": {
+                                "plan_skill_directive_delivered": true, "other": "kept"
+                            }}
+                        },
+                        {
+                            "id": "duplicate",
+                            "text": DIRECTIVE,
+                            "parts": [["skill:fixture-plan-guide", DIRECTIVE]],
+                            "plan_directive": DIRECTIVE,
+                            "message_ids": ["fixture-message"],
+                            "staged_effects": {"session_variables": {
+                                "plan_skill_directive_delivered": true, "effect_only": true
+                            }}
+                        }
+                    ]
+                });
+                pool.get()
+                    .await?
+                    .execute(
+                        "UPDATE session_variables SET variables = $2 WHERE session_id = $1::text::uuid",
+                        &[&SESSION, &state],
+                    )
+                    .await?;
+                let mut tool = event(HookEventType::BeforeTool, "live-plan-filter");
+                let mut response = HookResponse::default();
+                owner.flush_response(&mut tool, &mut response).await?;
+                let text = response.context.as_deref().unwrap_or_default();
+                assert_eq!(text.matches(DIRECTIVE).count(), count);
+                let notes = text.find("Keep the notes.").expect("other context survives");
+                let quote = text.rfind(DIRECTIVE).expect("quoted context survives");
+                assert!(notes < quote, "quoted contributor must remain after the notes");
+                if plan_mode && !delivered {
+                    let skill = text.find(DIRECTIVE).expect("fresh directive is delivered");
+                    assert!(skill < notes, "tagged directive must remain before the notes");
+                }
+                let effects = &response.metadata[STAGED_EFFECTS];
+                let updates = &effects["session_variables"];
+                assert_eq!(updates["other"], "kept");
+                assert_eq!(updates["effect_only"], true);
+                assert_eq!(effects["pending_message_ids"], json!(["fixture-message"]));
+                assert_eq!(
+                    updates.get("plan_skill_directive_delivered"),
+                    (plan_mode && !delivered).then_some(&Value::Bool(true))
+                );
+                let stored = variables(&pool).await?;
+                assert_eq!(stored["plan_mode"], plan_mode);
+                assert_eq!(stored["plan_skill_directive_delivered"], delivered);
+                assert_eq!(stored["unrelated"], true);
+            }
+            Ok(())
+        })
+}
+
+#[test]
+fn grok_plan_filter_rechecks_final_effect_after_directive_page_ack() -> anyhow::Result<()> {
+    let session = Uuid::parse_str(SESSION)?;
+    let tool = event(HookEventType::BeforeTool, "live-final-plan-page");
+    for plan_mode in [false, true] {
+        let mut variables = Map::new();
+        variables.insert("plan_mode".into(), json!(plan_mode));
+        variables.insert(
+            BRIEFING_VARIABLE.into(),
+            json!([{
+                "id": "page:6:prompt:2:2",
+                "text": "Final payload.",
+                "parts": [["notes", "Final payload."]],
+                "plan_directive": DIRECTIVE,
+                "staged_effects": {"session_variables": {
+                    "plan_skill_directive_delivered": true,
+                    "final_effect": "kept"
+                }}
+            }]),
+        );
+        let mut response = HookResponse::default();
+        assert!(prepare_response(
+            &mut variables,
+            &tool,
+            &mut response,
+            session,
+            false
+        )?);
+        let effects = &response.metadata[STAGED_EFFECTS];
+        assert_eq!(effects["grok_context_ids"], json!(["page:6:prompt:2:2"]));
+        let updates = &effects["session_variables"];
+        assert_eq!(updates["final_effect"], "kept");
+        assert_eq!(
+            updates.get("plan_skill_directive_delivered"),
+            plan_mode.then_some(&Value::Bool(true))
+        );
+    }
+    let component: PendingComponent = serde_json::from_value(json!({
+        "id": "prompt",
+        "text": format!("{DIRECTIVE}\n\nFinal payload."),
+        "parts": [["skill:fixture-plan-guide", DIRECTIVE], ["notes", "Final payload."]],
+        "plan_directive": DIRECTIVE,
+        "staged_effects": {"session_variables": {"plan_skill_directive_delivered": true}}
+    }))?;
+    let pages = super::super::paging::stage_component(
+        &component,
+        ADDITIONAL_CONTEXT_LIMIT,
+        split_context_piece,
+    )?;
+    let [directive_page, final_page] = pages.as_slice() else {
+        panic!("expected the directive and its final effect on separate pages");
+    };
+    assert_eq!(directive_page.text, DIRECTIVE);
+    assert_eq!(final_page.text, "Final payload.");
+    assert!(directive_page.staged_effects.is_empty());
+    assert_eq!(final_page.staged_effects, component.staged_effects);
+    assert_eq!(directive_page.plan_directive.as_deref(), Some(DIRECTIVE));
+    assert_eq!(final_page.plan_directive.as_deref(), Some(DIRECTIVE));
+    Ok(())
 }

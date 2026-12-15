@@ -18,7 +18,9 @@ use super::super::eval_context::{TaskProjection, project_target_task};
 use super::super::native_driver::{LifecycleContext, PassMode, PassRunner};
 use super::super::pass::{BlockGate, DeferredProxyHook};
 use super::state::State;
-use super::{EnforcementDenial, EnforcementInput, ProxyHooks, ProxyResult, ToolEnforcement};
+use super::{
+    EnforcementDenial, EnforcementInput, ProxyContext, ProxyHooks, ProxyResult, ToolEnforcement,
+};
 
 pub(super) enum Recheck {
     /// Neither a rewrite nor a proxy change: the first pass stands.
@@ -67,7 +69,13 @@ impl Rewrite<'_> {
         }
 
         // core.py:717-744.
-        let proxy_changed = match self.proxies.run(proxy_hooks, data).await? {
+        let context = ProxyContext {
+            source: self.context.event.source,
+            cwd: self.context.event.cwd.as_deref(),
+            node_origin: pass.node_origin(),
+            deadline: self.context.deadline,
+        };
+        let proxy_changed = match self.proxies.run(proxy_hooks, data, context).await? {
             ProxyResult::Unchanged => false,
             ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(response)),
             ProxyResult::Changed(tool_input) => {
@@ -116,6 +124,7 @@ impl Rewrite<'_> {
             )
             .await?;
         state.absorb(replay.eager_changes);
+        state.receipt_variables.extend(replay.receipt_variables);
         Ok(Recheck::Replayed(replay.gates))
     }
 

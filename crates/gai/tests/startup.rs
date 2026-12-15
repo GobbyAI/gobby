@@ -2,29 +2,90 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use bytes::Bytes;
-use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::llm::startup::schedule;
+use gobby_ai::{AiFamily, AiState};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::{
+    ActivationEntry, StopMode, activate_families, deactivate_families,
+};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
     PublishRefused, StartupRecorder, config_channel,
 };
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+use tower_service::Service;
+
+#[path = "startup/composition.rs"]
+mod composition;
 
 const BASE: &str = "http://127.0.0.1:9/v1";
 const LMS: &str = "http://127.0.0.1:1234/v1";
+
+#[tokio::test]
+async fn ai_family_owns_generation_only_during_native_activation() {
+    static FAMILY: OnceLock<AiFamily> = OnceLock::new();
+    let host = Host::new(Health::Ready, false);
+    let family: &'static dyn RouteFamily<()> =
+        FAMILY.get_or_init(|| AiFamily::new(state(None, host.clone())));
+    let ctx = FamilyContext::unconfigured();
+    let budget = Duration::from_secs(1);
+    let (parts, body) = Request::post("/api/llm/generate")
+        .body(Body::from("{}"))
+        .expect("synthetic generation request")
+        .into_parts();
+
+    assert_eq!(family.name(), "ai");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    assert!(!family.claims(&parts), "the constructed owner is inert");
+    for backend in [RouteBackend::Proxy, RouteBackend::Compare] {
+        activate_families(&[ActivationEntry { family, backend }], &ctx, budget)
+            .await
+            .expect("non-native lifecycle succeeds");
+        assert!(!family.claims(&parts), "only Native owns the effectful row");
+    }
+
+    let native = [ActivationEntry {
+        family,
+        backend: RouteBackend::Native,
+    }];
+    activate_families(&native, &ctx, budget)
+        .await
+        .expect("native lifecycle succeeds");
+    assert!(family.claims(&parts), "Native claims its generation row");
+    let (other, _) = Request::post("/api/embeddings/switch")
+        .body(Body::empty())
+        .expect("synthetic neighboring route")
+        .into_parts();
+    assert!(!family.claims(&other), "the switch is a separate family");
+
+    let mut router = family.router();
+    let response = router
+        .call(Request::from_parts(parts.clone(), body))
+        .await
+        .expect("native family route replies");
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    assert!(host.commands.lock().unwrap().is_empty());
+
+    let failures = deactivate_families(&native, StopMode::Stop, Instant::now() + budget).await;
+    assert!(failures.is_empty(), "native teardown succeeds");
+    assert!(!family.claims(&parts), "teardown releases generation");
+}
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<(String, String, String)>>);

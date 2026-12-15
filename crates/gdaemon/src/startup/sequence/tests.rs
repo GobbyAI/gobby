@@ -266,23 +266,20 @@ impl Rig {
         }
     }
 
-    /// Runs `before_bind` for `form` and `mode` over this rig's fakes and `content`.
+    /// Runs `before_bind` for `form` over this rig's fakes and `content`.
     async fn start_with<K: ContentPhase>(
         &self,
         form: StartForm,
-        mode: RunnerMode,
         family: &'static Hooked,
         content: &K,
     ) -> anyhow::Result<StartOutcome> {
-        self.start_over(form, mode, self.inputs(family), content)
-            .await
+        self.start_over(form, self.inputs(family), content).await
     }
 
-    /// Runs `before_bind` for `form` and `mode` over this rig's fakes, `prepare` and `content`.
+    /// Runs `before_bind` for `form` over this rig's fakes, `prepare` and `content`.
     async fn start_over<K: ContentPhase>(
         &self,
         form: StartForm,
-        mode: RunnerMode,
         prepare: PrepareInputs,
         content: &K,
     ) -> anyhow::Result<StartOutcome> {
@@ -290,7 +287,6 @@ impl Rig {
         before_bind(
             form,
             BeforeBind {
-                mode,
                 hub: &self.hub,
                 config: &self.reader,
                 probes: &self.probes,
@@ -306,10 +302,9 @@ impl Rig {
     async fn start(
         &self,
         form: StartForm,
-        mode: RunnerMode,
         family: &'static Hooked,
     ) -> anyhow::Result<StartOutcome> {
-        self.start_with(form, mode, family, &self.content).await
+        self.start_with(form, family, &self.content).await
     }
 }
 
@@ -335,30 +330,11 @@ fn body() -> Value {
 }
 
 #[tokio::test(start_paused = true)]
-async fn python_mode_start_reads_no_config() {
-    let mut rig = Rig::new();
-    rig.reader.fails = true;
-    let family = rig.family(passes);
-
-    let result = rig
-        .start(StartForm::Worker, RunnerMode::Python, family)
-        .await;
-
-    assert_eq!(rig.reader.reads.load(Ordering::SeqCst), 0, "no config read");
-    assert_eq!(rig.probes.calls.load(Ordering::SeqCst), 0, "no probe");
-    assert!(
-        matches!(result, Ok(StartOutcome::Admitted(_))),
-        "a Python-mode start is admitted: {}",
-        describe(&result)
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn rust_mode_worker_start_runs_readiness_once_before_prepare() {
     let rig = Rig::new();
     let family = rig.family(passes);
 
-    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+    let result = rig.start(StartForm::Worker, family).await;
 
     assert_eq!(
         rig.log.entries(),
@@ -374,7 +350,7 @@ async fn rust_mode_readiness_failure_exits_and_prepares_nothing() {
     rig.probes.passes = false;
     let family = rig.family(passes);
 
-    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+    let result = rig.start(StartForm::Worker, family).await;
 
     assert_eq!(
         result.as_ref().err().map(ToString::to_string).as_deref(),
@@ -394,9 +370,7 @@ async fn no_worker_runs_hub_config_readiness_content_then_start_hooks() {
     let rig = Rig::new();
     let family = rig.family(passes);
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     assert_eq!(
         rig.log.entries(),
@@ -428,9 +402,7 @@ async fn start_hook_runs_after_hub_and_content_and_records_steps() {
         Ok(())
     });
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     let log = rig.log.entries();
     let position = |name: &str| log.iter().position(|entry| entry == name);
@@ -468,9 +440,7 @@ async fn hub_refusal_skips_readiness_content_and_hooks() {
     });
     let family = rig.family(passes);
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     assert_eq!(
         describe(&result),
@@ -482,9 +452,7 @@ async fn hub_refusal_skips_readiness_content_and_hooks() {
     let rig = Rig::scripted(|| HubOutcome::Refused(HubRefusal::NoSoleUser { found: 2 }));
     let family = rig.family(passes);
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     assert_eq!(describe(&result), format!("Refused({TWO_USERS})"));
     assert_eq!(rig.log.entries(), entries(&["hub"]));
@@ -495,9 +463,7 @@ async fn hub_exit_is_an_error() {
     let rig = Rig::scripted(|| HubOutcome::Exit(anyhow::anyhow!("fixture hub step exit")));
     let family = rig.family(passes);
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     assert!(
         result.is_err(),
@@ -518,9 +484,7 @@ async fn machine_ownership_conflict_exits() {
     });
     let family = rig.family(passes);
 
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Python, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
 
     assert_eq!(
         result.as_ref().err().map(ToString::to_string).as_deref(),
@@ -546,9 +510,7 @@ async fn content_steps_run_in_list_order() {
     };
     let content = NativeContentSteps(vec![step(rig.log.clone(), "a"), step(rig.log.clone(), "b")]);
 
-    let result = rig
-        .start_with(StartForm::NoWorker, RunnerMode::Python, family, &content)
-        .await;
+    let result = rig.start_with(StartForm::NoWorker, family, &content).await;
 
     assert_eq!(
         rig.log.entries(),
@@ -572,7 +534,7 @@ async fn epoch_is_read_before_any_start_hook() {
             Ok(())
         });
 
-        let result = rig.start(form, RunnerMode::Python, family).await;
+        let result = rig.start(form, family).await;
 
         assert!(
             rig.log.entries().contains(&"epoch reads 1".to_owned()),
@@ -595,11 +557,14 @@ async fn fatal_hook_refuses_or_exits_as_its_form_says() {
                 })
             });
 
-            let result = rig.start(form, RunnerMode::Python, family).await;
+            let result = rig.start(form, family).await;
 
             if relaunch_could_clear {
-                assert!(
-                    result.is_err(),
+                assert_eq!(
+                    result.as_ref().err().map(ToString::to_string),
+                    Some(format!(
+                        "family {FAMILY} failed to start: the fixture refuses to start"
+                    )),
                     "{form:?}: a fatal hook a relaunch could clear exits: {}",
                     describe(&result)
                 );
@@ -625,7 +590,7 @@ async fn a_refused_hook_refuses_with_its_public_reason() {
             })
         });
 
-        let result = rig.start(form, RunnerMode::Python, family).await;
+        let result = rig.start(form, family).await;
 
         assert_eq!(
             describe(&result),
@@ -661,9 +626,7 @@ async fn the_start_form_reaches_the_family_context() {
             prepare.routes = BTreeMap::from([(FAMILY.to_owned(), backend)]);
             prepare.extensions.insert(other);
 
-            let result = rig
-                .start_over(form, RunnerMode::Python, prepare, &rig.content)
-                .await;
+            let result = rig.start_over(form, prepare, &rig.content).await;
 
             let in_context = match &result {
                 Ok(StartOutcome::Admitted(families)) => {
@@ -696,7 +659,7 @@ async fn before_bind_runs_no_gate() {
         let rig = Rig::new();
         let family = rig.family(passes);
 
-        let result = rig.start(form, RunnerMode::Rust, family).await;
+        let result = rig.start(form, family).await;
 
         assert!(
             matches!(result, Ok(StartOutcome::Admitted(_))),
@@ -729,7 +692,7 @@ async fn schema_refusal_leaves_predecessor_backends_alive() {
     });
     let family = rig.family(passes);
 
-    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+    let result = rig.start(StartForm::Worker, family).await;
 
     assert_eq!(
         describe(&result),
@@ -744,23 +707,10 @@ async fn schema_refusal_leaves_predecessor_backends_alive() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn python_mode_and_no_worker_form_run_no_worker_verify() {
+async fn no_worker_form_runs_no_separate_verify() {
     let rig = Rig::new();
     let family = rig.family(passes);
-    let result = rig
-        .start(StartForm::Worker, RunnerMode::Python, family)
-        .await;
-    assert!(
-        !rig.log.entries().contains(&"verify".to_owned()),
-        "a Python-mode worker start verifies nothing itself: {}",
-        describe(&result)
-    );
-
-    let rig = Rig::new();
-    let family = rig.family(passes);
-    let result = rig
-        .start(StartForm::NoWorker, RunnerMode::Rust, family)
-        .await;
+    let result = rig.start(StartForm::NoWorker, family).await;
     assert!(
         !rig.log.entries().contains(&"verify".to_owned()),
         "the no-worker hub step verifies; no separate verify runs: {}",
@@ -779,7 +729,7 @@ async fn break_glass_written_in_both_rust_arms() {
         let rig = Rig::new();
         let family = rig.family(passes);
 
-        let result = rig.start(form, RunnerMode::Rust, family).await;
+        let result = rig.start(form, family).await;
 
         assert!(
             matches!(result, Ok(StartOutcome::Admitted(_))),
@@ -815,12 +765,7 @@ async fn break_glass_failure_refuses_start() {
         let home = blocker.join("home");
 
         let result = rig
-            .start_over(
-                form,
-                RunnerMode::Rust,
-                rig.inputs_at(family, home),
-                &rig.content,
-            )
+            .start_over(form, rig.inputs_at(family, home), &rig.content)
             .await;
 
         assert_eq!(
@@ -836,30 +781,6 @@ async fn break_glass_failure_refuses_start() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn python_mode_writes_nothing() {
-    for form in [StartForm::Worker, StartForm::NoWorker] {
-        let rig = Rig::new();
-        let family = rig.family(passes);
-
-        let result = rig.start(form, RunnerMode::Python, family).await;
-
-        assert!(
-            matches!(result, Ok(StartOutcome::Admitted(_))),
-            "{form:?}: the Python-mode start is admitted: {}",
-            describe(&result)
-        );
-        assert!(
-            !credential_written(rig.home.path()),
-            "{form:?}: a Python-mode start writes no credential; Python writes its own"
-        );
-        assert!(
-            !capability_signing_key_path(rig.home.path()).exists(),
-            "{form:?}: a Python-mode start creates no signing key; Python creates its own"
-        );
-    }
-}
-
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn signing_key_is_created_once_in_both_rust_arms() {
@@ -870,7 +791,7 @@ async fn signing_key_is_created_once_in_both_rust_arms() {
         let path = capability_signing_key_path(rig.home.path());
         let mut keys = Vec::new();
         for _ in 0..2 {
-            let result = rig.start(form, RunnerMode::Rust, rig.family(passes)).await;
+            let result = rig.start(form, rig.family(passes)).await;
             assert!(
                 matches!(result, Ok(StartOutcome::Admitted(_))),
                 "{form:?}: the Rust start is admitted: {}",
@@ -895,7 +816,7 @@ async fn unusable_signing_key_does_not_stop_the_start() {
         let path = capability_signing_key_path(rig.home.path());
         std::fs::create_dir(&path).expect("a directory where the key belongs");
 
-        let result = rig.start(form, RunnerMode::Rust, rig.family(passes)).await;
+        let result = rig.start(form, rig.family(passes)).await;
 
         assert!(
             matches!(result, Ok(StartOutcome::Admitted(_))),

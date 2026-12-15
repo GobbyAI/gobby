@@ -19,7 +19,7 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
-use super::eval_context::{ProjectRecord, RuleConfig};
+use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
@@ -28,6 +28,7 @@ use super::pass::{
 };
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::helpers::sessions::HelperQueries;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
@@ -42,9 +43,13 @@ use crate::templates::Templates;
 
 mod base_merge;
 mod hub_store;
+mod ownership;
 mod project;
+mod project_path;
+mod release_bounds;
+mod root_cache;
 
-pub use hub_store::HubDriverStore;
+pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
@@ -83,7 +88,7 @@ pub struct OwnershipHost<'a> {
 pub enum ReleaseError {
     /// The release transaction failed in the database.
     Database,
-    /// The pool or the delivery deadline ran out before the release committed.
+    /// The pool, a release bound or the delivery deadline ran out before the release committed.
     TimedOut,
 }
 
@@ -97,6 +102,12 @@ pub trait PassRunner: Send {
     /// Lend the delivery's checkout helpers to the step check.
     fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
         None
+    }
+
+    /// Whether the delivery came from a node's checkout. A runner that cannot tell answers yes,
+    /// so its proxy hooks leave the command unchanged.
+    fn node_origin(&mut self) -> bool {
+        true
     }
 
     /// Read the admitted project.
@@ -183,6 +194,18 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Read `project`'s checkout rows on the machine `origin` admits: this hub's own for a
+    /// local delivery, the node's for a remote one. `overlay` names the worktree root whose
+    /// registered spelling is wanted. A missing row answers `None`.
+    fn checkout_roots<'a>(
+        &'a self,
+        _origin: EpochScope,
+        _project_id: Uuid,
+        _overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async { Ok(CheckoutRoots::default()) })
+    }
+
     /// Read a project's name and this machine's checkout root.
     fn project(&self, _project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(async { Ok(None) })
@@ -198,11 +221,14 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried, and the
-    /// first store error is answered after the last.
+    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried under
+    /// `bounds` cut to the time left before `deadline`, and the first store error is answered
+    /// after the last.
     fn release_clean_ledger<'a>(
         &'a self,
         _releases: &'a [CleanLedgerRelease],
+        _bounds: ReleaseBounds,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async { Ok(()) })
     }
@@ -233,6 +259,16 @@ pub struct BaseMergeBranches {
     pub landing: String,
 }
 
+/// One project's registered checkout rows on the admitted machine (project_checkouts.py:363-423).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckoutRoots {
+    /// The primary checkout row's root (`require_root`).
+    pub primary: Option<String>,
+    /// The registered worktree or clone spelling matching the named overlay
+    /// (`_registered_operation_overlay`).
+    pub overlay: Option<String>,
+}
+
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
 
@@ -244,6 +280,7 @@ pub struct NativeRuleDriver<S, T> {
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
     rule_config: ReadRuleConfig,
+    roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -266,6 +303,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             lifecycle,
             open_node_checkout: None,
             rule_config: Box::new(RuleConfig::default),
+            roots: Mutex::default(),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
@@ -297,15 +335,21 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         sessions.entry(session_id).or_default().clone()
     }
 
-    async fn admitted(
-        &self,
-        event: &HookEvent,
-        session_id: Option<Uuid>,
-        project: PassProject,
-        checkout_origin: EpochScope,
-        tool_classes: &ToolClassPolicy,
-        deadline: Instant,
-    ) -> Result<DriverOutcome, DriverError> {
+    async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
+        let DriverInput {
+            event,
+            session_id,
+            project,
+            checkout_origin,
+            tool_classes,
+            deadline,
+            admission,
+            ownership,
+            session_queries,
+        } = input;
+        // Dropped with this future: on completion, error, the caller's deadline or cancel.
+        let _release = Release(admission);
+        let event: &HookEvent = event;
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
@@ -339,18 +383,38 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         }
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
+        let config = (self.rule_config)();
         let local_checkout = LocalCheckout::default();
         let mut node_checkout = DeliveryNode(match checkout_origin {
             EpochScope::Local => None,
             EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
         });
+        let root = project_path::worktree_root(
+            &self.roots,
+            config.checkout_root_cache_max_entries,
+            &mut node_checkout,
+            checkout_origin,
+            event,
+            deadline,
+        )
+        .await;
         let mut checkout = CheckoutReads::new(
             checkout_origin,
             event.cwd.as_deref().unwrap_or_default(),
             &local_checkout,
             &mut node_checkout,
         );
-        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
+        let resolved_path =
+            project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
+                .await?;
+        let prepared = prepare_event(
+            &mut checkout,
+            event,
+            session_id,
+            can_rewrite_input,
+            resolved_path,
+        )?;
+        let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
@@ -377,7 +441,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             .await
             .is_some();
         }
-        let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
             session_id,
@@ -407,6 +470,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             blocked_tool: String::new(),
             audit_step: None,
             refused_rule: None,
+            ownership,
+            session_queries: session_queries
+                .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+            release_bounds: config.release_bounds,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -516,26 +583,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let DriverInput {
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-                admission,
-            } = input;
-            let _release = Release(admission);
-            let event: &HookEvent = event;
-            let bounded = self.admitted(
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-            );
-            tokio::time::timeout_at(deadline.into(), bounded)
+            let deadline = input.deadline;
+            tokio::time::timeout_at(deadline.into(), self.admitted(input))
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))
         })
@@ -565,14 +614,30 @@ struct Runner<'d, S, T> {
     audit_step: Option<Value>,
     /// The agent or step check that refused the call.
     refused_rule: Option<&'static str>,
+    /// The delivery's ownership reads, when its caller supplied them.
+    ownership: Option<ownership::LentOwnership<'d>>,
+    /// The delivery's session reads, when its caller supplied them.
+    session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
+    /// The configured release bounds, cut to the deadline before each owner's release.
+    release_bounds: ReleaseBounds,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+        let checkout = &mut self.checkout;
+        let host = self.ownership.as_ref().map(|lent| lent.host(checkout));
+        Box::pin(async move { host })
+    }
+
     fn authored_merge_head(&mut self, cwd: &Path) -> Option<String> {
         let head = checkout_revision(&mut self.checkout, cwd, "HEAD^{commit}", self.deadline)?;
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn node_origin(&mut self) -> bool {
+        self.checkout.node_origin()
     }
 
     fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
@@ -597,7 +662,9 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         &'a mut self,
         releases: &'a [CleanLedgerRelease],
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
-        self.driver.store.release_clean_ledger(releases)
+        self.driver
+            .store
+            .release_clean_ledger(releases, self.release_bounds, self.deadline)
     }
 
     fn refused(
@@ -687,7 +754,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
-                        session_queries: None,
+                        session_queries: self
+                            .session_queries
+                            .as_deref_mut()
+                            .map(|queries| queries as &mut (dyn HelperQueries + Send)),
                         task_queries: None,
                     },
                     Some(&mut self.allow_evaluations),
@@ -704,19 +774,26 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
 }
 
 /// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
-/// core.py:259-278). The verified session id replaces any id that came with the event.
+/// core.py:259-278). The verified session id replaces any id that came with the event, and a
+/// resolved project path replaces the metadata's (hook_project_path.py:62-63).
 fn prepare_event(
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     event: &HookEvent,
     session_id: Option<Uuid>,
     can_rewrite_input: bool,
+    project_path: Option<String>,
 ) -> Result<HookEvent, DriverError> {
     let mut prepared = event.clone();
+    if let Some(path) = project_path {
+        prepared
+            .metadata
+            .insert("project_path".into(), Value::String(path));
+    }
     prepared
         .data
         .entry("cwd")
         .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
-    if let Some(Value::String(path)) = event.metadata.get("project_path")
+    if let Some(Value::String(path)) = prepared.metadata.get("project_path")
         && !path.is_empty()
     {
         prepared

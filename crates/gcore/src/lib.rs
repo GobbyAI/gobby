@@ -32,6 +32,8 @@ pub mod deployment;
 #[cfg(unix)]
 pub mod descriptor_seal;
 pub mod durable_file;
+#[cfg(feature = "postgres-pool")]
+pub mod embedding_generation;
 pub mod files_home;
 pub mod grant;
 #[cfg(unix)]
@@ -104,6 +106,8 @@ pub mod project_fence;
 #[cfg(feature = "postgres-pool")]
 pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]
+pub mod session_skills;
+#[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 
 #[cfg(feature = "postgres")]
@@ -140,6 +144,8 @@ pub mod recovery_step;
 pub mod route_family;
 #[cfg(feature = "route-family")]
 pub mod session_ref;
+#[cfg(feature = "route-family")]
+pub mod voice;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;

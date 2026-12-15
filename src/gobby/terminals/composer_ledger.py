@@ -33,7 +33,7 @@ from gobby.agents.idle_detector import ComposerRead
 from gobby.paths import get_gobby_home
 from gobby.terminals.composer import COMPOSER_CLEAR_KEYS, composer_clear_sequence
 from gobby.terminals.composer_edits import ComposerEdit, reduce_edit, summarize_write
-from gobby.terminals.host_events import HostEvent, InputActivityEvent
+from gobby.terminals.host_events import ControlWriteEvent, HostEvent, InputActivityEvent
 from gobby.terminals.runtime import NamedKey
 from gobby.utils.datetime import to_aware_utc, utc_now
 
@@ -193,6 +193,9 @@ class ComposerLedger:
         self._seq = 0
         self._entries: dict[str, _Entry] = {}
         self._host: tuple[str, int] | None = None
+        # On restore or reconnect await a subscription (None), then its last replay
+        # sequence. Zero means delivery can use the ledger again.
+        self._replay_until: int | None = 0
         self.version = 0
 
     @property
@@ -209,6 +212,21 @@ class ComposerLedger:
             entry = self._entries.get(terminal_id)
             return LedgerRead("blocked", "untracked") if entry is None else _read(entry)
 
+    def read_for_delivery(self, terminal_id: str) -> ComposerRead:
+        """Never authorize typing or retrying Enter from an unreconciled snapshot."""
+        with self._lock:
+            if self._replay_until != 0:
+                return ComposerRead("unknown")
+            entry = self._entries.get(terminal_id)
+            if entry is None:
+                return ComposerRead("unknown", reason="untracked")
+            read = _read(entry)
+            if read.state == "blocked":
+                return ComposerRead("unknown", reason=read.reason)
+            if read.state == "draft" and _cursor_only(entry):
+                return ComposerRead("draft", reason=CURSOR_DRAFT_REASON)
+            return ComposerRead(read.state, read.pending, unsubmitted=read.unsubmitted)
+
     def release(self, terminal_id: str) -> None:
         """Start ``terminal_id`` clean now: an operator vouching for its composer."""
         with self._lock:
@@ -222,7 +240,7 @@ class ComposerLedger:
         """
         with self._lock:
             entry = self._entries.get(terminal_id)
-            if entry is None or not _cursor_only(entry):
+            if self._replay_until != 0 or entry is None or not _cursor_only(entry):
                 return None
             return entry.human_seq
 
@@ -237,9 +255,15 @@ class ComposerLedger:
             if epoch and (self._host is None or self._host[0] != epoch):
                 self._entries.clear()
                 self._host = (epoch, 0)
+                self._replay_until = 0
             self._entries[terminal_id] = _Entry(clean_seq=self._next())
 
-    def observe_host_event(self, event: HostEvent) -> None:
+    def await_subscription(self) -> None:
+        """Withhold delivery before opening or replacing an event stream."""
+        with self._lock:
+            self._replay_until = None
+
+    def observe_host_event(self, event: HostEvent, *, writer_connection: str | None = None) -> None:
         """Advance the host cursor; edits are human, an exit drops its terminal.
 
         Another host's event is ignored: the reader resumes on the live host, and a spawn
@@ -250,8 +274,20 @@ class ComposerLedger:
                 self._host[0] != event.epoch or event.seq <= self._host[1]
             ):
                 return
+            restoring = self._replay_until != 0
+            if self._replay_until and self._host is not None:
+                if event.seq != self._host[1] + 1:
+                    self._mark_gap()
+                if event.seq >= self._replay_until:
+                    self._replay_until = 0
             self._host = (event.epoch, event.seq)
             self.version += 1
+            if isinstance(event, ControlWriteEvent):
+                # This daemon records its own writes before dispatch. A replayed
+                # or foreign write has no such guarantee in the saved ledger.
+                if restoring or writer_connection != event.connection_id:
+                    self._mark_gap(frozenset((event.terminal_id,)))
+                return
             if not isinstance(event, InputActivityEvent):
                 self._entries.pop(event.terminal_id, None)
                 return
@@ -503,24 +539,47 @@ class ComposerLedger:
                 entry.unsafe, entry.unsafe_seq = reason, self._next()
                 entry.edit_count = None
 
-    def resume_host(self, epoch: str, seq: int, *, since: int | None, gap: bool) -> None:
+    def resume_host(
+        self,
+        epoch: str,
+        seq: int,
+        *,
+        since: int | None,
+        gap: bool,
+        composer_gap: frozenset[str] | None = None,
+        composer_floor: int | None = None,
+    ) -> None:
         """Re-anchor on a host subscription at ``(epoch, seq)`` that replays after ``since``.
 
         A new epoch is a new host, whose predecessor's terminals died with it. In the
-        same epoch, a subscription that replays nothing past the cursor, while the host
-        moved past it, may have lost input, so every terminal blocks. Replay from at or
-        before the cursor loses nothing: the events up to it are skipped.
+        same epoch, a gap blocks all terminals unless the host can account for every
+        change since our saved cursor. Ordinary replay leaves the cursor in place
+        until each event has been observed.
         """
         with self._lock:
             cursor = self._host
             if cursor is not None and cursor[0] != epoch:
                 self._entries.clear()
-            elif (
-                cursor is None or gap or (cursor[1] < seq and (since is None or since > cursor[1]))
-            ):
-                self._mark_all("gap")
+            elif cursor is None or seq < cursor[1]:
+                self._mark_gap()
+            elif gap:
+                complete = (
+                    since == cursor[1]
+                    and seq > cursor[1]
+                    and composer_floor is not None
+                    and composer_floor <= cursor[1]
+                )
+                self._mark_gap(composer_gap if complete else None)
+            elif cursor[1] < seq and (since is None or since > cursor[1]):
+                self._mark_gap()
             else:
+                # A replayable ring need not cover earlier control writes.
+                # Keep reading that replay even if the snapshot is unusable.
+                if composer_floor is None or cursor[1] < composer_floor:
+                    self._mark_gap()
+                self._replay_until = seq if seq > cursor[1] else 0
                 return
+            self._replay_until = 0
             self._host = (epoch, seq)
             self.version += 1
 
@@ -540,7 +599,18 @@ class ComposerLedger:
         ledger = cls()
         ledger._seq = int(state["seq"])
         host = state["host"]
-        ledger._host = None if host is None else (str(host[0]), int(host[1]))
+        if host is not None:
+            if (
+                not isinstance(host, list)
+                or len(host) != 2
+                or not isinstance(host[0], str)
+                or not host[0]
+                or type(host[1]) is not int
+                or host[1] < 0
+            ):
+                raise ValueError("invalid saved composer host cursor")
+            ledger._host = (host[0], host[1])
+        ledger._replay_until = None
         # Editing history is process-local. In particular, never infer history for old
         # dirty entries. A confirmed-empty read can establish a fresh anchor on input.
         ledger._entries = {
@@ -620,10 +690,12 @@ class ComposerLedger:
             entry.flagged_seq = seq
             entry.flagged_at = utc_now().timestamp()
 
-    def _mark_all(self, reason: str) -> None:
+    def _mark_gap(self, changed: frozenset[str] | None = None) -> None:
         seq = self._next()
-        for entry in self._entries.values():
-            entry.unsafe, entry.unsafe_seq = reason, seq
+        for terminal_id, entry in self._entries.items():
+            if changed is not None and terminal_id not in changed:
+                continue
+            entry.unsafe, entry.unsafe_seq = "gap", seq
             entry.edit_count = None
 
 
@@ -694,12 +766,7 @@ def read_composer(terminal_id: str) -> ComposerRead:
     """
     if _bound is None:
         return ComposerRead("unknown")
-    read = _bound.read(terminal_id)
-    if read.state == "blocked":
-        return ComposerRead("unknown", reason=read.reason)
-    if read.state == "draft" and _bound.cursor_mark(terminal_id) is not None:
-        return ComposerRead("draft", reason=CURSOR_DRAFT_REASON)
-    return ComposerRead(read.state, read.pending, unsubmitted=read.unsubmitted)
+    return _bound.read_for_delivery(terminal_id)
 
 
 def composer_drain_keys(terminal_id: str, cli_source: str | None) -> tuple[NamedKey, ...]:

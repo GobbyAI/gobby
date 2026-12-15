@@ -20,7 +20,10 @@ use super::file::{
     ExplicitFileRoute, create_semantic_resolver_if_needed, index_content_only, index_file,
 };
 use super::lifecycle::{attach_projection_sync, refresh_communities, refresh_project_stats};
-use super::local_imports::{resolve_local_import_calls, resolve_local_import_inheritance};
+use super::local_imports::{
+    resolve_local_import_calls, resolve_local_import_inheritance,
+    resolve_project_local_import_calls,
+};
 use super::pipeline::explicit_route_with_discovery_options;
 use super::primary;
 use super::selector_blob::{self, HeadBlobs};
@@ -320,6 +323,13 @@ pub(super) fn index_overlay_files(
     let indexing_start = Instant::now();
     let mut adopted_paths = Vec::new();
     for rel in rels {
+        // Past the deadline the remaining files stay stale for a later run.
+        if options
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            break;
+        }
         let abs = root_path.join(&rel);
         let parent = parent_files.get(&rel);
         let overlay = overlay_files.get(&rel);
@@ -441,13 +451,20 @@ pub(super) fn index_overlay_files(
     // Resolve cross-file local-import calls against the overlay's own symbols.
     // Calls into inherited (not re-indexed) files miss and degrade to unresolved,
     // matching pre-resolution behavior; no project-wide file scan is performed.
+    // A whole-project run also resolves rows an interrupted pass left on files it
+    // now skips as current; a narrower run resolves only what it wrote.
     timings.phase("overlay.local_imports");
-    resolve_local_import_calls(
-        conn,
-        overlay_project_id,
-        machine_id,
-        &outcome.indexed_file_paths,
-    )?;
+    if primary::RunScope::of(request).reconciles_project() {
+        resolve_project_local_import_calls(conn, overlay_project_id, machine_id, options.deadline)?;
+    } else {
+        resolve_local_import_calls(
+            conn,
+            overlay_project_id,
+            machine_id,
+            &outcome.indexed_file_paths,
+            options.deadline,
+        )?;
+    }
     timings.phase("overlay.local_inheritance");
     let mut trigger_paths = outcome.indexed_file_paths.clone();
     trigger_paths.extend(adopted_paths);
@@ -466,9 +483,14 @@ pub(super) fn index_overlay_files(
         // Candidate-only runs never walk the tree, so they know no eligible total.
         (!candidate_only).then_some(ast_by_rel.len() + content_by_rel.len()),
         None,
-        // A path-scoped run reconciles only its filter. Advancing the watermark
-        // would hide unreconciled changes from the freshness pre-gate.
-        request.explicit_files.is_empty() && request.path_filter.is_none(),
+        // A path-scoped run reconciles only its filter, and a run past its deadline
+        // may have left files stale or calls pending. Advancing the watermark would
+        // hide those from the freshness pre-gate.
+        request.explicit_files.is_empty()
+            && request.path_filter.is_none()
+            && !options
+                .deadline
+                .is_some_and(|deadline| stats_start >= deadline),
     )?;
     outcome.durations.stats_ms = stats_start.elapsed().as_millis() as u64;
     outcome.durations.total_ms = start.elapsed().as_millis() as u64;

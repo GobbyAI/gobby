@@ -116,6 +116,7 @@ impl PendingState {
                 text: reason,
                 message_ids: Vec::new(),
                 staged_effects: Map::new(),
+                plan_directive: None,
             },
         );
     }

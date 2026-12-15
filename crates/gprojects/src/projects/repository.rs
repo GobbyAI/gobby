@@ -1,8 +1,105 @@
 //! The rows the project reads are built from.
 
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use uuid::Uuid;
+
+pub(super) enum CheckoutWrite {
+    Inserted,
+    Existing,
+    Rebound,
+    OtherRoot(String),
+    RootTaken,
+    Overlay,
+}
+
+/// Shared hub transaction for local and admitted foreign checkouts. `root` is a
+/// machine-local selector, so this persistence boundary does not open it.
+pub(super) async fn write_checkout(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    project: Uuid,
+    root: &str,
+    rebind: bool,
+) -> Result<CheckoutWrite, TransactionError> {
+    if tx
+        .query_opt(
+            "SELECT 1 FROM worktrees WHERE machine_id = $1 AND worktree_path = $2
+             UNION ALL SELECT 1 FROM clones WHERE machine_id = $1 AND clone_path = $2
+             LIMIT 1",
+            &[&machine, &root],
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(CheckoutWrite::Overlay);
+    }
+    let inserted = tx
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            &[&machine, &project, &root],
+        )
+        .await?;
+    if inserted == 1 {
+        if rebind
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM code_indexed_project_states
+                     WHERE machine_id = $1 AND project_id = $2 AND root_path <> $3",
+                    &[&machine, &project, &root],
+                )
+                .await?
+                .is_some()
+        {
+            clear_index(tx, machine, project).await?;
+        }
+        return Ok(CheckoutWrite::Inserted);
+    }
+    let Some(existing) = tx
+        .query_opt(
+            "SELECT root_path FROM project_checkouts
+             WHERE machine_id = $1 AND project_id = $2 FOR UPDATE",
+            &[&machine, &project],
+        )
+        .await?
+    else {
+        return Ok(CheckoutWrite::RootTaken);
+    };
+    let existing: String = existing.try_get(0)?;
+    if existing == root {
+        return Ok(CheckoutWrite::Existing);
+    }
+    if !rebind {
+        return Ok(CheckoutWrite::OtherRoot(existing));
+    }
+    tx.execute(
+        "UPDATE project_checkouts SET root_path = $3, updated_at = now()
+         WHERE machine_id = $1 AND project_id = $2",
+        &[&machine, &project, &root],
+    )
+    .await?;
+    clear_index(tx, machine, project).await?;
+    Ok(CheckoutWrite::Rebound)
+}
+
+async fn clear_index(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    project: Uuid,
+) -> Result<(), TransactionError> {
+    tx.execute(
+        "DELETE FROM code_indexed_file_states WHERE machine_id = $1 AND project_id = $2",
+        &[&machine, &project],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
+        &[&machine, &project],
+    )
+    .await?;
+    Ok(())
+}
 
 /// Which projects a read returns.
 #[derive(Clone, Copy)]

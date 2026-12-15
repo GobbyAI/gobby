@@ -96,9 +96,13 @@ fn dispatch_is_exact() {
         (Method::GET, PathMatch::Exact("/api/projects")),
         (Method::GET, PathMatch::RawPrefix("/api/projects/")),
         (Method::GET, PathMatch::Exact("/api/files/projects")),
+        (Method::POST, PathMatch::RawPrefix("/api/projects/")),
         (Method::GET, PathMatch::Exact("/api/files/tree")),
         (Method::GET, PathMatch::Exact("/api/files/read")),
         (Method::GET, PathMatch::Exact("/api/files/image")),
+        (Method::GET, PathMatch::Exact("/api/files/git-status")),
+        (Method::GET, PathMatch::Exact("/api/files/git-diff")),
+        (Method::POST, PathMatch::Exact("/api/files/write")),
     ];
     assert_eq!(claims.len(), rows.len(), "exactly the listed rows");
     for (row, (method, path)) in claims.iter().zip(rows) {

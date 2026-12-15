@@ -1,8 +1,15 @@
 name: dev-team
 type: pipeline
-version: 8.0.0
-description: 'One DevTeam for a task or epic: developer, independent reviewer and dev-team-lead. A leaf
-  run under a parent team launches no lead; the epic''s Dev Team Lead leads the leaf.'
+version: 9.0.0
+description: |
+  Development runbook for a task or epic: launches the requested seats among a developer, an
+  independent code reviewer and a dev-team-lead into one 'Dev Team - <task ref>' tab.
+  The developer and reviewer work in the admitted team's tree; the lead stays in the main
+  checkout and edits no implementation. A leaf run under a parent team launches no lead.
+  Every session ref comes from this run's own launches. A run launches every requested seat and
+  never adopts a seat already live, so request only the missing seats. A seat from an earlier run
+  learns about seats launched later from report_to. For a leaf under an epic, omit dev-team-lead
+  and introduce the leaf's seats to the epic's lead yourself.
 tags:
 - runbook
 - development
@@ -62,34 +69,14 @@ steps:
     tool: get_task
     arguments:
       task_id: ${{ inputs.task }}
-- id: guard
+# The team tab is 'Dev Team - <ref>', built from the task's ref (#<seq>) wherever a step names
+# it. The workspace's tab titles tell placement whether that tab already exists.
+- id: workspace-tabs
   mcp:
-    server: gobby-agents
-    tool: check_runbook_seats
+    server: gobby-workspaces
+    tool: get_workspace
     arguments:
       workspace: ${{ inputs.workspace }}
-      requested: ${{ inputs.seats }}
-      team_id: ${{ inputs.team_id }}
-      parent_team_id: ${{ inputs.parent_team_id }}
-      skip_live_seats: ${{ inputs.team_id is not none }}
-      report_to: ${{ inputs.report_to }}
-      require_report_to: true
-      task: ${{ inputs.task }}
-      tab_title: Dev Team
-      seat_models:
-        developer: ${{ inputs.developer_model }}
-        code-reviewer: ${{ inputs.reviewer_model }}
-        dev-team-lead: ${{ inputs.lead_model }}
-      catalogue:
-      - name: developer
-        title: Developer
-        agent: developer
-      - name: code-reviewer
-        title: Code Reviewer
-        agent: code-reviewer
-      - name: dev-team-lead
-        title: Dev Team Lead
-        agent: dev-team-lead
 - id: mark-epic
   condition: ${{ steps['inspect-task'].output.task_type == 'epic' }}
   mcp:
@@ -104,11 +91,11 @@ steps:
     tool: admit_team
     arguments:
       task: ${{ inputs.task }}
-      tab_title: ${{ steps.guard.output.tab_title }}
+      tab_title: ${{ 'Dev Team - ' + steps['inspect-task'].output.ref }}
       parent_team_id: ${{ inputs.parent_team_id }}
       team_id: ${{ inputs.team_id }}
 - id: developer
-  condition: ${{ 'developer' in steps.guard.output.launch }}
+  condition: ${{ 'developer' in [s.strip() for s in inputs.seats.split(',')] }}
   mcp:
     server: gobby-agents
     tool: spawn_agent
@@ -134,12 +121,14 @@ steps:
         until the pipeline connects your seats. Follow installed definitions and evidence guidance.
         Report 'activation needs restart' to the lead/report target when needed;
         never run gobby restart or cutover yourself.
-      placement: '${{ {''split'': {''workspace'': steps.guard.output.workspace_id, ''tab_title'': steps.guard.output.tab_title,
-        ''axis'': ''right'', ''title'': ''Developer''}} if steps.guard.output.tab_exists else {''tab'':
-        {''workspace'': steps.guard.output.workspace_id, ''title'': steps.guard.output.tab_title}} }}'
+      placement: >-
+        ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Dev Team - ' + steps['inspect-task'].output.ref,
+        'axis': 'right', 'title': 'Developer'}}
+        if 'Dev Team - ' + steps['inspect-task'].output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+        else {'tab': {'workspace': inputs.workspace, 'title': 'Dev Team - ' + steps['inspect-task'].output.ref}} }}
       claim: ${{ steps['inspect-task'].output.task_type != 'epic' }}
 - id: reviewer
-  condition: ${{ 'code-reviewer' in steps.guard.output.launch }}
+  condition: ${{ 'code-reviewer' in [s.strip() for s in inputs.seats.split(',')] }}
   mcp:
     server: gobby-agents
     tool: spawn_agent
@@ -156,7 +145,7 @@ steps:
       reserved_run_id: ${{ invocation_id }}
       prompt: |
         Independently review ${{ inputs.task }} in ${{ steps.admit.output.project_path }}.
-        Developer: ${{ steps.developer.output.child_session_id if steps.developer.output else steps.guard.output.live.get('developer') }}.
+        ${{ ('Developer: ' ~ steps.developer.output.child_session_id ~ '.') if steps.developer.output else 'This run launched no developer; its candidates reach you through report_to.' }}
         The daemon delivers the claim after implement completes. Record independent-review
         and validation for each exact candidate and criterion. Rejection returns the claim;
         approval plus review validation moves it to the lead. Never land, merge, close or
@@ -164,12 +153,14 @@ steps:
         Report readiness to ${{ inputs.report_to }} until the lead connects.
         Report 'activation needs restart' to the lead/report target when needed;
         never run gobby restart or cutover yourself.
-      placement: '${{ {''split'': {''workspace'': steps.guard.output.workspace_id, ''tab_title'': steps.guard.output.tab_title,
-        ''axis'': ''right'', ''title'': ''Code Reviewer''}} if steps.guard.output.tab_exists or steps.developer.output
-        else {''tab'': {''workspace'': steps.guard.output.workspace_id, ''title'': steps.guard.output.tab_title}}
-        }}'
+      placement: >-
+        ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Dev Team - ' + steps['inspect-task'].output.ref,
+        'axis': 'right', 'title': 'Code Reviewer'}}
+        if 'Dev Team - ' + steps['inspect-task'].output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+        or steps.developer.output is not None
+        else {'tab': {'workspace': inputs.workspace, 'title': 'Dev Team - ' + steps['inspect-task'].output.ref}} }}
 - id: lead
-  condition: ${{ 'dev-team-lead' in steps.guard.output.launch }}
+  condition: ${{ 'dev-team-lead' in [s.strip() for s in inputs.seats.split(',')] }}
   mcp:
     server: gobby-agents
     tool: spawn_agent
@@ -185,76 +176,63 @@ steps:
       project_path: ${{ steps.admit.output.main_project_path }}
       reserved_run_id: ${{ invocation_id }}
       placement: >-
-        ${{ {'split': {'workspace': steps.guard.output.workspace_id,
-        'tab_title': steps.guard.output.tab_title, 'axis': 'right', 'title': 'Dev Team Lead'}}
-        if steps.guard.output.tab_exists or steps.developer.output or steps.reviewer.output
-        else {'tab': {'workspace': steps.guard.output.workspace_id,
-        'title': steps.guard.output.tab_title}} }}
+        ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Dev Team - ' + steps['inspect-task'].output.ref,
+        'axis': 'right', 'title': 'Dev Team Lead'}}
+        if 'Dev Team - ' + steps['inspect-task'].output.ref in [t.title for t in steps['workspace-tabs'].output.tabs]
+        or steps.developer.output is not None or steps.reviewer.output is not None
+        else {'tab': {'workspace': inputs.workspace, 'title': 'Dev Team - ' + steps['inspect-task'].output.ref}} }}
       prompt: |
         Lead ${{ inputs.task }} as team ${{ steps.admit.output.team.team_id }}.
         Stay in main at ${{ steps.admit.output.main_project_path }}; edit no implementation.
         Tree: ${{ steps.admit.output.project_path }}, mode: ${{ steps.admit.output.team.mode }}.
-        Developer: ${{ steps.developer.output.child_session_id if steps.developer.output else steps.guard.output.live.get('developer') }}.
-        Reviewer: ${{ steps.reviewer.output.child_session_id if steps.reviewer.output else steps.guard.output.live.get('code-reviewer') }}.
+        ${{ ('Developer: ' ~ steps.developer.output.child_session_id ~ '.') if steps.developer.output else 'This run launched no developer; relay its candidates through report_to.' }}
+        ${{ ('Reviewer: ' ~ steps.reviewer.output.child_session_id ~ '.') if steps.reviewer.output else 'This run launched no reviewer; relay its findings through report_to.' }}
         Workspace: ${{ inputs.workspace }}; report_to: ${{ inputs.report_to }}.
         Use claim_flow, check attestations/security, land, validate the integrated SHA,
         close and clean up after seats finish. For epics, schedule persistent and parallel
         leaf teams; name an integration leaf before developer implementation repairs.
         Preserve developer/reviewer/lead provider, model and reasoning defaults from this launch.
+# Each seat this run launched learns the other seats this run launched; a seat absent from the run
+# is reached through report_to.
 - id: connect
-  condition: ${{ steps.developer.output or steps.guard.output.live.get('developer') }}
+  condition: ${{ steps.developer.output is not None and (steps.reviewer.output is not None or steps.lead.output is not None) }}
   mcp:
     server: gobby-agents
     tool: send_message
     arguments:
       target: session
-      target_id: ${{ steps.developer.output.child_session_id if steps.developer.output else steps.guard.output.live.get('developer')
-        }}
+      target_id: ${{ steps.developer.output.child_session_id }}
       content: |
-        Reviewer: ${{ steps.reviewer.output.child_session_id if steps.reviewer.output else steps.guard.output.live.get('code-reviewer') }}.
-        Lead: ${{ steps.lead.output.child_session_id if steps.lead.output else steps.guard.output.live.get('dev-team-lead') }}.
+        ${{ ('Reviewer: ' ~ steps.reviewer.output.child_session_id ~ '.') if steps.reviewer.output else 'This run launched no reviewer; send candidates to report_to.' }}
+        ${{ ('Lead: ' ~ steps.lead.output.child_session_id ~ '.') if steps.lead.output else 'This run launched no lead; report to report_to.' }}
         The daemon moves claims from evidence; send the exact candidate and findings to
         the next seat. The lead owns landing, post-land validation, closure and cleanup.
 - id: arrange
-  condition: ${{ steps.developer.output and steps.reviewer.output and steps.lead.output }}
+  condition: ${{ any(steps[s].output is not None for s in ['developer', 'reviewer', 'lead']) }}
   mcp:
     server: gobby-workspaces
     tool: rebalance_tab
     on_refused: record
     arguments:
-      workspace: ${{ steps.guard.output.workspace_id }}
-      tab: ${{ steps.guard.output.tab_title }}
-      seats: '${{ [{''name'': ''developer'', ''pane'': steps.developer.output.pane_ref}, {''name'': ''code-reviewer'',
-        ''pane'': steps.reviewer.output.pane_ref}, {''name'': ''dev-team-lead'', ''pane'': steps.lead.output.pane_ref}]
-        }}'
+      workspace: ${{ inputs.workspace }}
+      tab: ${{ 'Dev Team - ' + steps['inspect-task'].output.ref }}
+      seats: >-
+        ${{ [seat for seat in [
+        {'name': 'developer', 'pane': steps.developer.output.pane_ref} if steps.developer.output is not None else None,
+        {'name': 'code-reviewer', 'pane': steps.reviewer.output.pane_ref} if steps.reviewer.output is not None else None,
+        {'name': 'dev-team-lead', 'pane': steps.lead.output.pane_ref} if steps.lead.output is not None else None]
+        if seat is not None] }}
       rows: 100
       layout: tiled
 - id: connect-reviewer
-  condition: ${{ steps.reviewer.output or steps.guard.output.live.get('code-reviewer') }}
+  condition: ${{ steps.reviewer.output is not None and steps.lead.output is not None }}
   mcp:
     server: gobby-agents
     tool: send_message
     arguments:
       target: session
-      target_id: ${{ steps.reviewer.output.child_session_id if steps.reviewer.output else steps.guard.output.live.get('code-reviewer')
-        }}
-      content: 'Lead: ${{ steps.lead.output.child_session_id if steps.lead.output else steps.guard.output.live.get(''dev-team-lead'')
-        }}. Send findings and completed review evidence there; the lead owns completion.'
-- id: connect-epic-lead
-  condition: ${{ not steps.lead.output and steps.guard.output.live.get('dev-team-lead') and inputs.parent_team_id }}
-  mcp:
-    server: gobby-agents
-    tool: send_message
-    arguments:
-      target: session
-      target_id: ${{ steps.guard.output.live.get('dev-team-lead') }}
-      content: |
-        Leaf ${{ inputs.task }} admitted as team ${{ steps.admit.output.team.team_id }} under your epic team; you lead it.
-        Tree: ${{ steps.admit.output.project_path }}.
-        Developer: ${{ steps.developer.output.child_session_id if steps.developer.output else steps.guard.output.live.get('developer') }}.
-        Reviewer: ${{ steps.reviewer.output.child_session_id if steps.reviewer.output else steps.guard.output.live.get('code-reviewer') }}.
-        The daemon hands you the claim at validate; check security, land into the epic branch,
-        validate the integrated SHA, close the leaf and clean up its tree after its seats finish.
+      target_id: ${{ steps.reviewer.output.child_session_id }}
+      content: 'Lead: ${{ steps.lead.output.child_session_id }}. Send findings and completed review evidence there; the lead owns completion.'
 claim_flow:
   implement:
     seat: developer

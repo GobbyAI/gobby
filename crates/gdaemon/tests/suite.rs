@@ -66,6 +66,13 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+mod ag4_checkouts_delete;
+
+#[path = "suite/ag4_tree_adoption.rs"]
+mod ag4_tree_adoption;
+
+#[path = "ai_decisions.rs"]
+mod ai_decisions;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
@@ -264,6 +271,10 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 
 #[cfg(unix)]
+#[path = "native_daemon_notices.rs"]
+mod native_daemon_notices;
+
+#[cfg(unix)]
 #[path = "mcp_rest.rs"]
 mod mcp_rest;
 
@@ -328,6 +339,9 @@ mod project_admission;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+#[cfg(unix)]
+#[path = "projects_routing.rs"]
+mod projects_routing;
 
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;
@@ -392,6 +406,7 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;
 
@@ -420,11 +435,15 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_registration;
+
 #[cfg(unix)]
 mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;
+
+mod workspace_family;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;

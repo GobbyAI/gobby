@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     engine::{
-        driver::{AdmissionRelease, DriverInput, PassProject, RuleDriver},
+        driver::{AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
     event::{
@@ -41,7 +41,11 @@ pub trait SessionPreparation: Send + Sync {
         event: &'a mut HookEvent,
         scope: EpochScope,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
-    fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+    ) -> BoxFut<'a, Result<(), DispatchError>>;
     fn tool_classes<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -287,7 +291,7 @@ async fn dispatch_routed(
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         )
     {
-        ports.sessions.reconcile(event).await?;
+        ports.sessions.reconcile(event, scope).await?;
     }
     let rule = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
     if rule.decision != HookDecision::Allow {
@@ -323,10 +327,12 @@ async fn evaluate_rules(
     admission: &mut dyn AdmissionRelease,
 ) -> Result<HookResponse, DispatchError> {
     let tool_classes = ports.sessions.tool_classes(event).await?;
-    let session_id = session_id(event).map(str::parse).transpose().map_err(|_| {
-        DispatchError::Rule(gobby_workflows::engine::driver::DriverError::InputUnavailable)
-    })?;
-    let outcome = ports
+    let session_id = session_id(event)
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))?;
+    let kind = event.event_type;
+    let result = ports
         .rules
         .evaluate(DriverInput {
             event,
@@ -336,15 +342,23 @@ async fn evaluate_rules(
             tool_classes: &tool_classes,
             deadline,
             admission,
+            ownership: None,
+            session_queries: None,
         })
-        .await
-        .map_err(DispatchError::Rule)?;
+        .await;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(DriverError::DeadlineExceeded)
+            if matches!(kind, HookEventType::Stop | HookEventType::StopFailure) =>
+        {
+            return Ok(HookResponse::default());
+        }
+        Err(error) => return Err(DispatchError::Rule(error)),
+    };
     // Native receipt finalization is not bound in this dormant pair. Refuse
     // any effect-bearing outcome rather than silently discarding its effects.
     if !outcome.eager_changes.is_empty() || outcome.staged_effects != Default::default() {
-        return Err(DispatchError::Rule(
-            gobby_workflows::engine::driver::DriverError::SeamUnavailable,
-        ));
+        return Err(DispatchError::Rule(DriverError::SeamUnavailable));
     }
     Ok(outcome.response)
 }

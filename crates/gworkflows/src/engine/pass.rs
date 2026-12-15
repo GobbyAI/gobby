@@ -17,7 +17,7 @@ use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
-use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
@@ -25,6 +25,7 @@ use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::RenderError;
 
 use super::PassError;
+use super::agent_tools::is_reserved;
 use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
@@ -48,6 +49,8 @@ mod tool_outcomes_tests;
 #[cfg(test)]
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
+
+pub mod tool_scope;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -95,15 +98,25 @@ pub trait CheckoutHelpers: Send {
     fn call(
         &mut self,
         project_id: Option<Uuid>,
+        project_path: Option<&str>,
         variables: &Map<String, Json>,
         name: &str,
         args: Args,
     ) -> Result<Value, HelperError>;
 }
 
+const OUTSTANDING_MONOLITH_PATHS: &str = "outstanding_monolith_paths";
+const PROJECTED_MONOLITH_PATHS: &str = "projected_monolith_paths";
+
 /// Whether a helper needs the delivery's checkout reads.
 pub(super) fn is_checkout_helper(name: &str) -> bool {
-    matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
+    matches!(
+        name,
+        CHECKOUT_WRITE_PATHS_MATCH
+            | NAVIGATION_REQUIRES_INDEX
+            | OUTSTANDING_MONOLITH_PATHS
+            | PROJECTED_MONOLITH_PATHS
+    )
 }
 
 impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
@@ -112,10 +125,28 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
     fn call(
         &mut self,
         project_id: Option<Uuid>,
+        project_path: Option<&str>,
         variables: &Map<String, Json>,
         name: &str,
         mut args: Args,
     ) -> Result<Value, HelperError> {
+        if name == OUTSTANDING_MONOLITH_PATHS {
+            return helpers::monolith_guard::outstanding_monolith_paths(
+                self,
+                project_path,
+                variables,
+                &args,
+            );
+        }
+        if name == PROJECTED_MONOLITH_PATHS {
+            return helpers::monolith_guard::projected_monolith_paths(
+                self,
+                project_path,
+                None,
+                None,
+                &args,
+            );
+        }
         let matches_paths = name == CHECKOUT_WRITE_PATHS_MATCH;
         let parameter = if matches_paths { "event_data" } else { "data" };
         let given = args.positional.first_mut().or_else(|| {
@@ -218,13 +249,16 @@ pub struct PassOutcome {
     pub response: HookResponse,
     /// Rules that applied an effect or blocked, in evaluation order.
     pub matched: Vec<Uuid>,
-    /// Variables `set_variable` wrote, for the caller to persist.
+    /// Final pass-local values, including writes held for receipt delivery.
     pub eager_changes: Map<String, Json>,
+    /// Values explicitly staged by `set_variable` for acknowledgement of this receipt.
+    pub receipt_variables: Map<String, Json>,
     pub audit_order: Vec<Uuid>,
     /// Proxy hooks deferred until the original input's denials pass, in rule order.
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
+    pub tool_scope: Option<ToolScope>,
 }
 
 pub(super) struct AllowEvaluation {
@@ -319,9 +353,11 @@ impl PassDriver {
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
+            receipt_variables: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
             proxy_hooks: Vec::new(),
+            tool_scope: None,
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -351,9 +387,11 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
+    pub(super) receipt_variables: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
+    pub(super) tool_scope: Option<ToolScope>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -449,14 +487,21 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         } else {
             Outcome::ZeroMatch
         };
+        let tool_scope = if gates.is_empty() {
+            self.tool_scope
+        } else {
+            None
+        };
         PassOutcome {
             outcome,
             response: self.response,
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
+            receipt_variables: self.receipt_variables,
             proxy_hooks: self.proxy_hooks,
             gates,
+            tool_scope,
         }
     }
 
@@ -482,9 +527,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             rule_name: rule.name.clone(),
             reason,
             condition: combined_condition(rule.body.when.as_deref(), metadata.when.as_deref()),
-            acknowledge_variable: delivery
-                .then(|| metadata.acknowledge_variable.clone())
-                .flatten(),
+            acknowledge_variable: metadata
+                .acknowledge_variable
+                .as_ref()
+                .filter(|name| !name.is_empty())
+                .filter(|name| delivery && (!is_reserved(name) || rule.is_internal()))
+                .cloned(),
             delivery: if delivery {
                 metadata.delivery
             } else {
@@ -714,6 +762,27 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 self.reads,
                 self.input.project_id,
                 self.input.project_path,
+                &args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == OUTSTANDING_MONOLITH_PATHS {
+            let result = CheckoutHelpers::call(
+                self.reads,
+                self.input.project_id,
+                self.input.project_path,
+                self.variables,
+                name,
+                args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == PROJECTED_MONOLITH_PATHS {
+            let result = helpers::monolith_guard::projected_monolith_paths(
+                self.reads,
+                self.input.project_path,
+                super::selection::tool_input(self.input.data),
+                Some(self.input.data),
                 &args,
             );
             return Box::pin(async move { result });

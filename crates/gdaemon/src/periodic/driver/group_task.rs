@@ -1,8 +1,10 @@
 //! Execution and cadence for one admitted periodic group.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use chrono::Utc;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -39,6 +41,7 @@ struct SegmentEnd {
     skip_rest: bool,
     end: Instant,
     next_delay: Option<Duration>,
+    count: Option<u64>,
 }
 
 impl SegmentEnd {
@@ -50,6 +53,7 @@ impl SegmentEnd {
             skip_rest: true,
             end: Instant::now(),
             next_delay: None,
+            count: None,
         }
     }
 
@@ -61,6 +65,7 @@ impl SegmentEnd {
             skip_rest,
             end: Instant::now(),
             next_delay: None,
+            count: None,
         }
     }
 }
@@ -111,6 +116,7 @@ impl Finished {
             skip_rest: self.skip_rest,
             end: anchor + self.elapsed,
             next_delay: self.next_delay,
+            count: None,
         }
     }
 }
@@ -249,6 +255,12 @@ impl GroupTask {
                         );
                     }
                     self.registry.update(self.index, generation, |status| {
+                        let now = Utc::now();
+                        status.tick_count = status.tick_count.saturating_add(1);
+                        status.last_tick_at = Some(now);
+                        if iteration.result.ok {
+                            status.last_success_at = Some(now);
+                        }
                         status.last_result = Some(iteration.result);
                         status.interval = Some(delay);
                     });
@@ -303,6 +315,7 @@ impl GroupTask {
             error: None,
             timed_out: false,
             skipped_rest: false,
+            counts: BTreeMap::new(),
         };
         let mut finish = Instant::now();
         let mut next_delay = None;
@@ -336,6 +349,9 @@ impl GroupTask {
                     let end = self.native_segment(step, deadline, worker, context).await?;
                     if !end.ok && !end.timed_out && *skip_rest_on_error {
                         skip_scopes.push(error_scope.clone());
+                    }
+                    if let Some(count) = end.count {
+                        result.counts.insert(step.clone(), count);
                     }
                     end
                 }
@@ -536,6 +552,7 @@ impl GroupTask {
             timed_out: false,
             end,
             next_delay: outcome.next_delay,
+            count: outcome.count,
         })
     }
 }

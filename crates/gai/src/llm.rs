@@ -1,18 +1,21 @@
 //! The local LLM: readiness of the embedding provider, the startup check and one-shot text
 //! generation (`POST /api/llm/generate`).
 
-mod candidates;
+mod adapters;
+pub(crate) mod candidates;
+mod cli_runner;
 pub(crate) mod embed;
 pub(crate) mod embed_cache;
 pub(crate) mod embed_transport;
 mod endpoint;
 pub mod generate;
 pub mod generation;
-mod images;
+pub(crate) mod images;
 pub mod readiness;
 pub mod startup;
 pub(crate) mod status;
 
+pub(crate) use endpoint::vllm_origin;
 pub use generate::generation_router;
 pub use generation::{
     CapabilityUnavailable, GenerationError, TextGenerationRequest, TextGenerationResult,

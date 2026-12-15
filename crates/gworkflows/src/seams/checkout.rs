@@ -130,6 +130,14 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             .then_some(self.delivery_cwd)
     }
 
+    /// The code a failed node read latched these reads on; a hub-local delivery never latches.
+    pub(crate) fn latched(&self) -> Option<CheckoutReadCode> {
+        match &self.checkout {
+            Checkout::Local(_) => None,
+            Checkout::Remote(node) => node.latched().cloned(),
+        }
+    }
+
     /// Match the checkout's reported project to the admission's project before using its root.
     pub(crate) fn admitted_project_root(
         &mut self,
@@ -347,6 +355,13 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     /// `checkout_reads.node_origin()`: the delivery's checkout is a node's.
     pub fn node_origin(&self) -> bool {
         matches!(self.checkout, Checkout::Remote(_))
+    }
+
+    pub(crate) fn node_machine_id(&self) -> Option<Uuid> {
+        match &self.checkout {
+            Checkout::Local(_) => None,
+            Checkout::Remote(node) => Some(node.machine_id()),
+        }
     }
 
     /// `_checkout_probe` (`_normalization_git.py:338-340`): a hub-local Git cwd resolves

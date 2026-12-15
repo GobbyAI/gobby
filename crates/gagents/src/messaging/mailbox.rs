@@ -6,9 +6,12 @@ use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::events::StatusEffects;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
+
+use super::attachments::{self, AttachmentDraft};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -21,6 +24,40 @@ pub struct Message {
     pub message_type: String,
     pub metadata: Option<Value>,
     pub delivered_at: Option<DateTime<Utc>>,
+}
+
+/// Direction of read-only mailbox history for an authorized session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Inbox,
+    Sent,
+    All,
+}
+
+impl HistoryDirection {
+    pub fn parse(direction: &str) -> Result<Self, DomainError> {
+        match direction.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "inbox" | "received" => Ok(Self::Inbox),
+            "sent" => Ok(Self::Sent),
+            _ => Err(DomainError::new(
+                DomainErrorClass::Validation,
+                format!(
+                    "Invalid direction '{direction}'. Expected one of: all, inbox, received, sent"
+                ),
+            )),
+        }
+    }
+}
+
+/// Page and filters for the storage-layer history query.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryQuery<'a> {
+    pub direction: HistoryDirection,
+    pub undelivered_only: bool,
+    pub message_type: Option<&'a str>,
+    pub limit: u64,
+    pub offset: u64,
 }
 
 /// Trusted recovery facts from a daemon-held run, never a tool caller.
@@ -72,6 +109,45 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    /// Read history for a daemon-validated session. Never acknowledges delivery.
+    /// The caller must establish authorization to read this session's mailbox.
+    pub async fn history(
+        &self,
+        session_id: Uuid,
+        query: HistoryQuery<'_>,
+    ) -> Result<Vec<Message>, DomainError> {
+        let limit = i64::try_from(query.limit).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history limit exceeds i64")
+        })?;
+        let offset = i64::try_from(query.offset).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history offset exceeds i64")
+        })?;
+        let inbox = query.direction != HistoryDirection::Sent;
+        let sent = query.direction != HistoryDirection::Inbox;
+        self.pool
+            .transaction(None, async |tx| {
+                tx.query_as::<Message>(
+                    "SELECT * FROM inter_session_messages
+                     WHERE (($2 AND to_session = $1) OR ($3 AND from_session = $1))
+                       AND (NOT $4 OR delivered_at IS NULL)
+                       AND ($5::text IS NULL OR message_type = $5)
+                     ORDER BY sent_at DESC LIMIT $6 OFFSET $7",
+                    &[
+                        &session_id,
+                        &inbox,
+                        &sent,
+                        &query.undelivered_only,
+                        &query.message_type,
+                        &limit,
+                        &offset,
+                    ],
+                )
+                .await
+            })
+            .await
+            .map_err(DomainError::internal)
+    }
+
     pub async fn pending(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
         self.pool
             .transaction(None, async |tx| pending_in(tx, session_id).await)
@@ -110,6 +186,45 @@ impl Mailbox {
             .transaction(None, async |tx| pending_wakes_in(tx, session_id).await)
             .await
             .map_err(DomainError::internal)
+    }
+
+    /// Replay wake intent from the native status writer's post-commit sink.
+    /// The dispatcher must run its usual live eligibility checks. The session
+    /// can change again after this read, and replay does not acknowledge messages.
+    pub async fn replay_committed_status(
+        &self,
+        effects: &StatusEffects,
+        dispatch_live_wake: impl AsyncFnOnce(Uuid) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        let Some(transition) = &effects.transition else {
+            return Ok(());
+        };
+        if !matches!(transition.status.as_str(), "idle" | "paused" | "waiting") {
+            return Ok(());
+        }
+        let recipient = transition.session_id;
+        let has_wake = self
+            .pool
+            .transaction(None, async |tx| -> Result<bool, TransactionError> {
+                Ok(tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions
+                         WHERE id = $1 AND status = $2 AND EXISTS (
+                             SELECT 1 FROM inter_session_messages
+                             WHERE to_session = $1 AND delivered_at IS NULL
+                               AND metadata_json ->> 'wake_requested' = 'true'
+                         )",
+                        &[&recipient, &transition.status],
+                    )
+                    .await?
+                    .is_some())
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        if has_wake {
+            dispatch_live_wake(recipient).await?;
+        }
+        Ok(())
     }
 
     pub async fn wake_recipients(&self) -> Result<Vec<Uuid>, DomainError> {
@@ -305,10 +420,23 @@ impl Mailbox {
         &self,
         messages: &[Message],
     ) -> Result<Vec<WakeOutcome>, DomainError> {
+        self.persist_and_dispatch_with_attachment(messages, None)
+            .await
+    }
+
+    /// Persist already admitted messages and their optional document before wake dispatch.
+    pub(crate) async fn persist_and_dispatch_with_attachment(
+        &self,
+        messages: &[Message],
+        attachment: Option<&AttachmentDraft<'_>>,
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
         self.pool
             .transaction(None, async |tx| {
                 for message in messages {
                     insert_in(tx, message).await?;
+                    if let Some(draft) = attachment {
+                        attachments::insert_in(tx, message.id, draft).await?;
+                    }
                 }
                 Ok::<_, TransactionError>(())
             })
@@ -551,5 +679,39 @@ pub(crate) async fn expire_zombies_in(
     .await
 }
 
+/// Read deliveries selected from the daemon caller's authorized communication rows.
+/// This transaction-local helper is not a route or an authorization check.
+pub async fn deliveries_in(
+    tx: &Transaction<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<Message>, TransactionError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tx.query_as::<Message>(
+        "SELECT id, from_session, to_session, content, priority, sent_at,
+                message_type, metadata_json, delivered_at
+         FROM inter_session_messages WHERE id = ANY($1)",
+        &[&ids],
+    )
+    .await
+}
+
+/// Close a delivery selected from the daemon caller's authorized communication rows.
+/// The caller owns authorization and the surrounding transaction.
+pub async fn close_delivery_in(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
+    let changed = tx
+        .execute(
+            "UPDATE inter_session_messages SET delivered_at = now()
+             WHERE id = $1 AND delivered_at IS NULL",
+            &[&id],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attachment_send_tests;

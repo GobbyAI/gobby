@@ -2,13 +2,14 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_skills::files::FileQuery;
 use gobby_skills::model::SkillUpdate;
 use gobby_skills::registry::Registry;
-use gobby_skills::search::{SearchMode, SearchQuery};
+use gobby_skills::search::{Embedder, EmbeddingIntent, SearchMode, SearchQuery};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::json;
@@ -349,7 +350,7 @@ async fn file_write_and_snapshot_select_companion_by_skill_id() -> Result<()> {
 }
 
 #[tokio::test]
-async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
+async fn local_keyword_refresh_ranks_after_commit() -> Result<()> {
     let Some(fix) = Fixture::open().await? else {
         return Ok(());
     };
@@ -392,7 +393,7 @@ async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
     let query = |query, top_k| SearchQuery {
         query,
         top_k,
-        mode: SearchMode::EmbeddingPreferred,
+        mode: SearchMode::Keyword,
         include_internal: false,
         category: None,
         tags_any: None,
@@ -430,6 +431,200 @@ async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
     assert_eq!(
         remaining.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
         [first, beta]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_uses_bm25_when_available() -> Result<()> {
+    let Some(fix) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let caller = fix.project("bm25-owner").await?;
+    let other = fix.project("bm25-other").await?;
+    let visible = fix
+        .skill(Some(caller), "field-guide", "Observations")
+        .await?;
+    let foreign = fix
+        .skill(Some(other), "other-guide", "Observations")
+        .await?;
+    let shadowed = fix.skill(None, "work-log", "Observations").await?;
+    fix.skill(Some(caller), "work-log", "Observations").await?;
+    fix.client
+        .execute(
+            "UPDATE skills SET content = 'Marmot observations' WHERE id = ANY($1)",
+            &[&vec![visible, foreign, shadowed]],
+        )
+        .await?;
+    fix.client
+        .execute(
+            "UPDATE skills SET metadata = '{\"category\":\"specimenlabel\"}' WHERE id = $1",
+            &[&visible],
+        )
+        .await?;
+
+    let query = |query, mode| SearchQuery {
+        query,
+        mode,
+        top_k: 5,
+        include_internal: false,
+        category: None,
+        tags_any: None,
+        tags_all: None,
+        allowed_names: None,
+    };
+    let hits = fix
+        .registry
+        .search(
+            Some(caller),
+            query("marmot", SearchMode::EmbeddingPreferred),
+        )
+        .await?;
+    assert_eq!(
+        hits.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [visible]
+    );
+    assert!(hits[0].score.is_finite() && hits[0].score > 0.0);
+
+    let keyword = fix
+        .registry
+        .search(Some(caller), query("marmot", SearchMode::Keyword))
+        .await?;
+    assert!(keyword.is_empty());
+    let fallback = fix
+        .registry
+        .search(
+            Some(caller),
+            query("specimenlabel", SearchMode::EmbeddingPreferred),
+        )
+        .await?;
+    assert_eq!(
+        fallback.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [visible]
+    );
+    assert!((fallback[0].score - 0.85).abs() < 1e-9);
+    Ok(())
+}
+
+struct SearchVectors {
+    available: bool,
+}
+
+impl Embedder for SearchVectors {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        intent: EmbeddingIntent,
+    ) -> Result<Vec<Vec<f32>>, DomainError> {
+        if !self.available {
+            return Err(DomainError::new(
+                DomainErrorClass::Unavailable,
+                "Fixture embeddings unavailable",
+            ));
+        }
+        match intent {
+            EmbeddingIntent::Document => {
+                assert_eq!(
+                    texts,
+                    [
+                        "bird-note Wader habitat",
+                        "marsh-note Marsh watch",
+                        "wing-note Flock season"
+                    ]
+                );
+                Ok(vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![3.0, 4.0]])
+            }
+            EmbeddingIntent::Query => {
+                assert_eq!(texts, ["marsh"]);
+                Ok(vec![vec![1.0, 0.0]])
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dormant_embedding_ranks_scoped_vectors_and_fuses_keyword_hits() -> Result<()> {
+    let Some(fix) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let caller = fix.project("embedding-owner").await?;
+    let other = fix.project("embedding-other").await?;
+    let first = fix
+        .skill(Some(caller), "bird-note", "Wader habitat")
+        .await?;
+    let second = fix.skill(None, "wing-note", "Flock season").await?;
+    let keyword = fix.skill(None, "marsh-note", "Marsh watch").await?;
+    fix.skill(None, "bird-note", "Shadowed record").await?;
+    fix.skill(Some(other), "another-note", "Other project")
+        .await?;
+
+    let query = |mode| SearchQuery {
+        query: "marsh",
+        mode,
+        top_k: 3,
+        include_internal: false,
+        category: None,
+        tags_any: None,
+        tags_all: None,
+        allowed_names: None,
+    };
+    let available = SearchVectors { available: true };
+    let auto = fix
+        .registry
+        .search_with_embedder(
+            Some(caller),
+            query(SearchMode::EmbeddingPreferred),
+            &available,
+        )
+        .await?;
+    assert_eq!(
+        auto.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert!((auto[0].score - 1.0).abs() < 1e-9);
+    assert!((auto[1].score - 0.6).abs() < 1e-9);
+
+    let hybrid = fix
+        .registry
+        .search_with_embedder(
+            Some(caller),
+            query(SearchMode::Hybrid {
+                keyword_weight: 0.25,
+                embedding_weight: 0.75,
+            }),
+            &available,
+        )
+        .await?;
+    assert_eq!(
+        hybrid.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [first, second, keyword]
+    );
+    for (hit, expected) in hybrid.iter().zip([0.75, 0.75 * 61.0 / 62.0, 0.25]) {
+        assert!((hit.score - expected).abs() < 1e-9);
+    }
+
+    let unavailable = SearchVectors { available: false };
+    let fallback = fix
+        .registry
+        .search_with_embedder(
+            Some(caller),
+            query(SearchMode::EmbeddingPreferred),
+            &unavailable,
+        )
+        .await?;
+    assert_eq!(
+        fallback.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [keyword]
+    );
+    let strict = fix
+        .registry
+        .search_with_embedder(Some(caller), query(SearchMode::Embedding), &unavailable)
+        .await;
+    assert_eq!(
+        strict
+            .expect_err("strict embedding requires a service")
+            .class(),
+        DomainErrorClass::Unavailable
     );
     Ok(())
 }

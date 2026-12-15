@@ -163,7 +163,7 @@ pub(super) fn universal_line(input: &mut impl BufRead, output: &mut Vec<u8>) -> 
     }
 }
 
-pub(super) fn is_archive(path: &Path) -> bool {
+pub(crate) fn is_archive(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "gz")
 }
 
@@ -232,8 +232,16 @@ pub struct SummaryRecords {
 }
 
 pub fn read_summary(path: &Path, max_records: usize) -> io::Result<SummaryRecords> {
-    let mut file = open_regular_io(path)?;
-    let (lines, truncated) = if is_archive(path) {
+    read_summary_file(open_regular_io(path)?, is_archive(path), max_records)
+}
+
+/// [`read_summary`] over a file already opened, a gzip archive when `archive` is true.
+pub(crate) fn read_summary_file(
+    mut file: File,
+    archive: bool,
+    max_records: usize,
+) -> io::Result<SummaryRecords> {
+    let (lines, truncated) = if archive {
         archive_tail(GzipReader::new(BufReader::new(file)), max_records)?
     } else {
         live_tail(&mut file, max_records)?

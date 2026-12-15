@@ -11,7 +11,7 @@ use gobby_runtime::pystr::{isspace, lower, strip};
 use serde_json::{Map, Value, json};
 
 use super::candidates::{Attempt, py_str};
-use super::generation::{GenerationError, TextGenerationRequest, TextResult};
+use super::generation::{GenerationError, GenerationFormat, TextGenerationRequest, TextResult};
 use super::images::{PreparedImage, prepare_image_inputs};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationEndpoint};
@@ -65,6 +65,7 @@ pub(super) async fn generate(
     binding: &CapabilityBinding,
     request: &TextGenerationRequest,
     attempt: &Attempt,
+    format: GenerationFormat,
 ) -> Result<TextResult, GenerationError> {
     let init_failure = || {
         GenerationError::Failed(format!(
@@ -128,7 +129,10 @@ pub(super) async fn generate(
             .system_prompt
             .as_deref()
             .filter(|system| !system.is_empty())
-            .unwrap_or(DEFAULT_SYSTEM_PROMPT),
+            .unwrap_or(match format {
+                GenerationFormat::Text => DEFAULT_SYSTEM_PROMPT,
+                GenerationFormat::Json => "You are a helpful assistant. Respond with valid JSON.",
+            }),
         model: &model,
         max_tokens: request.max_tokens,
         images: &images,
@@ -140,7 +144,7 @@ pub(super) async fn generate(
             } else {
                 endpoint.api_base.clone()
             };
-            openai_chat(state, &base, auth.as_ref(), &chat, attempt).await
+            openai_chat(state, &base, auth.as_ref(), &chat, attempt, format).await
         }
         Protocol::Lmstudio => lmstudio_chat(state, &endpoint, auth.as_ref(), &chat).await,
         Protocol::Ollama => ollama_chat(state, &endpoint, &chat).await,
@@ -256,6 +260,7 @@ async fn openai_chat(
     auth: Option<&HeaderValue>,
     chat: &Chat<'_>,
     attempt: &Attempt,
+    format: GenerationFormat,
 ) -> Result<TextResult, GenerationError> {
     let user_content = if chat.images.is_empty() {
         json!(chat.prompt)
@@ -282,6 +287,9 @@ async fn openai_chat(
         .filter(|effort| *effort != "auto")
     {
         payload["reasoning_effort"] = json!(effort);
+    }
+    if format == GenerationFormat::Json {
+        payload["response_format"] = json!({"type": "json_object"});
     }
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let response = send(
@@ -491,7 +499,7 @@ fn origin(api_base: &str) -> String {
 }
 
 /// `_vllm_origin` (providers/capabilities/local_context_vllm.py:52-60).
-fn vllm_origin(api_base: &str) -> String {
+pub(crate) fn vllm_origin(api_base: &str) -> String {
     let base = strip(api_base).trim_end_matches('/');
     match base.strip_suffix("/v1") {
         Some(base) => base.trim_end_matches('/').to_owned(),

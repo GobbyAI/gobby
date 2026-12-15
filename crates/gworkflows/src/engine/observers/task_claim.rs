@@ -633,7 +633,7 @@ fn release_task_live_edit_starts(
 /// expanded, absolute only, then `resolve(strict=False)`, which resolves each link before a
 /// following `..`. Another user's `~name` and an unknown home are refused, as the landed ports
 /// refuse them. It reads the filesystem, so call it off the async thread.
-pub(in crate::engine) fn normalize_task_checkout_root(value: &str) -> Option<String> {
+pub fn normalize_task_checkout_root(value: &str) -> Option<String> {
     if value.trim().is_empty() {
         return None;
     }

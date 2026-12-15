@@ -26,6 +26,10 @@ type Callback = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 const SAVEPOINT_NAME: &str = "gobby_scoped_savepoint";
 
+tokio::task_local! {
+    static IN_TRANSACTION_CALLBACK: ();
+}
+
 /// An advisory lock a transaction holds until it ends. Family crates define
 /// their own; the keys are the Python daemon's strings (for example
 /// `task_lifecycle:{task_id}`), so both daemons contend on the same locks.
@@ -316,6 +320,11 @@ impl Drop for Checkout {
 }
 
 impl Pool {
+    /// Observe a transaction callback without changing pool nesting behavior.
+    pub(crate) fn in_transaction_callback() -> bool {
+        IN_TRANSACTION_CALLBACK.try_with(|()| ()).is_ok()
+    }
+
     /// Check out a connection, `BEGIN`, take `lock`, and run `f`; commit on
     /// `Ok` and run the after-commit callbacks, roll back on `Err`. An `Ok`
     /// after any statement failed rolls back too and returns `Aborted`.
@@ -510,7 +519,7 @@ impl Pool {
             }
             .await;
             let outcome = match lock_outcome {
-                Ok(()) => match f(&mut transaction).await {
+                Ok(()) => match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
                     Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
                         Err(TransactionError::Aborted.into())
                     }
