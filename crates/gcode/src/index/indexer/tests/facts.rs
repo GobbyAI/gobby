@@ -2774,6 +2774,104 @@ mod serial_db {
         not(gcode_postgres_tests),
         ignore = "requires a PostgreSQL test database URL"
     )]
+    fn overlay_index_past_deadline_leaves_files_stale_and_holds_watermark() {
+        let database_url = crate::test_env::postgres_test_database_url("overlay deadline cut");
+        let mut conn = db::connect_readwrite(&database_url).expect("connect");
+        let base = tempfile::tempdir().expect("create temp base");
+        let hooks = base.path().join("hooks");
+        let overlay_root = base.path().join("overlay");
+        std::fs::create_dir_all(&overlay_root).expect("create overlay root");
+        let rel = "src/lib.rs";
+        write_file(&overlay_root, rel, b"pub fn overlay_cut() {}\n");
+        init_repo(&overlay_root, &hooks);
+        commit_all(&overlay_root, &hooks);
+
+        let machine_id = gobby_core::machine::read_local_machine_id().expect("machine");
+        let overlay_project_id = unique_id("gcode-overlay-deadline");
+        let parent_project_id = unique_id("gcode-overlay-deadline-parent");
+        cleanup(&mut conn, &overlay_project_id).expect("pre-clean overlay");
+        cleanup(&mut conn, &parent_project_id).expect("pre-clean parent");
+        let _overlay_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: overlay_project_id.clone(),
+        };
+        let _parent_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: parent_project_id.clone(),
+        };
+        // The pin carries an older version, so the overlay file diverges and needs indexing.
+        seed_overlay_parent(&mut conn, &machine_id, &parent_project_id, rel);
+        seed_project_stats(&mut conn, &machine_id, &overlay_project_id);
+        let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
+        let overlay_uuid = db::id_param(&overlay_project_id).expect("overlay uuid");
+        conn.execute(
+            "UPDATE code_indexed_project_states
+             SET last_indexed_at = NOW() - INTERVAL '1 hour'
+             WHERE machine_id = $1 AND project_id = $2",
+            &[&machine_uuid, &overlay_uuid],
+        )
+        .expect("backdate the watermark");
+        let mut watermark = || -> String {
+            conn.query_one(
+                "SELECT last_indexed_at::TEXT FROM code_indexed_project_states
+                 WHERE machine_id = $1 AND project_id = $2",
+                &[&machine_uuid, &overlay_uuid],
+            )
+            .expect("read watermark")
+            .get(0)
+        };
+        let before = watermark();
+
+        let ctx = selector_context(
+            database_url,
+            &overlay_root,
+            &overlay_project_id,
+            ProjectIndexScope::Overlay {
+                overlay_project_id: overlay_project_id.clone(),
+                overlay_root: overlay_root.clone(),
+                parent_project_id: parent_project_id.clone(),
+                parent_root: std::path::PathBuf::from(format!("/tmp/{parent_project_id}")),
+            },
+        );
+        let cut = index_files(
+            selector_request(&overlay_root, false),
+            &ctx,
+            IndexOptions {
+                deadline: Some(std::time::Instant::now()),
+                ..IndexOptions::default()
+            },
+        )
+        .expect("overlay run past its deadline");
+        assert_eq!(cut.indexed_files, 0, "no file starts past the deadline");
+        assert_eq!(
+            watermark(),
+            before,
+            "a run the deadline cut leaves files unreconciled, so the watermark holds"
+        );
+
+        let done = index_files(
+            selector_request(&overlay_root, false),
+            &ctx,
+            IndexOptions::default(),
+        )
+        .expect("overlay run without a deadline");
+        assert_eq!(
+            done.indexed_files, 1,
+            "the file the cut skipped is still stale"
+        );
+        assert_ne!(
+            watermark(),
+            before,
+            "a completed run advances the watermark"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
     fn selector_blob_backfills_on_adopted_overlay_file() {
         let database_url =
             crate::test_env::postgres_test_database_url("indexer overlay blob adopt");
