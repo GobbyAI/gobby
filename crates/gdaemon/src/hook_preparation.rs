@@ -28,6 +28,28 @@ use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
 
+/// Dormant activation binding for the SessionStart transcript recheck.
+pub struct SessionStartTranscriptActivation;
+
+impl SessionStartTranscriptActivation {
+    pub fn new(_pool: std::sync::Arc<Pool>, _hub_machine: Uuid) -> Self {
+        Self
+    }
+}
+
+impl crate::front_door::hook_runtime::policy::SessionActivation
+    for SessionStartTranscriptActivation
+{
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session_id: Uuid,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), gobby_workflows::engine::driver::DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Binds the session-row preparation effects to the admitted project's Sessions owner.
 pub struct HookPreparationOwner<'a> {
     pool: &'a Pool,
