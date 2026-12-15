@@ -153,8 +153,6 @@ pub fn is_helper(name: &str) -> bool {
 /// The module that owns a helper not bound yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnboundOwner {
-    /// Transcript evidence.
-    Evidence,
     /// Served by Python until its team binding.
     Dormant,
 }
@@ -162,7 +160,6 @@ pub enum UnboundOwner {
 impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
-            Self::Evidence => "helper owned by the transcript evidence module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
         }
     }

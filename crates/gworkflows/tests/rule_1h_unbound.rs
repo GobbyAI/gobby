@@ -101,7 +101,6 @@ const PYTHON_HELPERS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    Evidence,
     Ag5,
 }
 
@@ -221,7 +220,6 @@ fn unbound(name: &str) -> Option<Failure> {
         "{name}: owner without a fail-closed error",
     );
     let owner = match owner {
-        UnboundOwner::Evidence => Owner::Evidence,
         UnboundOwner::Dormant => Owner::Ag5,
     };
     Some(Failure::Unbound(owner))
