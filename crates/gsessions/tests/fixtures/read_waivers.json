@@ -115,6 +115,22 @@
       "python_answer": "render_summary_prompt renders a template that has {{, {% or {# with a sandboxed Jinja2 environment, so conditionals, loops and filters work, and any other template with str.format, so format specs and conversions work.",
       "native_answer": "render_summary_prompt accepts only plain names in {{ name }} and {name} templates and refuses any other template syntax with a typed validation error naming the template path, before any model call.",
       "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-generate-summary.prompt-template-subset"}
+    },
+    {
+      "id": "sessions.http-generate-summary.cli-request-options",
+      "surface": "HTTP POST /api/sessions/{session_id}/generate-summary",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "4.1 Session summaries",
+        "item": "Request body",
+        "leaf": "4.1",
+        "waiver": "sessions.http-generate-summary.cli-request-options",
+        "decision": ".gobby/plans/sessions-family.md#41-session-summaries",
+        "text": "The generate-summary route accepts an optional JSON body {notes, fallback, persist}. A request without a body keeps Python's behavior exactly. Waiver: sessions.http-generate-summary.cli-request-options."
+      },
+      "python_answer": "The route takes no body and ignores one. gobby sessions summarize generated the summary in its own process, appended notes under ## Notes, fell back to format_handoff_as_markdown over the analyzer context with git status --short and git log -10 from the session machine's checkout when generation failed, stored the result through update_summary for --output db and all, and printed the active task, files modified, git commits and initial goal.",
+      "native_answer": "A request with a body is validated as {notes: string, fallback: \"code\", persist: bool}, with FastAPI's 422 for any other field value. Notes are appended as the CLI appended them. fallback \"code\" answers the code-only summary with the CLI's warning when generation fails; without it a failed generation is the route's 422. persist true stores the final summary as update_summary does, and persist false writes nothing and shares no generation. The reply adds warning, persisted and handoff_context {active_task, files_modified, git_commits, initial_goal}. Modified files are matched relative to the checkout, where the CLI used its own working directory.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-generate-summary.cli-request-options"}
     }
   ]
 }

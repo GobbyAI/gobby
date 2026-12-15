@@ -34,6 +34,7 @@ use gobby_sessions::summary_format::{
     render_summary_prompt,
 };
 use gobby_sessions::summary_git::enrich_git_context;
+use gobby_sessions::summary_validity::summary_markdown_validation_error;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
@@ -932,6 +933,11 @@ enum Script {
         entered: Arc<Notify>,
         release: watch::Receiver<bool>,
     },
+    /// Signal `entered`, wait until `release` reads true, then answer `Failed`.
+    FailAfter {
+        entered: Arc<Notify>,
+        release: watch::Receiver<bool>,
+    },
 }
 
 /// A synthetic text model that records every request it receives.
@@ -971,6 +977,12 @@ impl SummaryModel for ModelDouble {
                     let mut release = release.clone();
                     let _ = release.wait_for(|open| *open).await;
                     Ok(markdown.clone())
+                }
+                Script::FailAfter { entered, release } => {
+                    entered.notify_one();
+                    let mut release = release.clone();
+                    let _ = release.wait_for(|open| *open).await;
+                    Err(SummaryModelFailure::Failed)
                 }
             }
         })
@@ -1459,6 +1471,689 @@ fn generate_summary_route_matches_python() -> Result<()> {
         for call in [idle.calls(), failing.calls(), calls].concat() {
             assert_eq!(call.caller, "sessions.summary");
         }
+        Ok(())
+    })
+}
+
+const STALE_SESSION: &str = "58100000-0000-4000-9000-0000000000b1";
+const REUSED_SESSION: &str = "58100000-0000-4000-9000-0000000000b2";
+const REMOTE_SESSION: &str = "58100000-0000-4000-9000-0000000000b3";
+const REMOTE_MACHINE: &str = "58100000-0000-4000-9000-0000000000c1";
+
+/// Python's `summary_markdown_validation_error` for each text, recorded from
+/// `summary_validity.py`.
+fn validation_cases() -> Vec<(String, Option<&'static str>)> {
+    let body = "Reviewed a synthetic transcript and recorded its observed outcome in enough words \
+                to pass the bound.";
+    let short = Some("summary is shorter than 100 characters");
+    let sentinel = Some("summary begins with a provider failure sentinel");
+    vec![
+        (String::new(), short),
+        ("   ".into(), short),
+        (
+            "Error: provider timed out while generating the synthetic summary text for this \
+             session record now."
+                .into(),
+            sentinel,
+        ),
+        (
+            "I\u{2019}m sorry, I cannot produce that summary for the synthetic session because \
+             the transcript is gone."
+                .into(),
+            sentinel,
+        ),
+        ("## Current State\nshort\n## Next Steps\nnone".into(), short),
+        (
+            format!("## Current State\n{body}\n"),
+            Some("summary is missing required section(s): Next Steps"),
+        ),
+        (
+            format!(
+                "Current State: {body}\nNext Steps: none remain for this synthetic session at all."
+            ),
+            Some("summary is missing required section(s): Current State, Next Steps"),
+        ),
+        (
+            format!("**Current State**\n{body}\n__Next Steps:__\nNone remain."),
+            None,
+        ),
+        (
+            format!("####### Current State\n{body}\n## Next Steps\nNone remain."),
+            Some("summary is missing required section(s): Current State"),
+        ),
+        (
+            format!("### current state:\n{body}\n#Next Steps\nNone remain."),
+            None,
+        ),
+        (
+            format!("## Current State\n{body}\n## Next Steps\nNone remain."),
+            None,
+        ),
+    ]
+}
+
+async fn touch_last_activity(pool: &Pool, id: &str) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET last_activity = last_activity + interval '1 second' WHERE id = $1",
+            &[&Uuid::parse_str(id)?],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The validator, the stale-row guard and the reuse of a current summary, as Python's
+/// `summary_validity.py`, `persist_summary_state` and `_generate_transcript_summary` answer.
+/// Concurrent requests sharing one generation are proven by `concurrent_join` in
+/// `generate_summary_route_matches_python`.
+#[test]
+fn generation_guards_match_python() -> Result<()> {
+    for (summary, expected) in validation_cases() {
+        assert_eq!(
+            summary_markdown_validation_error(&summary).as_deref(),
+            expected,
+            "{summary:?}"
+        );
+    }
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let markdown =
+        corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+            .as_str()
+            .expect("recorded markdown")
+            .to_owned();
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+
+        // The row changes while the model runs: the change wins and nothing is stored.
+        let stale = home.transcript("stale.jsonl");
+        write_transcript(&stale)?;
+        seed_route_session(&pool, STALE_SESSION, 31, "claude", "active", Some(&stale)).await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let parked = ModelDouble::new(Script::Answer {
+            markdown: markdown.clone(),
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&parked)),
+            None,
+        ));
+        let (answer, changed) = tokio::join!(post(&router, STALE_SESSION), async {
+            // Bounded, and the model is released either way so the request can finish.
+            let reached = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .is_ok();
+            let changed = touch_last_activity(&pool, STALE_SESSION).await;
+            let _ = release.send(true);
+            changed.map(|()| reached)
+        });
+        assert!(changed?, "the request reaches the model");
+        assert_eq!(
+            answer?,
+            (
+                422,
+                json!({"detail": "Unable to generate a valid session summary"})
+            )
+        );
+        assert_eq!(parked.calls().len(), 1);
+        assert_eq!(
+            summary_state(&pool, STALE_SESSION).await?["summary_markdown"],
+            Value::Null,
+            "a concurrent row change wins over the stale summary"
+        );
+
+        // A summary whose source is unchanged is reused without a model call.
+        let reused = home.transcript("reused.jsonl");
+        write_transcript(&reused)?;
+        seed_route_session(&pool, REUSED_SESSION, 32, "claude", "active", Some(&reused)).await?;
+        let (_open, gate) = watch::channel(true);
+        let answering = ModelDouble::new(Script::Answer {
+            markdown: markdown.clone(),
+            entered: Arc::new(Notify::new()),
+            release: gate,
+        });
+        let router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&answering)),
+            None,
+        ));
+        let (status, generated) = post(&router, REUSED_SESSION).await?;
+        assert_eq!(
+            (status, &generated["result"]["generation_mode"]),
+            (200, &json!("full"))
+        );
+        let (status, again) = post(&router, REUSED_SESSION).await?;
+        assert_eq!(status, 200);
+        assert_eq!(again["result"]["generation_mode"], json!("noop"));
+        assert_eq!(
+            again["result"]["source_context_hash"],
+            generated["result"]["source_context_hash"]
+        );
+        assert_eq!(again["summary_markdown"], json!(markdown));
+        assert_eq!(answering.calls().len(), 1, "the current summary is reused");
+        Ok(())
+    })
+}
+
+/// Python's route refuses another machine's session before generation (`analytics.py`,
+/// `require_local_session_ownership`), with no model call.
+#[test]
+fn generate_summary_refuses_a_remote_owner() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let remote = Uuid::parse_str(REMOTE_MACHINE)?;
+        let id = Uuid::parse_str(REMOTE_SESSION)?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ($1, 'remote-summary-owner', $2)",
+                &[&remote, &USER],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                     status)
+                 VALUES ($1, $2, $3, 'claude', $4, 33, 'active')",
+                &[&id, &id.to_string(), &remote, &PROJECT],
+            )
+            .await?;
+        drop(client);
+        let model = ModelDouble::new(Script::Fail);
+        let router = route(route_services(&pool, &home, Some(Arc::clone(&model)), None));
+        assert_eq!(
+            post(&router, REMOTE_SESSION).await?,
+            (
+                403,
+                json!({"detail": format!(
+                    "Session {REMOTE_SESSION} belongs to remote machine {REMOTE_MACHINE}; \
+                     local machine is {MACHINE}"
+                )})
+            )
+        );
+        assert!(model.calls().is_empty(), "no model call for a remote owner");
+        assert_eq!(
+            summary_state(&pool, REMOTE_SESSION).await?["summary_markdown"],
+            Value::Null
+        );
+        Ok(())
+    })
+}
+
+const NOTES_SESSION: &str = "58100000-0000-4000-9000-0000000000d1";
+const FALLBACK_SESSION: &str = "58100000-0000-4000-9000-0000000000d2";
+const UNSTORED_SESSION: &str = "58100000-0000-4000-9000-0000000000d3";
+const UNSTORED_FALLBACK_SESSION: &str = "58100000-0000-4000-9000-0000000000d4";
+const NO_FALLBACK_SESSION: &str = "58100000-0000-4000-9000-0000000000d5";
+const PROVIDER_ERROR_TEXT: &str = "Unable to generate a valid session summary: provider error";
+
+/// POST with a JSON body, as `gclient sessions summarize` sends the CLI's options.
+async fn post_body(router: &Router, id: &str, body: Value) -> Result<(u16, Value)> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/generate-summary"))
+        .header("content-type", "application/json")
+        .extension(Admission::Admitted(route_caller()))
+        .body(Body::from(body.to_string()))?;
+    invoke_route(router.clone(), request).await
+}
+
+/// The project's checkout on the support machine: one commit and one untracked file, so the
+/// code-only summary's git sections come from it rather than from the transcript's folder.
+async fn seed_checkout(pool: &Pool, home: &RouteHome) -> Result<String> {
+    let root = home.0.join("checkout");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-q"], None)?;
+    // Repository config outranks the machine's global config, so the daemon's own `git status`
+    // lists the untracked file whatever the host sets.
+    git(
+        &root,
+        &["config", "status.showUntrackedFiles", "normal"],
+        None,
+    )?;
+    fs::write(root.join("tracked.txt"), "tracked\n")?;
+    git(&root, &["add", "."], None)?;
+    git(
+        &root,
+        &["commit", "-qm", "Seed the checkout"],
+        Some("2026-01-02T00:00:00Z"),
+    )?;
+    fs::write(root.join("notes.txt"), "untracked\n")?;
+    let head = git(&root, &["rev-parse", "HEAD"], None)?.trim().to_owned();
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &root.to_string_lossy().into_owned()],
+        )
+        .await?;
+    Ok(head)
+}
+
+fn without_elapsed(mut answer: (u16, Value)) -> (u16, Value) {
+    if let Some(reply) = answer.1.as_object_mut() {
+        let elapsed = reply.remove("response_time_ms");
+        assert!(elapsed.as_ref().is_some_and(Value::is_u64), "{elapsed:?}");
+    }
+    answer
+}
+
+/// The body's notes, code-only fallback and `persist: false` give the CLI's results
+/// (`src/gobby/cli/sessions.py::summarize_session`) under waiver
+/// `sessions.http-generate-summary.cli-request-options`.
+#[test]
+fn cli_request_options_match_cli() -> Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let generated =
+        corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+            .as_str()
+            .expect("recorded markdown")
+            .to_owned();
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let head = seed_checkout(&pool, &home).await?;
+        let code_only = format!(
+            "### Commits This Session\n- `{}` Seed the checkout\n\n### Uncommitted Changes\n\
+             ```\n?? notes.txt\n```\n\n### Original Goal\n\
+             Record a summary from the same session route.",
+            &head[..7]
+        );
+        let facts = json!({"active_task": false, "files_modified": 0, "git_commits": 1,
+            "initial_goal": true});
+        for (seq, id) in [
+            NOTES_SESSION,
+            FALLBACK_SESSION,
+            UNSTORED_SESSION,
+            UNSTORED_FALLBACK_SESSION,
+            NO_FALLBACK_SESSION,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let transcript = home.transcript(&format!("{id}.jsonl"));
+            write_transcript(&transcript)?;
+            let seq = i32::try_from(seq)? + 41;
+            seed_route_session(&pool, id, seq, "claude", "active", Some(&transcript)).await?;
+        }
+        let (_open, gate) = watch::channel(true);
+        let answering = ModelDouble::new(Script::Answer {
+            markdown: generated.clone(),
+            entered: Arc::new(Notify::new()),
+            release: gate,
+        });
+        let answers = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&answering)),
+            None,
+        ));
+        let failing = ModelDouble::new(Script::Fail);
+        let fails = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            None,
+        ));
+
+        // Notes are appended to the generated summary, which is stored as the CLI's
+        // `update_summary` stores it.
+        let noted = format!("{}\n\n## Notes\nOperator note.", generated.trim_end());
+        let (status, reply) = without_elapsed(
+            post_body(
+                &answers,
+                NOTES_SESSION,
+                json!({"notes": "  Operator note.\n"}),
+            )
+            .await?,
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["summary_markdown"], json!(noted));
+        assert_eq!(reply["warning"], Value::Null);
+        assert_eq!(reply["persisted"], json!(true));
+        assert_eq!(reply["handoff_context"], facts);
+        assert_eq!(reply["result"]["generation_mode"], json!("full"));
+        assert_eq!(reply["result"]["files_written"], json!([]));
+        assert_eq!(
+            summary_state(&pool, NOTES_SESSION).await?,
+            json!({"summary_path": null, "summary_markdown": noted,
+                "summary_generation_mode": "agent_authored",
+                "summary_source_context_hash": null, "has_generated_at": true})
+        );
+
+        // A failed generation answers the code-only summary with the CLI's warning, and it is
+        // stored with the notes.
+        let fallback = format!("{code_only}\n\n## Notes\nCheck the fallback.");
+        let (status, reply) = without_elapsed(
+            post_body(
+                &fails,
+                FALLBACK_SESSION,
+                json!({"notes": "Check the fallback.", "fallback": "code"}),
+            )
+            .await?,
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["summary_markdown"], json!(fallback));
+        assert_eq!(
+            reply["warning"],
+            json!(format!(
+                "LLM summary failed ({PROVIDER_ERROR_TEXT}), using code-only fallback"
+            ))
+        );
+        assert_eq!(reply["persisted"], json!(true));
+        assert_eq!(reply["handoff_context"], facts);
+        assert_eq!(reply["result"]["success"], json!(false));
+        assert_eq!(
+            summary_state(&pool, FALLBACK_SESSION).await?["summary_markdown"],
+            json!(fallback)
+        );
+
+        // `persist: false` answers the generated summary and writes nothing.
+        let untouched = json!({"summary_path": null, "summary_markdown": null,
+            "summary_generation_mode": null, "summary_source_context_hash": null,
+            "has_generated_at": false});
+        let (status, reply) = without_elapsed(
+            post_body(&answers, UNSTORED_SESSION, json!({"persist": false})).await?,
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["summary_markdown"], json!(generated));
+        assert_eq!(reply["persisted"], json!(false));
+        assert_eq!(reply["result"]["success"], json!(true));
+        assert_eq!(summary_state(&pool, UNSTORED_SESSION).await?, untouched);
+
+        // ... and so does its code-only fallback.
+        let (status, reply) = without_elapsed(
+            post_body(
+                &fails,
+                UNSTORED_FALLBACK_SESSION,
+                json!({"fallback": "code", "persist": false}),
+            )
+            .await?,
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["summary_markdown"], json!(code_only));
+        assert_eq!(reply["persisted"], json!(false));
+        assert_eq!(
+            summary_state(&pool, UNSTORED_FALLBACK_SESSION).await?,
+            untouched
+        );
+
+        // Without the fallback a failed generation is the route's own 422, notes or not.
+        assert_eq!(
+            post_body(&fails, NO_FALLBACK_SESSION, json!({"notes": "Unused."})).await?,
+            (422, json!({"detail": PROVIDER_ERROR_TEXT}))
+        );
+        assert_eq!(summary_state(&pool, NO_FALLBACK_SESSION).await?, untouched);
+
+        // A body that is not the options is refused before any lookup or model call.
+        let calls = failing.calls().len();
+        assert_eq!(
+            post_body(&fails, NO_FALLBACK_SESSION, json!({"fallback": "model"})).await?,
+            (
+                422,
+                json!({"detail": [{"type": "literal_error", "loc": ["body", "fallback"],
+                    "msg": "Input should be 'code'", "input": "model",
+                    "ctx": {"expected": "'code'"}}]})
+            )
+        );
+        assert_eq!(failing.calls().len(), calls);
+        assert_eq!(answering.calls().len(), 2);
+        for call in answering.calls().iter().chain(failing.calls().iter()) {
+            assert_eq!(call.caller, "sessions.summary");
+        }
+        Ok(())
+    })
+}
+
+const OVERSIZED_SESSION: &str = "58100000-0000-4000-9000-0000000000e1";
+const READ_GUARD_SESSION: &str = "58100000-0000-4000-9000-0000000000e2";
+const WRITE_GUARD_SESSION: &str = "58100000-0000-4000-9000-0000000000e3";
+/// The route's body cap, `http::generate_summary::BODY_LIMIT`.
+const BODY_LIMIT: usize = 1024 * 1024;
+
+fn untouched_summary() -> Value {
+    json!({"summary_path": null, "summary_markdown": null, "summary_generation_mode": null,
+        "summary_source_context_hash": null, "has_generated_at": false})
+}
+
+/// A body past the cap is refused with a bounded 413 before any lookup or model call.
+#[test]
+fn generate_summary_refuses_an_oversized_body() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let transcript = home.transcript("oversized.jsonl");
+        write_transcript(&transcript)?;
+        seed_route_session(
+            &pool,
+            OVERSIZED_SESSION,
+            51,
+            "claude",
+            "active",
+            Some(&transcript),
+        )
+        .await?;
+        let model = ModelDouble::new(Script::Fail);
+        let router = route(route_services(&pool, &home, Some(Arc::clone(&model)), None));
+        let notes = "n".repeat(BODY_LIMIT);
+        let (status, body) = post_body(&router, OVERSIZED_SESSION, json!({"notes": notes})).await?;
+        assert_eq!(status, 413, "{body}");
+        assert_eq!(body["code"], json!("payload_too_large"));
+        assert!(
+            model.calls().is_empty(),
+            "no model call for an oversized body"
+        );
+        assert_eq!(
+            summary_state(&pool, OVERSIZED_SESSION).await?,
+            untouched_summary()
+        );
+        Ok(())
+    })
+}
+
+/// The body's final write is guarded by the state it follows, so a change made after that
+/// state survives: the request answers `persisted: false` and writes nothing.
+#[test]
+fn final_summary_write_keeps_an_intervening_change() -> Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let generated =
+        corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+            .as_str()
+            .expect("recorded markdown")
+            .to_owned();
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        for (seq, id) in [(52, READ_GUARD_SESSION), (53, WRITE_GUARD_SESSION)] {
+            let transcript = home.transcript(&format!("{id}.jsonl"));
+            write_transcript(&transcript)?;
+            seed_route_session(&pool, id, seq, "claude", "active", Some(&transcript)).await?;
+        }
+
+        // The generation writes nothing (its model fails), so the code-only fallback follows
+        // the row as the request read it. A summary written while the model runs survives.
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let failing = ModelDouble::new(Script::FailAfter {
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            None,
+        ));
+        let (answer, intervened) = tokio::join!(
+            post_body(&router, READ_GUARD_SESSION, json!({"fallback": "code"})),
+            async {
+                let reached = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                let written = async {
+                    pool.get()
+                        .await?
+                        .execute(
+                            "UPDATE sessions SET summary_markdown = 'Intervening summary.',
+                                 summary_generated_at = now(), updated_at = now()
+                             WHERE id = $1",
+                            &[&Uuid::parse_str(READ_GUARD_SESSION)?],
+                        )
+                        .await?;
+                    anyhow::Ok(())
+                }
+                .await;
+                let _ = release.send(true);
+                written.map(|()| reached)
+            }
+        );
+        assert!(intervened?, "the request reaches the model");
+        let (status, reply) = answer?;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["persisted"], json!(false));
+        assert!(reply["warning"].is_string(), "{reply}");
+        assert_eq!(
+            summary_state(&pool, READ_GUARD_SESSION).await?["summary_markdown"],
+            json!("Intervening summary.")
+        );
+
+        // Two requests share one generation, which writes the row once. Each final write
+        // follows the row that write left, so whichever lands first is kept and the other
+        // request's write misses its guard instead of overwriting it.
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let answering = ModelDouble::new(Script::Answer {
+            markdown: generated.clone(),
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let attached = Arc::new(Notify::new());
+        let router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&answering)),
+            Some(Arc::clone(&attached)),
+        ));
+        let (first, (second, signals)) = tokio::join!(
+            post_body(&router, WRITE_GUARD_SESSION, json!({"notes": "First."})),
+            async {
+                let entered = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                tokio::join!(
+                    post_body(&router, WRITE_GUARD_SESSION, json!({"notes": "Second."})),
+                    async {
+                        let joined =
+                            tokio::time::timeout(Duration::from_secs(10), attached.notified())
+                                .await
+                                .is_ok();
+                        let _ = release.send(true);
+                        (entered, joined)
+                    }
+                )
+            }
+        );
+        assert_eq!(signals, (true, true), "the second request joins the first");
+        let replies = [first?, second?];
+        for (status, reply) in &replies {
+            assert_eq!(*status, 200, "{reply}");
+        }
+        let stored: Vec<&Value> = replies
+            .iter()
+            .filter(|(_, reply)| reply["persisted"] == json!(true))
+            .map(|(_, reply)| reply)
+            .collect();
+        assert_eq!(
+            stored.len(),
+            1,
+            "exactly one final write lands: {replies:?}"
+        );
+        let state = summary_state(&pool, WRITE_GUARD_SESSION).await?;
+        assert_eq!(state["summary_markdown"], stored[0]["summary_markdown"]);
+        assert_eq!(state["summary_generation_mode"], json!("agent_authored"));
+        assert_eq!(answering.calls().len(), 1, "one shared generation");
+        Ok(())
+    })
+}
+
+const FALLBACK_JOIN_SESSION: &str = "58100000-0000-4000-9000-0000000000e4";
+
+/// A request that joins a running generation after the row changed keeps its own view for
+/// the code-only summary it builds: the first request's fallback follows the row it read and
+/// is refused, and the joiner's, built from the newer row, is stored.
+#[test]
+fn code_only_write_follows_the_snapshot_it_was_built_from() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let transcript = home.transcript("fallback-join.jsonl");
+        write_transcript(&transcript)?;
+        seed_route_session(
+            &pool,
+            FALLBACK_JOIN_SESSION,
+            54,
+            "claude",
+            "active",
+            Some(&transcript),
+        )
+        .await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let failing = ModelDouble::new(Script::FailAfter {
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let attached = Arc::new(Notify::new());
+        let router = route(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            Some(Arc::clone(&attached)),
+        ));
+        let first_body = json!({"fallback": "code", "notes": "First."});
+        let second_body = json!({"fallback": "code", "notes": "Second."});
+        let (first, (second, signals)) = tokio::join!(
+            post_body(&router, FALLBACK_JOIN_SESSION, first_body),
+            async {
+                let entered = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                // The row changes after the first request read it and before the joiner does.
+                let touched = touch_last_activity(&pool, FALLBACK_JOIN_SESSION).await;
+                let (second, joined) = tokio::join!(
+                    post_body(&router, FALLBACK_JOIN_SESSION, second_body),
+                    async {
+                        let joined =
+                            tokio::time::timeout(Duration::from_secs(10), attached.notified())
+                                .await
+                                .is_ok();
+                        let _ = release.send(true);
+                        joined
+                    }
+                );
+                (second, touched.map(|()| (entered, joined)))
+            }
+        );
+        assert_eq!(signals?, (true, true), "the second request joins the first");
+        let (first, second) = (first?, second?);
+        assert_eq!(first.0, 200, "{}", first.1);
+        assert_eq!(second.0, 200, "{}", second.1);
+        assert_eq!(first.1["persisted"], json!(false), "stale view refused");
+        assert_eq!(second.1["persisted"], json!(true), "current view stored");
+        assert_eq!(
+            summary_state(&pool, FALLBACK_JOIN_SESSION).await?["summary_markdown"],
+            second.1["summary_markdown"]
+        );
+        assert_eq!(failing.calls().len(), 1, "one shared generation");
         Ok(())
     })
 }
