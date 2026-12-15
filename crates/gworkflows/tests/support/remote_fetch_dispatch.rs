@@ -1,5 +1,23 @@
 use super::*;
 
+const HELPER: &str = "remote_fetch_execution";
+
+struct ArgumentHelperHost;
+
+impl HelperHost for ArgumentHelperHost {
+    fn has_function(&self, name: &str) -> bool {
+        name == HELPER
+    }
+
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, name: &'a str, _: Args) -> HelperFuture<'a> {
+        panic!("argument helper {name} fell through to the host")
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct RemoteFetchCase {
     source: String,
@@ -25,7 +43,7 @@ async fn remote_fetch_execution_matches_the_python_rule_table() {
         Some("remote_fetch_execution(tool_input.get('command', '')) == event.data.expected"),
         json!([{"type": "set_variable", "variable": MARKER, "value": true}]),
     )]);
-    let host = Recorder::default();
+    let host = ArgumentHelperHost;
     let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::new(std::iter::empty());
@@ -62,8 +80,11 @@ async fn remote_fetch_execution_matches_the_python_rule_table() {
 
     assert!(
         mismatches.is_empty(),
-        "{} oracle mismatches (row, source, Python answer, assigned marker), first ten: {:?}",
+        "{} oracle mismatches (row, source, Python answer, assigned marker), first ten: {:?}; \
+         host admits {HELPER}: {}; evaluator binding refusal: {:?}",
         mismatches.len(),
-        &mismatches[..mismatches.len().min(10)]
+        &mismatches[..mismatches.len().min(10)],
+        host.has_function(HELPER),
+        gobby_workflows::condition::helpers::unbound(HELPER)
     );
 }
