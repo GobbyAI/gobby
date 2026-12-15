@@ -33,6 +33,9 @@ mod config;
 #[path = "config_write.rs"]
 mod config_write;
 
+#[path = "embedding_switch_journal.rs"]
+mod embedding_switch_journal;
+
 #[path = "endpoint_probe.rs"]
 mod endpoint_probe;
 

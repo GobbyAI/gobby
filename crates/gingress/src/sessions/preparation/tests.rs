@@ -572,3 +572,62 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
         .unzip();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn transcript_recheck_budget_resets_only_for_verified_local_lifecycle_events() {
+    use HookEventType::{SessionEnd, SessionStart};
+
+    let session = Uuid::parse_str(SESSION).unwrap();
+    for (kind, machine, reset) in [
+        (SessionStart, HUB, true),
+        (SessionEnd, HUB, true),
+        (SessionStart, OTHER, false),
+        (SessionEnd, OTHER, false),
+    ] {
+        let script = Script {
+            calls: Mutex::default(),
+            reads: Mutex::new(VecDeque::from([found(machine, false)])),
+            alive: false,
+        };
+        let coordinator = SessionCoordinator::default();
+        let preparation = CoordinatedPreparation {
+            coordinator: &coordinator,
+            hub_machine: HUB,
+            owner: &script,
+            terminal: &script,
+            managed: &script,
+            refs: None,
+        };
+        for _ in 0..8 {
+            assert!(coordinator.reserve_transcript_recheck(session));
+        }
+        assert!(!coordinator.reserve_transcript_recheck(session));
+
+        let mut event = event(kind, SessionSource::Codex);
+        event
+            .metadata
+            .insert("_platform_session_id".into(), json!(SESSION));
+        if kind == SessionStart {
+            ready(preparation.reconcile(&mut event, EpochScope::Local)).unwrap();
+        } else {
+            assert_eq!(
+                ready(preparation.post_activation(&mut event, EpochScope::Local)),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            coordinator.reserve_transcript_recheck(session),
+            reset,
+            "{kind:?} at {machine}"
+        );
+        assert!(script.reads.into_inner().unwrap().is_empty());
+        assert!(
+            !script
+                .calls
+                .into_inner()
+                .unwrap()
+                .iter()
+                .any(|call| matches!(call, Call::Effect(PreparationEffect::RecheckTranscript, ..)))
+        );
+    }
+}

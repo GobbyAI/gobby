@@ -11,8 +11,13 @@
 //!   Lines of steps under section headers `launch <n>` (from 1) or `launch *` (every launch
 //!   without its own section). A launch with no section exits 0. Steps run in order:
 //!   `stdout <text>` and `stderr <text>` write the rest of the line verbatim as one line;
-//!   `sleep <ms>`; `read-stdin` reads standard input to its end
-//!   (without it the input is never read); `write <name> <text>` writes the rest of the line to
+//!   `sleep <ms>`; `reply-json <template>` reads one stdin line as JSON with a nonempty string
+//!   `request_id`, replaces the template's quoted `"$request_id"` token (the only placeholder)
+//!   with the JSON-escaped ID, and writes the resulting JSON as one line. Missing or malformed
+//!   input, an absent placeholder, or invalid reply JSON fails the step (exit 125).
+//!   `read-stdin` reads and records standard input to its end; after `reply-json` it records
+//!   only the unread remainder. Without these steps input is never read.
+//!   `write <name> <text>` writes the rest of the line to
 //!   `<name>` in the working directory; `size <i>` writes the byte size of the file named by
 //!   argument `i` (`argv[0]` is the program); `ignore-term`; `grandchild` leaves a sleeping
 //!   grandchild; `hang`; `flood stdout` or `flood stderr` writes without end; `exit <code>`.
@@ -24,12 +29,13 @@
 //!   owner-only and whole when the launch starts, so it exists while a launch hangs; the launch's
 //!   input and working directory names are added when it reaches its exit.
 //!
-//! The driver never writes its arguments, environment or input to a stream, and [`Record`] has
-//! no `Debug`: a test compares recorded values without printing them.
+//! The driver never writes its arguments, environment or raw input to a stream; `reply-json`
+//! echoes only the declared request ID. [`Record`] has no `Debug`: a test compares recorded
+//! values without printing them.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -155,6 +161,9 @@ impl Launch {
                 "stdout" => line(&mut io::stdout(), text),
                 "stderr" => line(&mut io::stderr(), text),
                 "sleep" => std::thread::sleep(Duration::from_millis(text.parse().ok()?)),
+                "reply-json" => {
+                    reply_json(&mut io::stdin().lock(), &mut io::stdout().lock(), text)?;
+                }
                 "read-stdin" => {
                     let mut input = Vec::new();
                     io::stdin().read_to_end(&mut input).ok()?;
@@ -238,6 +247,27 @@ impl Launch {
         owner_only(&staged)?.write_all(&exit)?;
         fs::rename(staged, self.home.join(format!("{EXIT}.{}", self.launch)))
     }
+}
+
+/// Validates the request and complete reply before writing the single reply line.
+fn reply_json(input: &mut impl BufRead, output: &mut impl Write, template: &str) -> Option<()> {
+    const PLACEHOLDER: &str = "\"$request_id\"";
+    let mut request = String::new();
+    input.read_line(&mut request).ok()?;
+    let request: serde_json::Value = serde_json::from_str(&request).ok()?;
+    let id = request
+        .get("request_id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    if !template.contains(PLACEHOLDER) {
+        return None;
+    }
+    let encoded_id = serde_json::to_string(id).ok()?;
+    let mut reply = template.replace(PLACEHOLDER, &encoded_id);
+    serde_json::from_str::<serde_json::Value>(&reply).ok()?;
+    reply.push('\n');
+    output.write_all(reply.as_bytes()).ok()?;
+    output.flush().ok()
 }
 
 /// Writes `text` and a newline to `stream` and flushes it; a closed stream is the reader's choice.
@@ -334,4 +364,28 @@ fn owner_only(path: &Path) -> io::Result<fs::File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reply_json;
+
+    #[test]
+    fn reply_json_rejects_invalid_requests_and_templates_without_writing() {
+        const TEMPLATE: &str = r#"{"request_id":"$request_id","payload":"fixture"}"#;
+        for (request, template) in [
+            ("", TEMPLATE),
+            ("not JSON\n", TEMPLATE),
+            ("{}\n", TEMPLATE),
+            ("{\"request_id\":null}\n", TEMPLATE),
+            ("{\"request_id\":\"\"}\n", TEMPLATE),
+            ("{\"request_id\":\"fixture\"}\n", "{}"),
+            ("{\"request_id\":\"fixture\"}\n", "\"$request_id\" invalid"),
+        ] {
+            let mut input = request.as_bytes();
+            let mut output = Vec::new();
+            assert!(reply_json(&mut input, &mut output, template).is_none());
+            assert!(output.is_empty());
+        }
+    }
 }

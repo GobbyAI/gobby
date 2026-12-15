@@ -71,7 +71,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         match effect {
-            PreparationEffect::BackfillTerminal | PreparationEffect::ReviveExpired => {
+            PreparationEffect::BackfillTerminal
+            | PreparationEffect::ReviveExpired
+            | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
             }
             _ => self.remaining.effect(event, scope, session, effect),
@@ -182,7 +184,6 @@ mod tests {
             self.0.lock().unwrap().push(effect);
             Box::pin(async move {
                 match effect {
-                    PreparationEffect::EnrichTaskContext => Ok(None),
                     PreparationEffect::SettleReceipts => Err(DispatchError::CallerScopeRefused),
                     _ => Err(DispatchError::SeamUnavailable),
                 }
@@ -340,16 +341,30 @@ mod tests {
         result: Result<Option<HookResponse>, DispatchError>,
         session: SessionRow,
         delegated: Vec<PreparationEffect>,
+        event: HookEvent,
     }
 
     async fn prepare(pool: &Pool, id: Uuid, kind: HookEventType) -> anyhow::Result<Observation> {
+        prepare_event(pool, id, event(id, kind)).await
+    }
+
+    async fn prepare_event(
+        pool: &Pool,
+        id: Uuid,
+        mut event: HookEvent,
+    ) -> anyhow::Result<Observation> {
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
-        let sessions =
-            HookPreparationOwner::new(pool, &rows, MACHINE, PassProject::Project(PROJECT));
+        let coordinator = SessionCoordinator::default();
+        let sessions = HookPreparationOwner::new(
+            pool,
+            &rows,
+            &coordinator,
+            MACHINE,
+            PassProject::Project(PROJECT),
+        );
         let remaining = RemainingEffects::default();
         let owner = ComposedPreparationOwner::new(sessions, &remaining);
-        let coordinator = SessionCoordinator::default();
         let machine = MACHINE.to_string();
         let preparation = CoordinatedPreparation {
             coordinator: &coordinator,
@@ -359,7 +374,6 @@ mod tests {
             managed: &GateChecks,
             refs: None,
         };
-        let mut event = event(id, kind);
         let result = preparation
             .prepare(
                 &mut event,
@@ -374,13 +388,14 @@ mod tests {
             result,
             session,
             delegated,
+            event,
         })
     }
 
     #[test]
     fn dormant_preparation_routes_scoped_effects_after_terminal_and_managed_gates()
     -> anyhow::Result<()> {
-        use PreparationEffect::{EnrichTaskContext, SettleReceipts};
+        use PreparationEffect::SettleReceipts;
 
         let database = database()?;
         tokio::runtime::Builder::new_current_thread()
@@ -401,7 +416,7 @@ mod tests {
                 let stale = prepare(&pool, STALE, HookEventType::Stop).await?;
                 for blocked in [live, stale] {
                     assert!(matches!(blocked.result, Ok(Some(_))));
-                    assert_eq!(blocked.delegated, [EnrichTaskContext]);
+                    assert!(blocked.delegated.is_empty());
                     assert_eq!(blocked.session.status.as_deref(), Some("expired"));
                     assert_eq!(
                         blocked.session.terminal_context,
@@ -423,11 +438,102 @@ mod tests {
                     observations,
                     ["active", "expired"].map(|status| (
                         Some(DispatchError::CallerScopeRefused),
-                        vec![EnrichTaskContext, SettleReceipts],
+                        vec![SettleReceipts],
                         Some(status.to_owned()),
                         Some(json!({"cwd": "/fixture/new"})),
                     ))
                 );
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn dormant_preparation_enriches_task_context_from_worked_on() -> anyhow::Result<()> {
+        let database = database()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let pool = Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-task-context-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?;
+                seed(&pool).await?;
+                let older = Uuid::new_v4();
+                let newest = Uuid::new_v4();
+                let unlinked = Uuid::new_v4();
+                {
+                    let client = pool.get().await?;
+                    for (id, title, seq_num) in [
+                        (older, "Earlier work", 1_i32),
+                        (newest, "Current work", 2_i32),
+                        (unlinked, "Other session work", 3_i32),
+                    ] {
+                        client
+                            .execute(
+                                "INSERT INTO tasks (id, project_id, title, seq_num, created_at, updated_at)
+                                 VALUES ($1, $2, $3, $4::int, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                                &[&id, &PROJECT, &title, &seq_num],
+                            )
+                            .await?;
+                    }
+                    for (session, task, action, linked_at) in [
+                        (LIVE, older, "worked_on", "2026-01-01T00:00:00Z"),
+                        (LIVE, newest, "worked_on", "2026-01-02T00:00:00Z"),
+                        (LIVE, unlinked, "discovered", "2026-01-03T00:00:00Z"),
+                        (STOP, unlinked, "worked_on", "2026-01-04T00:00:00Z"),
+                    ] {
+                        client
+                            .execute(
+                                "INSERT INTO session_tasks (session_id, task_id, action, created_at)
+                                 VALUES ($1, $2, $3, $4::text::timestamptz)",
+                                &[&session, &task, &action, &linked_at],
+                            )
+                            .await?;
+                    }
+                }
+
+                let inferred = prepare(&pool, LIVE, HookEventType::SessionEnd).await?;
+                assert!(matches!(inferred.result, Ok(Some(_))));
+                assert_eq!(inferred.event.task_id, Some(newest.to_string()));
+                assert_eq!(inferred.event.metadata["_task_id_origin"], "session_context");
+                assert_eq!(
+                    inferred.event.metadata["_task_context"],
+                    json!({"id": newest, "title": "Current work", "state": "ready"})
+                );
+                assert_eq!(inferred.event.metadata["_task_title"], "Current work");
+
+                let mut event_with_task = event(LIVE, HookEventType::SessionEnd);
+                event_with_task.task_id = Some(older.to_string());
+                let explicit = prepare_event(&pool, LIVE, event_with_task).await?;
+                assert!(matches!(explicit.result, Ok(Some(_))));
+                assert_eq!(explicit.event.task_id, Some(older.to_string()));
+                assert_eq!(explicit.event.metadata["_task_id_origin"], "explicit");
+                assert_eq!(
+                    explicit.event.metadata["_task_context"],
+                    json!({"id": older, "title": "Earlier work", "state": "ready"})
+                );
+                assert_eq!(explicit.event.metadata["_task_title"], "Earlier work");
+
+                let mut event_with_task = event(LIVE, HookEventType::SessionEnd);
+                event_with_task.task_id = Some(unlinked.to_string());
+                let miss = prepare_event(&pool, LIVE, event_with_task).await?;
+                assert!(matches!(miss.result, Ok(Some(_))));
+                assert_eq!(miss.event.task_id, Some(unlinked.to_string()));
+                assert_eq!(miss.event.metadata["_task_id_origin"], "explicit");
+                assert!(!miss.event.metadata.contains_key("_task_context"));
+                assert!(!miss.event.metadata.contains_key("_task_title"));
+
+                let no_link = prepare(&pool, STALE, HookEventType::Stop).await?;
+                assert!(matches!(no_link.result, Ok(Some(_))));
+                assert_eq!(no_link.event.task_id, None);
+                assert!(!no_link.event.metadata.contains_key("_task_id_origin"));
+                assert!(!no_link.event.metadata.contains_key("_task_context"));
+                assert!(!no_link.event.metadata.contains_key("_task_title"));
                 Ok(())
             })
     }

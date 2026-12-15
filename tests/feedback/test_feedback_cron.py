@@ -35,6 +35,7 @@ class _FakeCronStorage:
         self.update_result = update_result
         self.created_jobs: list[dict[str, Any]] = []
         self.updated_jobs: list[tuple[str, dict[str, Any]]] = []
+        self.reconciled_identities: list[tuple[str, dict[str, Any]]] = []
         self.reconciled_jobs: list[tuple[str, dict[str, Any]]] = []
         self.system_job_ids: list[str] = []
         self.woken_job_ids: list[str] = []
@@ -48,6 +49,10 @@ class _FakeCronStorage:
 
     def update_job(self, job_id: str, **kwargs: Any) -> Any | None:
         self.updated_jobs.append((job_id, kwargs))
+        return self.update_result
+
+    def reconcile_system_job_identity(self, job_id: str, **kwargs: Any) -> Any | None:
+        self.reconciled_identities.append((job_id, kwargs))
         return self.update_result
 
     def mark_as_system_job(self, job_id: str) -> None:
@@ -122,9 +127,10 @@ def test_register_feedback_review_cron_creates_single_system_job() -> None:
     assert kwargs["enabled"] is True
 
 
-def test_register_feedback_review_cron_disable_path_disables_existing_job() -> None:
+@pytest.mark.parametrize("is_system", [False, True], ids=["legacy", "system"])
+def test_register_feedback_review_cron_disable_path_disables_existing_job(is_system: bool) -> None:
     cron_storage = _FakeCronStorage(
-        existing=SimpleNamespace(id="job-1", enabled=True),
+        existing=SimpleNamespace(id="job-1", enabled=True, is_system=is_system),
         update_result=SimpleNamespace(id="job-1", enabled=False),
     )
     cron_executor = _FakeCronExecutor()
@@ -140,14 +146,22 @@ def test_register_feedback_review_cron_disable_path_disables_existing_job() -> N
     assert registered == 0
     assert cron_executor.handlers == {}
     assert cron_storage.created_jobs == []
-    assert cron_storage.updated_jobs == [("job-1", {"enabled": False, "next_run_at": None})]
+    expected_update = [("job-1", {"enabled": False, "next_run_at": None})]
+    if is_system:
+        assert cron_storage.reconciled_identities == expected_update
+        assert cron_storage.updated_jobs == []
+    else:
+        assert cron_storage.updated_jobs == expected_update
+        assert cron_storage.reconciled_identities == []
 
 
+@pytest.mark.parametrize("is_system", [False, True], ids=["legacy", "system"])
 def test_register_feedback_review_cron_tolerates_missing_job_during_disable(
     caplog: pytest.LogCaptureFixture,
+    is_system: bool,
 ) -> None:
     cron_storage = _FakeCronStorage(
-        existing=SimpleNamespace(id="job-1", enabled=True),
+        existing=SimpleNamespace(id="job-1", enabled=True, is_system=is_system),
         update_result=None,
     )
 

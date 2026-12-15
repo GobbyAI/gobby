@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "ai.http-embeddings-switch-start.provider-api-model-setup",
+      "surface": "HTTP POST /api/embeddings/switch/start",
+      "behaviour": "Case catalog_ai_switch_start_lmstudio_loaded_model: Python invokes lms server status/start during staging; native setup uses the provider API, does not start a local server, and uses exact identifiers rather than substring matching. CLI setup errors become typed provider API errors.",
+      "decision": ".gobby/plans/gdaemon-ai-providers-family.md#7.3",
+      "replacement": "A running provider is required. Native setup reuses loaded exact key/instance or downloads/loads the exact LM Studio model; Ollama setup uses the provider API. Run start response, dimension probe, smoke checks and journal remain covered."
+    }
+  ]
+}

@@ -173,6 +173,7 @@ pub fn input<'a>(
         deadline: Instant::now() + Duration::from_secs(5),
         admission,
         ownership: None,
+        session_queries: None,
     }
 }
 

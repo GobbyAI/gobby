@@ -28,6 +28,7 @@ use super::pass::{
 };
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::helpers::sessions::HelperQueries;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
@@ -101,6 +102,12 @@ pub trait PassRunner: Send {
     /// Lend the delivery's checkout helpers to the step check.
     fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
         None
+    }
+
+    /// Whether the delivery came from a node's checkout. A runner that cannot tell answers yes,
+    /// so its proxy hooks leave the command unchanged.
+    fn node_origin(&mut self) -> bool {
+        true
     }
 
     /// Read the admitted project.
@@ -338,6 +345,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             deadline,
             admission,
             ownership,
+            session_queries,
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
@@ -463,6 +471,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             audit_step: None,
             refused_rule: None,
             ownership,
+            session_queries: session_queries
+                .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
@@ -606,6 +616,8 @@ struct Runner<'d, S, T> {
     refused_rule: Option<&'static str>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    /// The delivery's session reads, when its caller supplied them.
+    session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
 }
@@ -622,6 +634,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn node_origin(&mut self) -> bool {
+        self.checkout.node_origin()
     }
 
     fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
@@ -738,7 +754,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
-                        session_queries: None,
+                        session_queries: self
+                            .session_queries
+                            .as_deref_mut()
+                            .map(|queries| queries as &mut (dyn HelperQueries + Send)),
                         task_queries: None,
                     },
                     Some(&mut self.allow_evaluations),

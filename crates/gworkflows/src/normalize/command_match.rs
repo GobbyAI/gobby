@@ -285,7 +285,7 @@ fn decoded_stages(subject: &str, names: &Names) -> (Vec<Vec<String>>, Names) {
 /// The command strings a segment's literal wrappers would execute (`_wrapper_scripts`).
 /// Only arguments that are code count; a data argument to an ordinary command is not a
 /// wrapper and yields nothing.
-fn wrapper_scripts(stages: &[Vec<String>], resolve_uv_run: bool) -> Vec<String> {
+pub(crate) fn wrapper_scripts(stages: &[Vec<String>], resolve_uv_run: bool) -> Vec<String> {
     let mut scripts = Vec::new();
     for words in stages {
         let unwrapped = unwrap(words, UnwrapOptions::default()).words;
@@ -400,7 +400,10 @@ fn su_script(unwrapped: &[String], scripts: &mut Vec<String>) {
 ///
 /// The native reading adds, in each dialect that scans, the [`fed::native_scripts`] that
 /// dialect's Python reading did not project.
-fn shell_input_scripts(command: &str, reading: Reading) -> Result<Vec<String>, ShellParseError> {
+pub(crate) fn shell_input_scripts(
+    command: &str,
+    reading: Reading,
+) -> Result<Vec<String>, ShellParseError> {
     let mut all = Vec::new();
     let mut native: Option<Vec<String>> = None;
     for dialect in SHELL_DIALECTS {

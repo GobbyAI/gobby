@@ -1,6 +1,7 @@
 //! Storage boundary for the hook session manager.
 
 mod registration;
+mod transcript;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

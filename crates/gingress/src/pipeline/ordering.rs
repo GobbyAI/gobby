@@ -41,7 +41,11 @@ pub trait SessionPreparation: Send + Sync {
         event: &'a mut HookEvent,
         scope: EpochScope,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
-    fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+    ) -> BoxFut<'a, Result<(), DispatchError>>;
     fn tool_classes<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -287,7 +291,7 @@ async fn dispatch_routed(
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         )
     {
-        ports.sessions.reconcile(event).await?;
+        ports.sessions.reconcile(event, scope).await?;
     }
     let rule = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
     if rule.decision != HookDecision::Allow {
@@ -337,6 +341,7 @@ async fn evaluate_rules(
             deadline,
             admission,
             ownership: None,
+            session_queries: None,
         })
         .await
         .map_err(DispatchError::Rule)?;

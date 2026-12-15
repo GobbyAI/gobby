@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.181"
+version = "0.4.182"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -51,6 +51,7 @@ gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
+gobby-voice = { path = "../gvoice" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
 hmac = "0.12"
