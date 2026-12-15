@@ -346,6 +346,7 @@ pub(crate) struct SystemOneEndpoint<'a> {
     pub(crate) base: &'a str,
     pub(crate) model: &'a str,
     pub(crate) timeout: std::time::Duration,
+    pub(crate) failure_cooldown_seconds: f64,
     pub(crate) max_input_tokens: u32,
     pub(crate) max_request_bytes: Option<u32>,
     pub(crate) max_question_tokens: Option<u32>,
@@ -382,21 +383,29 @@ impl AiConfigSnapshot {
         {
             return None;
         }
-        let seconds = match field(settings, "timeout_seconds") {
-            Json::Float(seconds) => *seconds,
-            Json::Int(seconds) => seconds.parse().ok()?,
-            _ => return None,
-        };
         Some(SystemOneEndpoint {
             settings,
             base: text(field(settings, "api_base"))?,
             model: text(field(settings, "model"))?,
-            timeout: std::time::Duration::try_from_secs_f64(seconds).ok()?,
+            timeout: std::time::Duration::try_from_secs_f64(seconds(field(
+                settings,
+                "timeout_seconds",
+            ))?)
+            .ok()?,
+            failure_cooldown_seconds: seconds(field(settings, "failure_cooldown_seconds"))?,
             max_input_tokens: unsigned(field(settings, "max_input_tokens"))?,
             max_request_bytes: unsigned(field(settings, "max_request_bytes")),
             max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")),
             max_state_tokens: unsigned(field(settings, "backend_max_state_tokens"))
                 .unwrap_or(65536),
         })
+    }
+}
+
+fn seconds(value: &Json) -> Option<f64> {
+    match value {
+        Json::Float(seconds) => Some(*seconds),
+        Json::Int(seconds) => seconds.parse().ok(),
+        _ => None,
     }
 }
