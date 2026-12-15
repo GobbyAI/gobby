@@ -301,7 +301,7 @@ const PROOF_CONTROL: &str = "unmapped-control";
 const CRON_PROOF_SLOT: crate::lifecycle::ownership::OwnerKey =
     crate::lifecycle::ownership::OwnerKey::Recovery(RecoverySlot::CronScheduler);
 
-fn cron_proof_fixture(cadence: Duration) -> (Arc<Registry>, [ProbeNative; 2]) {
+fn cron_proof_registry(cadence: Duration) -> Arc<Registry> {
     use gobby_core::bootstrap::RouteBackend;
     use gobby_core::family::FamilyContext;
     use gobby_core::family::lifecycle::ActivationEntry;
@@ -351,6 +351,11 @@ fn cron_proof_fixture(cadence: Duration) -> (Arc<Registry>, [ProbeNative; 2]) {
         )
         .unwrap(),
     ));
+    registry
+}
+
+fn cron_proof_fixture(cadence: Duration) -> (Arc<Registry>, [ProbeNative; 2]) {
+    let registry = cron_proof_registry(cadence);
     let probes = CRON.map(|step| {
         let probe = ProbeNative::new(step, Duration::ZERO);
         registry.bind_native(step, Arc::new(probe.clone())).unwrap();
@@ -1962,4 +1967,110 @@ async fn blocked_worker_native_drop_withholds_only_its_successor_row() {
         joined.is_ok(),
         "lease teardown joins after the held drop is released"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_timeout_withholds_successor_owner() {
+    // test-quality: allow SLEEP_IN_TEST -- bounded polling on the live clock while a drop is held
+    use crate::periodic::driver::NATIVE_STOP_BOUND;
+    use tokio::time::timeout;
+
+    let registry = cron_proof_registry(3600 * SECOND);
+    let (release, releasing) = std::sync::mpsc::channel();
+    let dropping = Arc::new(tokio::sync::Notify::new());
+    let tick = HeldWorkerNative {
+        drop_guard: Arc::new(Mutex::new(Some(HeldWorkerDrop {
+            releasing,
+            entered: Arc::clone(&dropping),
+        }))),
+        started: Arc::new(tokio::sync::Notify::new()),
+        runs: Arc::default(),
+    };
+    let release_on_unwind = release;
+    let cleanup = ProbeNative::new(CRON[1], Duration::ZERO);
+    registry
+        .bind_native(CRON[0], Arc::new(tick.clone()))
+        .unwrap();
+    registry
+        .bind_native(CRON[1], Arc::new(cleanup.clone()))
+        .unwrap();
+
+    let handle = driver(&registry);
+    let bound = 3 * NATIVE_STOP_BOUND;
+    let old = cron_proof_worker();
+    attach_cron_proof(&handle, GENERATION, old.clone(), Some(GENERATION));
+    timeout(bound, async {
+        tick.started.notified().await;
+        while cleanup.run_count() == 0 {
+            sleep(20 * MS).await;
+        }
+    })
+    .await
+    .expect("both mapped rows ran under the first worker's proof");
+
+    let blocked = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 1,
+        blocked.clone(),
+        Some(GENERATION + 1),
+    );
+    let admitted_control = timeout(bound, async {
+        dropping.notified().await;
+        while blocked.starts(PROOF_CONTROL).is_empty() {
+            sleep(20 * MS).await;
+        }
+    })
+    .await;
+    let withheld = registry.statuses();
+    let counts_while_held = (tick.runs.load(Ordering::SeqCst), cleanup.run_count());
+    drop(release_on_unwind);
+
+    let settled = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 2,
+        settled.clone(),
+        Some(GENERATION + 2),
+    );
+    let admitted_after_join = timeout(bound, async {
+        while tick.runs.load(Ordering::SeqCst) < 2
+            || settled.starts(PROOF_CONTROL).is_empty()
+            || !CRON
+                .iter()
+                .all(|name| registry.statuses().group(name).unwrap().enabled)
+        {
+            sleep(20 * MS).await;
+        }
+    })
+    .await;
+    let after_join = registry.statuses();
+    handle.drain().await;
+
+    assert!(
+        admitted_control.is_ok(),
+        "the unrelated row ran after the drain deadline"
+    );
+    assert!(
+        admitted_after_join.is_ok(),
+        "a new proven attachment ran after the join"
+    );
+    assert_eq!(
+        counts_while_held,
+        (1, 1),
+        "neither mapped step ran while the predecessor was stuck"
+    );
+    for worker in [&old, &blocked, &settled] {
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+    }
+    for name in CRON {
+        let row = withheld.group(name).unwrap();
+        assert_eq!(
+            (row.enabled, row.withheld.as_deref()),
+            (false, Some("withheld:previous_owner_unsettled")),
+            "a mapped row with a stuck predecessor cannot report enabled: {name}"
+        );
+        let row = after_join.group(name).unwrap();
+        assert_eq!((row.enabled, row.withheld.as_deref()), (true, None));
+    }
 }
