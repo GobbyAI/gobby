@@ -1,6 +1,7 @@
 use std::{
+    fs::{self, OpenOptions},
     future::pending,
-    io::Cursor,
+    io::{Cursor, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -73,11 +74,13 @@ const PROJECT: Uuid = Uuid::from_u128(303);
 const LOCAL_SESSION: Uuid = Uuid::from_u128(304);
 const FOREIGN_SESSION: Uuid = Uuid::from_u128(305);
 const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
+const COMPACTION_CONTEXT: &str = "Context restored after the fresh compaction boundary.";
 
 #[derive(Default)]
 struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
+    trace_compaction: AtomicBool,
     stall_receipt_settlement: AtomicBool,
     rule_error: Mutex<Option<DriverError>>,
     webhook_response: Mutex<Option<HookResponse>>,
@@ -116,6 +119,8 @@ impl DriverLifecycle for ReplayPorts {
             }
             let triggers: &[RuleTriggerEvent] = match kind {
                 HookEventType::BeforeTool => &[RuleTriggerEvent::BeforeTool],
+                HookEventType::PreCompact => &[RuleTriggerEvent::PreCompact],
+                HookEventType::SessionStart => &[RuleTriggerEvent::SessionStart],
                 HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
                 HookEventType::SessionEnd => &[RuleTriggerEvent::SessionEnd],
                 HookEventType::AfterAgent => {
@@ -136,7 +141,9 @@ impl DriverLifecycle for ReplayPorts {
                     PassMode::Full,
                 )
                 .await?;
-            if kind != HookEventType::BeforeTool || self.webhook_response.lock().unwrap().is_some()
+            if kind != HookEventType::BeforeTool
+                || self.trace_compaction.load(Ordering::Relaxed)
+                || self.webhook_response.lock().unwrap().is_some()
             {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
@@ -162,14 +169,32 @@ impl HookHandlers for ReplayPorts {
                 | HookEventType::SessionEnd
                 | HookEventType::AfterAgent
                 | HookEventType::PostCompact
-        )
+        ) || (self.trace_compaction.load(Ordering::Relaxed)
+            && matches!(
+                kind,
+                HookEventType::PreCompact | HookEventType::SessionStart
+            ))
     }
 
     fn handle_session_start<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        panic!("the recorded delivery selects the tool handler")
+        assert!(self.trace_compaction.load(Ordering::Relaxed));
+        assert_eq!(
+            event.metadata.get("_compaction_settled"),
+            Some(&json!(true))
+        );
+        self.steps
+            .lock()
+            .unwrap()
+            .push(ReplayStep::EventHandler(HookEventType::SessionStart));
+        Box::pin(async {
+            Ok(HookResponse {
+                context: Some(COMPACTION_CONTEXT.into()),
+                ..Default::default()
+            })
+        })
     }
 
     fn handle_session_end<'a>(
@@ -189,7 +214,10 @@ impl HookHandlers for ReplayPorts {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         if event.event_type == HookEventType::BeforeTool {
             self.handlers.fetch_add(1, Ordering::Relaxed);
-        } else {
+        }
+        if event.event_type != HookEventType::BeforeTool
+            || self.trace_compaction.load(Ordering::Relaxed)
+        {
             self.steps
                 .lock()
                 .unwrap()
@@ -624,6 +652,135 @@ fn recorded_case<'a>(corpus: &'a Value, id: &str) -> Result<&'a Value> {
         .iter()
         .find(|row| row["id"] == id)
         .with_context(|| format!("recorded case {id}"))
+}
+
+#[test]
+fn dormant_dispatch_replays_claude_compaction_on_fresh_boundary() -> Result<()> {
+    use HookEventType::{BeforeTool, PreCompact, SessionStart};
+    use ReplayStep::{Broadcast, EventHandler, Pass, ReceiptSettlement};
+
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let pre = recorded_case(&corpus, "claude-pre-compact")?;
+    let tool = recorded_case(&corpus, "claude-pre-tool-use")?;
+    with_replay(pre, async |composition, fixture, checkout| {
+        fixture.trace_compaction.store(true, Ordering::Relaxed);
+        let mut manual = normalized_event(pre, pre["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let transcript = Path::new(
+            manual.data["transcript_path"]
+                .as_str()
+                .context("normalized compaction transcript path")?,
+        )
+        .to_owned();
+        fs::create_dir_all(
+            transcript
+                .parent()
+                .context("temporary transcript directory")?,
+        )?;
+        fs::write(
+            &transcript,
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"old\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
+        )?;
+        let take_steps = || std::mem::take(&mut *fixture.steps.lock().unwrap());
+
+        // The corpus's manual PreCompact runs immediately. Use a fresh manager
+        // for the automatic cycle because a manual hook suppresses its own auto replay.
+        let manual_reply = dispatch(composition, &mut HookManager::default(), &mut manual)
+            .await
+            .expect("the local manual PreCompact dispatch succeeds with its transcript");
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(
+            EpochScope::Local,
+            checkout.to_str().context("UTF-8 temporary checkout")?,
+            &local,
+            &mut backend,
+        );
+        let rendered = ClaudeAdapter::new("pre-compact", EpochScope::Local, &mut reads)
+            .translate_from_hook_response(manual_reply)
+            .map_err(|error| anyhow::anyhow!("render manual PreCompact: {error}"))?;
+        assert_eq!(Value::Object(rendered), pre["expect"]["native_output"]);
+        assert_eq!(
+            take_steps(),
+            [
+                Pass(PreCompact),
+                EventHandler(PreCompact),
+                Broadcast(PreCompact)
+            ]
+        );
+
+        let mut manager = HookManager::default();
+        // These two variations are synthetic: auto trigger and compact startup.
+        let mut auto_payload = pre["payload"].clone();
+        auto_payload["trigger"] = json!("auto");
+        let mut auto = normalized_event(pre, auto_payload, LOCAL_SESSION, checkout)?;
+        let mut start = pre["setup"][0].clone();
+        start["payload"]["source"] = json!("compact");
+        let mut compact_start =
+            normalized_event(&start, start["payload"].clone(), LOCAL_SESSION, checkout)?;
+        for event in [&mut auto, &mut compact_start] {
+            let held = dispatch(composition, &mut manager, event).await?;
+            assert_eq!(held.decision, HookDecision::Allow);
+            assert_eq!(held.context, None);
+        }
+        assert_eq!(take_steps(), []);
+
+        let make_tool =
+            |session| normalized_event(tool, tool["payload"].clone(), session, checkout);
+        let tool_steps = [
+            ReceiptSettlement,
+            Pass(BeforeTool),
+            EventHandler(BeforeTool),
+            Broadcast(BeforeTool),
+        ];
+        let mut before_boundary = make_tool(LOCAL_SESSION)?;
+        let waiting = dispatch(composition, &mut manager, &mut before_boundary).await?;
+        assert_eq!(waiting.context, None);
+        assert_eq!(
+            before_boundary.metadata.get("_compaction_hold_open"),
+            Some(&json!(true))
+        );
+        assert_eq!(take_steps(), tool_steps);
+
+        OpenOptions::new().append(true).open(&transcript)?.write_all(
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"new\",\"timestamp\":\"1970-01-01T00:00:01Z\"}\n",
+        )?;
+        // The same readable path on a foreign row cannot consume the local cycle.
+        let mut foreign = make_tool(FOREIGN_SESSION)?;
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut foreign).await,
+            Err(DispatchError::CallerScopeRefused)
+        ));
+        assert_eq!(take_steps(), []);
+
+        let mut settling = make_tool(LOCAL_SESSION)?;
+        let settled = dispatch(composition, &mut manager, &mut settling).await?;
+        assert_eq!(settled.decision, HookDecision::Allow);
+        assert_eq!(settled.context.as_deref(), Some(COMPACTION_CONTEXT));
+        assert_eq!(
+            take_steps(),
+            [
+                Pass(PreCompact),
+                EventHandler(PreCompact),
+                Broadcast(PreCompact),
+                EventHandler(SessionStart),
+                Pass(SessionStart),
+                Broadcast(SessionStart),
+                ReceiptSettlement,
+                Pass(BeforeTool),
+                EventHandler(BeforeTool),
+                Broadcast(BeforeTool),
+            ]
+        );
+
+        let duplicate = dispatch(composition, &mut manager, &mut make_tool(LOCAL_SESSION)?).await?;
+        assert_eq!(duplicate.decision, HookDecision::Allow);
+        assert_eq!(duplicate.context, None);
+        assert_eq!(take_steps(), tool_steps);
+        Ok(())
+    })
 }
 
 #[test]
