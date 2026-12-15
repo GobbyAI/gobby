@@ -1385,11 +1385,11 @@ async def test_placed_timeout_bounds_resource_wait_and_releases_dispatch(
     lock = h.reserver._locks.setdefault(h.workspace.id, asyncio.Lock())
     if resource == "session_read":
 
-        def held_team_tab(*args: object) -> None:
+        def held_spawner_tab(*args: object) -> None:
             assert release_read.wait(10), "Test did not release the session read"
 
         monkeypatch.setattr(
-            "gobby.mcp_proxy.tools.spawn_agent._placement.own_team_tab", held_team_tab
+            "gobby.mcp_proxy.tools.spawn_agent._placement.spawner_tab", held_spawner_tab
         )
     elif resource == "preflight":
         original = h.reserver.preflight
@@ -1549,13 +1549,11 @@ async def test_unplaced_timeout_rolls_back_at_once_without_a_claim(
     assert runtime.killed_host_ids == ["ht-1"]
 
 
-@pytest.mark.parametrize(
-    ("defined", "expected"),
-    [(True, "Fixture Worker"), (False, "Task #25128 - seat slug")],
-)
-async def test_split_pane_takes_the_definition_name_for_a_defined_seat(
-    placed: _Harness, defined: bool, expected: str
+@pytest.mark.parametrize("defined", [True, False])
+async def test_split_pane_keeps_its_requested_title_for_any_seat(
+    placed: _Harness, defined: bool
 ) -> None:
+    """A split pane is labeled by its placement title; a definition never renames it."""
     h = placed
     beside = _held_seat(h, "beside", state="exited")
     overrides: dict[str, Any] = {"agent_lookup_name": "fixture-worker"}
@@ -1567,7 +1565,8 @@ async def test_split_pane_takes_the_definition_name_for_a_defined_seat(
 
     assert result["success"] is True, result
     labels = {pane.label for pane in h.workspaces.list_panes(h.workspace.id)}
-    assert expected in labels
+    assert "Task #25128 - seat slug" in labels
+    assert "Fixture Worker" not in labels
 
 
 @pytest.mark.parametrize("kind", ["unplaced", "tab", "split"])

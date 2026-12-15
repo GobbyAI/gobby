@@ -29,6 +29,8 @@ pub trait AdmissionRelease: Send + Sync {
 
 pub struct DriverInput<'a> {
     pub event: &'a mut HookEvent,
+    /// Trusted caller capability for rendering model context on this delivery.
+    pub supports_model_context: bool,
     /// Verified internal session identity. Absence permits no session writes.
     pub session_id: Option<Uuid>,
     pub project: PassProject,

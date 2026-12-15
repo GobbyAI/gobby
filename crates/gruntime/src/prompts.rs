@@ -677,44 +677,66 @@ pub(crate) fn unhandled() -> Response<Body> {
     response
 }
 
-/// Saves the override. Python's save reads only the name and `content`, so each refusal
-/// of those comes before one of the body's other members.
+/// A save that passed every check made before the store: the name, the stripped content
+/// and the body's other members.
+struct Accepted {
+    name: String,
+    content: String,
+    members: SaveMembers,
+}
+
+/// The save's checks before anything is read or stored, as the refusal it answers.
+/// Python's save reads only the name and `content`, so each refusal of those comes before
+/// one of the body's other members.
+fn accept(uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Accepted, Box<Response<Body>>> {
+    let refuse = |refusal| Box::new(refused(refusal));
+    let parsed = if declares_json(headers) {
+        parse_save(body)
+    } else {
+        Err(refuse_unread_body(body))
+    };
+    let request = parsed.map_err(refuse)?;
+    if opens_with_frontmatter(&request.content) {
+        return Err(Box::new(detail(
+            StatusCode::BAD_REQUEST,
+            FRONTMATTER_REFUSAL,
+        )));
+    }
+    let content = python_strip(&request.content);
+    if content.is_empty() {
+        return Err(Box::new(detail(
+            StatusCode::BAD_REQUEST,
+            "Prompt content must not be empty",
+        )));
+    }
+    let name = prompt_name(uri);
+    // Python's query or write of such text raises, which is its 500.
+    if request.unencodable || content.contains('\0') || name.contains('\0') {
+        return Err(Box::new(internal(
+            "save prompt override",
+            &"the name or content holds a lone surrogate or U+0000, which PostgreSQL cannot store"
+                .into(),
+        )));
+    }
+    Ok(Accepted {
+        content: content.to_owned(),
+        members: request.members().map_err(refuse)?,
+        name,
+    })
+}
+
+/// Saves the override.
 pub(crate) async fn save(
     State(state): State<Arc<RuntimeState>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let parsed = if declares_json(&headers) {
-        parse_save(&body)
-    } else {
-        Err(refuse_unread_body(&body))
+    let accepted = match accept(&uri, &headers, &body) {
+        Ok(accepted) => accepted,
+        Err(refusal) => return *refusal,
     };
-    let request = match parsed {
-        Ok(request) => request,
-        Err(refusal) => return refused(refusal),
-    };
-    if opens_with_frontmatter(&request.content) {
-        return detail(StatusCode::BAD_REQUEST, FRONTMATTER_REFUSAL);
-    }
-    let content = python_strip(&request.content);
-    if content.is_empty() {
-        return detail(StatusCode::BAD_REQUEST, "Prompt content must not be empty");
-    }
-    let name = prompt_name(&uri);
-    // Python's query or write of such text raises, which is its 500.
-    if request.unencodable || content.contains('\0') || name.contains('\0') {
-        return internal(
-            "save prompt override",
-            &"the name or content holds a lone surrogate or U+0000, which PostgreSQL cannot store"
-                .into(),
-        );
-    }
-    let members = match request.members() {
-        Ok(members) => members,
-        Err(refusal) => return refused(refusal),
-    };
-    match store(&state, &name, content, &members).await {
+    match store(&state, &accepted.name, &accepted.content, &accepted.members).await {
         Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
         Err(error) => internal("save prompt override", &error),
     }
@@ -868,6 +890,10 @@ async fn remove_override(state: &RuntimeState, name: &str) -> Result<bool, Failu
         })
         .await
 }
+
+#[path = "prompts/check.rs"]
+mod check;
+pub(crate) use check::{check_proxied, is_write};
 
 #[cfg(test)]
 #[path = "prompts/tests.rs"]

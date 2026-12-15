@@ -8,3 +8,6 @@ pub mod observer_host;
 pub mod path_host;
 pub mod policy;
 pub mod proxy_hooks;
+
+#[cfg(test)]
+mod model_context_tests;

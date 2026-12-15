@@ -320,6 +320,81 @@ async fn effective_config_matches_python_projection() -> Result<()> {
     .await
 }
 
+const CONFIG_EXPORT_YAML: &str =
+    "databases:\n  falkordb:\n    password: '********'\n    port: 16379\n";
+
+async fn seed_config_documents(db: &TestDb, home: &std::path::Path) -> Result<RuntimeFamily> {
+    let mut state = document(json!({"databases.falkordb.port": 6379}));
+    state["desired_overrides"] = json!({
+        "databases.falkordb.password": "$secret:fixture_reference",
+        "databases.falkordb.port": 16379,
+        "ui_settings.theme": "dark",
+    });
+    db.publish(&deployment_token(home), 7, &state).await?;
+    Ok(RuntimeFamily::new(pool(&db.url)?, home.to_owned()))
+}
+
+async fn assert_native_config_document(method: Method, path: &str) -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let family = seed_config_documents(db, home.path()).await?;
+        let request = request(method, path, Some(caller_of(CallerClass::ApiKey)));
+        let (parts, body) = request.into_parts();
+        assert!(claims(&family, &parts), "runtime must claim {path}");
+        let response = call(&family, Request::from_parts(parts, body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(
+            json_body(response).await,
+            json!({"revision": 7, "content": CONFIG_EXPORT_YAML})
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn config_document_template_serves_masked_desired_overrides() -> Result<()> {
+    assert_native_config_document(Method::GET, "/api/config/template").await
+}
+
+#[tokio::test]
+async fn config_document_export_serves_masked_desired_overrides() -> Result<()> {
+    assert_native_config_document(Method::POST, "/api/config/export").await
+}
+
+#[tokio::test]
+async fn config_document_export_verifies_current_revision_in_compare() -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let family = seed_config_documents(db, home.path()).await?;
+        let parts = parts(
+            Method::POST,
+            "/api/config/export",
+            Some(caller_of(CallerClass::ApiKey)),
+        );
+        let cases = [
+            (7, CONFIG_EXPORT_YAML, ProxiedCheck::Verified),
+            (7, "{}\n", ProxiedCheck::Mismatch("/content".into())),
+            (6, "{}\n", ProxiedCheck::Skipped),
+        ];
+        for (revision, content, expected) in cases {
+            let response = serde_json::to_vec(&json!({"revision": revision, "content": content}))?;
+            let actual = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family,
+                &parts,
+                b"",
+                StatusCode::OK,
+                &response,
+            )
+            .await;
+            assert_eq!(actual, expected, "export revision {revision}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn unresolved_values_are_omitted() -> Result<()> {
     database_case(async |db| {
@@ -571,9 +646,11 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 CallerClass::Agent,
                 CallerClass::AgentRenewal,
             ],
-            // The prompt, secret and preview rows serve the operator: an API key or an
+            // The document, prompt, secret and preview rows serve the operator: an API key or an
             // unconfined browser. Confined browsers and agents are refused.
-            "/api/config/prompts"
+            "/api/config/template"
+            | "/api/config/export"
+            | "/api/config/prompts"
             | "/api/config/prompts/{*path}"
             | "/api/config/secrets"
             | "/api/config/secrets/{name}"

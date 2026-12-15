@@ -24,7 +24,7 @@ use gobby_ingress::adapters::agy::{
     self, AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
     strip_unbudgeted_force_continue,
 };
-use gobby_ingress::adapters::capabilities::is_tool_decision;
+use gobby_ingress::adapters::capabilities::{hook_supports_model_context, is_tool_decision};
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::CodexObservations;
 use gobby_ingress::adapters::droid;
@@ -493,11 +493,17 @@ impl HookExecution {
             HookRuleSessionQueries::new(binding.pool, ProjectScope::Confined(project)),
             definitions(),
         );
+        let supports_model_context = hook_supports_model_context(
+            event.source.as_str(),
+            event.event_type.as_str(),
+            &Value::Object(event.metadata.clone()),
+        );
         let evaluated = binding
             .pass
             .driver
             .evaluate(DriverInput {
                 event: &mut *event,
+                supports_model_context,
                 session_id,
                 project: PassProject::Project(project),
                 checkout_origin: binding.scope,

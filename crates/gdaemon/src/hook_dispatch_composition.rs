@@ -129,6 +129,7 @@ impl HookDispatchComposition<'_> {
             // Reborrow the delivery for the lifetime of these locally assembled ports.
             let delivery = AdmittedDelivery {
                 event: &mut *delivery.event,
+                receipt_delivery_id: delivery.receipt_delivery_id,
                 scope: delivery.scope,
                 caller: delivery.caller,
                 received_at: delivery.received_at,

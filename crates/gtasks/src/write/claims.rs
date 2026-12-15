@@ -144,7 +144,7 @@ pub async fn link_session_task(
 }
 
 /// Python's `AgentTaskClaimMutation` (src/gobby/storage/hub/protocol.py:96-101).
-struct AgentTaskClaimMutation<'a>(&'a str);
+pub(super) struct AgentTaskClaimMutation<'a>(pub(super) &'a str);
 
 impl LockTarget for AgentTaskClaimMutation<'_> {
     fn priority(&self) -> i32 {
@@ -256,65 +256,78 @@ async fn claim_task_in_scope(
         if closed {
             return Err(WriteError::TaskClosed(claim.task_id.to_owned()));
         }
-        tx.acquire_lock(&SessionVariableTransfer::new(
-            std::iter::once(claimant).chain(prior),
-        ))
-        .await?;
-        if let Some(project_id) = project_id
-            && tx
-                .query_opt(
-                    "SELECT 1 FROM sessions
-                     WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
-                    &[&claimant, &project_id],
-                )
-                .await?
-                .is_none()
-        {
-            return Err(WriteError::Invalid(
-                "claim_task requires an active session in the task project".to_owned(),
-            ));
-        }
-        refuse_unadopted_edits(tx, claimant, claim.session_id).await?;
-
-        let updated = match claim.mode {
-            ClaimMode::Force => {
-                tx.execute(
-                    "UPDATE tasks SET claimed_by_session_id = $2::text::uuid, updated_at = now()
-                     WHERE id = $1::text::uuid AND closed_at IS NULL",
-                    &[&claim.task_id, &claim.session_id],
-                )
-                .await?
-            }
-            ClaimMode::Guarded | ClaimMode::ExpectedOwner(_) => {
-                let mut permitted = vec![claim.session_id];
-                if let ClaimMode::ExpectedOwner(owner) = claim.mode {
-                    permitted.push(owner);
-                }
-                tx.execute(
-                    "UPDATE tasks SET claimed_by_session_id = $2::text::uuid, updated_at = now()
-                     WHERE id = $1::text::uuid AND closed_at IS NULL
-                       AND (claimed_by_session_id IS NULL
-                            OR claimed_by_session_id::text = ANY($3::text[]))",
-                    &[&claim.task_id, &claim.session_id, &permitted],
-                )
-                .await?
-            }
-        };
-        if updated == 0 {
-            // _transitions.py:225-232; the row lock leaves only a foreign owner.
-            return Err(match prior {
-                Some(owner) => WriteError::AlreadyClaimed {
-                    task_id: claim.task_id.to_owned(),
-                    claimed_by: owner.to_string(),
-                },
-                None => WriteError::ClaimUnresolved(claim.task_id.to_owned()),
-            });
-        }
-
-        record_successful_claim(tx, claim.task_id, claimant, prior, claim.handed).await?;
-        task_json(tx, claim.task_id).await
+        claim_locked(tx, claim, claimant, prior, project_id).await
     })
     .await
+}
+
+/// The claim write once the task row is locked and open with owner `prior`: the
+/// session-variable transfer lock, the claimant checks, the owner-checked update and the
+/// claimant's records. The caller applies its own claimant gate. Returns the task row.
+pub(super) async fn claim_locked(
+    tx: &Transaction<'_>,
+    claim: &Claim<'_>,
+    claimant: Uuid,
+    prior: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> Result<Value, WriteError> {
+    tx.acquire_lock(&SessionVariableTransfer::new(
+        std::iter::once(claimant).chain(prior),
+    ))
+    .await?;
+    if let Some(project_id) = project_id
+        && tx
+            .query_opt(
+                "SELECT 1 FROM sessions
+                 WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
+                &[&claimant, &project_id],
+            )
+            .await?
+            .is_none()
+    {
+        return Err(WriteError::Invalid(
+            "claim_task requires an active session in the task project".to_owned(),
+        ));
+    }
+    refuse_unadopted_edits(tx, claimant, claim.session_id).await?;
+
+    let updated = match claim.mode {
+        ClaimMode::Force => {
+            tx.execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid, updated_at = now()
+                 WHERE id = $1::text::uuid AND closed_at IS NULL",
+                &[&claim.task_id, &claim.session_id],
+            )
+            .await?
+        }
+        ClaimMode::Guarded | ClaimMode::ExpectedOwner(_) => {
+            let mut permitted = vec![claim.session_id];
+            if let ClaimMode::ExpectedOwner(owner) = claim.mode {
+                permitted.push(owner);
+            }
+            tx.execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid, updated_at = now()
+                 WHERE id = $1::text::uuid AND closed_at IS NULL
+                   AND (claimed_by_session_id IS NULL
+                        OR claimed_by_session_id::text = ANY($3::text[]))",
+                &[&claim.task_id, &claim.session_id, &permitted],
+            )
+            .await?
+        }
+    };
+    if updated == 0 {
+        // _transitions.py:225-232; the row lock leaves only a foreign owner.
+        return Err(match prior {
+            Some(owner) => WriteError::AlreadyClaimed {
+                task_id: claim.task_id.to_owned(),
+                claimed_by: owner.to_string(),
+            },
+            None => WriteError::ClaimUnresolved(claim.task_id.to_owned()),
+        });
+    }
+
+    record_successful_claim(tx, claim.task_id, claimant, prior, claim.handed).await?;
+    task_json(tx, claim.task_id).await
 }
 
 async fn refuse_team_claim(tx: &Transaction<'_>, session_id: &str) -> Result<(), WriteError> {
@@ -365,23 +378,33 @@ pub async fn release_task_claim(pool: &Pool, task_id: &str) -> Result<Value, Wri
             )
             .await?
             .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-        let prior: Option<Uuid> = column(&row, 0)?;
-        if let Some(prior) = prior {
-            tx.acquire_lock(&SessionVariableTransfer::new([prior]))
-                .await?;
-        }
-        tx.execute(
-            "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = now()
-             WHERE id = $1::text::uuid",
-            &[&task_id],
-        )
-        .await?;
-        if let Some(prior) = prior {
-            release_projection(tx, prior, task_id).await?;
-        }
+        release_locked(tx, task_id, column(&row, 0)?).await?;
         task_json(tx, task_id).await
     })
     .await
+}
+
+/// Clear the claim of a task whose row is locked with owner `prior`, under the prior
+/// owner's session-variable transfer lock, and release that owner's projection of it.
+pub(super) async fn release_locked(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    prior: Option<Uuid>,
+) -> Result<(), WriteError> {
+    if let Some(prior) = prior {
+        tx.acquire_lock(&SessionVariableTransfer::new([prior]))
+            .await?;
+    }
+    tx.execute(
+        "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = now()
+         WHERE id = $1::text::uuid",
+        &[&task_id],
+    )
+    .await?;
+    if let Some(prior) = prior {
+        release_projection(tx, prior, task_id).await?;
+    }
+    Ok(())
 }
 
 fn parse_session(session_id: &str) -> Result<Uuid, WriteError> {
