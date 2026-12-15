@@ -139,6 +139,29 @@ async fn replay_failure_preserves_the_committed_status_and_queued_wake() -> Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn superseded_parked_transition_leaves_the_wake_queued() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let recipient = message.to_session;
+    seed_message(&fixture, &message, json!({"wake_requested": true}), false).await?;
+    let pool = Arc::new(fixture.pool);
+    let parked = committed_status(&pool, recipient, "waiting").await?;
+    committed_status(&pool, recipient, "active").await?;
+
+    let mailbox = test_mailbox(&pool);
+    let mut wakes = Vec::new();
+    mailbox
+        .replay_committed_status(&parked, async |recipient| {
+            wakes.push(recipient);
+            Ok(())
+        })
+        .await?;
+    assert!(wakes.is_empty());
+    assert_eq!(mailbox.pending_wakes(recipient).await?.len(), 1);
+    Ok(())
+}
+
 fn test_mailbox(pool: &Arc<Pool>) -> Mailbox {
     let wake = RecordingWake::new(Arc::clone(pool), vec![], false);
     Mailbox::new(Arc::clone(pool), wake)
