@@ -2,13 +2,16 @@
 //! reads release a clean ledger row; absent reads compute neither fact and release nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::classifier::ValidationDetectionConfig;
-use gobby_workflows::engine::driver::{DeliveryOwnership, DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::driver::{
+    DeliveryOwnership, DriverError, DriverInput, PassProject, RuleDriver,
+};
 use gobby_workflows::engine::native_driver::HubDriverStore;
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -16,14 +19,19 @@ use gobby_workflows::engine::{
     ClaimedTaskCarriers, FactReads, ForeignPathOwner, FoundWorkAssistantRow, FoundWorkLinkedTask,
     OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
-use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
-use gobby_workflows::seams::PathKind;
+use gobby_workflows::seams::{
+    CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+    PathFact, PathKind,
+};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::driver_cases::{Admission, Probe, event, input, note_row, subject_with_store};
+use crate::driver_cases::{
+    Admission, Probe, ProbeStore, event, input, note_row, subject_with_store,
+};
 use crate::lifecycle_rewrite::{Seams, subject};
 use crate::step_state_fixtures::seed_step_fixture;
 use crate::support::{fixture_pool, fixture_runtime, migrated_database};
@@ -394,4 +402,135 @@ fn isolated_absent_ownership_reads_release_nothing() {
             "task_live_edit_starts": {"t1": {ROOT: {"a.rs": 1, "b.rs": 2}}},
         })
     );
+}
+
+const NODE: Uuid = Uuid::from_u128(0x0c0_0103);
+const NODE_ROOT: &str = "/synthetic/node";
+const TOOL_DIR: &str = "/synthetic/node/tool-dir";
+
+/// A node that answers every path as a directory resolving to itself and every git read with
+/// exit 1, recording each path it is asked about.
+#[derive(Clone, Default)]
+struct RecordingNode(Arc<Mutex<Vec<String>>>);
+
+impl NodeCheckoutBackend for RecordingNode {
+    fn read(&mut self, _machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        match request {
+            NodeRequest::Files { paths, .. } => {
+                self.0
+                    .lock()
+                    .expect("fixture asked")
+                    .extend(paths.iter().cloned());
+                let files = paths
+                    .into_iter()
+                    .map(|path| PathFact {
+                        resolved: path.clone(),
+                        path,
+                        kind: PathKind::Dir,
+                        checkout_root: None,
+                        git_common_dir: None,
+                        project_root: None,
+                        project_id: None,
+                        data: None,
+                        truncated: false,
+                    })
+                    .collect();
+                Ok(NodeReply::Files(CheckoutFacts {
+                    root: NODE_ROOT.into(),
+                    project_id: String::new(),
+                    home: "/synthetic/home".into(),
+                    temp_dir: "/synthetic/tmp".into(),
+                    files,
+                }))
+            }
+            NodeRequest::Git { .. } => Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(1),
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: String::new(),
+                truncated: false,
+            })),
+        }
+    }
+}
+
+/// A Bash call whose tool input names TOOL_DIR as its working directory.
+fn tool_event(event_type: HookEventType) -> HookEvent {
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = event_type;
+    hook.data = json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "true", "workdir": TOOL_DIR},
+    })
+    .as_object()
+    .cloned()
+    .expect("fixture data object");
+    hook
+}
+
+/// One node delivery of `hook` with the world's reads supplied or not: the delivery's error, if
+/// any, and every path the node was asked about.
+async fn node_delivery(
+    mut hook: HookEvent,
+    session: Option<Uuid>,
+    supplied: bool,
+) -> (Option<DriverError>, Vec<String>) {
+    let probe = Arc::new(Probe::default());
+    let node = RecordingNode::default();
+    let asked = Arc::clone(&node.0);
+    let driver = subject_with_store(
+        vec![note_row()],
+        Arc::clone(&probe),
+        Arc::new(subject(Seams::default())),
+        ProbeStore(probe),
+    )
+    .with_node_checkout(move || Box::new(node.clone()));
+    let world = World {
+        owner: Uuid::from_u128(0x0c0_0104).to_string(),
+    };
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(Uuid::from_u128(45)),
+            checkout_origin: EpochScope::Remote(NODE),
+            ownership: supplied.then(|| DeliveryOwnership {
+                reads: &world,
+                project_path: NODE_ROOT.into(),
+            }),
+            ..input(&mut hook, session, &classes, &mut admission)
+        })
+        .await;
+    let asked = asked.lock().expect("fixture asked").clone();
+    (result.err(), asked)
+}
+
+/// hooks.py:585-617: the tool directory is resolved only inside the ownership facts, which open
+/// for a before-tool event with a session, a project and a project path. On a node delivery
+/// that those gates refuse, supplied reads ask the node nothing that absent reads do not.
+#[tokio::test]
+async fn gated_out_node_delivery_leaves_the_tool_directory_unresolved() {
+    let caller = Uuid::from_u128(0x0c0_0105);
+    for (event_type, session) in [
+        (HookEventType::Stop, Some(caller)),
+        (HookEventType::BeforeTool, None),
+    ] {
+        let absent = node_delivery(tool_event(event_type), session, false).await;
+        let supplied = node_delivery(tool_event(event_type), session, true).await;
+        assert_eq!(absent.0, None, "{event_type:?} with session {session:?}");
+        assert_eq!(supplied, absent, "{event_type:?} with session {session:?}");
+    }
+}
+
+/// With the gates open, supplied reads resolve the tool directory on the delivering node
+/// (task_claim_state.py:25-42), and absent reads leave it unasked.
+#[tokio::test]
+async fn gated_in_node_delivery_resolves_the_tool_directory() {
+    let caller = Some(Uuid::from_u128(0x0c0_0106));
+    let absent = node_delivery(tool_event(HookEventType::BeforeTool), caller, false).await;
+    let supplied = node_delivery(tool_event(HookEventType::BeforeTool), caller, true).await;
+    assert_eq!(absent.0, None);
+    assert_eq!(supplied.0, None);
+    assert!(!absent.1.iter().any(|path| path == TOOL_DIR));
+    assert!(supplied.1.iter().any(|path| path == TOOL_DIR));
 }
