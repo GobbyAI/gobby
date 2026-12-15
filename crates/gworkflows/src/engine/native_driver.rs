@@ -119,7 +119,7 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(None) })
     }
 
-    /// Hear of an agent or step refusal, with the event data and variables it was made on.
+    /// Hear of an agent, step or proxy refusal, with the event data and variables it was made on.
     fn refused(
         &mut self,
         _rule_name: &'static str,

@@ -4,13 +4,17 @@ mod checkouts;
 pub mod cwd_marker_checkout;
 #[cfg(unix)]
 mod initialize;
+#[cfg(unix)]
+mod metadata_lock;
 mod read;
 mod repository;
+mod update;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
 
 use std::convert::Infallible;
 use std::future::ready;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::request::Parts;
@@ -48,6 +52,9 @@ pub const CLAIMS: &[RouteClaim] = &[
     claim(Method::GET, PathMatch::RawPrefix(BELOW)),
     claim(Method::GET, PathMatch::Exact(FILES_PATH)),
     claim(Method::POST, PathMatch::RawPrefix(BELOW)),
+    claim(Method::PUT, PathMatch::RawPrefix(BELOW)),
+    claim(Method::PATCH, PathMatch::RawPrefix(BELOW)),
+    claim(Method::DELETE, PathMatch::RawPrefix(BELOW)),
 ];
 
 /// A read. An id that is not a UUID names no project.
@@ -83,6 +90,21 @@ pub async fn serve(
 ) -> Result<Request<Body>, Box<Response<Body>>> {
     if request.method() == Method::POST {
         return serve_mutation(services, request).await;
+    }
+    if matches!(
+        *request.method(),
+        Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let Some(id) = request
+            .uri()
+            .path()
+            .strip_prefix(BELOW)
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+            .map(|id| Uuid::parse_str(id).ok())
+        else {
+            return Ok(request);
+        };
+        return serve_update(services, request, id).await;
     }
     if request.method() != Method::GET {
         return Ok(request);
@@ -148,20 +170,7 @@ async fn serve_mutation(
         }
     };
     let (parts, body) = request.into_parts();
-    if matches!(of(&parts), Admission::Admitted(Caller::BrowserConfined(_))) {
-        return Err(Box::new(
-            Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden")).into_response(),
-        ));
-    }
-    let services = admitted(services, &parts).map_err(|refusal| refusal.into_response())?;
-    let pool = services.serve_pool().ok_or_else(|| {
-        Refused::detail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Session manager not available",
-        )
-        .into_response()
-    })?;
-    require_owned(pool, &parts, None, services.hub_machine_id()).await?;
+    let (services, pool) = mutation_access(services, &parts).await?;
     let result = match route {
         #[cfg(not(unix))]
         Mutation::Init => {
@@ -194,6 +203,62 @@ async fn serve_mutation(
         Ok((status, payload)) => reply(status, &payload),
         Err(error) => error.into_response(),
     }))
+}
+
+async fn mutation_access<'a>(
+    services: Option<&'a ProjectServices>,
+    parts: &Parts,
+) -> Result<(&'a ProjectServices, &'a Arc<Pool>), Box<Response<Body>>> {
+    if matches!(of(parts), Admission::Admitted(Caller::BrowserConfined(_))) {
+        return Err(Box::new(
+            Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden")).into_response(),
+        ));
+    }
+    let services = admitted(services, parts).map_err(|refusal| refusal.into_response())?;
+    let pool = services.serve_pool().ok_or_else(|| {
+        Refused::detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session manager not available",
+        )
+        .into_response()
+    })?;
+    require_owned(pool, parts, None, services.hub_machine_id()).await?;
+    Ok((services, pool))
+}
+
+async fn serve_update(
+    services: Option<&ProjectServices>,
+    request: Request<Body>,
+    id: Option<Uuid>,
+) -> Result<Request<Body>, Box<Response<Body>>> {
+    let (parts, body) = request.into_parts();
+    let (services, pool) = mutation_access(services, &parts).await?;
+    let row = one(services, pool, &parts, id).await?;
+    let id = id.ok_or_else(|| update::not_found().into_response())?;
+    if parts.method == Method::DELETE {
+        update::soft_delete(pool, id).await?;
+        return Err(Box::new(reply(
+            StatusCode::OK,
+            &json!({"status": "deleted", "id": row.id}),
+        )));
+    }
+
+    let changes = update::Changes::read(&parts.headers, body, MUTATION_BODY_LIMIT).await?;
+    let name_changed = changes.rename_requested();
+    let root = row
+        .checkout
+        .as_ref()
+        .map(|checkout| checkout.root_path.as_str());
+    update::apply(pool, id, this_machine(services).id, root, changes).await?;
+    let row = if name_changed {
+        one(services, pool, &parts, Some(id)).await?
+    } else {
+        row
+    };
+    let payload = blocking(move || Ok(payload(&row, Times::Offset, true)))
+        .await
+        .map_err(Refused::into_response)?;
+    Err(Box::new(reply(StatusCode::OK, &payload)))
 }
 
 /// This daemon's checkouts, for every project.

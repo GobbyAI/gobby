@@ -386,7 +386,7 @@ impl AiConfigSnapshot {
         if !decision_wires(kind).contains(&wire_api)
             || *field(settings, "api_key") != Json::Null
             || *field(settings, "identity_contract") != Json::Null
-            || (long_context && wire_api != "systemone")
+            || (long_context && !matches!(wire_api, "systemone" | "openrouter-decisions"))
         {
             return None;
         }

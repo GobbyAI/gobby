@@ -25,7 +25,7 @@ use gobby_core::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
         EmbeddingServingSlot, serving_binding,
     },
-    falkor::GraphClient,
+    falkor::{GraphClient, escape_string},
     family::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         PublishRefused, config_channel,
@@ -35,7 +35,9 @@ use gobby_core::{
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
 };
-use gobby_memory::graph::{maintenance_fixture, maintenance_tool_fixture};
+use gobby_memory::graph::{
+    GraphQueue, maintenance_queue_fixture, maintenance_tool_fixture, render_prompt_fixture,
+};
 use gobby_runtime::{config::ActiveState, secrets::SecretError};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
@@ -54,6 +56,8 @@ const PROJECT: &str = "ab100000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "ab100000-0000-4000-8000-000000000002";
 const LIVE: &str = "ab100000-0000-4000-8000-000000000010";
 const OTHER: &str = "ab100000-0000-4000-8000-000000000020";
+const MATCHING_SYMBOL: &str = "ab100000-0000-4000-8000-000000000030";
+const BELOW_THRESHOLD: &str = "ab100000-0000-4000-8000-000000000040";
 const REBUILD: &str = "/api/memories/graph/rebuild";
 const STATUS: &str = "/api/memories/graph/rebuild/status";
 const CLEAR: &str = "/api/memories/graph/clear";
@@ -183,6 +187,7 @@ fn ai_state(config: &Value, host: Arc<Generator>) -> Arc<AiState> {
 
 struct Fixture {
     router: Router,
+    queue: GraphQueue,
     context: FamilyContext,
     pool: Arc<Pool>,
     graph: GraphClient,
@@ -211,6 +216,9 @@ impl VectorFixture {
             }))
             .route("/collections/{collection}/points/scroll", post(|| async {
                 Json(json!({"result": {"points": [{"id": LIVE}, {"id": OTHER}], "next_page_offset": null}}))
+            }))
+            .route(&format!("/collections/code_symbols_{PROJECT}/points/search"), post(|| async {
+                Json(json!({"result": [{"id": MATCHING_SYMBOL, "score": 0.82}, {"id": BELOW_THRESHOLD, "score": 0.81}]}))
             }));
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -374,8 +382,11 @@ impl Fixture {
             startup: None,
             extensions,
         });
+        let (router, queue) =
+            maintenance_queue_fixture(&context).expect("graph maintenance fixture");
         Self {
-            router: maintenance_fixture(&context),
+            router,
+            queue,
             context,
             pool,
             graph,
@@ -454,10 +465,10 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Err(error) = self.graph.delete_graph() {
-            if !std::thread::panicking() {
-                panic!("drop isolated graph: {error}");
-            }
+        if let Err(error) = self.graph.delete_graph()
+            && !std::thread::panicking()
+        {
+            panic!("drop isolated graph: {error}");
         }
     }
 }
@@ -516,6 +527,7 @@ async fn graph_rebuild_matches_python() {
     assert_eq!(coalesced["job_id"], job_id);
     assert!(!fixture.processed(LIVE).await);
     assert!(fixture.processed(OTHER).await);
+    assert_eq!(fixture.queue.run_once().await.expect("queue pass"), 0);
 
     gate.release.notify_one();
 
@@ -589,6 +601,142 @@ async fn graph_rebuild_matches_python() {
 }
 
 #[tokio::test]
+async fn graph_clear_waits_for_inflight_queue_write() {
+    let gate = Arc::new(GenerationGate::default());
+    let queued = Fixture::new([json!({"entities": []})], Some(Arc::clone(&gate)), None).await;
+    queued.seed(&cases(), false).await;
+    {
+        let db = queued
+            .pool
+            .get()
+            .await
+            .expect("fixture database connection");
+        db.execute("UPDATE memories SET graph_processed = false, graph_status = 'pending' WHERE id = $1::text::uuid", &[&LIVE])
+            .await.expect("queue the fixture memory");
+    }
+    let queue = queued.queue.run_once();
+    tokio::pin!(queue);
+    tokio::select! {
+        result = &mut queue => panic!("queue pass ended before the model gate: {result:?}"),
+        entered = timeout(BUDGET, gate.entered.notified()) => entered.expect("queue entered generation"),
+    }
+    let clear_uri = format!("{CLEAR}?project_id={PROJECT}");
+    let clear = request(&queued, Method::POST, &clear_uri);
+    tokio::pin!(clear);
+    assert!(
+        timeout(Duration::from_millis(20), &mut clear)
+            .await
+            .is_err()
+    );
+    gate.release.notify_one();
+    assert_eq!(
+        timeout(BUDGET, &mut queue)
+            .await
+            .expect("queue completes")
+            .expect("queue pass"),
+        1
+    );
+    assert_eq!(
+        timeout(BUDGET, &mut clear)
+            .await
+            .expect("clear acquires exclusion")
+            .0,
+        StatusCode::OK
+    );
+    assert!(
+        !queued.processed(LIVE).await,
+        "clear follows the queue's last durable status write"
+    );
+}
+
+#[tokio::test]
+async fn graph_clear_failure_preserves_memory_status() {
+    let fixture = Fixture::new([], None, None).await;
+    fixture.seed_memories(&cases()).await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind unavailable graph fixture");
+    let port = listener.local_addr().expect("fixture graph address").port();
+    let graph = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let mut epoch = fixture.context.config_epoch();
+    Arc::make_mut(&mut epoch.active_values)
+        .insert("databases.falkordb.port".to_owned(), json!(port));
+    fixture
+        .context
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch) })
+        .await
+        .expect("publish unavailable graph fixture settings");
+
+    assert!(fixture.processed(LIVE).await);
+    let (status, body) = request(
+        &fixture,
+        Method::POST,
+        &format!("{CLEAR}?project_id={PROJECT}"),
+    )
+    .await;
+    graph.abort();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed graph clear: {body}"
+    );
+    assert_eq!(body, json!({"detail": "Knowledge graph clear failed"}));
+    let db = fixture
+        .pool
+        .get()
+        .await
+        .expect("fixture database connection");
+    let row = db.query_one(
+        "SELECT graph_processed, graph_status, graph_attempts FROM memories WHERE id = $1::text::uuid",
+        &[&LIVE],
+    ).await.expect("read unchanged graph status");
+    assert_eq!(
+        (
+            row.get::<_, bool>(0),
+            row.get::<_, String>(1).as_str(),
+            row.get::<_, i32>(2)
+        ),
+        (true, "completed", 0)
+    );
+    assert!(fixture.processed(OTHER).await);
+}
+
+#[tokio::test]
+async fn graph_reconcile_restores_missing_vector_index_with_current_markers() {
+    let mut fixture = Fixture::new([], None, Some(VectorFixture::start().await)).await;
+    fixture.seed_memories(&cases()).await;
+    fixture
+        .graph
+        .query(
+            "CREATE (:_Entity {entity_key: 'fixture-current', name: 'Synthetic entity',
+                 embedding_dim: 3, embedding: vecf32([1.0, 0.0, 0.0])})",
+            None,
+        )
+        .expect("seed a current vector without its index");
+    let (status, body) = request(&fixture, Method::POST, RECONCILE).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "repair missing vector index: {body}"
+    );
+    let results = fixture
+        .graph
+        .query(
+            "CALL db.idx.vector.queryNodes('_Entity', 'embedding', 1, vecf32([1.0, 0.0, 0.0]))
+         YIELD node RETURN node.name AS name",
+            None,
+        )
+        .expect("reconcile recreated the missing index for current vectors");
+    assert_eq!(results[0]["name"], "Synthetic entity");
+    assert_eq!(body["falkordb"]["entity_vectors_reembedded"], 0);
+}
+
+#[tokio::test]
 async fn extraction_densify_and_reembed_match_python() {
     let cases = cases();
     let mut fixture = Fixture::new(
@@ -598,6 +746,26 @@ async fn extraction_densify_and_reembed_match_python() {
     )
     .await;
     fixture.seed(&cases, false).await;
+    for (id, project) in [
+        (MATCHING_SYMBOL, PROJECT),
+        (MATCHING_SYMBOL, OTHER_PROJECT),
+        (BELOW_THRESHOLD, PROJECT),
+    ] {
+        fixture
+            .graph
+            .query(
+                "CREATE (:CodeSymbol {id: $id, project: $project})",
+                Some(
+                    [
+                        ("id".to_owned(), escape_string(id)),
+                        ("project".to_owned(), escape_string(project)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            )
+            .expect("seed matching and excluded code symbols");
+    }
     let (status, body) = request(
         &fixture,
         Method::POST,
@@ -618,6 +786,18 @@ async fn extraction_densify_and_reembed_match_python() {
     assert_eq!(relationships.len(), 1);
     assert_eq!(relationships[0]["source"], "Mira");
     assert_eq!(relationships[0]["destination"], "Ren");
+    let links = fixture
+        .graph
+        .query(
+            "MATCH (:_Entity)-[r:RELATES_TO_CODE]->(c:CodeSymbol)
+         RETURN c.id AS id, c.project AS project, r.score AS score",
+            None,
+        )
+        .expect("read scoped code links");
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().all(|link| link["id"] == MATCHING_SYMBOL
+        && link["project"] == PROJECT
+        && link["score"] == 0.82));
     for _ in 0..2 {
         let result = maintenance_tool_fixture(
             &fixture.context,
@@ -673,6 +853,45 @@ async fn extraction_densify_and_reembed_match_python() {
         )
         .expect("applied reconcile repairs stale vector");
     assert_eq!(repaired[0]["count"], 2);
+}
+
+#[tokio::test]
+async fn graph_densify_reads_stored_embedding_weights() {
+    let mut fixture = Fixture::new([], None, None).await;
+    fixture.seed_memories(&cases()).await;
+    fixture
+        .graph
+        .query(
+            "CREATE (m:Memory {memory_id: $memory, project_id: $project, is_global: false}),
+                (a:_Entity {entity_key: 'fixture-a', project_id: $project, is_global: false,
+                   embedding_dim: 3, embedding: vecf32([1.0, 0.0, 0.0])}),
+                (b:_Entity {entity_key: 'fixture-b', project_id: $project, is_global: false,
+                   embedding_dim: 3, embedding: vecf32([1.0, 0.0, 0.0])}),
+                (a)-[:MENTIONED_IN]->(m), (b)-[:MENTIONED_IN]->(m)",
+            Some(
+                [
+                    ("memory".to_owned(), json!(LIVE).to_string()),
+                    ("project".to_owned(), json!(PROJECT).to_string()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        )
+        .expect("seed weighted co-occurrence evidence");
+    let weighted = maintenance_tool_fixture(
+        &fixture.context,
+        "densify_knowledge_graph_cooccurrence",
+        &json!({"project_id": PROJECT, "weighted": true}),
+    )
+    .await
+    .expect("weighted densify fixture");
+    assert_eq!(weighted["result"]["pairs_merged"], 1);
+    let weights = fixture.graph.query(
+        "MATCH (:_Entity)-[r:CO_OCCURS]->(:_Entity) RETURN r.weight AS weight, r.support AS support",
+        None,
+    ).expect("read weighted co-occurrence");
+    assert_eq!(weights[0]["support"], 1);
+    assert!((weights[0]["weight"].as_f64().expect("co-occurrence weight") - 0.6).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -739,4 +958,54 @@ async fn prompt_overrides_match_and_refuse_before_effects() {
         .find(|message| message["role"] == "user")
         .expect("user prompt");
     assert_eq!(prompt["content"], cases["prompts"][0]["rendered"]);
+}
+
+#[tokio::test]
+async fn prompt_scope_and_defaults_match_python() {
+    let cases = cases();
+    let fixture = Fixture::new([], None, None).await;
+    fixture.seed_memories(&cases).await;
+    let dream = &cases["dream_prompt"];
+    let path = dream["path"].as_str().expect("synthetic dream path");
+    let project = PROJECT.parse().expect("fixture project UUID");
+    let variables = json!({"content": "notes"});
+    let variables = variables.as_object().expect("prompt context");
+    let specs = dream["variables"].to_string();
+    let db = fixture
+        .pool
+        .get()
+        .await
+        .expect("fixture database connection");
+    for (scope, owner) in [
+        ("bundled", None),
+        ("global", None),
+        ("project", Some(project)),
+    ] {
+        let body = dream[scope].as_str().expect("synthetic dream record");
+        db.execute(
+            "INSERT INTO prompts (id, name, content, variables, scope, project_id)
+             VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, $4, $5)",
+            &[&path, &body, &specs, &scope, &owner],
+        )
+        .await
+        .expect("seed scoped dream prompt");
+        let rendered = render_prompt_fixture(&fixture.context, path, Some(project), variables)
+            .await
+            .expect("render scoped prompt");
+        assert_eq!(json!(rendered), dream["rendered"][scope]);
+    }
+    let mut overrides = variables.clone();
+    overrides.insert("prefix".to_owned(), json!("Override"));
+    let rendered = render_prompt_fixture(&fixture.context, path, Some(project), &overrides)
+        .await
+        .expect("render runtime override");
+    assert_eq!(json!(rendered), dream["rendered"]["override"]);
+    assert_eq!(
+        json!(
+            render_prompt_fixture(&fixture.context, path, None, variables)
+                .await
+                .expect("render unscoped prompt")
+        ),
+        dream["rendered"]["global"]
+    );
 }

@@ -46,6 +46,8 @@ pub(super) use state::{agent_context_key, truthy};
 
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
+/// The rule name Python audits a proxy hook's block under (core.py:722-729).
+const PROXY_STAGE: &str = "rtk-pipeline";
 
 /// One tool call as enforcement sees it. `data` and `variables` are the lifecycle's current
 /// values; `event.data` is the driver's prepared input, which a rewrite leaves stale.
@@ -365,6 +367,8 @@ impl NativeLifecycle {
             {
                 Recheck::Unchanged => {}
                 Recheck::ProxyBlocked(denial) => {
+                    // No gate made the block, so its row takes the proxy stage's name.
+                    pass.refused(PROXY_STAGE, &data, &state.vars);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {

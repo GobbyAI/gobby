@@ -6,6 +6,8 @@
 mod allow_audit;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
+#[path = "hooks_policy/proxy_block_audit.rs"]
+mod proxy_block_audit;
 
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;

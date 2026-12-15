@@ -17,6 +17,14 @@
     }
   ],
   "unsupported_template": "{{ content | upper }}\n",
+  "dream_prompt": {
+    "path": "synthetic/dream",
+    "bundled": "Bundled {{ content }}\n",
+    "global": "Global {{ content }}\n",
+    "project": "{{ prefix }} {{ content }} {{ missing | default('fallback') }}\n\n",
+    "variables": {"prefix": {"type": "string", "default": "Project"}},
+    "rendered": {"bundled": "Bundled notes", "global": "Global notes", "project": "Project notes fallback\n", "override": "Override notes fallback\n"}
+  },
   "entities": {
     "entities": [
       {"entity": "Mira", "entity_type": "person"},

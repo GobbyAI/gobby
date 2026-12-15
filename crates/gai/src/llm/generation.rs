@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gobby_runtime::pystr::{format_g, repr};
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
@@ -105,6 +106,24 @@ pub enum GenerationError {
     Failed(String),
 }
 
+/// The kind of a valid structured reply that is not a JSON object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonReplyKind {
+    Array,
+    String,
+    Boolean,
+    Integer,
+    Float,
+    Null,
+}
+
+/// A structured reply with only its kind retained when it is not an object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonGenerationOutcome {
+    Object(Map<String, Value>),
+    NonObject(JsonReplyKind),
+}
+
 /// A positive, representable budget in seconds.
 pub(super) fn budget(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
@@ -199,11 +218,19 @@ impl TextGenerationService {
         request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
         self.generate_with(&request, GenerationFormat::Json, |result| {
-            serde_json::from_str(&result.text).map_err(|_| {
-                GenerationError::Failed(
-                    "structured generation returned an invalid JSON object".into(),
-                )
-            })
+            parse_json_object(&result.text)
+        })
+        .await
+    }
+
+    /// Return the first valid JSON outcome from the configured candidate chain.
+    /// Non-object replies retain only their kind. Malformed replies follow ordinary fallback.
+    pub async fn generate_json_outcome(
+        &self,
+        request: TextGenerationRequest,
+    ) -> Result<JsonGenerationOutcome, GenerationError> {
+        self.generate_with(&request, GenerationFormat::Json, |result| {
+            parse_json_outcome(&result.text)
         })
         .await
     }
@@ -507,6 +534,35 @@ fn aggregate_failure(errors: Vec<(String, GenerationError)>) -> GenerationError 
         });
     }
     GenerationError::Failed("No text generation candidate succeeded".into())
+}
+
+fn invalid_json_object() -> GenerationError {
+    GenerationError::Failed("structured generation returned an invalid JSON object".into())
+}
+
+fn parse_json_object(text: &str) -> Result<Map<String, Value>, GenerationError> {
+    serde_json::from_str(text).map_err(|_| invalid_json_object())
+}
+
+fn parse_json_outcome(text: &str) -> Result<JsonGenerationOutcome, GenerationError> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if text.starts_with('{') {
+        return parse_json_object(text).map(JsonGenerationOutcome::Object);
+    }
+
+    // Validate without materializing the payload. The number's spelling distinguishes
+    // integer and float replies even when the value exceeds machine integer range.
+    serde_json::from_str::<IgnoredAny>(text).map_err(|_| invalid_json_object())?;
+    let kind = match text.as_bytes().first() {
+        Some(b'[') => JsonReplyKind::Array,
+        Some(b'"') => JsonReplyKind::String,
+        Some(b't' | b'f') => JsonReplyKind::Boolean,
+        Some(b'n') => JsonReplyKind::Null,
+        Some(b'-' | b'0'..=b'9') if text.contains(['.', 'e', 'E']) => JsonReplyKind::Float,
+        Some(b'-' | b'0'..=b'9') => JsonReplyKind::Integer,
+        _ => return Err(invalid_json_object()),
+    };
+    Ok(JsonGenerationOutcome::NonObject(kind))
 }
 
 /// `_validate_text_generation_output` (_text_generation_helpers.py:95-130), without the

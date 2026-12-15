@@ -89,6 +89,20 @@ pub(crate) async fn read_bounded_fields<const N: usize>(
     names: [&str; N],
     limit: usize,
 ) -> Result<[String; N], WriteRefusal> {
+    let bytes = read_bounded_body(body, limit).await?;
+    parse_fields(headers, &bytes, names)
+}
+
+pub(crate) async fn read_bounded_object(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<serde_json::Map<String, Value>, WriteRefusal> {
+    let bytes = read_bounded_body(body, limit).await?;
+    parse_object(headers, &bytes)
+}
+
+async fn read_bounded_body(body: Body, limit: usize) -> Result<Vec<u8>, WriteRefusal> {
     let mut chunks = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = chunks.next().await {
@@ -101,7 +115,7 @@ pub(crate) async fn read_bounded_fields<const N: usize>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse_fields(headers, &bytes, names)
+    Ok(bytes)
 }
 
 fn body_read_error() -> WriteRefusal {
@@ -111,11 +125,10 @@ fn body_read_error() -> WriteRefusal {
     ))
 }
 
-fn parse_fields<const N: usize>(
+fn parse_object(
     headers: &HeaderMap,
     bytes: &[u8],
-    names: [&str; N],
-) -> Result<[String; N], WriteRefusal> {
+) -> Result<serde_json::Map<String, Value>, WriteRefusal> {
     let value: Value = if bytes.is_empty() {
         return Err(validation(
             json!([{"type": "missing", "loc": ["body"], "msg": "Field required", "input": null}]),
@@ -132,11 +145,20 @@ fn parse_fields<const N: usize>(
     } else {
         Value::String(String::from_utf8_lossy(bytes).into_owned())
     };
-    let Some(fields) = value.as_object() else {
-        return Err(validation(
+    match value {
+        Value::Object(fields) => Ok(fields),
+        value => Err(validation(
             json!([{"type": "model_attributes_type", "loc": ["body"], "msg": "Input should be a valid dictionary or object to extract fields from", "input": value}]),
-        ));
-    };
+        )),
+    }
+}
+
+fn parse_fields<const N: usize>(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    names: [&str; N],
+) -> Result<[String; N], WriteRefusal> {
+    let fields = parse_object(headers, bytes)?;
     let mut errors = Vec::new();
     let fields = names.map(|name| match fields.get(name) {
         Some(Value::String(value)) => value.clone(),
@@ -145,7 +167,7 @@ fn parse_fields<const N: usize>(
             String::new()
         }
         None => {
-            errors.push(json!({"type": "missing", "loc": ["body", name], "msg": "Field required", "input": value}));
+            errors.push(json!({"type": "missing", "loc": ["body", name], "msg": "Field required", "input": fields}));
             String::new()
         }
     });
@@ -156,7 +178,7 @@ fn parse_fields<const N: usize>(
     }
 }
 
-fn validation(errors: Value) -> WriteRefusal {
+pub(crate) fn validation(errors: Value) -> WriteRefusal {
     Box::new(reply(
         StatusCode::UNPROCESSABLE_ENTITY,
         &json!({"detail": errors}),
