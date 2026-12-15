@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
-    StoppedTerminal, capture_then_stop, terminate_run,
+    CapturedOutput, EndedRun, Held, RunTerminal, RunTermination, StopEffect, StopFailure,
+    StoppedTerminal, TerminalIncarnation, capture_then_stop, terminate_run,
 };
 use gobby_agents::completion_wait::{CompletionWaiter, DurableCompletion};
 use gobby_agents::effects::EffectFailure;
@@ -38,6 +38,8 @@ use uuid::Uuid;
 
 #[path = "termination/blocked_run.rs"]
 mod blocked_run;
+#[path = "termination/host_binding.rs"]
+mod host_binding;
 #[path = "termination/retry_selection.rs"]
 mod retry_selection;
 
@@ -2112,6 +2114,12 @@ struct FakeTerminal {
     /// The effect during which another connection runs a statement on the database.
     meanwhile: Option<(&'static str, String, String)>,
     effects: Mutex<Vec<&'static str>>,
+    /// The attempt the host holds, or `None` to answer every binding as its own.
+    attempt: Option<i32>,
+    /// The host call, counted from 0, from which the host holds the next attempt.
+    respawn_at: Option<usize>,
+    /// Every host call, with the attempt it was bound to.
+    calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
 }
 
 fn host_failure() -> EffectFailure {
@@ -2140,7 +2148,33 @@ impl FakeTerminal {
             stop: StopReply::Kills,
             meanwhile: None,
             effects: Mutex::new(Vec::new()),
+            attempt: None,
+            respawn_at: None,
+            calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A live terminal whose host holds `attempt`, and from host call `respawn_at` on the
+    /// attempt after it.
+    fn holding(attempt: i32, respawn_at: Option<usize>) -> Self {
+        Self {
+            attempt: Some(attempt),
+            respawn_at,
+            ..Self::live()
+        }
+    }
+
+    /// Records the call, and says whether the host holds an attempt other than the bound one.
+    fn other_attempt(&self, call: &'static str, bound: Option<&TerminalIncarnation>) -> bool {
+        let mut calls = self.calls.lock().expect("call recorder");
+        calls.push((call, bound.cloned()));
+        let respawned = self.respawn_at.is_some_and(|at| calls.len() > at);
+        let holding = self.attempt.map(|attempt| attempt + i32::from(respawned));
+        matches!((bound, holding), (Some(bound), Some(holding)) if bound.attempt_generation != holding)
+    }
+
+    fn calls(&self) -> Vec<(&'static str, Option<TerminalIncarnation>)> {
+        self.calls.lock().expect("call recorder").clone()
     }
 
     fn meanwhile(mut self, fixture: &Fixture, effect: &'static str, statement: String) -> Self {
@@ -2155,10 +2189,15 @@ impl FakeTerminal {
 
     fn begin(&self, effect: &'static str) {
         self.effects.lock().expect("effect recorder").push(effect);
+        self.rival(effect);
+    }
+
+    /// Runs the rival statement when `call` is the one it waits for.
+    fn rival(&self, call: &'static str) {
         let Some((during, url, statement)) = &self.meanwhile else {
             return;
         };
-        if *during != effect {
+        if *during != call {
             return;
         }
         // The blocking client cannot run on a runtime thread.
@@ -2180,38 +2219,62 @@ impl FakeTerminal {
 }
 
 impl RunTerminal for FakeTerminal {
-    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn present<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("present", bound);
+            self.rival("present");
             if self.presence_fails {
                 return Err(host_failure());
             }
-            Ok(self.present.load(std::sync::atomic::Ordering::SeqCst))
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
+            Ok(Held::Attempt(
+                self.present.load(std::sync::atomic::Ordering::SeqCst),
+            ))
         })
     }
 
-    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
+    fn capture<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("capture", bound);
             self.begin("capture");
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
             if self.gone_after_capture {
                 self.leave();
             }
-            self.output.clone()
+            self.output.clone().map(Held::Attempt)
         })
     }
 
-    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn stop<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("stop", bound);
             self.begin("stop");
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
             match self.stop {
                 StopReply::Kills => {
                     self.leave();
-                    Ok(true)
+                    Ok(Held::Attempt(true))
                 }
                 StopReply::GoesUnconfirmed => {
                     self.leave();
-                    Ok(false)
+                    Ok(Held::Attempt(false))
                 }
-                StopReply::Stays => Ok(false),
+                StopReply::Stays => Ok(Held::Attempt(false)),
                 StopReply::Fails => Err(host_failure()),
             }
         })

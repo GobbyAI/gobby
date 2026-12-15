@@ -128,10 +128,38 @@ pub enum JsonGenerationOutcome {
 /// Body-free classification of a structured generation failure after fallback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JsonExhaustionKind {
+    /// A conversational or instruction-only reply in place of JSON.
     NonActionable,
+    /// A reply that could not be parsed as JSON.
     Malformed,
+    /// Host transport failure.
     Retryable,
+    /// Multiple failed candidates, outside the uniform availability or reasoning cases.
     Aggregate,
+}
+
+/// Keep the legacy error and the safe classification together through fallback.
+pub(super) struct GenerationFailure {
+    error: GenerationError,
+    exhaustion: Option<JsonExhaustionKind>,
+}
+
+impl GenerationFailure {
+    pub(super) fn classified(error: GenerationError, kind: JsonExhaustionKind) -> Self {
+        Self {
+            error,
+            exhaustion: Some(kind),
+        }
+    }
+}
+
+impl From<GenerationError> for GenerationFailure {
+    fn from(error: GenerationError) -> Self {
+        Self {
+            error,
+            exhaustion: None,
+        }
+    }
 }
 
 /// A positive, representable budget in seconds.
@@ -185,20 +213,22 @@ impl TextGenerationService {
     ) -> Result<TextGenerationResult, GenerationError> {
         self.generate_with(&request, GenerationFormat::Text, Ok)
             .await
+            .map_err(|failure| failure.error)
     }
 
     async fn generate_with<T>(
         &self,
         request: &TextGenerationRequest,
         format: GenerationFormat,
-        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
-    ) -> Result<T, GenerationError> {
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
+    ) -> Result<T, GenerationFailure> {
         let Some(config) = self.state.config() else {
             return Err(GenerationError::Unavailable(CapabilityUnavailable {
                 provider: None,
                 model: None,
                 reason: None,
-            }));
+            })
+            .into());
         };
         let (cancel, signal) = watch::channel(false);
         let input = GenerationInput { request, format };
@@ -217,7 +247,7 @@ impl TextGenerationService {
                 let _ = call.await;
                 Err(GenerationError::Failed(format!(
                     "Text generation exceeded total timeout ({}s)", format_g(total)
-                )))
+                )).into())
             }
         }
     }
@@ -228,21 +258,30 @@ impl TextGenerationService {
         request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
         self.generate_with(&request, GenerationFormat::Json, |result| {
-            parse_json_object(&result.text)
+            parse_json_object(&result.text).map_err(Into::into)
         })
         .await
+        .map_err(|failure| failure.error)
     }
 
-    /// Return the first valid JSON outcome from the configured candidate chain.
+    /// Return the first valid JSON outcome or a body-free exhaustion classification.
     /// Non-object replies retain only their kind. Malformed replies follow ordinary fallback.
     pub async fn generate_json_outcome(
         &self,
         request: TextGenerationRequest,
     ) -> Result<JsonGenerationOutcome, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, |result| {
-            parse_json_outcome(&result.text)
-        })
-        .await
+        match self
+            .generate_with(&request, GenerationFormat::Json, |result| {
+                parse_json_outcome(&result.text)
+            })
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(failure) => match failure.exhaustion {
+                Some(kind) => Ok(JsonGenerationOutcome::Exhausted(kind)),
+                None => Err(failure.error),
+            },
+        }
     }
 
     /// `_generate_result` (_text_generation_service.py:375-407) with the candidate loop of
@@ -252,8 +291,8 @@ impl TextGenerationService {
         input: GenerationInput<'_>,
         config: &AiConfigSnapshot,
         signal: watch::Receiver<bool>,
-        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
-    ) -> Result<T, GenerationError> {
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
+    ) -> Result<T, GenerationFailure> {
         let request = input.request;
         let registry = CapabilityRegistry::build(&self.state);
         let status = registry.status(Capability::TextGenerate);
@@ -266,10 +305,10 @@ impl TextGenerationService {
             attempts = candidates::admit_images(&status, attempts)?;
         }
         let budgets = config.generation_budgets();
-        let mut errors: Vec<(String, GenerationError)> = Vec::new();
+        let mut errors = Vec::new();
         for attempt in &attempts {
             if *signal.borrow() {
-                return Err(cancellation_error());
+                return Err(cancellation_error().into());
             }
             match self
                 .attempt(input, attempt, &status, config, &budgets, signal.clone())
@@ -291,7 +330,7 @@ impl TextGenerationService {
         config: &AiConfigSnapshot,
         budgets: &GenerationBudgets,
         signal: watch::Receiver<bool>,
-    ) -> Result<TextGenerationResult, GenerationError> {
+    ) -> Result<TextGenerationResult, GenerationFailure> {
         candidates::gate_cli_model(attempt)?;
         let binding = candidates::select(
             status,
@@ -306,7 +345,8 @@ impl TextGenerationService {
                 provider: Some(binding.provider.clone()),
                 model: attempt.model.clone(),
                 reason: Some("Provider does not support structured generation".into()),
-            }));
+            })
+            .into());
         }
         // `candidate.model or next(iter(binding.models), ...)`: an empty model is falsy.
         let model = attempt
@@ -319,7 +359,8 @@ impl TextGenerationService {
             return Err(GenerationError::Failed(format!(
                 "circuit open for '{key}'; retry in {:.1}s",
                 wait.as_secs_f64()
-            )));
+            ))
+            .into());
         }
         let effort = candidates::gate_reasoning(attempt, binding)?;
         let attempt = Attempt {
@@ -330,7 +371,7 @@ impl TextGenerationService {
         // deadline's cancellation as the launch path does. No child exists yet to clean up.
         let adapter = tokio::select! {
             adapter = native_adapter(&self.state, config, binding) => adapter?,
-            _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+            _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
         };
         let outcome = self
             .admitted(input, &attempt, binding, adapter, budgets, signal)
@@ -365,7 +406,7 @@ impl TextGenerationService {
         adapter: Adapter<'_>,
         budgets: &GenerationBudgets,
         signal: watch::Receiver<bool>,
-    ) -> Result<TextResult, GenerationError> {
+    ) -> Result<TextResult, GenerationFailure> {
         let request = input.request;
         let cold = spawn_cold(binding);
         let seconds = if cold {
@@ -381,7 +422,7 @@ impl TextGenerationService {
             Some(tokio::select! {
                 permit = self.spawn_cold.acquire() => permit
                     .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
-                _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+                _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
             })
         } else {
             None
@@ -389,39 +430,37 @@ impl TextGenerationService {
         let (cancel, candidate_signal) = watch::channel(false);
         let call = async {
             match adapter {
-                Adapter::Cli => {
-                    cli_runner::generate(
-                        &self.state,
-                        &binding.provider,
-                        request,
-                        (
-                            attempt.model.as_deref(),
-                            attempt.reasoning_effort.as_deref(),
-                        ),
-                        budgets.timeout_seconds,
-                        candidate_signal,
-                        None,
-                    )
-                    .await
-                }
-                Adapter::CodexEndpoint(endpoint) => {
-                    cli_runner::generate(
-                        &self.state,
-                        "codex",
-                        request,
-                        (
-                            attempt.model.as_deref(),
-                            attempt.reasoning_effort.as_deref(),
-                        ),
-                        budgets.timeout_seconds,
-                        candidate_signal,
-                        Some(endpoint),
-                    )
-                    .await
-                }
+                Adapter::Cli => cli_runner::generate(
+                    &self.state,
+                    &binding.provider,
+                    request,
+                    (
+                        attempt.model.as_deref(),
+                        attempt.reasoning_effort.as_deref(),
+                    ),
+                    budgets.timeout_seconds,
+                    candidate_signal,
+                    None,
+                )
+                .await
+                .map_err(Into::into),
+                Adapter::CodexEndpoint(endpoint) => cli_runner::generate(
+                    &self.state,
+                    "codex",
+                    request,
+                    (
+                        attempt.model.as_deref(),
+                        attempt.reasoning_effort.as_deref(),
+                    ),
+                    budgets.timeout_seconds,
+                    candidate_signal,
+                    Some(endpoint),
+                )
+                .await
+                .map_err(Into::into),
                 Adapter::ChatEndpoint(config) => tokio::select! {
                     result = endpoint::generate(&self.state, config, binding, request, attempt, input.format) => result,
-                    _ = cancellation_requested(candidate_signal) => Err(cancellation_error()),
+                    _ = cancellation_requested(candidate_signal) => Err(cancellation_error().into()),
                 },
             }
         };
@@ -437,14 +476,14 @@ impl TextGenerationService {
             _ = cancellation_requested(signal) => {
                 cancel.send_replace(true);
                 let _ = call.await;
-                Err(cancellation_error())
+                Err(cancellation_error().into())
             }
             _ = timeout => {
                 cancel.send_replace(true);
                 let _ = call.await;
                 Err(GenerationError::Failed(format!(
                     "candidate timed out after {}s", format_g(seconds)
-                )))
+                )).into())
             }
         }
     }
@@ -508,25 +547,25 @@ pub(super) fn cancellation_error() -> GenerationError {
 
 /// The tail of `_generate_result` (_text_generation_service.py:389-407) and
 /// `_aggregate_unavailable_candidates_error` (:694-711).
-fn aggregate_failure(errors: Vec<(String, GenerationError)>) -> GenerationError {
+fn aggregate_failure(errors: Vec<(String, GenerationFailure)>) -> GenerationFailure {
     let all_reasoning = !errors.is_empty()
         && errors
             .iter()
-            .all(|(_, error)| matches!(error, GenerationError::ReasoningRejected(_)));
+            .all(|(_, failure)| matches!(failure.error, GenerationError::ReasoningRejected(_)));
     let all_unavailable = !errors.is_empty()
         && errors
             .iter()
-            .all(|(_, error)| matches!(error, GenerationError::Unavailable(_)));
+            .all(|(_, failure)| matches!(failure.error, GenerationError::Unavailable(_)));
     if all_reasoning || errors.len() == 1 {
         if let Some((_, error)) = errors.into_iter().last() {
             return error;
         }
-        return GenerationError::Failed("no text generation candidate".into());
+        return GenerationError::Failed("no text generation candidate".into()).into();
     }
     if all_unavailable {
         let details: Vec<String> = errors
             .iter()
-            .filter_map(|(label, error)| match error {
+            .filter_map(|(label, failure)| match &failure.error {
                 GenerationError::Unavailable(error) => Some(format!(
                     "{label}: CapabilityUnavailableError: {}",
                     error.message()
@@ -541,9 +580,14 @@ fn aggregate_failure(errors: Vec<(String, GenerationError)>) -> GenerationError 
                 "All text generation candidates unavailable: {}",
                 details.join("; ")
             )),
-        });
+        })
+        .into();
     }
-    GenerationError::Failed("No text generation candidate succeeded".into())
+    let error = GenerationError::Failed("No text generation candidate succeeded".into());
+    if errors.len() > 1 {
+        return GenerationFailure::classified(error, JsonExhaustionKind::Aggregate);
+    }
+    error.into()
 }
 
 fn invalid_json_object() -> GenerationError {
@@ -554,15 +598,22 @@ fn parse_json_object(text: &str) -> Result<Map<String, Value>, GenerationError> 
     serde_json::from_str(text).map_err(|_| invalid_json_object())
 }
 
-fn parse_json_outcome(text: &str) -> Result<JsonGenerationOutcome, GenerationError> {
+fn parse_json_outcome(text: &str) -> Result<JsonGenerationOutcome, GenerationFailure> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\r']);
     if text.starts_with('{') {
-        return parse_json_object(text).map(JsonGenerationOutcome::Object);
+        return parse_json_object(text)
+            .map(JsonGenerationOutcome::Object)
+            .map_err(|error| GenerationFailure::classified(error, JsonExhaustionKind::Malformed));
     }
 
     // Validate without materializing the payload. The number's spelling distinguishes
     // integer and float replies even when the value exceeds machine integer range.
-    serde_json::from_str::<IgnoredAny>(text).map_err(|_| invalid_json_object())?;
+    if serde_json::from_str::<IgnoredAny>(text).is_err() {
+        return Err(GenerationFailure::classified(
+            invalid_json_object(),
+            malformed_json_kind(text),
+        ));
+    }
     let kind = match text.as_bytes().first() {
         Some(b'[') => JsonReplyKind::Array,
         Some(b'"') => JsonReplyKind::String,
@@ -570,9 +621,49 @@ fn parse_json_outcome(text: &str) -> Result<JsonGenerationOutcome, GenerationErr
         Some(b'n') => JsonReplyKind::Null,
         Some(b'-' | b'0'..=b'9') if text.contains(['.', 'e', 'E']) => JsonReplyKind::Float,
         Some(b'-' | b'0'..=b'9') => JsonReplyKind::Integer,
-        _ => return Err(invalid_json_object()),
+        _ => {
+            return Err(GenerationFailure::classified(
+                invalid_json_object(),
+                JsonExhaustionKind::Malformed,
+            ));
+        }
     };
     Ok(JsonGenerationOutcome::NonObject(kind))
+}
+
+fn malformed_json_kind(text: &str) -> JsonExhaustionKind {
+    const NON_ACTIONABLE_MARKERS: &[&str] = &[
+        "i'm ready to help",
+        "i’m ready to help",
+        "i'm ready to extract",
+        "i’m ready to extract",
+        "i understand",
+        "not the actual content",
+        "only technical instructions",
+        "contains only instructions",
+        "don't see any content",
+        "content you'd like me to extract",
+        "understand the entity types",
+        "output format",
+    ];
+    // Inspect a bounded prefix without retaining it in the error. A broken JSON
+    // array or string can contain conversational phrases as data.
+    if text.starts_with(['[', '"']) {
+        return JsonExhaustionKind::Malformed;
+    }
+    let preview: String = text
+        .chars()
+        .take(240)
+        .flat_map(char::to_lowercase)
+        .collect();
+    if NON_ACTIONABLE_MARKERS
+        .iter()
+        .any(|marker| preview.contains(marker))
+    {
+        JsonExhaustionKind::NonActionable
+    } else {
+        JsonExhaustionKind::Malformed
+    }
 }
 
 /// `_validate_text_generation_output` (_text_generation_helpers.py:95-130), without the
