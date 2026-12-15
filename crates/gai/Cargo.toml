@@ -55,6 +55,10 @@ name = "switch_coordinator"
 path = "tests/switch_coordinator.rs"
 
 [[test]]
+name = "switch_routes"
+path = "tests/switch_routes.rs"
+
+[[test]]
 name = "suite"
 path = "tests/suite.rs"
 

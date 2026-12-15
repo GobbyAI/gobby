@@ -16,7 +16,10 @@ pub use lease::EmbeddingServingLease;
 pub use ledger::{EmbeddingGenerationState, ProjectionChange, ProjectionChangeKind};
 pub use managed::{managed_projection_targets, serving_binding};
 pub use naming::CollectionNameResolver;
-pub use seam::{CollectionRebuildSeam, EmbeddingServingSlot, RetargetCapture, ServingGeneration};
+pub use seam::{
+    CollectionRebuildSeam, EmbeddingServingOwner, EmbeddingServingSlot, RetargetCapture,
+    ServingGeneration,
+};
 
 use crate::{
     config::{CapturedConfigRow, EmbeddingConfig},
