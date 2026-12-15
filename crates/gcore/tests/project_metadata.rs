@@ -480,6 +480,68 @@ fn missing_metadata_is_absent() {
 }
 
 #[test]
+fn marker_publish_uses_held_directory_and_preserves_existing_marker() {
+    bounded("publish with a held directory", || {
+        let project = Project::new();
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        let held = project.root.join("held");
+        fs::rename(project.gobby(), &held).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        let first = object(json!({"name": "initial marker"}));
+        let second = object(json!({"name": "retry"}));
+        assert!(guard.publish(&first).expect("publish in held directory"));
+        assert!(!guard.publish(&second).unwrap());
+        assert_eq!(guard.read(), Ok(Some(first)));
+        assert_eq!(mode_of(&held.join("project.json")), 0o600);
+        assert_eq!(
+            project.committed(),
+            object(json!({"name": "replacement directory"}))
+        );
+    });
+}
+
+#[test]
+fn marker_replace_uses_held_directory() {
+    bounded("replace with a held directory", || {
+        let project = Project::new();
+        project.write_metadata(br#"{"name":"original"}"#);
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        fs::rename(project.gobby(), project.root.join("held")).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        let updated = object(json!({"name": "renamed", "policy": {"preserved": true}}));
+        guard.replace(&updated).expect("replace in held directory");
+        assert_eq!(guard.read(), Ok(Some(updated)));
+        assert_eq!(
+            project.committed(),
+            object(json!({"name": "replacement directory"}))
+        );
+    });
+}
+
+#[test]
+fn marker_remove_uses_held_directory() {
+    bounded("remove with a held directory", || {
+        let project = Project::new();
+        project.write_metadata(br#"{"name":"original"}"#);
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        fs::rename(project.gobby(), project.root.join("held")).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        guard.remove().expect("remove in held directory");
+        assert_eq!(guard.read(), Ok(None));
+        assert_eq!(
+            project.committed(),
+            object(json!({"name": "replacement directory"}))
+        );
+    });
+}
+
+#[test]
 fn committed_object_is_returned() {
     let project = Project::new();
     let expected = project.committed();

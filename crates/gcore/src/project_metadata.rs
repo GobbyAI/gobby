@@ -86,6 +86,21 @@ impl MetadataGuard {
         }
     }
 
+    /// Publish a marker if absent. Returns false when a marker already exists.
+    pub fn publish(&self, _metadata: &Metadata) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Replace the marker in the guarded directory.
+    pub fn replace(&self, _metadata: &Metadata) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Remove the marker in the guarded directory.
+    pub fn remove(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// `<root>/.gobby/project.json`.
     pub fn metadata_path(&self) -> &Path {
         &self.metadata_path
