@@ -8,6 +8,7 @@ fn component(index: usize, text: String) -> PendingComponent {
         text,
         message_ids: vec![format!("message-{index}")],
         staged_effects: Map::new(),
+        plan_directive: None,
     }
 }
 

@@ -10,6 +10,7 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -65,6 +66,13 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+mod ag4_checkouts_delete;
+
+#[path = "suite/ag4_tree_adoption.rs"]
+mod ag4_tree_adoption;
+
+#[path = "ai_decisions.rs"]
+mod ai_decisions;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
@@ -144,6 +152,9 @@ mod hook_execution;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_policy.rs"]
+mod hooks_policy;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
@@ -169,6 +180,7 @@ mod sessions_ports;
 
 #[path = "sessions_transcripts.rs"]
 mod sessions_transcripts;
+mod sessions_windows;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
@@ -387,6 +399,7 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;
 
@@ -415,11 +428,15 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_registration;
+
 #[cfg(unix)]
 mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;
+
+mod workspace_family;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;

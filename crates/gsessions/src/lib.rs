@@ -55,9 +55,13 @@ pub mod step_instances;
 pub mod stop;
 mod stop_ws;
 pub mod store;
+pub mod summaries;
 pub mod summary_context;
 pub mod summary_format;
 pub mod summary_git;
+mod summary_handoff;
+mod summary_options;
+pub mod summary_validity;
 pub mod tail_cursor;
 pub mod terminal_kill;
 pub mod token_events;
@@ -72,5 +76,7 @@ pub mod usage;
 pub mod usage_ledger;
 pub mod variables;
 
-pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};
+pub use family::{
+    SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
+};
 pub use operator::{fingerprint, git_blob_sha1};

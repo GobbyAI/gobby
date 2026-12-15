@@ -21,6 +21,23 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
 setup = 'gcore-child-fixtures'
 
+[scripts.setup.gai-fake-child]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "fake-child", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images) | binary(cli_reasoning))'
+setup = 'gai-fake-child'
+
+# The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent
+# token, a sentinel endpoint credential and a sentinel inherited provider credential from their
+# environment, since the crate forbids unsafe and so cannot set its own.
+[scripts.setup.gai-cli-isolation-env]
+command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nGOBBY_CODEX_ENDPOINT_API_KEY=synthetic-daemon-endpoint-value-0001\nSYNTHETIC_PROVIDER_API_KEY=synthetic-inherited-provider-value-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'package(gobby-ai) & (binary(claude_initialize) | binary(cli_isolation))'
+setup = 'gai-cli-isolation-env'
+
 [store]
 dir = ".nextest"
 
@@ -113,7 +130,7 @@ test-group = 'falkor-store'
 [[profile.default.overrides]]
 # These fixtures create hub roles under one advisory lock; run in parallel they
 # deadlock against each other's role writes.
-filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/) | test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^handshake_maintenance::/) | test(/^handshake_managed::/) | test(/^managed_credential::/) | test(/^managed_rotation::/) | test(/^renewal::/) | test(/^secrets::/) | test(=vectors_a1::capability_expiry_notice_row_byte_equal) | test(/^verify::/))'
+filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/) | test(/^active_reads::/) | test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^handshake_maintenance::/) | test(/^handshake_managed::/) | test(/^managed_credential::/) | test(/^managed_rotation::/) | test(/^renewal::/) | test(/^secrets::/) | test(=vectors_a1::capability_expiry_notice_row_byte_equal) | test(/^verify::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -143,7 +160,8 @@ test-group = 'gterm-pty'
 # (#24228) leaked in 13 of 80 full-binary iterations, 3 of them on explicit_drain;
 # the same probe leaked 0 of 40 with this group and 0 of 40 for explicit_drain
 # run alone. Group it with the other host_lifecycle module.
-filter = 'package(gobby-terminals) & binary(suite) & test(/^host_lifecycle::/)'
+# Host unit tests also spawn fixture children, so share the same group.
+filter = 'package(gobby-terminals) & ((binary(suite) & test(/^host_lifecycle::/)) | test(/^host::/))'
 test-group = 'gterm-pty'
 
 [[profile.default.overrides]]
@@ -178,7 +196,7 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 # handshake bound and each database takes room on the test hub's 3 GB tmpfs. All 112 tests of the
 # module passed at four in 2,381 s, with the tmpfs at 958 MB at most; the three tests these cases
 # replace took 7,945 s in one slot. No higher count has been measured.
-filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::(python|rust)_leg_/)'
+filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::rust_leg_/)'
 test-group = 'recovery-crash-points'
 
 [[profile.default.overrides]]
@@ -257,7 +275,7 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "python_runner_serve_fixture", "--example", "rust_runner_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (

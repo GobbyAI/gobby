@@ -43,7 +43,7 @@ use gobby_ingress::project::{
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::driver::{
@@ -59,6 +59,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
+use super::hook_runtime::helper_queries::HookRuleHelperQueries;
+use super::hook_runtime::policy::{SessionActivation, reconcile_ahead, status_sink};
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
@@ -71,10 +75,8 @@ use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continu
 pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
     pub tool_classes: ToolClassPolicy,
+    pub activation: Arc<dyn SessionActivation>,
 }
-
-/// Where the session reads report status effects.
-pub struct HookStatusSink(pub StatusSink);
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's
 /// machine id, its checked session row and the active configuration's read limits. Without
@@ -219,13 +221,12 @@ impl HookExecution {
             .context
             .extension::<RulePass>()
             .ok_or_else(|| unavailable("no rule pass is bound"))?;
-        let sink = self
-            .context
-            .extension::<HookStatusSink>()
-            .ok_or_else(|| unavailable("no session status sink is bound"))?;
         let pool = self
             .context
             .serve_pool()
+            .ok_or_else(|| unavailable("no hub database pool is bound"))?;
+        // The session family's own sink; it exists exactly when the pool does.
+        let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let hub = read_machine_id_from_home(self.context.home())
             .ok()
@@ -251,7 +252,7 @@ impl HookExecution {
             }
             _ => None,
         };
-        let rows = HookRows::new(&pool, &sink.0, None, hub);
+        let rows = HookRows::new(&pool, &sink, None, hub);
         let admitted_machine = match scope {
             EpochScope::Local => hub,
             EpochScope::Remote(machine) => machine,
@@ -459,8 +460,8 @@ impl HookExecution {
             }
         };
         let adapter = binding.adapter;
-        let session_id = if adapter.codex.is_some() {
-            adapter.row.as_ref().map(|row| row.id)
+        let bound = if adapter.codex.is_some() {
+            adapter.row.as_ref().map(|row| (row.id, row.project_id))
         } else {
             bound_session(
                 binding.rows,
@@ -470,8 +471,27 @@ impl HookExecution {
                 event.source,
             )
             .await
-            .map(|row| row.id)
+            .map(|row| (row.id, row.project_id))
         };
+        let session_id = bound.map(|(id, _)| id);
+        // Python reconciles only a session with a platform id (session_activation.py:136-142);
+        // the repair writes, so it runs only for the bound row's own project.
+        if let Some((session_id, _)) = bound.filter(|&(_, stored)| stored == project) {
+            reconcile_ahead(
+                binding.pass.activation.as_ref(),
+                event,
+                session_id,
+                Some(project),
+                binding.deadline,
+            )
+            .await;
+        }
+        // The pass's session helpers read the hub's rows within the resolved project.
+        let definitions = hook_definition_reads(Arc::clone(binding.pool));
+        let mut helpers = HookRuleHelperQueries::new(
+            HookRuleSessionQueries::new(binding.pool, ProjectScope::Confined(project)),
+            definitions(),
+        );
         let evaluated = binding
             .pass
             .driver
@@ -483,6 +503,8 @@ impl HookExecution {
                 tool_classes: &binding.pass.tool_classes,
                 deadline: binding.deadline,
                 admission,
+                ownership: None,
+                session_queries: Some(&mut helpers),
             })
             .await;
         Ok(match evaluated {
@@ -650,7 +672,7 @@ impl HookExecution {
 /// What every rule pass of one delivery runs with.
 struct PassBinding<'a> {
     rows: &'a HookRows<'a>,
-    pool: &'a Pool,
+    pool: &'a Arc<Pool>,
     pass: &'a RulePass,
     adapter: &'a Translator,
     hub: Uuid,

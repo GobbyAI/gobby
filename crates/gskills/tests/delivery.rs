@@ -1703,6 +1703,36 @@ fn batch_terminal_and_marker_edges() {
     run_table(&docs, cases, Value::clone);
 }
 
+#[test]
+fn batch_rejects_terminal_page_when_unavailable_metadata_exceeds_budget() {
+    let directory = "section/".repeat(80);
+    let names: Vec<_> = (0..24)
+        .map(|index| format!("missing-{index}:references/{directory}guide.md"))
+        .collect();
+
+    let page = deliver(
+        &[],
+        DeliveryTool::Entry,
+        &json!({"names": names}),
+        &mut scanner(),
+        no_tracking,
+    );
+
+    let page_size = serde_json::to_vec(&page).unwrap().len();
+    assert!(
+        page_size <= PAGE_BUDGET,
+        "serialized batch response has {page_size} bytes; limit is {PAGE_BUDGET}"
+    );
+    assert_eq!(
+        page,
+        failure(
+            "internal_error",
+            "Batch response exceeds the internal delivery budget",
+            None,
+        )
+    );
+}
+
 fn batch_cursor(names: &[&str], index: usize, offset: usize, content_hash: &str) -> Value {
     json!({
         "cursor": batch_cursor_of(&json!({

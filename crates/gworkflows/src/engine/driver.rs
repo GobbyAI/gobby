@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::FactReads;
 use super::pass::Outcome;
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
+use crate::condition::helpers::sessions::HelperQueries;
 use crate::event::{HookEvent, HookResponse};
 
 /// Verified caller scope, never derived from event metadata.
@@ -35,6 +37,21 @@ pub struct DriverInput<'a> {
     pub tool_classes: &'a ToolClassPolicy,
     pub deadline: Instant,
     pub admission: &'a mut dyn AdmissionRelease,
+    /// The before-tool ownership reads of this delivery. Absent, neither ownership fact is
+    /// computed.
+    pub ownership: Option<DeliveryOwnership<'a>>,
+    /// The session reads this delivery's condition helpers answer from. Absent, each session
+    /// helper answers that its reader is unavailable.
+    pub session_queries: Option<&'a mut (dyn HelperQueries + Send)>,
+}
+
+/// Ownership reads the caller built for one delivery, only after the project's checkout row
+/// admitted the path.
+pub struct DeliveryOwnership<'a> {
+    pub reads: &'a dyn FactReads,
+    /// The admitted checkout: the row's root, or its registered overlay spelling. It is kept
+    /// apart from the event's `metadata.project_path`.
+    pub project_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

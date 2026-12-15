@@ -1,0 +1,439 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, Request, StatusCode, Uri};
+use axum::{Router, routing::post};
+use gobby_ai::AiState;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_core::route_family::BoxFut;
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+
+const TYPE_ROUTING: &str =
+    include_str!("../../../tests/contracts/v3/catalog_ai_decisions_type_routing.json");
+const PARTIAL_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/catalog_ai_decisions_partial_success.json");
+const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
+
+struct LoopbackHost {
+    client: Client<HttpConnector, Full<Bytes>>,
+    authorities: Vec<String>,
+}
+
+impl AiHost for LoopbackHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            let uri: Uri = request.url.parse().expect("fixture request URI");
+            assert!(
+                uri.authority().is_some_and(|authority| self
+                    .authorities
+                    .iter()
+                    .any(|a| a == authority.as_str())),
+                "request must target a test responder: {uri}"
+            );
+            let mut call = Request::new(Full::new(request.body));
+            *call.method_mut() = request.method;
+            *call.uri_mut() = uri;
+            *call.headers_mut() = request.headers;
+            let reply = self
+                .client
+                .request(call)
+                .await
+                .map_err(|error| TransportError::Other(error.to_string()))?;
+            let (parts, body) = reply.into_parts();
+            let body = body
+                .collect()
+                .await
+                .map_err(|error| TransportError::Other(error.to_string()))?
+                .to_bytes();
+            Ok(HostResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        Box::pin(async { panic!("decision routing must not start a process") })
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoSecrets;
+
+impl SecretSource for NoSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        Box::pin(async { panic!("ordinary decision routing must not open a sealed value") })
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+type RecordedRequest = (String, Value);
+
+async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
+    let manifest: Value = serde_json::from_str(MANIFEST).expect("v3 catalog manifest");
+    let group_name = recording["group"].as_str().expect("recorded group");
+    let group = &manifest["groups"]["catalog_ai"][group_name];
+    let (seen, requests) = mpsc::unbounded_channel();
+    let mut authorities = BTreeMap::new();
+    let loopbacks = group["loopback_fakes"]
+        .as_object()
+        .expect("recorded loopbacks");
+    for (name, fake) in loopbacks {
+        let reply = &fake["replies"][0];
+        if reply["path"] != "/v1/systemone" {
+            continue;
+        }
+        let name = name.to_owned();
+        let path = "/v1/systemone";
+        let body = reply["body"].to_string();
+        let status = reply["status"].as_u64().map_or(StatusCode::OK, |code| {
+            StatusCode::from_u16(code.try_into().expect("HTTP status range"))
+                .expect("valid HTTP status")
+        });
+        let responder_name = name.clone();
+        let seen = seen.clone();
+        let responder = Router::new().route(
+            path,
+            post(move |headers: HeaderMap, request: Bytes| async move {
+                let content_type = headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok());
+                let request: Value =
+                    serde_json::from_slice(&request).expect("decision request JSON");
+                seen.send((
+                    responder_name,
+                    json!({"content_type": content_type, "body": request}),
+                ))
+                .expect("test still collecting requests");
+                (status, [(CONTENT_TYPE, "application/json")], body)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder");
+        authorities.insert(
+            name,
+            listener
+                .local_addr()
+                .expect("responder address")
+                .to_string(),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, responder)
+                .await
+                .expect("serve fixture")
+        });
+    }
+    let active_values: Map<String, Value> = group["config"]
+        .as_object()
+        .expect("recorded group config")
+        .iter()
+        .filter(|(key, _)| key.starts_with("ai.decisions."))
+        .map(|(key, value)| {
+            let value = value
+                .as_str()
+                .and_then(|value| value.strip_prefix("@loopback:")?.strip_suffix('@'))
+                .map_or_else(
+                    || value.clone(),
+                    |name| json!(format!("http://{}", authorities[name])),
+                );
+            (key.clone(), value)
+        })
+        .collect();
+    let document = serde_json::from_value(json!({
+        "active_values": active_values,
+        "active_bindings": {},
+        "desired_values": {},
+        "desired_bindings": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+    }))
+    .expect("active state document");
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 41,
+            document,
+        },
+        "decision-type-routing",
+    )
+    .expect("recorded decision configuration");
+    let (_, config) = watch::channel(Some(Arc::new(snapshot)));
+    let host = LoopbackHost {
+        client: Client::builder(TokioExecutor::new()).build_http(),
+        authorities: authorities.into_values().collect(),
+    };
+    (
+        AiState::new(config, Arc::new(NoSecrets), Arc::new(host)),
+        requests,
+    )
+}
+
+fn questions(recording: &Value, names: &[&str]) -> Vec<(String, Value)> {
+    let questions = &recording["invocation"]["arguments"]["questions"];
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), questions[*name].clone()))
+        .collect()
+}
+
+fn expected_requests(recording: &Value) -> Vec<RecordedRequest> {
+    let mut requests: Vec<_> = recording["side_effects"]
+        .as_array()
+        .expect("recorded side effects")
+        .iter()
+        .flat_map(|effect| effect["recorded"].as_array().expect("recorded requests"))
+        .map(|request| {
+            (
+                request["fake"]
+                    .as_str()
+                    .expect("recorded responder")
+                    .to_owned(),
+                json!({"content_type": request["content_type"], "body": request["body"]}),
+            )
+        })
+        .collect();
+    requests.sort_by(|(left, _), (right, _)| left.cmp(right));
+    requests
+}
+
+fn assert_provider_requests(
+    mut requests: mpsc::UnboundedReceiver<RecordedRequest>,
+    recording: &Value,
+) {
+    let mut actual = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        actual.push(request);
+    }
+    actual.sort_by(|(left, _), (right, _)| left.cmp(right));
+    assert_eq!(
+        actual,
+        expected_requests(recording),
+        "provider requests match the recording"
+    );
+}
+
+#[tokio::test]
+async fn decision_type_routing_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(TYPE_ROUTING).expect("v3 type-routing recording");
+    let (ai, requests) = fixture(&recording).await;
+    let arguments = &recording["invocation"]["arguments"];
+    let questions = questions(&recording, &["selection", "binary", "ranking"]);
+    let expected_answers = &recording["response"]["result"]["answers"];
+    let expected: Vec<_> = questions
+        .iter()
+        .map(|(name, _)| (name.clone(), expected_answers[name].clone()))
+        .collect();
+
+    let answers = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate(&ai, &arguments["state"], &questions),
+    )
+    .await
+    .expect("decision evaluation completed");
+    assert_eq!(
+        answers, expected,
+        "answers must follow original question order"
+    );
+
+    assert_provider_requests(requests, &recording);
+}
+
+#[tokio::test]
+async fn decision_partial_success_matches_recorded_contract() {
+    let recording: Value =
+        serde_json::from_str(PARTIAL_SUCCESS).expect("v3 partial-success recording");
+    let (ai, requests) = fixture(&recording).await;
+    let questions = questions(&recording, &["selection", "ranking"]);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate_tool(
+            &ai,
+            &recording["invocation"]["arguments"]["state"],
+            &questions,
+        ),
+    )
+    .await
+    .expect("decision evaluation completed");
+    assert_eq!(
+        result["answers"], recording["response"]["result"]["answers"],
+        "the failed endpoint must affect only its own question"
+    );
+    assert_provider_requests(requests, &recording);
+    assert_eq!(
+        result["success"], recording["response"]["success"],
+        "the tool succeeds when an endpoint answers"
+    );
+}
+
+async fn replay_tool(recording: &Value, names: &[&str]) -> Value {
+    let (ai, requests) = fixture(recording).await;
+    let questions = questions(recording, names);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate_tool(
+            &ai,
+            &recording["invocation"]["arguments"]["state"],
+            &questions,
+        ),
+    )
+    .await
+    .expect("decision evaluation completed");
+    assert_provider_requests(requests, recording);
+    result
+}
+
+#[tokio::test]
+async fn decision_equal_endpoints_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_equal_endpoints.json"
+    ))
+    .expect("v3 equal-endpoints recording");
+    let result = replay_tool(&recording, &["selection", "binary"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"],
+        recording["response"]["result"]["answers"]
+    );
+}
+
+#[tokio::test]
+async fn decision_unrouted_type_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_unrouted_type.json"
+    ))
+    .expect("v3 unrouted-type recording");
+    let result = replay_tool(&recording, &["selection", "binary", "ranking"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"], recording["response"]["result"]["answers"],
+        "the unrouted question reports its own type-specific failure"
+    );
+}
+
+#[tokio::test]
+async fn decision_all_failed_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_all_failed.json"
+    ))
+    .expect("v3 all-failed recording");
+    let result = replay_tool(&recording, &["ranking"]).await;
+    assert_eq!(result["answers"], recording["response"]["answers"]);
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result, recording["response"],
+        "an all-failed call reports the first question's failure at the top level"
+    );
+}
+
+#[tokio::test]
+async fn decision_request_limits_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_request_limits.json"
+    ))
+    .expect("v3 request-limits recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_utf8_byte_limit_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_utf8_byte_limit.json"
+    ))
+    .expect("v3 UTF-8 byte-limit recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_truncation_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_truncation.json"
+    ))
+    .expect("v3 truncation recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_invalid_answers_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_invalid_answers.json"
+    ))
+    .expect("v3 invalid-answers recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(
+        result, recording["response"],
+        "report the specific validation failure for the invalid answer"
+    );
+}
+
+#[tokio::test]
+async fn decision_retries_http_429_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_retry_429.json"
+    ))
+    .expect("v3 HTTP 429 retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_retries_http_503_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_retry_503.json"
+    ))
+    .expect("v3 HTTP 503 retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_does_not_retry_http_400() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_nonretry_400.json"
+    ))
+    .expect("v3 HTTP 400 non-retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_does_not_retry_http_413() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_nonretry_413.json"
+    ))
+    .expect("v3 HTTP 413 non-retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}

@@ -10,8 +10,10 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod descriptors;
+mod evidence;
 mod isoformat;
 mod listing;
+mod observed_files;
 mod ops;
 mod scope;
 mod tools;
@@ -22,6 +24,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -64,6 +67,10 @@ pub enum Slot {
     OpsAffectedFiles,
     OpsArtifacts,
     OpsReindex,
+    OpsDoctor,
+    OpsStats,
+    OpsValidationHistory,
+    OpsRestore,
     OpsLanding,
     HubIdentity,
     HubProjects,
@@ -173,6 +180,74 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
     ]
+}
+
+/// The dormant backup candidate, separate from the production registry until activation.
+pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksBackup,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::backup,
+        }),
+    }
+}
+
+/// The dormant claim candidate, separate from the production registry until activation.
+pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::TasksLifecycle,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::claim_candidate,
+        }),
+    }]
+}
+
+/// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
+/// production listing composes them; each admits only the operator.
+pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::OpsDoctor, write::doctor),
+        fragment(Slot::OpsStats, write::stats),
+        fragment(Slot::OpsValidationHistory, write::validation_history),
+        fragment(Slot::OpsRestore, write::restore),
+    ]
+}
+
+/// The observed-files candidate, separate from the production registry until activation.
+pub fn observed_files_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// Dormant task evidence reads for explicit composition.
+pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksAttestations,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: tools::attestations,
+        }),
+    }
 }
 
 /// One server contribution whose tools run over `pool`.

@@ -19,6 +19,7 @@ mod state;
 mod triggers;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::step_instances::ActiveStepInstance;
@@ -147,12 +148,23 @@ pub enum ProxyResult {
     Block(Box<HookResponse>),
 }
 
+/// What the deferred proxy hooks see of their event.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyContext<'a> {
+    pub source: SessionSource,
+    pub cwd: Option<&'a str>,
+    /// The delivery came from a node's checkout. Its command passes through unchanged.
+    pub node_origin: bool,
+    pub deadline: Instant,
+}
+
 /// Runs the proxy hooks the first pass deferred (core.py:717-721).
 pub trait ProxyHooks: Send + Sync {
     fn run<'a>(
         &'a self,
         hooks: &'a [DeferredProxyHook],
         data: &'a Map<String, Value>,
+        context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>>;
 }
 
@@ -396,6 +408,10 @@ impl DriverLifecycle for NativeLifecycle {
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(self.evaluate(context, pass))
+    }
+
+    fn enforces_tools(&self) -> bool {
+        true
     }
 }
 

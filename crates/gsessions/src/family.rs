@@ -20,13 +20,29 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
-use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
+use crate::ports::{
+    DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
+    SummaryModelPort,
+};
 use crate::stop_ws::StopWebSocket;
+use crate::summaries::SummaryFlights;
 use crate::transcript_service::TranscriptHost;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
 /// context extension.
 pub struct StatusWorker(pub Arc<dyn Fn(&'static str, Value) + Send + Sync>);
+
+/// Where the daemon's status changes go: each effect is published as a session event and,
+/// when the daemon bound a [`StatusWorker`], a transition is handed to the worker as well.
+pub fn status_sink(ctx: &FamilyContext) -> StatusSink {
+    let publisher = ctx.publisher();
+    let publish: StatusSink =
+        Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
+    match ctx.extension::<StatusWorker>() {
+        Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
+        None => publish,
+    }
+}
 
 /// What every Sessions operation needs from the daemon that serves it.
 #[derive(Clone)]
@@ -39,28 +55,26 @@ pub struct SessionServices {
     config: watch::Receiver<ConfigEpoch>,
     composer_release: Option<Arc<ComposerReleasePort>>,
     publisher: Arc<dyn FramePublisher>,
+    summary_model: Option<Arc<SummaryModelPort>>,
+    summary_join: Option<Arc<SummaryJoinPort>>,
+    summary_flights: Arc<SummaryFlights>,
 }
 
 impl SessionServices {
     pub fn from_context(ctx: &FamilyContext) -> Option<Self> {
         let pool = ctx.serve_pool()?;
-        let publisher = ctx.publisher();
-        let status_publisher = Arc::clone(&publisher);
-        let publish: StatusSink =
-            Arc::new(move |effects| publish_session_event(status_publisher.as_ref(), &effects));
-        let sink = match ctx.extension::<StatusWorker>() {
-            Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
-            None => publish,
-        };
         Some(Self {
             pool,
             home: ctx.home().to_path_buf(),
-            sink,
+            sink: status_sink(ctx),
             repair: ctx.extension::<NativeTerminalRepairPort>(),
             transcripts: ctx.extension::<TranscriptHost>(),
             config: ctx.subscribe_config(),
             composer_release: ctx.extension::<ComposerReleasePort>(),
-            publisher,
+            publisher: ctx.publisher(),
+            summary_model: ctx.extension::<SummaryModelPort>(),
+            summary_join: ctx.extension::<SummaryJoinPort>(),
+            summary_flights: Arc::default(),
         })
     }
 
@@ -72,7 +86,26 @@ impl SessionServices {
         &self.home
     }
 
-    pub(crate) fn sink(&self) -> StatusSink {
+    pub(crate) fn pool_handle(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
+    }
+
+    /// The summary text model, `None` until the daemon inserts one.
+    pub(crate) fn summary_model(&self) -> Option<Arc<dyn SummaryModel>> {
+        self.summary_model.as_ref().map(|port| Arc::clone(&port.0))
+    }
+
+    /// The observer of summary single-flight joins, when one is inserted.
+    pub(crate) fn summary_join(&self) -> Option<Arc<SummaryJoinPort>> {
+        self.summary_join.clone()
+    }
+
+    /// The summary generations this process is running, one per session.
+    pub(crate) fn summary_flights(&self) -> Arc<SummaryFlights> {
+        Arc::clone(&self.summary_flights)
+    }
+
+    pub fn sink(&self) -> StatusSink {
         Arc::clone(&self.sink)
     }
 

@@ -1,27 +1,44 @@
-//! Census parity for the worker start list: the tasks the start list's entries own are started
-//! in the Rust leg as they are in the Python leg run in the same harness.
+//! The worker start list matches the recorded Python runner census for the tasks it owns.
 //!
-//! Each leg boots with the task-census recorder installed. The targets compared are those of the
+//! The native fixture boots with the task-census recorder installed. The targets compared are
 //! inventory tasks (`tests/contracts/runner_lifecycle.json`) that the worker ownership map
 //! (`tests/contracts/runner_worker_ownership.json`) gives a start-list entry as a task of its own
-//! (a row marked `"started_as": "awaited"` is awaited inline by its entry op), plus the lifespan
-//! monitors, observed by their passes. Creator frames differ by design between the legs, as the
-//! Rust leg starts each entry from its own op, so only the targets are compared.
+//! (a row marked `"started_as": "awaited"` runs inline). The lifespan monitors are checked by
+//! observing a pass from each.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gobby_test_support::full_daemon::FullDaemon;
 use serde_json::{Value, json};
 
 use super::{
-    BOOTED, BOOTSTRAP, Case, GDAEMON, MONITOR_PASSES, REPO_ROOT, WAIT, home_of, json_lines,
-    python_serve, read_json, seed, start, test_hub, wait_until,
+    Case, MONITOR_PASSES, REPO_ROOT, WAIT, home_of, json_lines, read_json, start, test_hub,
+    wait_until,
 };
 
 const CENSUS_LOG: &str = "logs/task-census.jsonl";
 const OWNERSHIP: &str = "tests/contracts/runner_worker_ownership.json";
 const LIFECYCLE: &str = "tests/contracts/runner_lifecycle.json";
+// Order 2018 captured one start per target in two Python runs at 879e2f5b70db.
+// Order 2019 confirmed the same counts in two native runs.
+const PYTHON_START_COUNT: usize = 1;
+const PYTHON_TARGETS: [&str; 14] = [
+    "asyncio.base_events:BaseEventLoop._create_server_getaddrinfo",
+    "gobby.mcp_proxy.manager:MCPClientManager._monitor_health",
+    "gobby.runner_lifecycle:_serve_http",
+    "gobby.servers.generation_endpoint_health:GenerationEndpointHealthCoordinator.run",
+    "gobby.servers.websocket.native_publish:NativePublisher._sample_loop_lag",
+    "gobby.servers.websocket.server:WebSocketServer.start",
+    "gobby.servers.websocket.session_control:SessionControlMixin._cleanup_idle_sessions",
+    "gobby.sessions.processor_lifecycle:ProcessorLifecycleMixin._loop",
+    "gobby.terminals.composer_ledger:persist_ledger",
+    "gobby.terminals.host_event_reader:event_reader_loop",
+    "gobby.terminals.host_manager:TerminalHostManager._health_loop",
+    "gobby.terminals.leases:TerminalLeaseRegistry._run_lifecycle_publication",
+    "gobby.workflows.engine.core:RuleEngine.prewarm_skill_scripts",
+    "uvicorn.lifespan.on:LifespanOn.main",
+];
 const MONITORS: [&str; 2] = [
     "InteractiveAttentionMonitor._check_attention",
     "SessionLivenessMonitor._check_sessions",
@@ -45,8 +62,7 @@ fn owned_targets() -> BTreeMap<String, String> {
         .collect();
     let mut targets = BTreeMap::new();
     for row in ownership["rows"].as_array().expect("the ownership rows") {
-        // A start its entry op awaits inline runs as no task of its own, so neither leg's census
-        // can record it.
+        // An entry op that awaits a start inline creates no task for the census to record.
         if row["owner_kind"] != json!("r5_start") || row["started_as"] == json!("awaited") {
             continue;
         }
@@ -69,17 +85,6 @@ fn owned_targets() -> BTreeMap<String, String> {
         }
     }
     targets
-}
-
-/// The Python leg: a Python-mode serve, the runner serving directly.
-fn start_python(case: Case) -> FullDaemon {
-    FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-        .backend_script(BOOTSTRAP)
-        .ready_on_file(BOOTED)
-        .serve_binary(&python_serve())
-        .seed(seed(case))
-        .start()
-        .expect("the Python-leg daemon starts with the service lifecycle bootstrap")
 }
 
 /// Waits for the monitors' passes, then the settle; returns the recorded targets
@@ -107,58 +112,32 @@ fn observe(daemon: FullDaemon) -> (Vec<String>, Vec<String>) {
     (targets, monitors)
 }
 
-fn census_case(python_leg: bool) -> Case {
-    Case {
-        directives: json!({"census": true}),
-        python_leg,
-        ..Case::default()
-    }
-}
-
-/// Both legs record a census, the Python leg starts every owned target (the inventory observed
-/// each one), the Rust leg starts each as many times as the Python leg, and both legs run the
-/// lifespan monitors.
+/// The native leg starts every owned target as often as the captured Python leg did.
 #[test]
 fn the_worker_start_list_starts_the_python_legs_owned_tasks() {
     let Some(_url) = test_hub() else { return };
     let owned = owned_targets();
-    assert!(
-        !owned.is_empty(),
-        "the ownership map gives the start list tasks"
+    assert_eq!(
+        owned.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        BTreeSet::from(PYTHON_TARGETS),
+        "the current owned targets match the recorded Python census"
     );
-    let (python, python_monitors) = observe(start_python(census_case(true)));
-    let (rust, rust_monitors) = observe(start(census_case(false)));
-    assert!(
-        !python.is_empty() && !rust.is_empty(),
-        "both legs recorded a census: python {} record(s), rust {} record(s)",
-        python.len(),
-        rust.len()
-    );
-    let mut differences = Vec::new();
+    let (native, native_monitors) = observe(start(Case {
+        directives: json!({"census": true}),
+        ..Case::default()
+    }));
+    assert!(!native.is_empty(), "the native leg recorded a census");
     for (target, row) in &owned {
-        let in_python = python.iter().filter(|seen| *seen == target).count();
-        let in_rust = rust.iter().filter(|seen| *seen == target).count();
-        if in_python == 0 || in_python != in_rust {
-            differences.push(format!(
-                "{target} ({row}): python {in_python}, rust {in_rust}"
-            ));
-        }
+        let count = native.iter().filter(|seen| *seen == target).count();
+        assert_eq!(
+            count, PYTHON_START_COUNT,
+            "{target} ({row}) starts as often as in the recorded Python census"
+        );
     }
-    println!(
-        "service lifecycle census parity: {} owned target(s), {} difference(s)",
-        owned.len(),
-        differences.len()
-    );
-    assert!(
-        differences.is_empty(),
-        "the Python leg starts every owned task and the Rust leg starts each as often:\n{}",
-        differences.join("\n")
-    );
     for monitor in MONITORS {
         assert!(
-            python_monitors.iter().any(|seen| seen == monitor)
-                && rust_monitors.iter().any(|seen| seen == monitor),
-            "both legs run {monitor}: python {python_monitors:?}, rust {rust_monitors:?}"
+            native_monitors.iter().any(|seen| seen == monitor),
+            "the native leg runs {monitor}: {native_monitors:?}"
         );
     }
 }

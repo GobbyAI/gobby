@@ -896,11 +896,13 @@ async fn all_six_observers_match_expected_changes() {
 
     // Turn interrupt (turn_interrupt_observer.py:21-34; transcript_interrupt.py:52-97,186-197).
     let interrupted = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n";
-    let stop = event(
+    let mut stop = event(
         HookEventType::Stop,
         SessionSource::Claude,
         json!({"transcript_path": "fixture/claude.jsonl"}),
     );
+    stop.metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let (result, reads) = observe(
         ScriptedReads {
             transcript: Read::Available(interrupted.into()),
@@ -915,6 +917,7 @@ async fn all_six_observers_match_expected_changes() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/claude.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -1010,7 +1013,7 @@ async fn all_six_observers_match_expected_changes() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": warn("210k", "200k", "225k"),
         }))
     );
     let (result, _) = observe(
@@ -1136,11 +1139,15 @@ async fn node_transcript_plan_observation_matches_python() {
         "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"plan\"}}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
     );
-    let start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let none = Map::new();
     let trace = vec![
         ReadCall::Session,
         ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/node/rollout.jsonl".into(),
             tail: None,
         },
@@ -2150,7 +2157,7 @@ async fn turn_start_context_bands_match_python() {
     let none = Map::new();
 
     // Block writes the block message twice (:155-161, :432-437).
-    let block = red9c_block("260k", "200k", "256k");
+    let block = red9c_block("260k", "200k", "225k");
     let (result, _) = observe(usage(260_000, None), Kind::Context, &start, &none).await;
     assert_eq!(result, banded("block", &block, block.clone()));
 
@@ -2164,14 +2171,14 @@ async fn turn_start_context_bands_match_python() {
     .await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("300k", "200k", "256k"))
+        banded("warn", "", red9c_warn("300k", "200k", "225k"))
     );
 
     // Python round() is half to even: 202.5 rounds to 202 (:520-521).
     let (result, _) = observe(usage(202_500, None), Kind::Context, &start, &none).await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("202k", "200k", "256k"))
+        banded("warn", "", red9c_warn("202k", "200k", "225k"))
     );
 
     // A small window scales by the 0.50/0.75 ratios (:407-414).
@@ -2247,7 +2254,7 @@ async fn mid_turn_context_matches_python() {
         }),
         ..Default::default()
     };
-    let warn = red9c_warn("210k", "200k", "256k");
+    let warn = red9c_warn("210k", "200k", "225k");
     let blank = json!({
         "context_compact_guidance_kind": "",
         "context_compact_guidance_message": "",
@@ -2325,7 +2332,7 @@ async fn mid_turn_context_matches_python() {
     );
 
     // Block always announces (:234).
-    let block = red9c_block("300k", "200k", "256k");
+    let block = red9c_block("300k", "200k", "225k");
     let (result, _) = observe(
         usage(300_000),
         Kind::Context,
@@ -2800,7 +2807,7 @@ async fn observer_reads_ask_the_verified_session_id() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
         }))
     );
     assert_eq!(asked, vec![verified]);
@@ -4176,6 +4183,7 @@ async fn codex_and_denial_interrupts_match_python() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/rollout.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -4481,7 +4489,7 @@ async fn context_nudge_cadence_matches_python() {
         result,
         changed(json!({
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_tool_calls_since_nudge": 0,
@@ -5747,13 +5755,17 @@ fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::Rea
     calls
 }
 
-/// The forced claim repair and the claimed link of a preserved claim, then the refresh's read.
+/// The repair request carries the owner from the reconciler's task read.
+fn lineage_repair_request() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::ClaimTask {
+        id: LINEAGE_TASK.into(),
+        expected_owner: LINEAGE_OWNER,
+    }
+}
+
 fn lineage_repair() -> Vec<observer_reads::ReadCall> {
     vec![
-        observer_reads::ReadCall::ClaimTask {
-            id: LINEAGE_TASK.into(),
-            force: true,
-        },
+        lineage_repair_request(),
         observer_reads::ReadCall::LinkTask {
             id: LINEAGE_TASK.into(),
             action: "claimed".into(),
@@ -5776,7 +5788,7 @@ fn lineage_dropped() -> ObserverResult {
 // (observers.py:406-444). Python compares the lineage both ways, then loads this session and
 // the owner (:456-484). Nothing differs from the held values, so nothing is assigned.
 #[tokio::test]
-async fn claimed_tasks_lineage_forces_the_owners_claim() {
+async fn claimed_tasks_lineage_repairs_the_observed_owners_claim() {
     let (result, calls, asked) = observer_reads::observe_as(
         lineage_sessions(owner_is_ancestor()),
         Kind::ClaimedTasks,
@@ -6015,7 +6027,7 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ),
         (
             "link raised",
-            observer_reads::Read::Available(()),
+            observer_reads::Read::Available(observer_reads::ClaimRepair::Applied),
             observer_reads::Read::Unavailable,
         ),
     ] {
@@ -6036,6 +6048,46 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ));
     }
     assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_drops_a_stale_repair_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Available(observer_reads::ClaimRepair::Stale),
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            lineage_dropped(),
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_aborts_on_a_repair_deadline_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Deadline,
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            ObserverResult::Deadline,
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
 }
 
 // Born passing: an owner whose task is escalated is not actively claiming it, so the claim
@@ -6926,8 +6978,8 @@ fn refresh_criteria(criteria: &str) -> observer_reads::TaskRow {
     }
 }
 
-/// Run each case with its tasks claimed in order, and assert every row's result and reads once.
-async fn refresh_table(cases: Vec<RefreshCase>) {
+/// Run each case with its tasks claimed in order and collect the observed and expected rows.
+async fn refresh_table(cases: Vec<RefreshCase>) -> (Vec<ClaimRow>, Vec<ClaimRow>) {
     let mut observed: Vec<ClaimRow> = Vec::new();
     let mut expected: Vec<ClaimRow> = Vec::new();
     for (label, declared, unresolvable, tasks, values) in cases {
@@ -6958,7 +7010,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
             ids.iter().map(|id| claimed_task_call(id)).collect(),
         ));
     }
-    assert_eq!(observed, expected);
+    (observed, expected)
 }
 
 // Extras keep first-seen order over the claims: a task's own skills, stripped, then the declared
@@ -6967,7 +7019,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
 #[tokio::test]
 async fn extra_skills_keep_claim_order_once() {
     let tdd = Some(REFRESH_TDD);
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "a task's skills, then its TDD skill, then the next task's",
             tdd,
@@ -7023,6 +7075,7 @@ async fn extra_skills_keep_claim_order_once() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // What makes a claimed task need TDD (:36-51): the label, the declared skill listed or named in
@@ -7062,7 +7115,7 @@ async fn extra_skills_select_tdd_from_the_task() {
             refresh_values(extras, json!([]), needs_tdd, false),
         )
     };
-    refresh_table(
+    let (observed, expected) = refresh_table(
         required
             .into_iter()
             .map(|row| case(row, json!([REFRESH_TDD]), true))
@@ -7074,13 +7127,14 @@ async fn extra_skills_select_tdd_from_the_task() {
             .collect(),
     )
     .await;
+    assert_eq!(observed, expected);
 }
 
 // With no TDD skill declared the label and the phrases still mark the task, nothing is added to
 // the extras, and a listed or named skill selects nothing. Python always has a name (:33).
 #[tokio::test]
 async fn extra_skills_without_a_declared_tdd_skill() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "label",
             None,
@@ -7111,13 +7165,14 @@ async fn extra_skills_without_a_declared_tdd_skill() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // Held unresolvable skills come first and stay only while still an extra; an extra that is not
 // an instruction identity can never load, so it joins them (:88-93).
 #[tokio::test]
 async fn extra_skills_carry_the_unresolvable_ones() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "held and malformed",
             Some(REFRESH_TDD),
@@ -7161,6 +7216,7 @@ async fn extra_skills_carry_the_unresolvable_ones() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // A claimed code, refactor or test task is source work (:32, :74-76). A task that is gone or
@@ -7203,7 +7259,8 @@ async fn extra_skills_mark_source_work_and_skip_unread_tasks() {
         ],
         refresh_values(json!(["skill-a"]), json!([]), false, true),
     ));
-    refresh_table(cases).await;
+    let (observed, expected) = refresh_table(cases).await;
+    assert_eq!(observed, expected);
 }
 
 // The refresh on an update needs only a truthy `claimed_tasks` and any status but in_progress,
@@ -7991,7 +8048,9 @@ mod eval_context {
     use gobby_core::route_family::BoxFut;
     use gobby_workflows::definitions::StoredRule;
     use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
-    use gobby_workflows::engine::eval_context::{ProjectRecord, RuleConfig, SurveyScope};
+    use gobby_workflows::engine::eval_context::{
+        ProjectRecord, ReleaseBounds, RuleConfig, SurveyScope,
+    };
     use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::{HookEvent, SessionSource};
@@ -8406,9 +8465,36 @@ mod eval_context {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::Gobby,
+            release_bounds: ReleaseBounds {
+                lock_ms: 1000,
+                statement_ms: 5000,
+            },
+            checkout_root_cache_max_entries: 1024,
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // Each release bound is a positive integer of milliseconds; anything else keeps its
+        // default.
+        let lock = "workflow.ownership_release_lock_timeout_ms";
+        let statement = "workflow.ownership_release_statement_timeout_ms";
+        assert_eq!(
+            read(json!({lock: 250, statement: 750})).release_bounds,
+            ReleaseBounds {
+                lock_ms: 250,
+                statement_ms: 750,
+            }
+        );
+        // So is the root cache bound, a count of entries.
+        let roots = "workflow.checkout_root_cache_max_entries";
+        assert_eq!(read(json!({roots: 3})).checkout_root_cache_max_entries, 3);
+        for value in [json!(0), json!(-5), json!(2.5), json!("250"), json!(null)] {
+            assert_eq!(
+                read(json!({lock: value, statement: value, roots: value})),
+                defaults,
+                "{value}"
+            );
+        }
 
         // `is False` and `is not False`: only the literal turns a switch off.
         for value in [

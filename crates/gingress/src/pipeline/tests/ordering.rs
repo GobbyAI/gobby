@@ -67,7 +67,7 @@ struct Script {
     handler_response: Result<HookResponse, HandlerError>,
     rule_response: HookResponse,
     rule_error: Option<DriverError>,
-    recorded_rule: Option<(String, String)>,
+    recorded_rule: Option<corpus::RecordedRule>,
     has_handler: bool,
     bind_session: bool,
     prepare_error: Option<DispatchError>,
@@ -229,7 +229,11 @@ impl SessionPreparation for Script {
             Ok(None)
         })
     }
-    fn reconcile<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _scope: EpochScope,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async {
             self.call(Action::Reconcile);
             Ok(())
@@ -380,14 +384,6 @@ impl RuleDriver for Script {
                 return Err(error);
             }
             assert_eq!(input.deadline, self.deadline);
-            if let Some((tool, pattern)) = &self.recorded_rule {
-                assert_eq!(input.event.event_type, HookEventType::BeforeTool);
-                assert_eq!(input.event.data["tool_name"].as_str(), Some(tool.as_str()));
-                let command = input.event.data["tool_input"]["command"]
-                    .as_str()
-                    .expect("normalized command");
-                assert!(regex::Regex::new(pattern).unwrap().is_match(command));
-            }
             assert_eq!(input.project, PassProject::GlobalOnly);
             assert_eq!(
                 input.session_id.map(|v| v.to_string()).as_deref(),
@@ -403,6 +399,9 @@ impl RuleDriver for Script {
                     .tool_classes
                     .is_operator_tool(Some("synthetic_other_tool"))
             );
+            if let Some(rule) = &self.recorded_rule {
+                return Ok(rule.evaluate(input).await);
+            }
             let outcome = if self.rule_response.decision == HookDecision::Block {
                 Outcome::Block
             } else {

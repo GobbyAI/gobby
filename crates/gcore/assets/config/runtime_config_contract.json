@@ -2349,7 +2349,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 256000,
+      "default": 225000,
       "description": "Tool-block threshold for standard and unknown context windows",
       "key": "context_handoff.block_tokens",
       "machineExport": false,
@@ -6873,6 +6873,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine.",
+      "key": "voice.tts_crane_reference_max_bytes",
+      "machineExport": false,
+      "namespace": "voice",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1,
+      "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine.",
+      "key": "voice.tts_crane_reply_queue_capacity",
+      "machineExport": false,
+      "namespace": "voice",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "http://127.0.0.1:8080",
       "description": "Base URL of the manually managed Crane TTS service.",
       "key": "voice.tts_crane_url",
@@ -7233,6 +7257,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1024,
+      "description": "Maximum worktree roots the rule driver caches; least recently used evicted",
+      "key": "workflow.checkout_root_cache_max_entries",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": false,
       "description": "Debug: echo additionalContext to system_message for terminal visibility",
       "key": "workflow.debug_echo_context",
@@ -7264,6 +7300,45 @@
       "namespace": "workflow",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1000,
+      "description": "PostgreSQL lock timeout in milliseconds for releasing task ownership",
+      "key": "workflow.ownership_release_lock_timeout_ms",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5000,
+      "description": "PostgreSQL statement timeout in milliseconds for releasing task ownership",
+      "key": "workflow.ownership_release_statement_timeout_ms",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": "test-driven-development",
+      "description": "Skill loaded for claimed tasks that require test-driven development",
+      "key": "workflow.tdd_skill",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
       "visibility": "public"
     },
     {

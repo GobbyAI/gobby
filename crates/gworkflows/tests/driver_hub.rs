@@ -1,7 +1,21 @@
+#[path = "driver_hub/checkout_roots.rs"]
+mod checkout_roots;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "support/lifecycle_fixtures.rs"]
+pub mod lifecycle_fixtures;
+#[path = "support/lifecycle_rewrite.rs"]
+pub mod lifecycle_rewrite;
 #[path = "driver_hub/observer_projections.rs"]
 mod observer_projections;
+#[path = "driver_hub/observer_variables.rs"]
+mod observer_variables;
+#[path = "driver_hub/observer_writes.rs"]
+mod observer_writes;
+#[path = "driver_hub/ownership_release.rs"]
+mod ownership_release;
+#[path = "driver_hub/release_bounds.rs"]
+mod release_bounds;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;

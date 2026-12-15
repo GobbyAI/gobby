@@ -36,8 +36,8 @@ mod values;
 pub(super) use claimed_tasks::arm_time;
 pub(in crate::engine) use commit::shell_command;
 pub(in crate::engine) use task_claim::{
-    MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, normalize_task_edited_path,
-    release_session_dirty_files, target_task_id_for_ref, task_edited_files,
+    MalformedLiveStarts, RELEASE_KEYS, normalize_task_edited_path, release_session_dirty_files,
+    target_task_id_for_ref, task_edited_files,
 };
 
 use std::sync::Arc;
@@ -50,11 +50,13 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub use extra_skills::tdd_skill_from_config;
 pub use hub_reads::HubObserverReads;
 pub use reads::{
-    ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
+    ClaimRepair, ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
     VariableMutator,
 };
+pub use task_claim::normalize_task_checkout_root;
 
 /// The observer dispatch kinds: the six ordinary observers and the dispatcher's other five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,7 +151,9 @@ impl Observers for NativeObservers {
             };
             let reads = self.reads.as_ref();
             match kind {
-                ObservationKind::Interrupt => interrupt::observe(reads, event, variables).await,
+                ObservationKind::Interrupt => {
+                    interrupt::observe(reads, event, variables, session_id).await
+                }
                 ObservationKind::Terminal => {
                     terminal::observe(reads, event, variables, session_id).await
                 }

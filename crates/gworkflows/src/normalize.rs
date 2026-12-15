@@ -88,11 +88,20 @@ mod syntax;
 pub(crate) mod words;
 
 pub(crate) use ansi_c::opens_ansi_c_quote;
+pub(crate) use command_match::subjects::{
+    AsToken, command_tokens, pipeline_stages, split_segments,
+};
+pub(crate) use command_match::{shell_input_scripts, wrapper_scripts};
+pub(crate) use execution::{SHELLS, shell_execution};
+pub(crate) use launch::Reading;
 pub(crate) use shell::contains_unexpanded_shell_reference;
+pub(crate) use shell::kept_after_redirections;
+pub(crate) use shell::substitution::{backtick_body, substitution_end};
 pub use shell::{
     HeredocBody, ShellDialect, ShellParseError, ShellScan, ShellToken, extract_heredoc_bodies,
     scan_shell_command, tokenize_shell_command,
 };
+pub(crate) use syntax::ShellText;
 
 pub use canonical::ShellError;
 pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
@@ -104,7 +113,10 @@ pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,
 };
-pub use {path_scope::current_tool_cwd, shell_workdir::literal_shell_workdir};
+pub use {
+    path_scope::{EXTRA_TEMP_ROOTS, PROVIDER_USER_DIRECTORIES, current_tool_cwd},
+    shell_workdir::literal_shell_workdir,
+};
 
 #[cfg(test)]
 #[path = "normalize/tests.rs"]

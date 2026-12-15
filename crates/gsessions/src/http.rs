@@ -43,6 +43,7 @@ use crate::family::SessionsHost;
 
 mod control;
 mod dirty_paths;
+mod generate_summary;
 pub(crate) mod mutations;
 mod session_artifacts;
 mod terminal_binding;
@@ -57,6 +58,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(dirty_paths::router())
         .merge(terminal_binding::router())
         .merge(session_artifacts::router())
+        .merge(generate_summary::router())
         .route(
             "/api/sessions/{session_id}/messages",
             get(crate::messages::rendered::<S>),
@@ -72,6 +74,7 @@ pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
         || terminal_binding::claims(parts)
         || transcripts::claims(parts)
         || session_artifacts::claims(parts)
+        || generate_summary::claims(parts)
         || crate::messages::claims(parts)
 }
 

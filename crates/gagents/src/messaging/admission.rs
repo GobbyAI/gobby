@@ -14,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::attachments::AttachmentDraft;
 use super::mailbox::{Mailbox, Message, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
@@ -205,10 +206,27 @@ impl MessagingService {
         }
     }
 
+    /// Send a mailbox message with a validated document through ordinary admission.
+    pub async fn send_with_attachment(
+        &self,
+        request: SendMessage,
+        attachment: &AttachmentDraft<'_>,
+    ) -> Result<SendResult, DomainError> {
+        self.send_inner(request, Some(attachment)).await
+    }
+
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
     /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
     /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
+        self.send_inner(request, None).await
+    }
+
+    async fn send_inner(
+        &self,
+        request: SendMessage,
+        attachment: Option<&AttachmentDraft<'_>>,
+    ) -> Result<SendResult, DomainError> {
         let SendMessage {
             caller,
             from_session,
@@ -220,8 +238,12 @@ impl MessagingService {
             metadata,
             project_id,
         } = request;
-        let content = content.trim();
-        if content.is_empty() {
+        let content = if attachment.is_some() {
+            content.as_str()
+        } else {
+            content.trim()
+        };
+        if content.trim().is_empty() {
             return Err(DomainError::new(
                 DomainErrorClass::Validation,
                 "content is required",
@@ -342,7 +364,14 @@ impl MessagingService {
                 .await
                 .map_err(BootstrapError::into_domain)?;
         }
-        let wakes = self.mailbox.persist_and_dispatch(&messages).await?;
+        let wakes = match attachment {
+            Some(draft) => {
+                self.mailbox
+                    .persist_and_dispatch_with_attachment(&messages, Some(draft))
+                    .await
+            }
+            None => self.mailbox.persist_and_dispatch(&messages).await,
+        }?;
         Ok(SendResult {
             message_ids: messages.iter().map(|message| message.id).collect(),
             wake_session_ids: if wake { recipients.clone() } else { Vec::new() },

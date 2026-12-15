@@ -162,32 +162,301 @@ async fn every_provider_supplies_its_read_only_capability_fact() {
     }
 }
 
+/// core.py:305 allows an event with no trigger before any load; the lifecycle returns first
+/// (lifecycle.rs:254), so an empty list reaching the pass is refused unread.
 #[tokio::test]
-async fn invalid_trigger_cardinality_does_not_evaluate() {
-    for triggers in [
-        vec![],
-        vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::TurnEnd],
-    ] {
-        let probe = Arc::new(Probe::default());
-        let mut lifecycle = ObserveNote::standard(probe.clone());
-        lifecycle.triggers = triggers;
-        let driver = subject(vec![note_row()], probe.clone(), Arc::new(lifecycle));
-        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
-        let mut hook = event(SessionSource::Codex);
-        let mut admission = Admission(0);
-        assert!(matches!(
-            driver
-                .evaluate(input(
-                    &mut hook,
-                    Some(Uuid::from_u128(106)),
-                    &classes,
-                    &mut admission
-                ))
-                .await,
-            Err(DriverError::InputUnavailable)
-        ));
-        assert_eq!(probe.loads.load(Ordering::SeqCst), 0);
+async fn empty_trigger_list_does_not_evaluate() {
+    let probe = Arc::new(Probe::default());
+    let mut lifecycle = ObserveNote::standard(probe.clone());
+    lifecycle.triggers = Vec::new();
+    let driver = subject(vec![note_row()], probe.clone(), Arc::new(lifecycle));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    assert!(matches!(
+        driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(106)),
+                &classes,
+                &mut admission
+            ))
+            .await,
+        Err(DriverError::InputUnavailable)
+    ));
+    assert_eq!(probe.loads.load(Ordering::SeqCst), 0);
+}
+
+/// A lifecycle that hands the pass the next scripted trigger list on each run.
+struct TriggerScript {
+    lists: std::sync::Mutex<Vec<Vec<RuleTriggerEvent>>>,
+}
+
+impl TriggerScript {
+    fn new(lists: Vec<Vec<RuleTriggerEvent>>) -> Self {
+        Self {
+            lists: std::sync::Mutex::new(lists),
+        }
     }
+}
+
+impl DriverLifecycle for TriggerScript {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let triggers = self.lists.lock().expect("fixture trigger script").remove(0);
+            let result = pass
+                .evaluate(
+                    &triggers,
+                    &context.event.data,
+                    context.variables,
+                    &Map::new(),
+                    PassMode::Full,
+                )
+                .await?;
+            Ok(DriverOutcome {
+                response: result.response,
+                eager_changes: result.eager_changes,
+                staged_effects: Default::default(),
+                outcome: result.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+/// A mandatory rule on `trigger` at `priority` that sets `variable` to true and
+/// `fixture_last` to `order`.
+fn trigger_rule(id: u128, trigger: &str, priority: i32, variable: &str, order: u64) -> StoredRule {
+    StoredRule {
+        priority,
+        ..marker(
+            id,
+            variable,
+            &[],
+            json!({
+                "event": trigger,
+                "mandatory": true,
+                "effects": [
+                    {"type": "set_variable", "variable": variable, "value": true},
+                    {"type": "set_variable", "variable": "fixture_last", "value": order},
+                ],
+            }),
+        )
+    }
+}
+
+/// One pass of `hook_type` per scripted trigger list on one driver over `rows`, each from
+/// empty session variables: the eager changes of each pass.
+async fn scripted_passes(
+    probe: &Arc<Probe>,
+    rows: Vec<StoredRule>,
+    hook_type: HookEventType,
+    lists: Vec<Vec<RuleTriggerEvent>>,
+) -> Vec<Result<Map<String, Value>, DriverError>> {
+    let runs = lists.len();
+    let driver = subject(rows, probe.clone(), Arc::new(TriggerScript::new(lists)));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut changes = Vec::new();
+    for run in 0..runs {
+        let mut hook = event(SessionSource::Codex);
+        hook.event_type = hook_type;
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(130 + run as u128)),
+                &classes,
+                &mut admission,
+            ))
+            .await;
+        changes.push(outcome.map(|outcome| outcome.eager_changes));
+        // Each pass starts from empty session variables.
+        probe.persisted.lock().expect("fixture variables").clear();
+    }
+    changes
+}
+
+fn changes(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .collect()
+}
+
+/// core.py:281 resolves a prompt submit to [turn_start, before_agent] (event_utils.py:125-154);
+/// rule_selection.py:28-64 loads both triggers' rules in one list ordered by
+/// (priority, trigger_index, name), and the pass evaluates that list once.
+#[tokio::test]
+async fn prompt_submit_runs_one_pass_over_both_triggers() {
+    let probe = Arc::new(Probe::default());
+    // Source order is the sorted order: the before_agent rule's priority 5 runs before the
+    // turn_start rule's priority 10, so the turn_start rule writes `fixture_last` last.
+    let rows = vec![
+        trigger_rule(140, "before_agent", 5, "fixture_before_agent", 1),
+        trigger_rule(141, "turn_start", 10, "fixture_turn_start", 2),
+        trigger_rule(142, "turn_end", 10, "fixture_turn_end", 3),
+    ];
+    let passes = scripted_passes(
+        &probe,
+        rows,
+        HookEventType::BeforeAgent,
+        vec![vec![
+            RuleTriggerEvent::TurnStart,
+            RuleTriggerEvent::BeforeAgent,
+        ]],
+    )
+    .await;
+    assert_eq!(
+        passes,
+        vec![Ok(changes(&[
+            ("fixture_before_agent", json!(true)),
+            ("fixture_turn_start", json!(true)),
+            ("fixture_last", json!(2)),
+        ]))]
+    );
+    assert_eq!(
+        *probe.load_triggers.lock().expect("fixture load triggers"),
+        vec![vec![
+            RuleTriggerEvent::TurnStart,
+            RuleTriggerEvent::BeforeAgent
+        ]]
+    );
+}
+
+/// evaluation.py:580 binds `event` to the hook event itself, so every rule of the pass,
+/// whichever trigger selected it, sees the hook's own type (events.py:45 `before_agent`).
+#[tokio::test]
+async fn every_rule_of_a_two_trigger_pass_sees_the_hook_type() {
+    let probe = Arc::new(Probe::default());
+    let rows = vec![
+        marker(
+            150,
+            "fixture_start_saw_hook",
+            &[],
+            json!({"event": "turn_start", "mandatory": true, "when": "event.event_type == 'before_agent'"}),
+        ),
+        marker(
+            151,
+            "fixture_agent_saw_hook",
+            &[],
+            json!({"event": "before_agent", "mandatory": true, "when": "event.event_type == 'before_agent'"}),
+        ),
+    ];
+    let passes = scripted_passes(
+        &probe,
+        rows,
+        HookEventType::BeforeAgent,
+        vec![vec![
+            RuleTriggerEvent::TurnStart,
+            RuleTriggerEvent::BeforeAgent,
+        ]],
+    )
+    .await;
+    assert_eq!(
+        passes,
+        vec![Ok(changes(&[
+            ("fixture_start_saw_hook", json!(true)),
+            ("fixture_agent_saw_hook", json!(true)),
+        ]))]
+    );
+}
+
+/// core.py:281 resolves a stop to [turn_end, stop] (event_utils.py:125-154, `_is_turn_end_event`
+/// :75-77); rule_selection.py:28-64 runs both triggers' rules in one pass.
+#[tokio::test]
+async fn stop_runs_one_pass_over_turn_end_and_stop() {
+    let probe = Arc::new(Probe::default());
+    let rows = vec![
+        trigger_rule(160, "turn_end", 10, "fixture_turn_end", 1),
+        trigger_rule(161, "stop", 20, "fixture_stop", 2),
+    ];
+    let passes = scripted_passes(
+        &probe,
+        rows,
+        HookEventType::Stop,
+        vec![vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop]],
+    )
+    .await;
+    assert_eq!(
+        passes,
+        vec![Ok(changes(&[
+            ("fixture_turn_end", json!(true)),
+            ("fixture_stop", json!(true)),
+            ("fixture_last", json!(2)),
+        ]))]
+    );
+    assert_eq!(
+        *probe.load_triggers.lock().expect("fixture load triggers"),
+        vec![vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop]]
+    );
+}
+
+/// core.py:504 keys the rule cache by the whole trigger tuple. After the compact bypass drops
+/// turn_end (core.py:289-300), a stop's [stop] list must not reuse the [turn_end, stop] entry.
+#[tokio::test]
+async fn rule_cache_is_keyed_by_the_whole_trigger_list() {
+    let probe = Arc::new(Probe::default());
+    let rows = vec![
+        trigger_rule(170, "turn_end", 10, "fixture_turn_end", 1),
+        trigger_rule(171, "stop", 20, "fixture_stop", 2),
+    ];
+    let passes = scripted_passes(
+        &probe,
+        rows,
+        HookEventType::Stop,
+        vec![
+            vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
+            vec![RuleTriggerEvent::Stop],
+        ],
+    )
+    .await;
+    assert_eq!(
+        passes,
+        vec![
+            Ok(changes(&[
+                ("fixture_turn_end", json!(true)),
+                ("fixture_stop", json!(true)),
+                ("fixture_last", json!(2)),
+            ])),
+            Ok(changes(&[
+                ("fixture_stop", json!(true)),
+                ("fixture_last", json!(2)),
+            ])),
+        ]
+    );
+    assert_eq!(
+        *probe.load_triggers.lock().expect("fixture load triggers"),
+        vec![
+            vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
+            vec![RuleTriggerEvent::Stop],
+        ]
+    );
+}
+
+/// rule_selection.py:42-46 skips a row it already took, so a repeated trigger evaluates its
+/// rules once rather than refusing the pass.
+#[tokio::test]
+async fn repeated_trigger_is_not_refused() {
+    let probe = Arc::new(Probe::default());
+    let passes = scripted_passes(
+        &probe,
+        vec![trigger_rule(180, "turn_end", 10, "fixture_turn_end", 1)],
+        HookEventType::Stop,
+        vec![vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::TurnEnd]],
+    )
+    .await;
+    assert_eq!(
+        passes,
+        vec![Ok(changes(&[
+            ("fixture_turn_end", json!(true)),
+            ("fixture_last", json!(1)),
+        ]))]
+    );
 }
 
 #[tokio::test]
@@ -746,7 +1015,7 @@ impl DriverLifecycle for MatchesWritePath {
             };
             let answer = pass.checkout().map(|checkout| {
                 checkout
-                    .call(None, context.variables, "write_paths_match", args)
+                    .call(None, None, context.variables, "write_paths_match", args)
                     .expect("the matcher answers")
                     .to_json()
             });

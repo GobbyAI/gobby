@@ -161,10 +161,7 @@ async fn wait_for(client: &Client, sql: &str) {
 
 #[tokio::test]
 async fn expiry_cancellation_and_dormancy_match_registry() {
-    // Dormant: no native binding exists, and the Python segment still holds every step.
-    for step in ExpiryStep::ALL {
-        assert!(NATIVE_STEPS.iter().all(|entry| entry.step != step.name()));
-    }
+    // The Proxy inventory still leaves the expiry pass with Python.
     let groups = steps::groups();
     let expire = groups
         .iter()
@@ -179,6 +176,34 @@ async fn expiry_cancellation_and_dormancy_match_registry() {
             step => step.name(),
         };
         assert!(python.iter().any(|held| held == name), "{name}");
+    }
+
+    assert!(
+        NATIVE_STEPS
+            .iter()
+            .all(|entry| entry.step != ExpiryStep::ExpiredVariables.name())
+    );
+    for step in ExpiryStep::ALL
+        .into_iter()
+        .filter(|step| *step != ExpiryStep::ExpiredVariables)
+    {
+        let name = step.name();
+        let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.step == name);
+        let entry = entries
+            .next()
+            .unwrap_or_else(|| panic!("missing native entry for {name}"));
+        assert!(
+            entries.next().is_none(),
+            "duplicate native entry for {name}"
+        );
+        assert_eq!(entry.group, "session-expire", "{name}");
+        assert_eq!(entry.family, Some("sessions"), "{name}");
+        assert_eq!(
+            entry.cut.as_ref().map(|cut| cut.id),
+            Some("CP-WAVE2-CUT"),
+            "{name}"
+        );
+        assert!(entry.hub_only, "{name} must be hub-only");
     }
 
     let Some(database) = fixture_database::ready_database() else {
@@ -385,6 +410,7 @@ impl NativeStep for LaterScope {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }

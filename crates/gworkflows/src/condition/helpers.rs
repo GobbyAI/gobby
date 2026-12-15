@@ -11,12 +11,14 @@ pub(crate) mod instruction_requirements;
 pub(crate) mod instructions;
 pub(crate) mod mcp_conditions;
 pub mod message_delivery;
+pub(crate) mod monolith_guard;
 pub(crate) mod navigation;
 pub mod paths;
 pub mod posix_glob;
 pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
+mod remote_fetch;
 pub mod seats;
 pub(crate) mod selection_fence;
 pub mod sessions;
@@ -26,7 +28,7 @@ pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
 pub(crate) mod validation_wrapper;
 
-pub use tasks::call_task_helper;
+pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -151,37 +153,20 @@ pub fn is_helper(name: &str) -> bool {
 /// The module that owns a helper not bound yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnboundOwner {
-    /// Transcript evidence.
-    Evidence,
-    /// Gates.
-    Gates,
     /// Served by Python until its team binding.
     Dormant,
-    /// No module dispatches it yet.
-    Unwired,
 }
 
 impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
-            Self::Evidence => "helper owned by the transcript evidence module is not bound",
-            Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
-            Self::Unwired => "helper has no dispatcher yet",
         }
     }
 }
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
-const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Dormant, Gates, Unwired};
-    &[
-        ("dev_pod_launch_refusal", Dormant),
-        ("outstanding_monolith_paths", Gates),
-        ("projected_monolith_paths", Gates),
-        ("remote_fetch_execution", Unwired),
-    ]
-};
+const UNBOUND: &[(&str, UnboundOwner)] = &[("dev_pod_launch_refusal", UnboundOwner::Dormant)];
 
 /// Checks the exact instruction identity in its corresponding loaded ledger.
 pub(crate) fn instruction_is_loaded<'a>(
@@ -267,6 +252,29 @@ pub fn assistant_response_matches_any(response: &str, args: &Args) -> Result<Val
         assistant_response::first_response_match(response, patterns, super::value::truthy(&regex))
             .map_err(|_| HelperError::Exception)?;
     Ok(found.map_or(Value::None, |found| Value::Str(Arc::from(found))))
+}
+
+/// Whether the rule pass dispatches this helper through its session reader.
+pub fn is_session_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "has_pending_messages"
+            | "has_stop_signal"
+            | "is_message_delivery_tool"
+            | "network_override_allowed"
+            | "operator_session"
+            | "pending_message_count"
+            | "seat_readiness_completed"
+            | "send_keys_target_in_scope"
+            | "send_message_target_allowed"
+            | "session_composer_state"
+            | "session_declared_paths_cover"
+            | "session_has_capability"
+            | "session_refs_equal"
+            | "spawn_capabilities_allowed"
+            | "spawn_target_allowed"
+            | "spawner_admitted"
+    )
 }
 
 /// Call a bound session-backed helper; `None` when `name` is not one of them.
@@ -567,13 +575,21 @@ pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
     .map(Value::Bool)
 }
 
+/// Whether the rule pass dispatches this helper through its workspace readers.
+pub fn is_workspace_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_workspace_read_violation" | "agent_workspace_write_violation"
+    )
+}
+
 /// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write
 /// form overrides the path registry's three-argument one. `None` for any other name.
 pub async fn call_workspace_helper<B: NodeCheckoutBackend>(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     checkout: &mut CheckoutReads<'_, B>,
     host: &PathHost,
-    identities: &mut dyn FileIdentities,
+    identities: &mut (dyn FileIdentities + Send),
     name: &str,
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
