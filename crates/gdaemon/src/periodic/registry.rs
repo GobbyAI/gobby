@@ -646,7 +646,8 @@ impl Registry {
         let state = &mut *guard;
         state.generation = generation;
         for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
-            if spec.origin != GroupOrigin::LeaseNative {
+            // Mapped lease-native rows admit and retire with the worker generation.
+            if spec.origin != GroupOrigin::LeaseNative || !self.mapped_steps(spec).is_empty() {
                 status.enabled = false;
                 status.withheld = None;
                 status.refused = None;
