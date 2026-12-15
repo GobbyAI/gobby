@@ -1,7 +1,16 @@
+mod code_linker;
 pub(crate) mod crossrefs;
+mod densify;
+mod extraction;
 #[path = "maintenance.rs"]
 mod maintenance;
+#[path = "prompts.rs"]
+pub(crate) mod prompts;
 pub(crate) mod reads;
+mod writer;
+
+#[doc(hidden)]
+pub use maintenance::GraphQueue;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -564,6 +573,32 @@ fn edge_decay(row: &Value, half_life: f64) -> f64 {
 #[doc(hidden)]
 pub fn maintenance_fixture(context: &gobby_core::family::FamilyContext) -> axum::Router {
     maintenance::fixture_router(context)
+}
+
+/// Pair the dormant maintenance router with its queue runner for integration tests.
+#[doc(hidden)]
+pub fn maintenance_queue_fixture(
+    context: &gobby_core::family::FamilyContext,
+) -> Option<(axum::Router, GraphQueue)> {
+    maintenance::fixture_with_queue(context)
+}
+
+/// Render a synthetic prompt record with the same loader as extraction.
+#[doc(hidden)]
+pub async fn render_prompt_fixture(
+    context: &gobby_core::family::FamilyContext,
+    path: &str,
+    project: Option<uuid::Uuid>,
+    variables: &serde_json::Map<String, Value>,
+) -> Result<String, String> {
+    let pool = context
+        .serve_pool()
+        .ok_or_else(|| "Memory storage unavailable".to_owned())?;
+    let store = crate::store::MemoryStore::new(pool, context.clone());
+    prompts::Prompt::load(&store, path, project)
+        .await
+        .and_then(|prompt| prompt.render(variables))
+        .map_err(|error| error.to_string())
 }
 
 /// Invoke a maintenance tool before gateway registration.
