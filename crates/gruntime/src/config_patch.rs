@@ -382,7 +382,7 @@ fn compare_refusal(
     }
 }
 
-async fn compare_receipt(
+pub(crate) async fn compare_receipt(
     tx: &Transaction<'_>,
     body: &Value,
     patch: &ConfigPatch,
@@ -452,6 +452,19 @@ pub(crate) async fn committed_response(
     committed: Committed,
     includes_key: fn(&str) -> bool,
 ) -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        committed_body(state, context, committed, includes_key).await,
+    )
+}
+
+/// The write's 200 body once the committed revision is published or the wait ends.
+pub(crate) async fn committed_body(
+    state: &RuntimeState,
+    context: Option<&FamilyContext>,
+    committed: Committed,
+    includes_key: fn(&str) -> bool,
+) -> Value {
     let mut failed = BTreeMap::new();
     let mut pending = Vec::new();
     let mut status = "reconcile_failed";
@@ -524,17 +537,14 @@ pub(crate) async fn committed_response(
             .collect();
     }
     pending.sort_unstable();
-    json_response(
-        StatusCode::OK,
-        json!({
-            "committed": true,
-            "revision": committed.revision,
-            "changed_keys": committed.changed,
-            "apply_status": status,
-            "pending_restart_keys": pending,
-            "failed_live_keys": failed,
-        }),
-    )
+    json!({
+        "committed": true,
+        "revision": committed.revision,
+        "changed_keys": committed.changed,
+        "apply_status": status,
+        "pending_restart_keys": pending,
+        "failed_live_keys": failed,
+    })
 }
 
 fn policy_unavailable() -> Response<Body> {
@@ -545,7 +555,7 @@ fn policy_unavailable() -> Response<Body> {
     )
 }
 
-fn write_failure(error: ConfigWriteError) -> Response<Body> {
+pub(crate) fn write_failure(error: ConfigWriteError) -> Response<Body> {
     match error {
         ConfigWriteError::Conflict { expected, actual } => json_response(
             StatusCode::CONFLICT,
@@ -563,10 +573,12 @@ fn write_failure(error: ConfigWriteError) -> Response<Body> {
             "config_write_blocked",
             "Configuration is held by a managed operation",
         ),
-        ConfigWriteError::Exhausted => failure(
-            DomainErrorClass::Validation,
-            "revision_exhausted",
-            "Configuration revision cannot be advanced",
+        // Python's `ConfigValuesError` names the member that cannot advance.
+        ConfigWriteError::Exhausted => json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": {"code": "revision_exhausted", "message": "Configuration revision cannot be advanced", "path": ["expected_revision"], "retryable": false}
+            }),
         ),
         _ => failure(
             DomainErrorClass::Internal,
