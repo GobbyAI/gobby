@@ -131,6 +131,7 @@ impl GatewayPolicy {
             .driver
             .evaluate(DriverInput {
                 event: &mut event,
+                supports_model_context: false,
                 session_id: Some(session_id),
                 project: pass_project,
                 checkout_origin: EpochScope::Local,
