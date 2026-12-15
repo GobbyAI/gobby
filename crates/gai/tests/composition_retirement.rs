@@ -286,3 +286,65 @@ async fn an_activation_superseded_by_a_cancelled_activation_is_refused() {
         "no owner reaches the host"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_activation_overtaken_by_a_cancelled_stop_during_retirement_is_refused() {
+    let mut fixture = Fixture::holding_a_probe().await;
+    let native = fixture.native();
+    let generate = generate_request();
+
+    // Every check below is reached only once the owner is composed.
+    let mut overtaken = pin!(activate_families(&native, &fixture.ctx, BUDGET));
+    {
+        let mut holder = pin!(activate_families(&native, &fixture.ctx, BUDGET));
+        assert!(
+            poll_once(holder.as_mut()).await.is_pending(),
+            "the re-activation holds the transition while it retires the running owner"
+        );
+        assert!(
+            poll_once(overtaken.as_mut()).await.is_pending(),
+            "the older activation queues behind the re-activation"
+        );
+        {
+            let mut stop = pin!(deactivate_families(
+                &native,
+                StopMode::Stop,
+                Instant::now() + BUDGET
+            ));
+            assert!(
+                poll_once(stop.as_mut()).await.is_pending(),
+                "the newer stop queues behind both"
+            );
+        }
+        // The newer stop is dropped there, cancelled before it ever holds the transition.
+    }
+    // The re-activation is dropped while it awaits the retirement, which stays unfinished.
+    let activated = overtaken.await;
+    let name = fixture.family.name();
+    let refused = match &activated {
+        Ok(report) => report.ordinary.iter().any(|failure| failure.family == name),
+        Err(failure) => failure.family == name,
+    };
+    assert!(
+        refused,
+        "an activation overtaken only by a cancelled stop is refused while a retirement is \
+         unfinished, never reported as a success"
+    );
+    assert!(
+        !fixture.family.claims(&generate),
+        "the refused activation leaves generation unclaimed"
+    );
+    let failures = deactivate_families(&native, StopMode::Stop, Instant::now() + BUDGET).await;
+    assert!(
+        failures.is_empty(),
+        "an explicit stop resumes the retirement"
+    );
+    assert!(
+        fixture.release.send(()).is_err(),
+        "the explicit stop joined the retired owner's held probe"
+    );
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "no owner reaches the host"
+    );
+}
