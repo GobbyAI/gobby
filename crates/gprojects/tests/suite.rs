@@ -29,7 +29,13 @@ mod files_migration;
 #[path = "node_admission.rs"]
 mod node_admission;
 #[cfg(unix)]
+#[path = "project_checkouts.rs"]
+mod project_checkouts;
+#[cfg(unix)]
 #[path = "project_reads.rs"]
 mod project_reads;
+#[cfg(unix)]
+#[path = "project_updates.rs"]
+mod project_updates;
 #[path = "user_document.rs"]
 mod user_document;

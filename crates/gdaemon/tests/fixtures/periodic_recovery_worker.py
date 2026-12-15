@@ -13,10 +13,21 @@ default replies:
 
 from __future__ import annotations
 
+import asyncio
+import os
+from types import SimpleNamespace
 from typing import Any
 
 import recovery_worker as base
 
+from gobby.config.cron import CronConfig
+from gobby.scheduler.executor import CronExecutor
+from gobby.scheduler.scheduler import CronRunRejected, CronScheduler
+from gobby.storage.cron import CronJobStorage
+from gobby.storage.cron_models import CronJob
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.worker import cron_actions
+from gobby.worker.gate import current_native_cron_handlers, current_owner
 from gobby.worker.ops import OPS, DomainOp
 
 SCHEDULE = "periodic.schedule"
@@ -25,12 +36,86 @@ POLL = "periodic.poll"
 HOUR_MS = 3_600_000
 
 
+class PeriodicWorker(base._Worker):
+    async def initialize_runtime_services(self, owner: SimpleNamespace) -> None:
+        await super().initialize_runtime_services(owner)
+        probe = self.script.get("cron_ownership_probe")
+        if probe is None:
+            return
+        from tests.config_runtime_helpers import static_cron_capture
+
+        storage = CronJobStorage(PostgresHubDatabase(os.environ["DATABASE_URL"]))
+        owner.cron_scheduler = CronScheduler(
+            storage,
+            CronExecutor(storage),
+            static_cron_capture(CronConfig()),
+            native_owned_handlers=current_native_cron_handlers(),
+        )
+
+
+async def probe_cron_ownership(generation: int, probe: dict[str, Any]) -> None:
+    scheduler: CronScheduler = current_owner().cron_scheduler
+    calls: list[str] = []
+
+    async def handle(job: CronJob) -> str:
+        calls.append(job.id)
+        return "fixture ran"
+
+    for handler in probe["handlers"]:
+        scheduler.executor.register_handler(handler, handle)
+
+    try:
+        await scheduler._check_due_jobs(CronConfig())
+        await asyncio.gather(*scheduler._active_tasks)
+        manual = None
+        try:
+            await scheduler.run_now(probe["manual_job"])
+        except CronRunRejected as refusal:
+            manual = refusal.code
+        await asyncio.gather(*scheduler._active_tasks)
+
+        direct = []
+        for entry in probe["direct_claims"]:
+            claim = cron_actions.NativeCronClaim(**entry["claim"])
+            cron_actions._start(claim, "handler", entry["handler"])
+            try:
+                task = cron_actions._work(scheduler.executor, claim).task
+                assert task is not None
+                await task
+                direct.append(cron_actions.action_poll(claim=claim))
+            finally:
+                cron_actions.action_release(claim=claim)
+
+        base._worker().record(
+            {
+                "kind": "cron_ownership_probe",
+                "generation": generation,
+                "manual": manual,
+                "direct": direct,
+                "callbacks": calls,
+            }
+        )
+    finally:
+        await asyncio.to_thread(scheduler.storage.db.close)
+
+
 async def schedule(*, generation: int, bound_natives: list[str]) -> object:
     worker = base._worker()
     groups = [
         {"group": name, "first_run_ms": 0, "segments": [{"segment": 0, "kind": "python"}]}
         for name in worker.script.get("periodic_groups", [])
     ]
+    probe = worker.script.get("cron_ownership_probe")
+    if probe is not None:
+        await probe_cron_ownership(generation, probe)
+        for name, step, first_run in (
+            ("cron-tick", "check-due-jobs", 0),
+            ("cron-cleanup", "run-history-cleanup", 6 * HOUR_MS),
+        ):
+            segment = {"segment": 0, "kind": "python"}
+            if step in bound_natives:
+                segment = {"segment": 0, "kind": "native", "step": step}
+            groups.append({"group": name, "first_run_ms": first_run, "segments": [segment]})
     params = {"generation": generation, "bound_natives": list(bound_natives)}
     return await worker.answer(SCHEDULE, params, {"groups": groups})
 
@@ -70,10 +155,10 @@ PERIODIC_OPS = {
 }
 
 
-def main() -> None:
+def main(worker_type: type[base._Worker] = PeriodicWorker) -> None:
     # The base worker serves its module's op table, so the periodic ops join it there.
     base.SYNTHETIC_OPS.update(PERIODIC_OPS)
-    base.main()
+    base.main(worker_type)
 
 
 if __name__ == "__main__":

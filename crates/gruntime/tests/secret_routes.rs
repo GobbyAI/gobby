@@ -17,6 +17,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::RuntimeFamily;
 use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
@@ -40,23 +41,23 @@ const FALKOR: &str = "databases.falkordb.password";
 const EMBEDDINGS: &str = "ai.embeddings.api_key";
 const JOURNAL: &str = "ai.embeddings.switch_run";
 
-const BAD_NAME: &str = "Invalid secret name: must start with a letter or underscore and contain only letters, digits, and underscores";
+pub(super) const BAD_NAME: &str = "Invalid secret name: must start with a letter or underscore and contain only letters, digits, and underscores";
 
 /// `(key, value, source, is_secret, revision)`.
 type ConfigRow = (String, String, String, bool, i64);
 
 /// The family and a secret store over one hub and one home, so each reads what the other
 /// encrypts.
-struct Hub {
-    family: RuntimeFamily,
+pub(super) struct Hub {
+    pub(super) family: RuntimeFamily,
     pool: Arc<Pool>,
-    store: SecretStore,
-    admin: Client,
+    pub(super) store: SecretStore,
+    pub(super) admin: Client,
     home: TempDir,
 }
 
 impl Hub {
-    async fn new(db: &TestDb) -> Result<Self> {
+    pub(super) async fn new(db: &TestDb) -> Result<Self> {
         let hub = Self::without_key_material(db).await?;
         hub.store.ensure_ready().await?;
         Ok(hub)
@@ -82,7 +83,7 @@ impl Hub {
     }
 
     /// Stores a global secret of category `llm`, described as `Seeded`.
-    async fn seed_secret(&self, name: &str, plaintext: &str) -> Result<()> {
+    pub(super) async fn seed_secret(&self, name: &str, plaintext: &str) -> Result<()> {
         self.pool
             .transaction(None, async |tx| {
                 secret_write::set(tx, &self.store, name, plaintext, "llm", Some("Seeded")).await
@@ -173,7 +174,7 @@ impl Hub {
 
     /// Every secret row with its ciphertext and times, every config row and the revision,
     /// one line each. Two equal states mean that nothing was written between them.
-    async fn state(&self) -> Result<Vec<String>> {
+    pub(super) async fn state(&self) -> Result<Vec<String>> {
         let rows = self
             .admin
             .query(
@@ -257,6 +258,22 @@ impl Hub {
         self.answer(builder.body(Body::from(body))?).await
     }
 
+    /// The family's check of Python's `status` to an API-key `DELETE` of `segment`. The
+    /// deletion check reads only the state, so Python's body is not consulted.
+    async fn check_deletion(&self, segment: &str, status: StatusCode) -> Result<ProxiedCheck> {
+        let (mut parts, ()) = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("{SECRETS}/{segment}"))
+            .body(())?
+            .into_parts();
+        parts.extensions.insert(api_key_admission());
+        let family = &self.family;
+        Ok(
+            <RuntimeFamily as RouteFamily<()>>::check_proxied(family, &parts, b"", status, b"{}")
+                .await,
+        )
+    }
+
     async fn answer(&self, request: Request<Body>) -> Result<(StatusCode, Value)> {
         let response = call(&self.family, request).await;
         let status = response.status();
@@ -272,7 +289,7 @@ fn internal() -> (StatusCode, Value) {
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-fn bad_category(category: &str) -> (StatusCode, Value) {
+pub(super) fn bad_category(category: &str) -> (StatusCode, Value) {
     detail(
         StatusCode::BAD_REQUEST,
         format!(
@@ -1135,6 +1152,68 @@ async fn set_in_stores_global_secrets() -> Result<()> {
             );
         }
         assert_eq!(hub.state().await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// 5.2.4: a proxied deletion is checked against the state Python left. A 200 needs the
+/// global row gone, a 409 needs it present and still referenced, a 404 needs it absent, and
+/// any other status is not checked.
+#[tokio::test]
+async fn proxied_deletions_are_checked() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        hub.seed_secret("present", "kept").await?;
+        hub.seed_secret("in_config", "kept").await?;
+        hub.seed_config(QDRANT, r#""$secret:In_Config""#).await?;
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        hub.copy_to_project("present", "project_only", project)
+            .await?;
+        let before = hub.state().await?;
+
+        let mut actual = Vec::new();
+        for (segment, status) in [
+            ("absent", StatusCode::OK),
+            ("present", StatusCode::OK),
+            ("%20Present%20", StatusCode::OK),
+            ("project_only", StatusCode::OK),
+            ("in_config", StatusCode::CONFLICT),
+            ("In_Config", StatusCode::CONFLICT),
+            ("present", StatusCode::CONFLICT),
+            ("absent", StatusCode::CONFLICT),
+            ("absent", StatusCode::NOT_FOUND),
+            ("project_only", StatusCode::NOT_FOUND),
+            ("present", StatusCode::NOT_FOUND),
+            ("present", StatusCode::INTERNAL_SERVER_ERROR),
+            ("present", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let checked = hub.check_deletion(segment, status).await?;
+            actual.push((format!("{segment} {}", status.as_u16()), checked));
+        }
+
+        let row = |label: &str, checked: ProxiedCheck| (label.to_owned(), checked);
+        let mismatch = |pointer: &str| ProxiedCheck::Mismatch(pointer.into());
+        assert_eq!(
+            actual,
+            vec![
+                row("absent 200", ProxiedCheck::Verified),
+                row("present 200", mismatch("/ok")),
+                row("%20Present%20 200", mismatch("/ok")),
+                row("project_only 200", ProxiedCheck::Verified),
+                row("in_config 409", ProxiedCheck::Verified),
+                row("In_Config 409", ProxiedCheck::Verified),
+                row("present 409", mismatch("/detail")),
+                row("absent 409", mismatch("/detail")),
+                row("absent 404", ProxiedCheck::Verified),
+                row("project_only 404", ProxiedCheck::Verified),
+                row("present 404", mismatch("/detail")),
+                row("present 500", ProxiedCheck::Skipped),
+                row("present 422", ProxiedCheck::Skipped),
+            ]
+        );
+        assert_eq!(hub.state().await?, before, "a check wrote state");
         Ok(())
     })
     .await

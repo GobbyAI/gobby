@@ -290,6 +290,7 @@ async fn cron_group_statuses(driver: &RecoveryDriver) -> Vec<GroupSeen> {
         generation: GENERATION,
         port: Arc::new(ScheduleProbe(scheduled)),
         succeeded: driver.succeeded(),
+        owner_proof: None,
         held: driver.held(),
     });
     let generation = tokio::time::timeout(ADMISSION_BOUND, schedules.recv()).await;

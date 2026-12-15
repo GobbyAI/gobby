@@ -26,6 +26,9 @@ use uuid::Uuid;
 
 const OBSERVE: &str = "observe_context";
 
+#[cfg(unix)]
+#[path = "support/helper_verdicts.rs"]
+mod helper_verdicts;
 #[path = "support/monolith_dispatch.rs"]
 mod monolith_dispatch;
 #[path = "support/path_dispatch.rs"]

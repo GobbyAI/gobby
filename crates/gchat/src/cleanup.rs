@@ -1,14 +1,53 @@
 //! Owner attachment cleanup before a local history DELETE, as Python's
 //! `cleanup_conversation_attachments(terminal=True)` runs it.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use gobby_core::postgres_pool::{LockTarget, Pool, TransactionError};
 use gobby_projects::attachments::cleanup::{
     AttachmentOwner, CleanupError, CleanupScope, remove_owned_attachment,
 };
 use gobby_projects::attachments::namespace::AttachmentNamespace;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use uuid::Uuid;
+
+/// A fixture can insert this request extension to observe an actual wait for another DELETE.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HistoryDeleteWaitObserver(pub Arc<Notify>);
+
+/// Keep the two phases of local native history DELETE ordered for each conversation.
+#[derive(Default)]
+pub(crate) struct HistoryDeleteLocks(Mutex<HashMap<String, Weak<AsyncMutex<()>>>>);
+
+impl HistoryDeleteLocks {
+    pub(crate) async fn lock(
+        &self,
+        conversation: &str,
+        observer: Option<&HistoryDeleteWaitObserver>,
+    ) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = locks.get(conversation).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(AsyncMutex::new(()));
+                locks.insert(conversation.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        if let Some(observer) = observer {
+            match Arc::clone(&lock).try_lock_owned() {
+                Ok(guard) => return guard,
+                Err(_) => observer.0.notify_one(),
+            }
+        }
+        lock.lock_owned().await
+    }
+}
 
 /// Python's `ChatAttachmentMutation`: fence changes serialize with every attachment mutation.
 struct ChatAttachmentMutation;

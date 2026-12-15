@@ -162,6 +162,7 @@ class RuleTriggerEvent(str, Enum):
     TEAMMATE_IDLE = "teammate_idle"
     INSTRUCTIONS_LOADED = "instructions_loaded"
     CONFIG_CHANGE = "config_change"
+    CONFIG_PATCH_AUTHORIZATION = "config_patch_authorization"
     CWD_CHANGED = "cwd_changed"
     FILE_CHANGED = "file_changed"
     WORKTREE_CREATE = "worktree_create"
@@ -286,7 +287,7 @@ class RuleEffect(BaseModel):
 
     @model_serializer(mode="wrap")
     def _serialize_effect(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data = handler(self)
+        data: dict[str, Any] = handler(self)
         if self.scope is None:
             data.pop("scope", None)
         return data

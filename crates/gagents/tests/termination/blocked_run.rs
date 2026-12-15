@@ -77,19 +77,28 @@ impl HeldTerminal {
 }
 
 impl RunTerminal for HeldTerminal {
-    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
-        self.inner.present()
+    fn present<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        self.inner.present(bound)
     }
 
-    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
-        self.inner.capture()
+    fn capture<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
+        self.inner.capture(bound)
     }
 
-    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn stop<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
             self.stopping.notify_one();
             self.go_on.notified().await;
-            self.inner.stop().await
+            self.inner.stop(bound).await
         })
     }
 }

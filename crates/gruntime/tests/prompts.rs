@@ -13,6 +13,7 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller};
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::RuntimeFamily;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -1664,6 +1665,265 @@ async fn inherited_variables_postgres_cannot_store_stay_a_500() -> Result<()> {
         let failed = r#"500 {"detail":"Internal server error"}"#.to_owned();
         assert_eq!(answers, rows.map(|(name, _)| (name, failed.clone())));
         assert_eq!(prompt_rows(&client).await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// The family's check of Python's answer `(status, response)` to an API-key prompt write.
+/// A `PUT` carries `body` as JSON; a `DELETE` carries none.
+async fn check_write(
+    family: &RuntimeFamily,
+    method: Method,
+    name: &str,
+    body: &str,
+    status: StatusCode,
+    response: &Value,
+) -> Result<ProxiedCheck> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(prompt_uri(name))
+        .extension(api_key_admission());
+    if !body.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let (parts, ()) = builder.body(())?.into_parts();
+    let response = response.to_string();
+    Ok(<RuntimeFamily as RouteFamily<()>>::check_proxied(
+        family,
+        &parts,
+        body.as_bytes(),
+        status,
+        response.as_bytes(),
+    )
+    .await)
+}
+
+/// 5.4.6: a proxied prompt write is checked against the override Python left. A saved
+/// field must be stored as sent, with content stripped; a refused save must be refused
+/// natively with the same detail; a deletion must leave no override; any other status is
+/// not checked.
+#[tokio::test]
+async fn proxied_prompt_writes_are_checked() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        seed(
+            &client,
+            Row {
+                version: "2.0",
+                variables: Some(json!({"topic": null})),
+                ..Row::new("area/saved", "global", "Mine", "Saved body")
+            },
+        )
+        .await?;
+        seed(
+            &client,
+            Row::new("area/bundled", "bundled", "Bundled", "Bundled body"),
+        )
+        .await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let before = prompt_rows(&client).await?;
+
+        let ok = json!({"ok": true});
+        let frontmatter = json!({"detail": FRONTMATTER_REFUSAL});
+        let empty = json!({"detail": "Prompt content must not be empty"});
+        let invalid = json!({"detail": "invalid prompt request"});
+        let no_override = json!({"detail": "No override for 'area/saved'"});
+        let rows: [(&str, Method, &str, &str, StatusCode, &Value); 20] = [
+            (
+                "content stripped",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "  Saved body\n"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "content differs",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Other body"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "description kept",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body", "description": "Mine"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "description differs",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body", "description": "Theirs"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "version differs",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body", "version": "3.0"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "variables kept",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body", "variables": {"topic": null}}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "variables cleared",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body", "variables": null}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "no override",
+                Method::PUT,
+                "area/bundled",
+                r#"{"content": "Bundled body"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "frontmatter refused",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "---\nx: y\n---\nBody"}"#,
+                StatusCode::BAD_REQUEST,
+                &frontmatter,
+            ),
+            (
+                "frontmatter, other detail",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "---\nx: y\n---\nBody"}"#,
+                StatusCode::BAD_REQUEST,
+                &empty,
+            ),
+            (
+                "empty refused",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": " \n "}"#,
+                StatusCode::BAD_REQUEST,
+                &empty,
+            ),
+            (
+                "array refused",
+                Method::PUT,
+                "area/saved",
+                "[]",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &invalid,
+            ),
+            (
+                "valid body refused",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &invalid,
+            ),
+            (
+                "saved 500",
+                Method::PUT,
+                "area/saved",
+                r#"{"content": "Saved body"}"#,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"detail": "Internal server error"}),
+            ),
+            (
+                "override deleted",
+                Method::DELETE,
+                "area/bundled",
+                "",
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "override kept",
+                Method::DELETE,
+                "area/saved",
+                "",
+                StatusCode::OK,
+                &ok,
+            ),
+            (
+                "override missing",
+                Method::DELETE,
+                "area/bundled",
+                "",
+                StatusCode::NOT_FOUND,
+                &json!({"detail": "No override for 'area/bundled'"}),
+            ),
+            (
+                "override present",
+                Method::DELETE,
+                "area/saved",
+                "",
+                StatusCode::NOT_FOUND,
+                &no_override,
+            ),
+            (
+                "deleted 409",
+                Method::DELETE,
+                "area/saved",
+                "",
+                StatusCode::CONFLICT,
+                &no_override,
+            ),
+            (
+                "deleted 500",
+                Method::DELETE,
+                "area/saved",
+                "",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"detail": "Internal server error"}),
+            ),
+        ];
+        let mut actual = Vec::new();
+        for (label, method, name, body, status, response) in rows {
+            let checked = check_write(&family, method, name, body, status, response).await?;
+            actual.push((label, checked));
+        }
+
+        let mismatch = |pointer: &str| ProxiedCheck::Mismatch(pointer.into());
+        assert_eq!(
+            actual,
+            vec![
+                ("content stripped", ProxiedCheck::Verified),
+                ("content differs", mismatch("/content")),
+                ("description kept", ProxiedCheck::Verified),
+                ("description differs", mismatch("/description")),
+                ("version differs", mismatch("/version")),
+                ("variables kept", ProxiedCheck::Verified),
+                ("variables cleared", mismatch("/variables")),
+                ("no override", mismatch("/content")),
+                ("frontmatter refused", ProxiedCheck::Verified),
+                ("frontmatter, other detail", mismatch("/detail")),
+                ("empty refused", ProxiedCheck::Verified),
+                ("array refused", ProxiedCheck::Verified),
+                ("valid body refused", mismatch("/detail")),
+                ("saved 500", ProxiedCheck::Skipped),
+                ("override deleted", ProxiedCheck::Verified),
+                ("override kept", mismatch("/ok")),
+                ("override missing", ProxiedCheck::Verified),
+                ("override present", mismatch("/detail")),
+                ("deleted 409", ProxiedCheck::Skipped),
+                ("deleted 500", ProxiedCheck::Skipped),
+            ]
+        );
+        assert_eq!(prompt_rows(&client).await?, before, "a check wrote state");
         Ok(())
     })
     .await

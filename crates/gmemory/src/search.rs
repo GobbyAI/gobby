@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(crate) use transport::{embed, remove_memory_node};
+pub(crate) use transport::{open_graph, run_cypher};
 
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(10);
 

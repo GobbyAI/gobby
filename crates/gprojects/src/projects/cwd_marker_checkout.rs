@@ -4,17 +4,23 @@
 
 use std::fmt::{Display, Write as _};
 use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use gobby_core::durable_file::{durable_replace, exclusive_file_lock};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, MetadataRefusal};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::checkout_files::CHECKOUT_FREE;
+
+#[cfg(unix)]
+use super::initialize::{checkout_is_current, open_checkout};
+use super::repository::{CheckoutWrite, write_checkout};
 
 pub struct CwdMarkerCheckout<'a> {
     pub machine_id: Uuid,
@@ -148,7 +154,16 @@ pub async fn register_cwd_marker_checkout(
         // refused and the marker is left untouched.
         return Ok(true);
     }
-    let root = validate_checkout_root(store, context, machine, cwd, project_id).await?;
+    let checkout_root = validate_checkout_root_with(
+        store,
+        context,
+        machine,
+        cwd,
+        project_id,
+        ValidatedCheckout::select,
+    )
+    .await?;
+    let root = &checkout_root.root;
     // Python's upsert fails in PostgreSQL on an id that is not a UUID; no project row can
     // exist for one.
     let id =
@@ -172,7 +187,7 @@ pub async fn register_cwd_marker_checkout(
             project
         }
     };
-    let failure = match store.register(machine, id, &root).await? {
+    let failure = match store.register(machine, id, root).await? {
         CheckoutInsert::Registered => None,
         CheckoutInsert::Conflict(existing) => Some(format!(
             "checkout for machine {machine} project {project_id} is already {}",
@@ -202,9 +217,9 @@ pub async fn register_cwd_marker_checkout(
         });
         return Ok(false);
     }
-    effects.link_cargo_target(&root, project_id);
+    effects.link_cargo_target(root, project_id);
     if checkout.name.unwrap_or("") != project.name {
-        refresh_stale_marker(cwd, id, &project.name, effects).await;
+        refresh_stale_marker(checkout_root, cwd, id, &project.name, effects).await;
     }
     Ok(true)
 }
@@ -240,13 +255,35 @@ fn local_machine(
 
 /// Python's `validate_checkout_root`: the path's shape, then the session, isolation and
 /// overlay refusals, then the marker. Answers the canonical root.
-async fn validate_checkout_root(
+pub(super) async fn validate_checkout_root(
     store: &dyn RegistrationStore,
     context: &RegistrationContext<'_>,
     machine: Uuid,
     candidate: &str,
     expected_marker_id: &str,
 ) -> Result<PathBuf, CheckoutRegistrationError> {
+    validate_checkout_root_with(
+        store,
+        context,
+        machine,
+        candidate,
+        expected_marker_id,
+        |root, expected| {
+            let matches = marker_matches_at(&root, expected);
+            Ok((root, matches))
+        },
+    )
+    .await
+}
+
+async fn validate_checkout_root_with<T: AsRef<Path> + Send + 'static>(
+    store: &dyn RegistrationStore,
+    context: &RegistrationContext<'_>,
+    machine: Uuid,
+    candidate: &str,
+    expected_marker_id: &str,
+    select: fn(PathBuf, &str) -> io::Result<(T, bool)>,
+) -> Result<T, CheckoutRegistrationError> {
     let invalid = || {
         CheckoutRegistrationError::InvalidCheckoutRoot(format!(
             "checkout root {} is not a platform-local normalized absolute path",
@@ -275,25 +312,60 @@ async fn validate_checkout_root(
         None => {}
     }
     let (owned, expected) = (path.to_path_buf(), expected_marker_id.to_owned());
-    let (root, matches) = blocking(move || {
+    let selected = blocking(move || {
         let root = fs::canonicalize(&owned)?;
         // A root that is not UTF-8 is refused before its marker is read.
-        let matches = root.to_str().is_some()
-            && marker_context(&root).is_some_and(|marker| marker_id_matches(&marker, &expected));
-        Ok::<_, io::Error>((root, matches))
+        if root.to_str().is_none() {
+            return Ok(None);
+        }
+        select(root, &expected).map(Some)
     })
     .await?
     .map_err(store_error)?;
-    if root.to_str().is_none() {
+    let Some((root, matches)) = selected else {
         return Err(invalid());
-    }
+    };
     if !matches {
         return Err(CheckoutRegistrationError::MarkerMismatch(format!(
             "marker at {} does not match project {expected_marker_id}",
-            root.display()
+            root.as_ref().display()
         )));
     }
     Ok(root)
+}
+
+struct ValidatedCheckout {
+    root: PathBuf,
+    #[cfg(unix)]
+    directory: File,
+}
+
+impl AsRef<Path> for ValidatedCheckout {
+    fn as_ref(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl ValidatedCheckout {
+    fn select(root: PathBuf, expected: &str) -> io::Result<(Self, bool)> {
+        #[cfg(unix)]
+        let directory = open_checkout(&root)?;
+        let matches = marker_matches_at(&root, expected);
+        #[cfg(unix)]
+        let matches = matches && checkout_is_current(&root, &directory)?;
+        Ok((
+            Self {
+                root,
+                #[cfg(unix)]
+                directory,
+            },
+            matches,
+        ))
+    }
+}
+
+fn marker_matches_at(root: &Path, expected: &str) -> bool {
+    marker_context(root).is_some_and(|marker| marker_id_matches(&marker, expected))
 }
 
 /// Python's `get_project_context` for an explicit path: the nearest `.gobby/project.json` at
@@ -319,7 +391,7 @@ fn marker_context(start: &Path) -> Option<Map<String, Value>> {
     }
 }
 
-fn marker_path(root: &Path) -> PathBuf {
+pub(super) fn marker_path(root: &Path) -> PathBuf {
     root.join(".gobby").join("project.json")
 }
 
@@ -329,10 +401,16 @@ fn marker_id_matches(marker: &Map<String, Value>, expected: &str) -> bool {
 
 /// Python's `_refresh_stale_marker`: rewrite only the marker's name, refusing a marker whose
 /// id no longer matches. Neither outcome fails the registration.
-async fn refresh_stale_marker(cwd: &str, id: Uuid, name: &str, effects: &dyn RegistrationEffects) {
-    let (root, owned_name) = (PathBuf::from(cwd), name.to_owned());
+async fn refresh_stale_marker(
+    checkout: ValidatedCheckout,
+    cwd: &str,
+    id: Uuid,
+    name: &str,
+    effects: &dyn RegistrationEffects,
+) {
+    let owned_name = name.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {
-        refresh_marker_expected_id(&root, &id.to_string(), &owned_name)
+        refresh_marker_expected_id(&checkout, &id.to_string(), &owned_name)
     })
     .await
     .unwrap_or_else(|error| Err(Refresh::Io(io::Error::other(error.to_string()))));
@@ -356,38 +434,92 @@ impl From<io::Error> for Refresh {
     }
 }
 
-/// Python's `refresh_marker_expected_id`: under the marker's sidecar lock, replace it with the
-/// same object carrying the new name, written as `json.dump(indent=2)` plus a newline at 0600.
-fn refresh_marker_expected_id(root: &Path, expected: &str, name: &str) -> Result<(), Refresh> {
-    let file = marker_path(root);
-    let mut payload = read_marker_file(&file)
+impl From<MetadataRefusal> for Refresh {
+    fn from(error: MetadataRefusal) -> Self {
+        match error {
+            MetadataRefusal::Malformed
+            | MetadataRefusal::NotObject
+            | MetadataRefusal::Unreadable(io::ErrorKind::NotFound) => Self::Mismatch,
+            _ => Self::Io(io::Error::other(format!("project metadata: {error:?}"))),
+        }
+    }
+}
+
+/// Change only the name on the matching marker read under the write guard.
+#[cfg(unix)]
+fn refresh_marker_expected_id(
+    checkout: &ValidatedCheckout,
+    expected: &str,
+    name: &str,
+) -> Result<(), Refresh> {
+    if !checkout_is_current(&checkout.root, &checkout.directory)? {
+        return Err(Refresh::Mismatch);
+    }
+    let guard = project_metadata::lock_in(&checkout.directory, &checkout.root, MAX_LOCK_WAIT)?;
+    let mut payload = guard
+        .read()?
         .filter(|marker| marker_id_matches(marker, expected))
         .ok_or(Refresh::Mismatch)?;
     payload.insert("name".into(), Value::String(name.to_owned()));
-    let mut bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _lock = exclusive_file_lock(&file)?;
-    if !read_marker_file(&file).is_some_and(|marker| marker_id_matches(&marker, expected)) {
+    if !checkout_is_current(&checkout.root, &checkout.directory)?
+        || !guard.is_current_in(&checkout.directory)?
+    {
         return Err(Refresh::Mismatch);
     }
-    durable_replace(&file, &bytes, 0o600)?;
+    guard.replace(&payload)?;
     Ok(())
 }
 
-fn read_marker_file(file: &Path) -> Option<Map<String, Value>> {
-    match serde_json::from_slice(&fs::read(file).ok()?).ok()? {
-        Value::Object(marker) => Some(marker),
-        _ => None,
+#[cfg(windows)]
+fn refresh_marker_expected_id(
+    checkout: &ValidatedCheckout,
+    expected: &str,
+    _name: &str,
+) -> Result<(), Refresh> {
+    let guard = project_metadata::lock(&checkout.root, MAX_LOCK_WAIT)?;
+    guard
+        .read()?
+        .filter(|marker| marker_id_matches(marker, expected))
+        .ok_or(Refresh::Mismatch)?;
+    // Registration carries a held checkout on Unix. Windows needs that binding before it writes.
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_requires_the_selected_checkout_even_when_marker_ids_match() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let selected = path.join("selected");
+        let other = path.join("other");
+        let id = Uuid::new_v4().to_string();
+        let marker = serde_json::json!({"id": id, "name": "Original"}).to_string();
+        for root in [&selected, &other] {
+            fs::create_dir_all(root.join(".gobby")).unwrap();
+            fs::write(marker_path(root), &marker).unwrap();
+        }
+        let checkout = ValidatedCheckout {
+            root: other.clone(),
+            directory: open_checkout(&selected).unwrap(),
+        };
+
+        assert!(matches!(
+            refresh_marker_expected_id(&checkout, &id, "Updated"),
+            Err(Refresh::Mismatch)
+        ));
+        for root in [&selected, &other] {
+            assert_eq!(fs::read_to_string(marker_path(root)).unwrap(), marker);
+        }
     }
 }
 
 /// `os.path.normpath(path) == path` for an absolute POSIX path: no empty, `.` or `..`
 /// component and no trailing slash, except the root and POSIX's two leading slashes.
 #[cfg(unix)]
-fn is_normalized(path: &str) -> bool {
+pub(super) fn is_normalized(path: &str) -> bool {
     let rest = match path.strip_prefix("//") {
         Some(rest) if !rest.starts_with('/') => rest,
         _ => path.strip_prefix('/').unwrap_or(path),
@@ -397,7 +529,7 @@ fn is_normalized(path: &str) -> bool {
 
 /// Off unix the path's own components must rebuild it unchanged.
 #[cfg(not(unix))]
-fn is_normalized(path: &str) -> bool {
+pub(super) fn is_normalized(path: &str) -> bool {
     let parts = Path::new(path).components();
     parts.clone().collect::<PathBuf>().as_os_str() == path
         && !parts
@@ -406,7 +538,7 @@ fn is_normalized(path: &str) -> bool {
 }
 
 /// Python's `repr` of a `str`: single quotes unless only a single quote appears.
-fn python_repr(text: &str) -> String {
+pub(super) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -590,48 +722,20 @@ impl RegistrationStore for Arc<Pool> {
     ) -> BoxFut<'a, Result<CheckoutInsert, CheckoutRegistrationError>> {
         Box::pin(async move {
             let root = root.to_string_lossy().into_owned();
-            self.transaction(None, async |tx| -> Result<_, CheckoutRegistrationError> {
-                let overlay = tx
-                    .query_opt(
-                        "SELECT 1 FROM worktrees WHERE machine_id = $1 AND worktree_path = $2
-                         UNION ALL
-                         SELECT 1 FROM clones WHERE machine_id = $1 AND clone_path = $2
-                         LIMIT 1",
-                        &[&machine, &root],
-                    )
-                    .await?;
-                if overlay.is_some() {
-                    return Err(CheckoutRegistrationError::OverlayRejected(format!(
-                        "root {root} is a registered overlay on machine {machine}"
-                    )));
-                }
-                let inserted = tx
-                    .query_opt(
-                        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-                         VALUES ($1, $2, $3)
-                         ON CONFLICT DO NOTHING
-                         RETURNING root_path",
-                        &[&machine, &id, &root],
-                    )
-                    .await?;
-                if inserted.is_some() {
-                    return Ok(CheckoutInsert::Registered);
-                }
-                let existing = tx
-                    .query_opt(
-                        "SELECT root_path FROM project_checkouts
-                         WHERE machine_id = $1 AND project_id = $2
-                         FOR UPDATE",
-                        &[&machine, &id],
-                    )
-                    .await?
-                    .map(|row| row.try_get::<_, String>(0))
-                    .transpose()
-                    .map_err(store_error)?;
-                Ok(match existing {
-                    Some(existing) if existing == root => CheckoutInsert::Registered,
-                    Some(existing) => CheckoutInsert::Conflict(PathBuf::from(existing)),
-                    None => CheckoutInsert::RootTaken,
+            self.transaction(None, async |tx| {
+                Ok(match write_checkout(tx, machine, id, &root, false).await? {
+                    CheckoutWrite::Inserted | CheckoutWrite::Existing | CheckoutWrite::Rebound => {
+                        CheckoutInsert::Registered
+                    }
+                    CheckoutWrite::OtherRoot(existing) => {
+                        CheckoutInsert::Conflict(PathBuf::from(existing))
+                    }
+                    CheckoutWrite::RootTaken => CheckoutInsert::RootTaken,
+                    CheckoutWrite::Overlay => {
+                        return Err(CheckoutRegistrationError::OverlayRejected(format!(
+                            "root {root} is a registered overlay on machine {machine}"
+                        )));
+                    }
                 })
             })
             .await

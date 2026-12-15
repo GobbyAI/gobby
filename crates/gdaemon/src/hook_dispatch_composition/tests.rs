@@ -8,6 +8,7 @@ use std::{
 };
 
 use gobby_core::{
+    bootstrap::RouteBackend,
     hook_ledger::EpochScope,
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -31,6 +32,12 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink, processor::Processor};
+use gobby_terminals::{
+    family::{OWNERSHIP_DEFAULT, RouteLatch, SupervisorMode, TerminalFamily, WsRoutes},
+    host::{HostOptions, PostgresEpochAuthority},
+    native_write::NativeWrite,
+    write_api::{Route, TokenSlot},
+};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -54,11 +61,15 @@ use uuid::Uuid;
 
 use super::HookDispatchComposition;
 use crate::{
-    hook_definition_reads::hook_definition_reads, hook_preparation_composition::test_processor,
-    hook_session_end::unregister_session_end_processor, lifecycle::worker_ops::WorkerOps,
+    hook_definition_reads::hook_definition_reads,
+    hook_handoff_delivery::{HandoffDeliveryRequest, delegate_after_tool_handoff},
+    hook_preparation_composition::test_processor,
+    hook_session_end::unregister_session_end_processor,
+    lifecycle::worker_ops::WorkerOps,
 };
 
 mod recorded_receipt;
+mod summary;
 
 const HUB: Uuid = Uuid::from_u128(201);
 const FOREIGN: Uuid = Uuid::from_u128(202);
@@ -77,8 +88,17 @@ enum Seen {
 #[derive(Default)]
 struct Fixture {
     seen: Mutex<Vec<Seen>>,
+    receipt_variable: Option<&'static str>,
     end_processor: Option<Processor>,
     block_end: AtomicBool,
+    handoff: Option<HandoffFixture>,
+}
+
+struct HandoffFixture {
+    terminals: RouteLatch,
+    route: Option<Arc<Route>>,
+    eligible_attempt: Option<(Uuid, &'static str)>,
+    requested: Mutex<Vec<HandoffDeliveryRequest<'static>>>,
 }
 
 impl DriverLifecycle for Fixture {
@@ -93,8 +113,9 @@ impl DriverLifecycle for Fixture {
                 .unwrap()
                 .push(Seen::Rule(context.session_id, context.project));
             let trigger = if context.event.event_type == HookEventType::BeforeTool {
+                let variable = self.receipt_variable.unwrap_or(RECEIPT_VARIABLE);
                 self.seen.lock().unwrap().push(Seen::ReceiptVariable(
-                    context.variables.get(RECEIPT_VARIABLE).cloned(),
+                    context.variables.get(variable).cloned(),
                 ));
                 RuleTriggerEvent::BeforeTool
             } else {
@@ -127,6 +148,7 @@ impl HookHandlers for Fixture {
             event,
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         ) || (event == HookEventType::SessionEnd && self.end_processor.is_some())
+            || (event == HookEventType::AfterTool && self.handoff.is_some())
     }
 
     fn handle_session_start<'a>(
@@ -161,6 +183,27 @@ impl HookHandlers for Fixture {
             self.seen.lock().unwrap().push(Seen::Handler(
                 event.metadata["_platform_session_id"].clone(),
             ));
+            if let (HookEventType::AfterTool, Some(handoff)) = (event.event_type, &self.handoff) {
+                let session_id = event.metadata["_platform_session_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap();
+                // The fixture supplies the classified result independently of hook text.
+                let completion = handoff.eligible_attempt.map(|(session_id, attempt_id)| {
+                    HandoffDeliveryRequest {
+                        session_id,
+                        attempt_id,
+                    }
+                });
+                delegate_after_tool_handoff(
+                    &handoff.terminals,
+                    handoff.route.as_deref(),
+                    session_id,
+                    completion,
+                    |_, request| handoff.requested.lock().unwrap().push(request),
+                );
+            }
             Ok(HookResponse {
                 reason: Some("handled fixture delivery".into()),
                 ..Default::default()
@@ -424,6 +467,7 @@ async fn deliver_event(
             manager,
             AdmittedDelivery {
                 event,
+                receipt_delivery_id: None,
                 scope: EpochScope::Local,
                 caller: Some(HookCallerScope::Project {
                     caller_project: PROJECT,
@@ -521,6 +565,278 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
                     Seen::Handler(json!(LOCAL_SESSION))
                 ]
             );
+            Ok(())
+        })
+}
+
+#[test]
+fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            const ATTEMPT: &str = "d43bb416b6114c77a2af491b217b0c349";
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-handoff-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let authority = Arc::new(PostgresEpochAuthority::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-handoff-authority-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?));
+            seed(&pool).await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let cases = [
+                (
+                    "compiled default",
+                    OWNERSHIP_DEFAULT,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Observer,
+                    false,
+                ),
+                (
+                    "compare",
+                    RouteBackend::Compare,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Observer,
+                    false,
+                ),
+                (
+                    "missing route",
+                    RouteBackend::Native,
+                    false,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "unrelated result",
+                    RouteBackend::Native,
+                    true,
+                    None,
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "foreign delivery",
+                    RouteBackend::Native,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    FOREIGN_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "completion for a different session",
+                    RouteBackend::Native,
+                    true,
+                    Some((FOREIGN_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "eligible owner",
+                    RouteBackend::Native,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    true,
+                ),
+            ];
+            for (case, backend, configure_route, eligible_attempt, session, mode, expect_request) in
+                cases
+            {
+                let terminals = RouteLatch::new(backend, WsRoutes::Registered)?;
+                assert_eq!(terminals.mode(), mode, "{case}");
+                let options = HostOptions::default();
+                let family = TerminalFamily::new(&terminals, options.clone(), authority.clone());
+                let family = if configure_route {
+                    family.with_write_route(
+                        &options,
+                        Arc::clone(&pool),
+                        TokenSlot::default(),
+                        HUB,
+                        Arc::new(NativeWrite::new(options.clone())),
+                    )
+                } else {
+                    family
+                };
+                let route = family.route();
+                assert_eq!(
+                    route.is_some(),
+                    configure_route && mode == SupervisorMode::Owner,
+                    "{case}"
+                );
+                let fixture = Arc::new(Fixture {
+                    handoff: Some(HandoffFixture {
+                        terminals,
+                        route,
+                        eligible_attempt,
+                        requested: Mutex::default(),
+                    }),
+                    ..Default::default()
+                });
+                let driver = NativeRuleDriver::new(
+                    HubRuleSource::new(Arc::clone(&pool)),
+                    OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                    hook_definition_reads(Arc::clone(&pool)),
+                    fixture.clone(),
+                );
+                let composition = HookDispatchComposition {
+                    pool: &pool,
+                    rows: &rows,
+                    coordinator: &coordinator,
+                    hub_machine: HUB,
+                    project: PassProject::Project(PROJECT),
+                    worker: &worker,
+                    remaining_preparation: fixture.as_ref(),
+                    receipt_inbox: None,
+                    terminal: fixture.as_ref(),
+                    refs: None,
+                    project_reads: fixture.as_ref(),
+                    health: fixture.as_ref(),
+                    transcript: &UnboundCompactionReader,
+                    deferred: &UnboundDeferredMaterialization,
+                    handlers: fixture.as_ref(),
+                    rules: &driver,
+                    observers: fixture.as_ref(),
+                    webhooks: fixture.as_ref(),
+                };
+                let mut manager = HookManager::default();
+                let mut tool = event(session);
+                tool.event_type = HookEventType::AfterTool;
+                let delivered = deliver_event(&composition, &mut manager, &mut tool).await;
+                if session == FOREIGN_SESSION {
+                    assert!(
+                        matches!(delivered, Err(DispatchError::CallerScopeRefused)),
+                        "{case}"
+                    );
+                } else {
+                    let response = delivered?;
+                    assert_eq!(response.decision, HookDecision::Allow, "{case}");
+                    assert_eq!(response.reason.as_deref(), Some("handled fixture delivery"));
+                    assert_eq!(
+                        *fixture.seen.lock().unwrap(),
+                        [
+                            Seen::Rule(Some(LOCAL_SESSION), PassProject::Project(PROJECT)),
+                            Seen::Handler(json!(LOCAL_SESSION))
+                        ],
+                        "{case}"
+                    );
+                }
+                let requested = fixture.handoff.as_ref().unwrap().requested.lock().unwrap();
+                if expect_request {
+                    assert_eq!(
+                        *requested,
+                        [HandoffDeliveryRequest {
+                            session_id: LOCAL_SESSION,
+                            attempt_id: ATTEMPT
+                        }],
+                        "{case}"
+                    );
+                } else {
+                    assert!(requested.is_empty(), "{case}: {requested:?}");
+                }
+            }
+            Ok(())
+        })
+}
+
+#[test]
+fn dormant_initialization_reregisters_only_the_local_live_transcript() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-transcript-registration-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            let client = pool.get().await?;
+            for (id, status) in [(LOCAL_SESSION, "paused"), (FOREIGN_SESSION, "active")] {
+                let path = root.join(format!("{id}.jsonl"));
+                std::fs::File::create(&path)?;
+                let path = path.to_str().expect("UTF-8 fixture transcript path");
+                client
+                    .execute(
+                        "UPDATE sessions SET transcript_path = $2, status = $3 WHERE id = $1",
+                        &[&id, &path, &status],
+                    )
+                    .await?;
+            }
+            drop(client);
+            let processor = test_processor(root, HUB, vec![LOCAL_SESSION, FOREIGN_SESSION]);
+            let fixture = Arc::new(Fixture::default());
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                fixture.clone(),
+            );
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
+                terminal: fixture.as_ref(),
+                refs: None,
+                project_reads: fixture.as_ref(),
+                health: fixture.as_ref(),
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: fixture.as_ref(),
+                rules: &driver,
+                observers: fixture.as_ref(),
+                webhooks: fixture.as_ref(),
+            };
+
+            assert_eq!(composition.initialize(None).await, 0);
+            assert!(processor.state(LOCAL_SESSION).is_none());
+            let registered = composition.initialize(Some(&processor)).await;
+            assert!(processor.state(FOREIGN_SESSION).is_none());
+            assert!(
+                processor.state(LOCAL_SESSION).is_some(),
+                "dormant initialization must register the local paused session's transcript"
+            );
+            assert_eq!(registered, 1);
             Ok(())
         })
 }

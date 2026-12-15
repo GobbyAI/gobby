@@ -195,6 +195,20 @@ pub async fn locked_snapshot(
     })
 }
 
+pub(crate) async fn compare_snapshot(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+) -> Result<Snapshot, ConfigWriteError> {
+    let row = tx
+        .query_one("SELECT revision FROM config_state WHERE id = true", &[])
+        .await?;
+    let revision = row.try_get(0).map_err(TransactionError::from)?;
+    Ok(Snapshot {
+        revision,
+        stored: read_stored(tx, store, revision).await?,
+    })
+}
+
 /// Applies `write` for the embedding switch `switch`, or for any other writer.
 async fn apply(
     tx: &Transaction<'_>,
@@ -588,7 +602,7 @@ fn effective_changes(
 }
 
 /// The config model's declared default: what the classifier gives a key with no row.
-fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
+pub(crate) fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
     let nothing_stored = CapturedConfig {
         revision: 0,
         rows: Vec::new(),

@@ -297,6 +297,187 @@ async fn malformed_schedule_starts_no_worker_row() {
     );
 }
 
+const PROOF_CONTROL: &str = "unmapped-control";
+const CRON_PROOF_SLOT: crate::lifecycle::ownership::OwnerKey =
+    crate::lifecycle::ownership::OwnerKey::Recovery(RecoverySlot::CronScheduler);
+
+fn cron_proof_registry(cadence: Duration) -> Arc<Registry> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::family::lifecycle::ActivationEntry;
+    use gobby_core::route_family::RouteFamily;
+
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
+
+    struct ProbeFamily;
+    impl RouteFamily<()> for ProbeFamily {
+        fn name(&self) -> &'static str {
+            "periodic-proof-probe"
+        }
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn router(&self) -> axum::Router<()> {
+            axum::Router::new()
+        }
+    }
+
+    let mut groups = CronRuntime::group_specs(true);
+    groups.retain(|group| CRON.contains(&group.group.as_str()));
+    for group in &mut groups {
+        group.cadence = Cadence {
+            first_run: Duration::ZERO,
+            next: cadence,
+        };
+    }
+    groups.push(group(PROOF_CONTROL, vec![python("control-step")]));
+    let registry = Arc::new(Registry::new(groups));
+    registry.install_owners(Arc::new(
+        OwnerSnapshot::resolve(
+            &[OwnerRow {
+                keys: &[
+                    OwnerKey::PeriodicStep("check-due-jobs"),
+                    OwnerKey::PeriodicStep("run-history-cleanup"),
+                    CRON_PROOF_SLOT,
+                ],
+                family: "periodic-proof-probe",
+                cut: |_| true,
+            }],
+            &[ActivationEntry {
+                family: &ProbeFamily,
+                backend: RouteBackend::Native,
+            }],
+            &FamilyContext::unconfigured(),
+        )
+        .unwrap(),
+    ));
+    registry
+}
+
+fn cron_proof_fixture(cadence: Duration) -> (Arc<Registry>, [ProbeNative; 2]) {
+    let registry = cron_proof_registry(cadence);
+    let probes = CRON.map(|step| {
+        let probe = ProbeNative::new(step, Duration::ZERO);
+        registry.bind_native(step, Arc::new(probe.clone())).unwrap();
+        probe
+    });
+    (registry, probes)
+}
+
+fn cron_proof_worker() -> FakeWorker {
+    FakeWorker::scheduling(&[
+        (PROOF_CONTROL, 0, &["python"]),
+        (CRON[0], 0, &["native:check-due-jobs"]),
+        (CRON[1], 0, &["native:run-history-cleanup"]),
+    ])
+}
+
+fn attach_cron_proof(
+    handle: &DriverHandle,
+    generation: u64,
+    port: impl WorkerPort + 'static,
+    proof_generation: Option<u64>,
+) {
+    handle.attach(Attachment {
+        generation,
+        port: Arc::new(port),
+        succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+        held: BTreeMap::new(),
+        owner_proof: proof_generation.map(|generation| crate::lifecycle::ownership::OwnerProof {
+            generation,
+            keys: [CRON_PROOF_SLOT].into_iter().collect(),
+        }),
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_cron_proof_withholds_the_mapped_periodic_owner() {
+    let (registry, probes) = cron_proof_fixture(3600 * SECOND);
+    let handle = driver(&registry);
+    let mut counts = Vec::new();
+    let mut python_starts = Vec::new();
+    for (generation, proof_generation) in [
+        (GENERATION, GENERATION - 1),
+        (GENERATION + 1, GENERATION + 1),
+    ] {
+        let worker = cron_proof_worker();
+        attach_cron_proof(&handle, generation, worker.clone(), Some(proof_generation));
+        sleep(SECOND).await;
+        counts.push(probes.each_ref().map(ProbeNative::run_count));
+        python_starts.push([
+            worker.starts(PROOF_CONTROL).len(),
+            worker.starts(CRON[0]).len(),
+            worker.starts(CRON[1]).len(),
+        ]);
+    }
+    handle.drain().await;
+
+    assert_eq!(python_starts, [[1, 0, 0], [1, 0, 0]]);
+    assert_eq!(
+        counts,
+        [[0, 0], [1, 1]],
+        "the stale attachment must withhold both mapped owners while the untransferred row runs"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_reply_withholds_native_owner() {
+    struct LostSchedule;
+    impl WorkerPort for LostSchedule {
+        fn request(&self, request: PeriodicRequest) -> PortFuture {
+            assert!(matches!(request, PeriodicRequest::Schedule { .. }));
+            Box::pin(async { Err(PortError::Unknown) })
+        }
+    }
+
+    let (registry, probes) = cron_proof_fixture(10 * SECOND);
+    let counts = || probes.each_ref().map(ProbeNative::run_count);
+    let handle = driver(&registry);
+    let first = cron_proof_worker();
+    attach_cron_proof(&handle, GENERATION, first.clone(), Some(GENERATION));
+    sleep(SECOND).await;
+    let before = counts();
+    attach_cron_proof(&handle, GENERATION + 1, LostSchedule, Some(GENERATION + 1));
+    sleep(12 * SECOND).await;
+    let after_lost_reply = counts();
+    let replacement = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 2,
+        replacement.clone(),
+        Some(GENERATION + 2),
+    );
+    sleep(SECOND).await;
+    let after_proof = counts();
+    handle.drain().await;
+
+    for worker in [&first, &replacement] {
+        assert_eq!(worker.starts(PROOF_CONTROL).len(), 1);
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+    }
+    assert_eq!(
+        [before, after_lost_reply, after_proof],
+        [[1, 1], [1, 1], [2, 2]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_takeover_rejects_prior_proof_with_same_generation() {
+    let mut observed = Vec::new();
+    for proof in [Some(GENERATION), None, Some(GENERATION)] {
+        let (registry, probes) = cron_proof_fixture(3600 * SECOND);
+        let handle = driver(&registry);
+        let worker = cron_proof_worker();
+        attach_cron_proof(&handle, GENERATION, worker.clone(), proof);
+        sleep(SECOND).await;
+        handle.lease_lost().await;
+        assert_eq!(worker.starts(PROOF_CONTROL).len(), 1);
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+        observed.push(probes.each_ref().map(ProbeNative::run_count));
+    }
+    assert_eq!(observed, [[1, 1], [0, 0], [1, 1]]);
+}
+
 // Control: lease-native cron timers retain their cadence across worker replacement.
 #[tokio::test(start_paused = true)]
 async fn lease_native_cron_rows_never_fail_schedule_agreement() {
@@ -327,6 +508,7 @@ async fn lease_native_cron_rows_never_fail_schedule_agreement() {
             generation,
             port: Arc::new(worker.clone()),
             succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+            owner_proof: None,
             held: BTreeMap::new(),
         })
     };
@@ -409,6 +591,7 @@ async fn stale_schedule_cannot_displace_the_active_generation() {
             release: Arc::clone(&release),
         }),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     sleep(SECOND).await;
@@ -779,6 +962,7 @@ fn attach_with_slots(
         generation,
         port: Arc::new(worker.clone()),
         succeeded: slots.iter().copied().collect(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
 }
@@ -1646,6 +1830,7 @@ async fn worker_row_successor_starts_after_forced_cancel_is_joined() {
         generation: GENERATION + 1,
         port: Arc::new(new),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     sleep(NATIVE_STOP_BOUND + join_allowance + SECOND).await;
@@ -1787,4 +1972,110 @@ async fn blocked_worker_native_drop_withholds_only_its_successor_row() {
         joined.is_ok(),
         "lease teardown joins after the held drop is released"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_timeout_withholds_successor_owner() {
+    // test-quality: allow SLEEP_IN_TEST -- bounded polling on the live clock while a drop is held
+    use crate::periodic::driver::NATIVE_STOP_BOUND;
+    use tokio::time::timeout;
+
+    let registry = cron_proof_registry(3600 * SECOND);
+    let (release, releasing) = std::sync::mpsc::channel();
+    let dropping = Arc::new(tokio::sync::Notify::new());
+    let tick = HeldWorkerNative {
+        drop_guard: Arc::new(Mutex::new(Some(HeldWorkerDrop {
+            releasing,
+            entered: Arc::clone(&dropping),
+        }))),
+        started: Arc::new(tokio::sync::Notify::new()),
+        runs: Arc::default(),
+    };
+    let release_on_unwind = release;
+    let cleanup = ProbeNative::new(CRON[1], Duration::ZERO);
+    registry
+        .bind_native(CRON[0], Arc::new(tick.clone()))
+        .unwrap();
+    registry
+        .bind_native(CRON[1], Arc::new(cleanup.clone()))
+        .unwrap();
+
+    let handle = driver(&registry);
+    let bound = 3 * NATIVE_STOP_BOUND;
+    let old = cron_proof_worker();
+    attach_cron_proof(&handle, GENERATION, old.clone(), Some(GENERATION));
+    timeout(bound, async {
+        tick.started.notified().await;
+        while cleanup.run_count() == 0 {
+            sleep(20 * MS).await;
+        }
+    })
+    .await
+    .expect("both mapped rows ran under the first worker's proof");
+
+    let blocked = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 1,
+        blocked.clone(),
+        Some(GENERATION + 1),
+    );
+    let admitted_control = timeout(bound, async {
+        dropping.notified().await;
+        while blocked.starts(PROOF_CONTROL).is_empty() {
+            sleep(20 * MS).await;
+        }
+    })
+    .await;
+    let withheld = registry.statuses();
+    let counts_while_held = (tick.runs.load(Ordering::SeqCst), cleanup.run_count());
+    drop(release_on_unwind);
+
+    let settled = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 2,
+        settled.clone(),
+        Some(GENERATION + 2),
+    );
+    let admitted_after_join = timeout(bound, async {
+        while tick.runs.load(Ordering::SeqCst) < 2
+            || settled.starts(PROOF_CONTROL).is_empty()
+            || !CRON
+                .iter()
+                .all(|name| registry.statuses().group(name).unwrap().enabled)
+        {
+            sleep(20 * MS).await;
+        }
+    })
+    .await;
+    let after_join = registry.statuses();
+    handle.drain().await;
+
+    assert!(
+        admitted_control.is_ok(),
+        "the unrelated row ran after the drain deadline"
+    );
+    assert!(
+        admitted_after_join.is_ok(),
+        "a new proven attachment ran after the join"
+    );
+    assert_eq!(
+        counts_while_held,
+        (1, 1),
+        "neither mapped step ran while the predecessor was stuck"
+    );
+    for worker in [&old, &blocked, &settled] {
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+    }
+    for name in CRON {
+        let row = withheld.group(name).unwrap();
+        assert_eq!(
+            (row.enabled, row.withheld.as_deref()),
+            (false, Some("withheld:previous_owner_unsettled")),
+            "a mapped row with a stuck predecessor cannot report enabled: {name}"
+        );
+        let row = after_join.group(name).unwrap();
+        assert_eq!((row.enabled, row.withheld.as_deref()), (true, None));
+    }
 }

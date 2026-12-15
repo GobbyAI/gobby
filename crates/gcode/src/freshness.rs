@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Context, ProjectIndexScope};
 use crate::db;
@@ -16,6 +16,15 @@ const INFLIGHT_ENV: &str = "GCODE_FRESHNESS_INFLIGHT";
 /// `ProjectRead` answers from the indexed rows and reports the backlog as
 /// `Deferred`, so one read cannot stall on the work a large checkout change queued.
 pub(crate) const FOREGROUND_STALE_BUDGET: usize = 50;
+
+/// Wall time a `ProjectRead` refresh may start new work in. Past it an overlay
+/// refresh stops before its next file and any refresh stops before its next
+/// local-import lookup, then the read reports the backlog as `Deferred`. An
+/// overlay read therefore waits at most this plus one statement. A primary
+/// checkout's per-file apply is not cut, because it is shared with the hub and
+/// reconciles orphans over the whole present set, so a primary read waits at
+/// most this plus its at most `FOREGROUND_STALE_BUDGET` files' parse and write.
+const FOREGROUND_REFRESH_DEADLINE: Duration = Duration::from_secs(5);
 
 pub enum FreshnessScope {
     Project,
@@ -178,11 +187,18 @@ fn project_read_freshness(ctx: &Context) -> anyhow::Result<ReadFreshness> {
             stale: Some(stale),
         });
     }
-    let status = refresh_project(ctx)?;
+    let deadline = Instant::now() + FOREGROUND_REFRESH_DEADLINE;
+    let status = match refresh_project(ctx, Some(deadline))? {
+        FreshnessStatus::Checked if Instant::now() >= deadline => {
+            FreshnessStatus::Deferred(stale.len())
+        }
+        status => status,
+    };
     // A completed refresh leaves nothing for grep to read live. A degraded refresh
-    // may have stopped before changing rows, so the stale set stands.
+    // may have stopped before changing rows, and one cut by the deadline left some
+    // unrefreshed, so the stale set stands.
     let stale = match status {
-        FreshnessStatus::Degraded(_) => stale,
+        FreshnessStatus::Degraded(_) | FreshnessStatus::Deferred(_) => stale,
         _ => Vec::new(),
     };
     Ok(ReadFreshness {
@@ -200,14 +216,14 @@ fn project_freshness(ctx: &Context) -> anyhow::Result<FreshnessStatus> {
     if !project_needs_refresh(ctx)? {
         return Ok(FreshnessStatus::Checked);
     }
-    refresh_project(ctx)
+    refresh_project(ctx, None)
 }
 
-fn refresh_project(ctx: &Context) -> anyhow::Result<FreshnessStatus> {
+fn refresh_project(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<FreshnessStatus> {
     let _guard = FreshnessGuard::enter();
     let result =
         index_lock::with_project_lock(ctx, IndexLockPolicy::brief_freshness_try(), || {
-            Ok(refresh_files(ctx, Vec::new()).map_err(|error| degraded_detail(&error)))
+            Ok(refresh_files(ctx, Vec::new(), deadline).map_err(|error| degraded_detail(&error)))
         })?;
     Ok(freshness_from_lock(result))
 }
@@ -229,7 +245,7 @@ fn files_freshness(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<Freshness
     if locks.acquired_files.is_empty() {
         return Ok(FreshnessStatus::SkippedBusy(None));
     }
-    match refresh_files(ctx, locks.acquired_files.clone()) {
+    match refresh_files(ctx, locks.acquired_files.clone(), None) {
         Ok(()) if locks.busy_files.is_empty() => Ok(FreshnessStatus::Checked),
         Ok(()) => Ok(FreshnessStatus::SkippedBusy(None)),
         Err(error) => Ok(FreshnessStatus::Degraded(degraded_detail(&error))),
@@ -307,7 +323,11 @@ fn degraded_detail(error: &anyhow::Error) -> String {
 /// Runs the freshness index pass under the caller's lock, then retires the graph versions of the
 /// overlay paths the pass deselected. No later index run sees such a path, because its selector
 /// is gone, so this is the only point that can retire it. A retire failure degrades the read.
-fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<()> {
+fn refresh_files(
+    ctx: &Context,
+    explicit_files: Vec<PathBuf>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<()> {
     let outcome = api::index_files_for_freshness(
         api::IndexRequest {
             project_root: ctx.project_root.clone(),
@@ -318,7 +338,10 @@ fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<
             sync_projections: false,
         },
         ctx,
-        api::IndexOptions::default(),
+        api::IndexOptions {
+            deadline,
+            ..api::IndexOptions::default()
+        },
     )?;
     retire::retire_overlay_paths(
         ctx,

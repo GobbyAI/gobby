@@ -70,6 +70,8 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+#[cfg(windows)]
+mod windows_security;
 pub mod workflow_export;
 pub mod write_fence;
 
@@ -144,6 +146,8 @@ pub mod recovery_step;
 pub mod route_family;
 #[cfg(feature = "route-family")]
 pub mod session_ref;
+#[cfg(feature = "route-family")]
+pub mod validation_detection;
 #[cfg(feature = "route-family")]
 pub mod voice;
 

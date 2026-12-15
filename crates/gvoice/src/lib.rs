@@ -1,29 +1,83 @@
 //! The voice route family and its speech engines.
 //!
-//! The family owns `/api/voice` and stays dormant: it mounts no route, claims no request and
-//! enables no claim row, so the front door proxies every voice request to Python unchanged
-//! until the voice routes bind admission. The engines answer typed unavailable until their
-//! adapters land.
+//! The family proxies `/api/voice` by default. Native status uses shared admission
+//! and reads the bound runtime snapshot.
+
+use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::FromRef;
+use axum::http::Method;
 use axum::http::request::Parts;
+use axum::routing::{get, post};
+use gobby_core::admission::grant::{GrantRequirement, RequiredCapability};
+use gobby_core::admission::{Admission, BrowserScope, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
 pub mod crane;
 pub mod engine;
+mod http;
 pub mod stt;
 pub mod text;
+mod vocab;
 
 pub use gobby_core::voice::VoiceError;
+pub use vocab::{bind_vocabulary_config, vocabulary_tools};
 
-/// The dormant voice route family.
+/// Active Voice switches exposed by the runtime status snapshot.
+pub struct VoiceStatusSnapshot {
+    /// Whether Voice is enabled.
+    pub enabled: bool,
+    /// Whether speech-to-text is enabled in the active configuration.
+    pub stt_enabled: bool,
+    /// Whether text-to-speech is enabled in the active configuration.
+    pub tts_enabled: bool,
+}
+
+const STATUS_PATH: &str = "/api/voice/status";
+const TRANSCRIBE_PATH: &str = "/api/voice/transcribe";
+const GRANT_ROWS: &[GrantRequirement] = &[
+    GrantRequirement {
+        method: Method::GET,
+        path: STATUS_PATH,
+        effectful: false,
+        required: RequiredCapability {
+            name: "audio_transcribe",
+            mode: None,
+            operation: None,
+        },
+    },
+    GrantRequirement {
+        method: Method::POST,
+        path: TRANSCRIBE_PATH,
+        effectful: true,
+        required: RequiredCapability {
+            name: "audio_transcribe",
+            mode: Some("daemon"),
+            operation: None,
+        },
+    },
+];
+
+/// The Voice route family.
 pub struct VoiceFamily;
 
 /// The `voice` family: the speech status and transcription routes under `/api/voice`.
 pub static VOICE: VoiceFamily = VoiceFamily;
 
-impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for VoiceFamily {
+impl BrowserScope for VoiceFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (method == Method::GET && path == STATUS_PATH).then_some(ObjectScope::ProjectSelector)
+    }
+}
+
+impl<S> RouteFamily<S> for VoiceFamily
+where
+    S: Clone + Send + Sync + 'static,
+    Arc<FamilyContext>: FromRef<S>,
+{
     fn name(&self) -> &'static str {
         "voice"
     }
@@ -34,17 +88,26 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for VoiceFamily {
 
     fn router(&self) -> Router<S> {
         Router::new()
+            .route(STATUS_PATH, get(http::status))
+            .route(TRANSCRIBE_PATH, post(http::transcribe))
     }
 
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Proxy
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        parts.method == Method::GET && parts.uri.path() == STATUS_PATH
+            || parts.method == Method::POST
+                && parts.uri.path() == TRANSCRIBE_PATH
+                && parts.extensions.get::<Admission>().is_some()
     }
 
-    fn claim_enabled(&self, _state: &S) -> bool {
-        false
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
+    }
+
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
+        GRANT_ROWS
     }
 }

@@ -9,8 +9,9 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Literal
 
-from psycopg.errors import LockNotAvailable, UniqueViolation
+from psycopg.errors import DeadlockDetected, LockNotAvailable, UniqueViolation
 
+from gobby.storage.hub.protocol import Transaction
 from gobby.storage.sessions import SessionManager
 from gobby.storage.terminals import TerminalManager
 from gobby.storage.workspace_layout import MIN_PANE_ROWS, layout_pane_ids
@@ -47,6 +48,9 @@ AgentPlacementErrorCode = Literal[
     "sandbox_required",
     "timeout",
 ]
+# Answers the tab holding a spawned caller's own pane, or None. Given the insert's
+# transaction, it locks the rows it decides from there, so its answer holds to commit.
+SpawnerAdmission = Callable[[Transaction | None], str | None]
 
 logger = logging.getLogger(__name__)
 # Bound on each placement wait (preflight, workspace lock, row lock) when a spawn sets no timeout.
@@ -188,6 +192,9 @@ class ResolvedPlacement:
     workspace_ref: int
     beside_pane_id: str | None = None
     tab_id: str | None = None
+    # Set when an autonomous caller was admitted through its own pane's tab. The insert
+    # asks it again under the tab lock, so a stale preflight never places the seat.
+    spawner_admission: SpawnerAdmission | None = None
 
 
 @dataclass(frozen=True)
@@ -244,15 +251,17 @@ class AgentPaneReserver:
         placement: AgentPlacement,
         *,
         own_seat_resume: bool = False,
-        own_team_tab: str | None = None,
+        spawner_admission: SpawnerAdmission | None = None,
     ) -> ResolvedPlacement:
         """Resolve and authorize ``placement`` read-only.
 
         ``own_seat_resume`` admits an autonomous caller only for its own team's seat resume.
-        ``own_team_tab`` admits an autonomous caller's fresh seat only into that team tab.
+        ``spawner_admission`` answers the tab holding an autonomous caller's own pane when
+        it may spawn the seat, or None; such a seat is admitted only beside a pane of that
+        tab, and the insert asks again under the tab lock.
         """
         return await asyncio.to_thread(
-            self._preflight, actor, project_id, placement, own_seat_resume, own_team_tab
+            self._preflight, actor, project_id, placement, own_seat_resume, spawner_admission
         )
 
     def _preflight(
@@ -261,11 +270,12 @@ class AgentPaneReserver:
         project_id: str,
         placement: AgentPlacement,
         own_seat_resume: bool,
-        own_team_tab: str | None,
+        spawner_admission: SpawnerAdmission | None,
     ) -> ResolvedPlacement:
         with _placement_errors():
             target = self._workspaces.resolve_reference(placement.ref)
-            allow_autonomous = own_seat_resume or own_team_tab is not None
+            spawner_tab_id = spawner_admission(None) if spawner_admission is not None else None
+            allow_autonomous = own_seat_resume or spawner_tab_id is not None
             try:
                 scope = resolve_actor_scope(
                     self._sessions, actor, allow_autonomous=allow_autonomous
@@ -277,8 +287,10 @@ class AgentPaneReserver:
             _require_local(target.node)
             beside_pane_id = tab_id = None
             if placement.kind == "tab":
-                if own_team_tab is not None:
-                    raise AgentPlacementError("forbidden", "A team seat joins its team tab")
+                if spawner_tab_id is not None:
+                    raise AgentPlacementError(
+                        "forbidden", "A spawned caller places a seat only beside its own pane"
+                    )
                 workspace = _workspace_of(target, placement.ref)
             else:
                 tab, beside = (
@@ -290,9 +302,11 @@ class AgentPaneReserver:
                     raise AgentPlacementError(
                         "forbidden", f"Pane {beside.id} belongs to another project"
                     )
-                if own_team_tab is not None and tab.title != own_team_tab:
+                if spawner_tab_id is not None and tab.id != spawner_tab_id:
                     raise AgentPlacementError(
-                        "forbidden", f"A team seat joins tab {own_team_tab!r}, not {tab.title!r}"
+                        "forbidden",
+                        f"A spawned caller places a seat only in tab {spawner_tab_id}, "
+                        f"which holds its own pane, not in tab {tab.id}",
                     )
                 workspace, beside_pane_id, tab_id = target.workspace, beside.id, tab.id
             if target.node.ref is None:
@@ -305,6 +319,7 @@ class AgentPaneReserver:
             workspace_ref=workspace.ref,
             beside_pane_id=beside_pane_id,
             tab_id=tab_id,
+            spawner_admission=spawner_admission if spawner_tab_id is not None else None,
         )
 
     def _titled_tab_last_pane(
@@ -405,6 +420,10 @@ class AgentPaneReserver:
             raise _timed_out(
                 f"Placed spawn timed out after {timeout:g}s waiting for a workspace row lock"
             ) from exc
+        except DeadlockDetected as exc:
+            raise AgentPlacementError(
+                "busy", "Placed spawn lost a lock-order race with a concurrent write"
+            ) from exc
 
     def _insert_layout(
         self,
@@ -437,12 +456,24 @@ class AgentPaneReserver:
                     or tab.project_id != resolved.project_id
                     or tab.title != placement.tab_title
                 ):
-                    raise AgentPlacementError("not_found", "Team tab changed after preflight")
+                    raise AgentPlacementError("not_found", "Placement tab changed after preflight")
                 target = self._workspaces.resolve_reference(resolved.workspace_id)
                 _, pane = self._titled_tab_last_pane(
                     target, resolved.workspace_id, placement.tab_title
                 )
                 beside = pane.id
+            if resolved.spawner_admission is not None:
+                # Ask the spawner's admission again with its tab locked, in this transaction:
+                # it locks the grant and binding rows it reads, so the grant and the caller's
+                # own pane both still name the preflighted tab when the pane commits.
+                if resolved.tab_id is None:
+                    raise _invalid("a spawner's split placement needs its preflighted tab")
+                if placement.tab_title is None:
+                    _lock_tabs(conn, resolved.tab_id)
+                if resolved.spawner_admission(conn) != resolved.tab_id:
+                    raise AgentPlacementError(
+                        "forbidden", "The spawner's admission no longer names this tab"
+                    )
             change = self._workspaces.add_pane(
                 pane_id,
                 beside=beside,

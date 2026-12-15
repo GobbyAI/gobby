@@ -53,6 +53,9 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
     fn prefixes(&self) -> &'static [&'static str] {
         &["/api/terminals"]
     }
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
     fn router(&self) -> Router<FrontDoorState> {
         terminal_inventory::router()
     }
@@ -79,14 +82,22 @@ pub fn terminal_route_latch(
     } else {
         WsRoutes::Registered
     };
-    RouteLatch::new(terminal_route(routes), ws)
+    RouteLatch::new(terminal_host_route(routes), ws)
 }
 
-pub fn terminal_route(routes: &BTreeMap<String, RouteBackend>) -> RouteBackend {
+pub(crate) fn terminal_host_route(routes: &BTreeMap<String, RouteBackend>) -> RouteBackend {
+    host_route_for_family(routes, &TerminalFamily)
+}
+
+fn host_route_for_family(
+    routes: &BTreeMap<String, RouteBackend>,
+    family: &dyn RouteFamily<FrontDoorState>,
+) -> RouteBackend {
+    // Activating the front door must not transfer ownership of the terminal host.
     routes
-        .get(TerminalFamily.name())
+        .get(family.name())
         .copied()
-        .unwrap_or_else(|| TerminalFamily.default_backend())
+        .unwrap_or(RouteBackend::Proxy)
 }
 
 /// A claim row together with the family that declared it.
@@ -196,7 +207,16 @@ impl RouteTable {
         // the decoded path; a forward from either sends the raw target. A confined caller
         // the family's browser scope does not serve on this route is refused like any
         // other refused admission.
+        let config_patch = entry.backend == RouteBackend::Native
+            && entry.family.name() == "runtime"
+            && request.method() == Method::PATCH
+            && request.uri().path() == gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
         let mut request = request_path::for_native(request);
+        if config_patch {
+            request
+                .extensions_mut()
+                .insert(gobby_runtime::NativeConfigPatch);
+        }
         let refusal = match admission::attach(state, &mut request).await {
             None => admission::scope_refusal(
                 entry.family.browser_scope(),
@@ -212,6 +232,7 @@ impl RouteTable {
         match (entry.backend, claimed, refusal) {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
+            (RouteBackend::Native, false, Some(refusal)) if config_patch => refusal.into_response(),
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
             _ => unclaimed(state, request, false).await,
         }
@@ -402,6 +423,17 @@ async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -
 /// The no-worker form first refuses a presented credential admission refuses, as Python's
 /// middleware does before routing, then answers Python's 404, or the forward's 503 if `matched`.
 async fn unclaimed(state: &FrontDoorState, mut request: Request, matched: bool) -> Response<Body> {
+    if request
+        .extensions()
+        .get::<gobby_runtime::NativeConfigPatch>()
+        .is_some()
+    {
+        return gobby_core::admission::Refusal::new(
+            axum::http::StatusCode::FORBIDDEN,
+            Some("route_not_permitted"),
+        )
+        .into_response();
+    }
     if state.client.forwards() {
         proxy::forward(state, request).await
     } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
@@ -566,6 +598,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_host_default_is_independent_of_native_front_door() {
+        let family = NativeByDefaultFamily;
+        let routes = BTreeMap::new();
+        assert_eq!(family.default_backend(), RouteBackend::Native);
+        assert_eq!(host_route_for_family(&routes, &family), RouteBackend::Proxy);
+
+        for explicit in [
+            RouteBackend::Proxy,
+            RouteBackend::Compare,
+            RouteBackend::Native,
+        ] {
+            let routes = BTreeMap::from([(family.name().to_owned(), explicit)]);
+            assert_eq!(host_route_for_family(&routes, &family), explicit);
+        }
+    }
+
+    #[test]
+    fn terminal_ws_defaults_to_native_with_a_proxy_host() -> Result<(), RouteModeError> {
+        let routes = BTreeMap::new();
+        assert_eq!(terminal_host_route(&routes), RouteBackend::Proxy);
+        assert_eq!(
+            terminal_route_latch(&routes)?.mode(),
+            gobby_terminals::family::SupervisorMode::Observer
+        );
+        assert_eq!(TerminalFamily.default_backend(), RouteBackend::Native);
+        Ok(())
+    }
+
+    #[test]
     fn reports_native_routes_for_families_gdaemon_lacks() {
         let routes = BTreeMap::from([
             ("health".to_owned(), RouteBackend::Native),
@@ -701,11 +762,11 @@ mod tests {
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // The two rows that follow the Rust runner default are native. Every other shipped
-        // family stays proxied until bootstrap opts it in.
+        // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
                 "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };
             assert_eq!(family.default_backend(), expected, "{}", family.name());

@@ -145,6 +145,7 @@ async fn a_lend_reclassifies_only_on_its_own_settled_result() {
         &Default::default(),
         &registry,
         AdmissionDeps { hub: false },
+        None,
     )
     .await
     .unwrap();

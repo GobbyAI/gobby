@@ -10,6 +10,8 @@ pub mod lifecycle_rewrite;
 pub mod observer_reads;
 #[path = "support/refusal_audit.rs"]
 mod refusal_audit;
+#[path = "support/staged_delivery.rs"]
+mod staged_delivery;
 #[path = "support/step_verdict.rs"]
 mod step_verdict;
 #[path = "support/target_task_projection.rs"]

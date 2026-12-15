@@ -1971,10 +1971,9 @@ fn grant_table_build_binds_rows_for_their_family_only() {
     );
 }
 
-/// The code-index family binds its three mutations, each to its own brokered operation, and no
-/// other production family or surface binds a grant route.
+/// Voice binds its status read and code index binds its three brokered mutations.
 #[test]
-fn only_the_code_index_family_binds_the_grant_class() {
+fn voice_and_code_index_bind_the_grant_class() {
     let pool = unreachable_pool();
     let families = selectable(Some(&pool), std::path::Path::new("/nonexistent/gobby-home"));
     assert!(families.iter().any(|family| family.name() == "runtime"));
@@ -2009,11 +2008,33 @@ fn only_the_code_index_family_binds_the_grant_class() {
             "invalidate_projection",
         ),
     ];
+    let voice = [
+        GrantRequirement {
+            method: Method::GET,
+            path: "/api/voice/status",
+            effectful: false,
+            required: RequiredCapability {
+                name: "audio_transcribe",
+                mode: None,
+                operation: None,
+            },
+        },
+        GrantRequirement {
+            method: Method::POST,
+            path: "/api/voice/transcribe",
+            effectful: true,
+            required: RequiredCapability {
+                name: "audio_transcribe",
+                mode: Some("daemon"),
+                operation: None,
+            },
+        },
+    ];
     for family in families.iter().chain(&surfaces()).chain(FAMILIES) {
-        let expected: &[GrantRequirement] = if family.name() == "code_index" {
-            &rows
-        } else {
-            &[]
+        let expected: &[GrantRequirement] = match family.name() {
+            "voice" => &voice,
+            "code_index" => &rows,
+            _ => &[],
         };
         assert_eq!(family.grant_requirements(), expected, "{}", family.name());
     }
@@ -2025,7 +2046,11 @@ fn only_the_code_index_family_binds_the_grant_class() {
             table.bound(&method, route.route)
         })
         .collect();
-    let expected: Vec<_> = rows.iter().map(|row| ("code_index", row)).collect();
+    let expected: Vec<_> = voice
+        .iter()
+        .map(|row| ("voice", row))
+        .chain(rows.iter().map(|row| ("code_index", row)))
+        .collect();
     assert_eq!(bound, expected);
 }
 

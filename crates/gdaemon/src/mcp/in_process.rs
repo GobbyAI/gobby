@@ -33,6 +33,9 @@ use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
 
+mod decisions;
+pub use decisions::DecisionsFamily;
+
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
 /// holds the outbound credential.
 struct Receipt {

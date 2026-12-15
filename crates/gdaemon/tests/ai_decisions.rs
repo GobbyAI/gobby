@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, Request, StatusCode, Uri};
 use axum::{Router, routing::post};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
@@ -28,6 +29,13 @@ const TYPE_ROUTING: &str =
 const PARTIAL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/catalog_ai_decisions_partial_success.json");
 const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
+
+#[path = "ai_decisions/long_context.rs"]
+mod long_context;
+#[path = "ai_decisions/openrouter_bounds.rs"]
+mod openrouter_bounds;
+#[path = "ai_decisions/workers.rs"]
+mod workers;
 
 struct LoopbackHost {
     client: Client<HttpConnector, Full<Bytes>>,
@@ -100,6 +108,13 @@ impl SecretSource for NoSecrets {
 type RecordedRequest = (String, Value);
 
 async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
+    fixture_with_settings(recording, Map::new()).await
+}
+
+async fn fixture_with_settings(
+    recording: &Value,
+    overrides: Map<String, Value>,
+) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
     let manifest: Value = serde_json::from_str(MANIFEST).expect("v3 catalog manifest");
     let group_name = recording["group"].as_str().expect("recorded group");
     let group = &manifest["groups"]["catalog_ai"][group_name];
@@ -110,11 +125,10 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
         .expect("recorded loopbacks");
     for (name, fake) in loopbacks {
         let reply = &fake["replies"][0];
-        if reply["path"] != "/v1/systemone" {
+        let Some(path @ ("/v1/systemone" | "/alpha/decisions")) = reply["path"].as_str() else {
             continue;
-        }
+        };
         let name = name.to_owned();
-        let path = "/v1/systemone";
         let body = reply["body"].to_string();
         let status = reply["status"].as_u64().map_or(StatusCode::OK, |code| {
             StatusCode::from_u16(code.try_into().expect("HTTP status range"))
@@ -154,7 +168,7 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
                 .expect("serve fixture")
         });
     }
-    let active_values: Map<String, Value> = group["config"]
+    let mut active_values: Map<String, Value> = group["config"]
         .as_object()
         .expect("recorded group config")
         .iter()
@@ -170,6 +184,7 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
             (key.clone(), value)
         })
         .collect();
+    active_values.extend(overrides);
     let host = LoopbackHost {
         client: Client::builder(TokioExecutor::new()).build_http(),
         authorities: authorities.into_values().collect(),
@@ -311,6 +326,75 @@ async fn replay_tool(recording: &Value, names: &[&str]) -> Value {
     .expect("decision evaluation completed");
     assert_provider_requests(requests, recording);
     result
+}
+
+#[tokio::test]
+async fn decision_openrouter_choice_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_openrouter_choice.json"
+    ))
+    .expect("v3 OpenRouter choice recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"],
+        recording["response"]["result"]["answers"]
+    );
+}
+
+async fn replay_box(mut recording: Value, names: &[&str]) -> Value {
+    let _checkout = materialize_box(&mut recording, names);
+    replay_tool(&recording, names).await
+}
+
+fn materialize_box(recording: &mut Value, names: &[&str]) -> tempfile::TempDir {
+    let checkout = tempfile::tempdir().expect("synthetic image directory");
+    for file in recording["seed"]
+        .as_array()
+        .expect("recorded fixture seeds")
+        .iter()
+        .filter_map(|seed| seed.get("file"))
+    {
+        let path = file["path"].as_str().expect("synthetic image filename");
+        let content = file["content_base64"].as_str().expect("image fixture data");
+        std::fs::write(
+            checkout.path().join(path),
+            STANDARD.decode(content).expect("valid base64 fixture"),
+        )
+        .expect("write synthetic image");
+    }
+    for name in names {
+        let image_path = &mut recording["invocation"]["arguments"]["questions"][name]["image_path"];
+        let path = image_path
+            .as_str()
+            .and_then(|value| value.strip_prefix("@checkout@/"))
+            .expect("recorded checkout-relative image");
+        *image_path = json!(checkout.path().join(path));
+    }
+    checkout
+}
+
+#[tokio::test]
+async fn decision_openrouter_box_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_box.json"
+    ))
+    .expect("v3 Box recording");
+    let expected = json!({
+        "success": recording["response"]["success"],
+        "answers": recording["response"]["result"]["answers"],
+    });
+    assert_eq!(replay_box(recording, &["logo", "button"]).await, expected);
+}
+
+#[tokio::test]
+async fn decision_openrouter_box_dimensions_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_box_dimensions.json"
+    ))
+    .expect("v3 Box dimension refusal recording");
+    let expected = recording["response"].clone();
+    assert_eq!(replay_box(recording, &["logo"]).await, expected);
 }
 
 #[tokio::test]

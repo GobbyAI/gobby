@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::variables::effective_agent_role;
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode, ValidationIssue};
 use gobby_templates::{EffectiveAgentDefinition, read_named_agent_definition};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture, RuleSelection,
 };
 use gobby_workflows::engine::native_driver::DefinitionReads;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -92,7 +92,7 @@ impl AgentDefinitions for HookDefinitionReads {
 }
 
 /// Which name a validated body carries.
-enum NameSource {
+pub(crate) enum NameSource {
     /// The row's name replaces the body's (`session_agent_definition`).
     Row,
     /// The body's name, falling back to the row's.
@@ -108,24 +108,13 @@ fn record(
     let EffectiveAgentDefinition {
         identity,
         enabled,
-        mut body,
+        body,
     } = row;
     let terminal_backend = body.contains_key("terminal_backend");
-    let row_name = Value::String(identity.name.clone());
-    match name_source {
-        NameSource::Row => {
-            body.insert("name".to_owned(), row_name);
-        }
-        NameSource::Body => {
-            body.entry("name").or_insert(row_name);
-        }
-    }
-    let Ok(valid) = AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
-    else {
+    let Ok(valid) = validate_installed_body(body, &identity.name, name_source) else {
         return Err(InvalidDefinition { terminal_backend });
     };
     let body = valid.normalized();
-    let workflows = &body["workflows"];
     Ok(DefinitionRecord {
         name: identity.name,
         enabled,
@@ -136,13 +125,36 @@ fn record(
         spawner_capabilities: strings(&body["spawner_capabilities"]),
         fallback_agent: body["fallback_agent"].as_str().map(str::to_owned),
         send_message_targets: strings(&body["send_message_targets"]),
-        rule_selection: RuleSelection {
-            name: body["name"].as_str().unwrap_or_default().to_owned(),
-            rules: strings(&workflows["rules"]),
-            include: strings(&workflows["rule_selectors"]["include"]),
-            exclude: strings(&workflows["rule_selectors"]["exclude"]),
-        },
+        rule_selection: installed_rule_selection(&valid),
     })
+}
+
+pub(crate) fn validate_installed_body(
+    mut body: Map<String, Value>,
+    row_name: &str,
+    name_source: NameSource,
+) -> Result<AgentDefinitionBody, Vec<ValidationIssue>> {
+    let row_name = Value::String(row_name.to_owned());
+    match name_source {
+        NameSource::Row => {
+            body.insert("name".to_owned(), row_name);
+        }
+        NameSource::Body => {
+            body.entry("name").or_insert(row_name);
+        }
+    }
+    AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+}
+
+pub(crate) fn installed_rule_selection(definition: &AgentDefinitionBody) -> RuleSelection {
+    let body = definition.normalized();
+    let workflows = &body["workflows"];
+    RuleSelection {
+        name: body["name"].as_str().unwrap_or_default().to_owned(),
+        rules: strings(&workflows["rules"]),
+        include: strings(&workflows["rule_selectors"]["include"]),
+        exclude: strings(&workflows["rule_selectors"]["exclude"]),
+    }
 }
 
 fn strings(value: &Value) -> Vec<String> {

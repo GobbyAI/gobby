@@ -11,7 +11,10 @@ use gobby_runtime::pystr::{isspace, lower, strip};
 use serde_json::{Map, Value, json};
 
 use super::candidates::{Attempt, py_str};
-use super::generation::{GenerationError, GenerationFormat, TextGenerationRequest, TextResult};
+use super::generation::{
+    GenerationError, GenerationFailure, GenerationFormat, JsonExhaustionKind,
+    TextGenerationRequest, TextResult,
+};
 use super::images::{PreparedImage, prepare_image_inputs};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationEndpoint};
@@ -54,8 +57,8 @@ const CLOUD_MODEL_ALIASES: [&str; 12] = [
 ];
 const VLLM_AUTO_MODEL: &str = "auto";
 
-fn failed(message: &str) -> GenerationError {
-    GenerationError::Failed(message.to_owned())
+fn failed(message: &str) -> GenerationFailure {
+    GenerationError::Failed(message.to_owned()).into()
 }
 
 /// `LocalLLMProvider.generate_text_result` (llm/local.py:195-217) for one endpoint binding.
@@ -66,7 +69,7 @@ pub(super) async fn generate(
     request: &TextGenerationRequest,
     attempt: &Attempt,
     format: GenerationFormat,
-) -> Result<TextResult, GenerationError> {
+) -> Result<TextResult, GenerationFailure> {
     let init_failure = || {
         GenerationError::Failed(format!(
             "Failed to initialize text_generate adapter for provider {}",
@@ -86,7 +89,7 @@ pub(super) async fn generate(
         .ok_or_else(init_failure)?;
     let protocol = Protocol::of(&endpoint.protocol).ok_or_else(init_failure)?;
     if endpoint.api_base.is_empty() || endpoint.model.is_empty() {
-        return Err(init_failure());
+        return Err(init_failure().into());
     }
     // The key is read here, placed only into sensitive Authorization headers and hashed
     // for the local-context identity, then dropped.
@@ -190,7 +193,7 @@ fn resolve_model(model: Option<&str>, default: &str) -> String {
 
 /// `Authorization: Bearer <key>` for a non-empty key (local_provider_adapters.py:169-173,
 /// agents/local_model.py:76-80), marked sensitive so no formatter prints it.
-fn bearer(key: Option<&str>) -> Result<Option<HeaderValue>, GenerationError> {
+fn bearer(key: Option<&str>) -> Result<Option<HeaderValue>, GenerationFailure> {
     let Some(key) = key.filter(|key| !key.is_empty()) else {
         return Ok(None);
     };
@@ -216,7 +219,7 @@ async fn send(
     headers: HeaderMap,
     body: Bytes,
     timeouts: HostTimeouts,
-) -> Result<HostResponse, GenerationError> {
+) -> Result<HostResponse, GenerationFailure> {
     let request = HostRequest {
         method,
         url,
@@ -224,18 +227,20 @@ async fn send(
         body,
         timeouts,
     };
-    state
-        .host()
-        .send(request)
-        .await
-        .map_err(|error| match error {
-            TransportError::Timeout => failed("Request timed out."),
-            TransportError::Connect(_) => failed("Connection error."),
-            TransportError::Other(_) => failed("Transport error."),
-        })
+    state.host().send(request).await.map_err(|error| {
+        let message = match error {
+            TransportError::Timeout => "Request timed out.",
+            TransportError::Connect(_) => "Connection error.",
+            TransportError::Other(_) => "Transport error.",
+        };
+        GenerationFailure::classified(
+            GenerationError::Failed(message.into()),
+            JsonExhaustionKind::Retryable,
+        )
+    })
 }
 
-fn json_body(payload: &Value) -> Result<Bytes, GenerationError> {
+fn json_body(payload: &Value) -> Result<Bytes, GenerationFailure> {
     serde_json::to_vec(payload)
         .map(Bytes::from)
         .map_err(|_| failed("generation payload did not serialize"))
@@ -243,14 +248,15 @@ fn json_body(payload: &Value) -> Result<Bytes, GenerationError> {
 
 /// A non-2xx status fails the attempt; the response body, which may echo request material,
 /// is never read into any message.
-fn success(response: HostResponse) -> Result<HostResponse, GenerationError> {
+fn success(response: HostResponse) -> Result<HostResponse, GenerationFailure> {
     if response.status.is_success() {
         return Ok(response);
     }
     Err(GenerationError::Failed(format!(
         "endpoint returned HTTP {}",
         response.status.as_u16()
-    )))
+    ))
+    .into())
 }
 
 /// `OpenAICompatibleLocalProviderAdapter.generate_text_result` (:248-295).
@@ -261,7 +267,7 @@ async fn openai_chat(
     chat: &Chat<'_>,
     attempt: &Attempt,
     format: GenerationFormat,
-) -> Result<TextResult, GenerationError> {
+) -> Result<TextResult, GenerationFailure> {
     let user_content = if chat.images.is_empty() {
         json!(chat.prompt)
     } else {
@@ -333,7 +339,7 @@ async fn lmstudio_chat(
     endpoint: &GenerationEndpoint,
     auth: Option<&HeaderValue>,
     chat: &Chat<'_>,
-) -> Result<TextResult, GenerationError> {
+) -> Result<TextResult, GenerationFailure> {
     let input = if chat.images.is_empty() {
         json!(chat.prompt)
     } else {
@@ -372,7 +378,7 @@ async fn ollama_chat(
     state: &AiState,
     endpoint: &GenerationEndpoint,
     chat: &Chat<'_>,
-) -> Result<TextResult, GenerationError> {
+) -> Result<TextResult, GenerationFailure> {
     // `_ollama_chat_payload` (:513-539).
     let mut user = json!({"role": "user", "content": chat.prompt});
     if !chat.images.is_empty() {
@@ -410,7 +416,7 @@ async fn native_chat(
     headers: HeaderMap,
     payload: &Value,
     label: &str,
-) -> Result<Value, GenerationError> {
+) -> Result<Value, GenerationFailure> {
     let response = send(
         state,
         Method::POST,
@@ -423,10 +429,10 @@ async fn native_chat(
     .and_then(success)?;
     match serde_json::from_slice::<Value>(&response.body) {
         Ok(data @ Value::Object(_)) => Ok(data),
-        Ok(_) => Err(GenerationError::Rejected(format!(
-            "{label} returned a non-object response"
-        ))),
-        Err(error) => Err(GenerationError::Rejected(error.to_string())),
+        Ok(_) => {
+            Err(GenerationError::Rejected(format!("{label} returned a non-object response")).into())
+        }
+        Err(error) => Err(GenerationError::Rejected(error.to_string()).into()),
     }
 }
 
@@ -499,7 +505,7 @@ fn origin(api_base: &str) -> String {
 }
 
 /// `_vllm_origin` (providers/capabilities/local_context_vllm.py:52-60).
-fn vllm_origin(api_base: &str) -> String {
+pub(crate) fn vllm_origin(api_base: &str) -> String {
     let base = strip(api_base).trim_end_matches('/');
     match base.strip_suffix("/v1") {
         Some(base) => base.trim_end_matches('/').to_owned(),
@@ -514,7 +520,7 @@ async fn served_model(
     api_base: &str,
     auth: Option<&HeaderValue>,
     requested: &str,
-) -> Result<String, GenerationError> {
+) -> Result<String, GenerationFailure> {
     let url = format!("{}/v1/models", vllm_origin(api_base));
     let response = send(
         state,

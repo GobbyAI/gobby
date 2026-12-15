@@ -43,6 +43,10 @@ mod project_fence;
 #[path = "project_metadata.rs"]
 mod project_metadata;
 
+#[cfg(windows)]
+#[path = "project_metadata_windows.rs"]
+mod project_metadata_windows;
+
 #[path = "public_boundary.rs"]
 mod public_boundary;
 
