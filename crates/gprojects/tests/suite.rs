@@ -35,6 +35,9 @@ mod project_checkouts;
 #[path = "project_reads.rs"]
 mod project_reads;
 #[cfg(unix)]
+#[path = "project_recovery.rs"]
+mod project_recovery;
+#[cfg(unix)]
 #[path = "project_updates.rs"]
 mod project_updates;
 #[path = "user_document.rs"]

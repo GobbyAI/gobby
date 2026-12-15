@@ -9,6 +9,8 @@ mod metadata_lock;
 mod read;
 mod repository;
 mod update;
+#[cfg(unix)]
+pub mod update_recovery;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
 
