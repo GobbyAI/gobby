@@ -482,7 +482,9 @@ const DECISION_ORIGIN: &str = "http://127.0.0.1:9";
 
 struct DecisionReplay {
     requests: Mutex<Vec<Value>>,
+    budgets: Mutex<Vec<(Duration, Duration)>>,
     response: Value,
+    response_delay: Duration,
 }
 
 impl AiHost for DecisionReplay {
@@ -498,6 +500,13 @@ impl AiHost for DecisionReplay {
                 "content_type": request.headers["content-type"].to_str().expect("JSON content type"),
                 "body": serde_json::from_slice::<Value>(&request.body).expect("decision request JSON"),
             }));
+            self.budgets
+                .lock()
+                .expect("recorded budgets")
+                .push((request.timeouts.connect, request.timeouts.read));
+            if !self.response_delay.is_zero() {
+                tokio::time::sleep(self.response_delay).await;
+            }
             Ok(HostResponse {
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
@@ -563,8 +572,9 @@ fn decision_mcp_result(reply: &str) -> Value {
     response["result"].take()
 }
 
-#[tokio::test]
-async fn explicitly_bound_decisions_replay_the_recorded_answer() {
+async fn configured_decision_replay(
+    response_delay: Duration,
+) -> (Gateway, Arc<DecisionReplay>, Value) {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/catalog_ai_decisions_noul.json"
@@ -581,6 +591,8 @@ async fn explicitly_bound_decisions_replay_the_recorded_answer() {
         .clone();
     active_values.retain(|key, _| key.starts_with("ai.decisions."));
     active_values.insert("ai.decisions.api_base".into(), json!(DECISION_ORIGIN));
+    active_values.insert("ai.decisions.timeout_seconds".into(), json!(2));
+    active_values.insert("ai.decisions.failure_cooldown_seconds".into(), json!(60));
     let document = serde_json::from_value(json!({
         "active_values": active_values,
         "active_bindings": {},
@@ -603,10 +615,18 @@ async fn explicitly_bound_decisions_replay_the_recorded_answer() {
     );
     let host = Arc::new(DecisionReplay {
         requests: Mutex::new(Vec::new()),
+        budgets: Mutex::new(Vec::new()),
         response: group["loopback_fakes"]["decision"]["replies"][0]["body"].clone(),
+        response_delay,
     });
     let ai = decision_replay_state(Some(config), &host);
     let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+    (gateway, host, recording)
+}
+
+#[tokio::test]
+async fn explicitly_bound_decisions_replay_the_recorded_answer() {
+    let (gateway, host, recording) = configured_decision_replay(Duration::ZERO).await;
 
     let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
     let result = decision_mcp_result(&reply);
@@ -632,6 +652,32 @@ async fn explicitly_bound_decisions_replay_the_recorded_answer() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn decisions_caller_timeout_caps_the_endpoint_without_opening_cooldown() {
+    let (gateway, host, recording) = configured_decision_replay(Duration::from_millis(1500)).await;
+    let mut invocation = recording.clone();
+    invocation["invocation"]["arguments"]["timeout_seconds"] = json!(1);
+
+    let short = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+    let result = decision_mcp_result(&short);
+    assert_eq!(result["isError"], true, "{short}");
+    assert!(short.contains("no answer within 1s"), "{short}");
+
+    let default = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    assert_eq!(decision_mcp_result(&default)["isError"], false, "{default}");
+
+    invocation["invocation"]["arguments"]["timeout_seconds"] = json!(3);
+    let wider = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+    assert_eq!(decision_mcp_result(&wider)["isError"], false, "{wider}");
+
+    let short = Duration::from_secs(1);
+    let endpoint = Duration::from_secs(2);
+    assert_eq!(
+        *host.budgets.lock().expect("observed decision budgets"),
+        [(short, short), (endpoint, endpoint), (endpoint, endpoint)],
+    );
+}
+
 #[tokio::test]
 async fn decisions_replay_unconfigured_without_dialing() {
     let recording = decision_capture(include_str!(concat!(
@@ -640,7 +686,9 @@ async fn decisions_replay_unconfigured_without_dialing() {
     )));
     let host = Arc::new(DecisionReplay {
         requests: Mutex::new(Vec::new()),
+        budgets: Mutex::new(Vec::new()),
         response: Value::Null,
+        response_delay: Duration::ZERO,
     });
     let ai = decision_replay_state(None, &host);
     let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;

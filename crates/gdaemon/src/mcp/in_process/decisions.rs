@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 struct EvaluateArgs {
     state: Map<String, Value>,
     questions: Map<String, Value>,
+    #[serde(rename = "timeout_seconds")]
+    _timeout_seconds: Option<Value>,
 }
 
 /// The decision tools for explicit registration by their owning activation.
