@@ -80,19 +80,73 @@ struct Author<'a> {
 /// Why an append wrote nothing.
 #[derive(Debug)]
 enum AppendError {
-    /// Test-only seam until the append lands.
-    Unimplemented,
+    MissingTask,
+    DifferentEvidence,
+    History(crate::detail::ReadError),
+    Database(tokio_postgres::Error),
 }
 
 impl std::fmt::Display for AppendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unimplemented => formatter.write_str("attestation append is not implemented"),
+            Self::MissingTask => formatter.write_str("attestation task does not exist"),
+            Self::DifferentEvidence => {
+                formatter.write_str("idempotency key already names different evidence")
+            }
+            Self::History(error) => error.fmt(formatter),
+            Self::Database(error) => error.fmt(formatter),
         }
     }
 }
 
-impl std::error::Error for AppendError {}
+impl std::error::Error for AppendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::MissingTask | Self::DifferentEvidence => None,
+            Self::History(error) => Some(error),
+            Self::Database(error) => Some(error),
+        }
+    }
+}
+
+impl From<crate::detail::ReadError> for AppendError {
+    fn from(error: crate::detail::ReadError) -> Self {
+        Self::History(error)
+    }
+}
+
+impl From<tokio_postgres::Error> for AppendError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// The submission fields, with the defaults a stored record carries.
+fn submission_fields() -> [(&'static str, Value); 7] {
+    [
+        ("kind", Value::Null),
+        ("result", Value::Null),
+        ("summary", Value::Null),
+        ("evidence", json!({})),
+        ("reference", Value::Null),
+        ("supersedes_id", Value::Null),
+        ("idempotency_key", Value::Null),
+    ]
+}
+
+/// The submission as the history materializes it, so comparison, insertion and the returned
+/// record share one representation.
+fn canonical_submission(mut submission: Map<String, Value>) -> Map<String, Value> {
+    for (key, default) in submission_fields() {
+        submission.entry(key).or_insert(default);
+    }
+    submission
+}
+
+/// The submission fields a keyed replay compares.
+fn submitted_content(record: &Map<String, Value>) -> [Value; 7] {
+    submission_fields().map(|(key, default)| record.get(key).cloned().unwrap_or(default))
+}
 
 /// Append `submission` to `task_id`'s evidence in the caller's transaction, holding the task
 /// row lock across the history read, the keyed replay decision, sequence assignment and the
@@ -104,23 +158,50 @@ async fn append_attestation(
     submission: Map<String, Value>,
     recorded_at: DateTime<Utc>,
 ) -> Result<(Value, bool), AppendError> {
-    let Author {
-        session_id,
-        definition,
-        definition_hash,
-        capabilities,
-    } = author;
-    let _ = (
-        tx,
+    tx.query_opt("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", &[&task_id])
+        .await?
+        .ok_or(AppendError::MissingTask)?;
+    let submission = canonical_submission(submission);
+    let history = attestation_history(tx, &task_id.to_string()).await?;
+    if let Some(key) = submission
+        .get("idempotency_key")
+        .filter(|key| !key.is_null())
+    {
+        let keyed = history.iter().find(|record| {
+            record["session_id"] == author.session_id && &record["idempotency_key"] == key
+        });
+        if let Some(original) = keyed {
+            // Value equality keeps JSON types (`1` is not `true`) and ignores object key order.
+            let same = original
+                .as_object()
+                .is_some_and(|stored| submitted_content(stored) == submitted_content(&submission));
+            return if same {
+                Ok((original.clone(), false))
+            } else {
+                Err(AppendError::DifferentEvidence)
+            };
+        }
+    }
+    let sequence = history
+        .last()
+        .and_then(|record| record["sequence"].as_i64())
+        .map_or(1, |last| last + 1);
+    let mut row = AttestationRow {
+        id: Uuid::new_v4(),
         task_id,
-        session_id,
-        definition,
-        definition_hash,
-        capabilities,
-        submission,
+        session_id: author.session_id,
+        body: Value::Null,
         recorded_at,
+    };
+    row.prepare_body(
+        submission,
+        sequence,
+        author.definition,
+        author.definition_hash,
+        author.capabilities,
     );
-    Err(AppendError::Unimplemented)
+    persist_attestation(tx, &row).await?;
+    Ok((row.body, true))
 }
 
 mod tests {
@@ -591,6 +672,47 @@ mod tests {
                 crate::detail::attestations(&client, ROOT).await?,
                 vec![first, second]
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_materializes_omitted_fields_like_the_history() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let mut omitted = submission(json!({}), Some("default-key"))?;
+            omitted.remove("evidence");
+            omitted.remove("reference");
+            let tx = client.transaction().await?;
+            let (fresh, created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                omitted,
+                at("2026-02-01T12:00:00Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            assert!(created);
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![fresh.clone()],
+                "a fresh record is returned as the history stores it"
+            );
+
+            let tx = client.transaction().await?;
+            // The explicit defaults name the same evidence as the omitted fields.
+            let (replayed, created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({}), Some("default-key"))?,
+                at("2026-02-01T13:00:00Z")?,
+            )
+            .await?;
+            tx.commit().await?;
+            assert!(!created, "a replay creates nothing");
+            assert_eq!(replayed, fresh);
             Ok(())
         })
     }
