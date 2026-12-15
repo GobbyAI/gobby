@@ -238,7 +238,7 @@ fn assert_provider_requests(
     assert_eq!(
         actual,
         expected_requests(recording),
-        "one request per endpoint"
+        "provider requests match the recording"
     );
 }
 
@@ -396,4 +396,44 @@ async fn decision_invalid_answers_match_recorded_contract() {
         result, recording["response"],
         "report the specific validation failure for the invalid answer"
     );
+}
+
+#[tokio::test]
+async fn decision_retries_http_429_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_retry_429.json"
+    ))
+    .expect("v3 HTTP 429 retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_retries_http_503_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_retry_503.json"
+    ))
+    .expect("v3 HTTP 503 retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_does_not_retry_http_400() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_nonretry_400.json"
+    ))
+    .expect("v3 HTTP 400 non-retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_does_not_retry_http_413() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_nonretry_413.json"
+    ))
+    .expect("v3 HTTP 413 non-retry recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
 }
