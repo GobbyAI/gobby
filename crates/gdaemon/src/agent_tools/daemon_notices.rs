@@ -18,37 +18,44 @@ use crate::lifecycle::worker_ops::WorkerOps;
 #[cfg(test)]
 mod selection_tests;
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum DaemonNoticeMode {
+/// Notice delivery available at the selected activation stage.
+#[derive(Clone, Copy, Debug)]
+pub enum DaemonNoticeMode {
     Legacy,
     MailboxWithWorkerWake,
     MailboxWithNativeWake,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum DaemonNoticeEvent {
+/// Lifecycle point that owns one daemon announcement.
+#[derive(Clone, Copy, Debug)]
+pub enum DaemonNoticeEvent {
     Hold { worker_stopping: bool },
     BackAfterHealthyAdmission,
 }
 
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-enum DaemonNoticeRoute {
+/// The sole route that persists and attempts to wake recipients of a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonNoticeRoute {
     PythonShutdown,
     WorkerOperation,
     MailboxWithWorkerWake,
     MailboxWithNativeWake,
 }
 
-#[cfg(test)]
-fn select_daemon_notice(_mode: DaemonNoticeMode, event: DaemonNoticeEvent) -> DaemonNoticeRoute {
-    match event {
-        DaemonNoticeEvent::Hold {
-            worker_stopping: true,
-        } => DaemonNoticeRoute::PythonShutdown,
-        _ => DaemonNoticeRoute::WorkerOperation,
+/// Select HOLD and BACK together so activation assigns each notice one producer.
+/// Before native wake, a stopping worker sends HOLD from its existing shutdown
+/// sequence. The stop fence has already closed its operation channel.
+pub fn select_daemon_notice(mode: DaemonNoticeMode, event: DaemonNoticeEvent) -> DaemonNoticeRoute {
+    match (mode, event) {
+        (
+            DaemonNoticeMode::Legacy | DaemonNoticeMode::MailboxWithWorkerWake,
+            DaemonNoticeEvent::Hold {
+                worker_stopping: true,
+            },
+        ) => DaemonNoticeRoute::PythonShutdown,
+        (DaemonNoticeMode::Legacy, _) => DaemonNoticeRoute::WorkerOperation,
+        (DaemonNoticeMode::MailboxWithWorkerWake, _) => DaemonNoticeRoute::MailboxWithWorkerWake,
+        (DaemonNoticeMode::MailboxWithNativeWake, _) => DaemonNoticeRoute::MailboxWithNativeWake,
     }
 }
 
