@@ -182,6 +182,22 @@ async fn lock_global(
     .transpose()
 }
 
+/// Match Python's transaction guard across global and project definitions.
+pub(crate) async fn lock_agent_definition_names<'a>(
+    txn: &Transaction<'_>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), TransactionError> {
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let key = format!("agent_definitions:name:{name}");
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+            .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn publish(
     pool: &Pool,
     template: Template<'_>,
@@ -194,6 +210,7 @@ async fn reconcile(
     txn: &Transaction<'_>,
     mut template: Template<'_>,
 ) -> Result<Publication, StoreError> {
+    lock_agent_definition_names(txn, [template.name]).await?;
     let mut existing = lock_global(txn, template.name, false).await?;
     let mut changed = existing.is_none();
     let mut refresh_description = false;
