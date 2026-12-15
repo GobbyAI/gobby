@@ -55,3 +55,7 @@ path = "tests/maintenance.rs"
 [[test]]
 name = "graph_writes"
 path = "tests/graph_writes.rs"
+
+[[test]]
+name = "clustering"
+path = "tests/clustering.rs"
