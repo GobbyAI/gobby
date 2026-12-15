@@ -436,46 +436,45 @@ async fn seed(pool: &Pool, row: &Value) -> Result<()> {
     let external = row["payload"][session_key]
         .as_str()
         .context("recorded session")?;
-    let client = pool.get().await?;
-    client.execute(
-        "INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'replay@example.invalid', 'Replay', 'unused')",
-        &[&user],
-    ).await?;
-    client
-        .execute(
+    pool.transaction(None, async |txn| -> Result<()> {
+        txn.execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'replay@example.invalid', 'Replay', 'unused')",
+            &[&user],
+        ).await?;
+        txn.execute(
             "INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)",
             &[&HUB, &FOREIGN_MACHINE, &user],
         )
         .await?;
-    client
-        .execute(
+        txn.execute(
             "INSERT INTO projects (id, name) VALUES ($1, 'recorded-hook')",
             &[&PROJECT],
         )
         .await?;
-    // Seed the session state produced by the two recorded setup deliveries.
-    for (id, machine, external) in [
-        (LOCAL_SESSION, HUB, external),
-        (FOREIGN_SESSION, FOREIGN_MACHINE, FOREIGN_EXTERNAL),
-    ] {
-        client.execute(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES ($1, $2, $3, $4, $5, 'active')",
-            &[&id, &external, &machine, &source, &PROJECT],
+        // Seed the session state produced by the two recorded setup deliveries.
+        for (id, machine, external) in [
+            (LOCAL_SESSION, HUB, external),
+            (FOREIGN_SESSION, FOREIGN_MACHINE, FOREIGN_EXTERNAL),
+        ] {
+            txn.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES ($1, $2, $3, $4, $5, 'active')",
+                &[&id, &external, &machine, &source, &PROJECT],
+            ).await?;
+        }
+        let Some(rules) = row.get("rules") else {
+            return Ok(());
+        };
+        let mut body = rules[0].as_object().context("recorded rule")?.clone();
+        let name = body.remove("name").context("recorded rule name")?;
+        let priority: i32 =
+            serde_json::from_value(body.remove("priority").context("recorded rule priority")?)?;
+        txn.execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
+             VALUES ($1, $2, $3, $4, true, '[\"default\"]'::jsonb, $5)",
+            &[&Uuid::from_u128(307), &name.as_str().context("rule name text")?, &priority, &Value::Object(body), &PROJECT],
         ).await?;
-    }
-    let Some(rules) = row.get("rules") else {
-        return Ok(());
-    };
-    let mut body = rules[0].as_object().context("recorded rule")?.clone();
-    let name = body.remove("name").context("recorded rule name")?;
-    let priority: i32 =
-        serde_json::from_value(body.remove("priority").context("recorded rule priority")?)?;
-    client.execute(
-        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
-         VALUES ($1, $2, $3, $4, true, '[\"default\"]'::jsonb, $5)",
-        &[&Uuid::from_u128(307), &name.as_str().context("rule name text")?, &priority, &Value::Object(body), &PROJECT],
-    ).await?;
-    Ok(())
+        Ok(())
+    }).await
 }
 
 fn normalized_event(
@@ -965,21 +964,23 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
         // Give the seeded session a current managed run and replay older envelopes.
         let run = Uuid::from_u128(0x56000000_0000_4000_8000_000000000001);
         let stale_run = Uuid::from_u128(0x56000000_0000_4000_8000_000000000002);
-        let client = composition.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
-             VALUES ($1, $2, $3, 'claude', 'synthetic')",
-                &[&run, &HUB, &LOCAL_SESSION],
-            )
+        composition
+            .pool
+            .transaction(None, async |txn| -> Result<()> {
+                txn.execute(
+                    "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
+                     VALUES ($1, $2, $3, 'claude', 'synthetic')",
+                    &[&run, &HUB, &LOCAL_SESSION],
+                )
+                .await?;
+                txn.execute(
+                    "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                    &[&run, &LOCAL_SESSION],
+                )
+                .await?;
+                Ok(())
+            })
             .await?;
-        client
-            .execute(
-                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
-                &[&run, &LOCAL_SESSION],
-            )
-            .await?;
-        drop(client);
 
         for row in [stop, end] {
             let mut payload = row["payload"].clone();
