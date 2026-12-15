@@ -18,6 +18,7 @@ mod serving_owner {
         postgres_pool::{Pool, PoolSettings},
         route_family::BoxFut,
         schema::SchemaRunner,
+        write_fence::WriteFence,
     };
     use gobby_test_support::{
         database::start_run_database,
@@ -39,7 +40,7 @@ mod serving_owner {
         let _: fn(
             &ServingRegistration,
             &Registry,
-            &gobby_core::write_fence::WriteFence,
+            &WriteFence,
         ) -> Result<(), crate::periodic::registry::BindRefused> = ServingRegistration::bind;
     }
 
@@ -107,12 +108,33 @@ mod serving_owner {
         runtime.block_on(test(pool, Uuid::new_v4()));
     }
 
-    fn owner(pool: &Arc<Pool>, id: Uuid) -> Arc<ServingOwner> {
+    const DEPLOYMENT: &str = "daemon-serving-fixture";
+
+    async fn arm_fence(pool: &Pool, epoch: i64) -> WriteFence {
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, $2, 'fixture') ON CONFLICT (deployment_token) DO UPDATE
+                 SET fencing_epoch = EXCLUDED.fencing_epoch",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .await
+            .unwrap();
+        let fence = WriteFence::new(DEPLOYMENT, epoch);
+        pool.rebind_fence(fence.clone());
+        fence
+    }
+
+    async fn owner(pool: &Arc<Pool>, id: Uuid) -> Arc<ServingOwner> {
+        let fence = arm_fence(pool, 1).await;
         Arc::new(ServingOwner::new(
             EmbeddingGenerationState::new(Arc::clone(pool)),
             id,
             FAMILY_STOP_BUDGET,
             Arc::new(NativeConsumer),
+            pool.capture_fence_for(&fence).unwrap(),
         ))
     }
 
@@ -154,7 +176,7 @@ mod serving_owner {
     #[test]
     fn daemon_serving_owner_starts_once_and_stops_with_generation() {
         with_hub(async |pool, id| {
-            let owner = owner(&pool, id);
+            let owner = owner(&pool, id).await;
             let registry = registry();
             bind(&registry, Some(Arc::clone(&owner))).unwrap();
             assert_eq!(registry.bound_natives().len(), 1);
@@ -206,7 +228,7 @@ mod serving_owner {
             dormant.lease_lost().await;
             assert!(acknowledged_at(&pool, id).await.is_none());
 
-            let owner = owner(&pool, id);
+            let owner = owner(&pool, id).await;
             let enabled_registry = registry();
             bind(&enabled_registry, Some(Arc::clone(&owner))).unwrap();
             let active = periodic::start(
@@ -230,12 +252,17 @@ mod serving_owner {
     #[test]
     fn successive_daemon_serving_leases_share_one_acknowledgement() {
         with_hub(async |pool, id| {
-            for _ in 0..2 {
+            for epoch in [1_i64, 2] {
+                let fence = arm_fence(&pool, epoch).await;
                 let consumer = Arc::new(ServingConsumer::new(Arc::new(NativeConsumer)));
                 let registration =
                     ServingRegistration::new(Arc::clone(&pool), Arc::clone(&consumer), id);
                 let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
-                registration.bind(&registry).unwrap();
+                registration
+                    .bind(&registry, &WriteFence::new(DEPLOYMENT, epoch + 1))
+                    .unwrap();
+                assert!(registry.bound_natives().is_empty());
+                registration.bind(&registry, &fence).unwrap();
                 let driver =
                     periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
                         .expect("start the R4 driver");

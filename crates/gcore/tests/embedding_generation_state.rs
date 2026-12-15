@@ -11,8 +11,9 @@ use gobby_core::{
         managed_projection_targets,
     },
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, TransactionError},
     schema::SchemaRunner,
+    write_fence::{StaleAuthority, WriteFence},
 };
 use gobby_test_support::{
     database::start_run_database,
@@ -401,6 +402,80 @@ fn serving_lease_requires_catch_up_and_fences_on_loss() {
         expire_ack(pool, id).await;
         assert!(matches!(successor.renew().await, Err(Error::LeaseLost)));
         assert!(successor.assert_serving().is_err());
+    });
+}
+
+#[test]
+fn superseded_serving_owner_cannot_write_acknowledgements() {
+    with_state(async |pool, state| {
+        let id = Uuid::new_v4();
+        let serving = binding("same-generation", 8, 7);
+        let token = "embedding-serving-fixture";
+        let database = pool.get().await.unwrap();
+        database
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&token],
+            )
+            .await
+            .unwrap();
+        let old_fence = WriteFence::new(token, 1);
+        pool.rebind_fence(old_fence.clone());
+        let old_authority = pool.capture_fence_for(&old_fence).unwrap();
+        let old = state
+            .prepare_serving_lease(id, &serving, LEASE_DURATION, 7)
+            .with_write_fence(old_authority.clone())
+            .unwrap();
+        old.activate().await.unwrap();
+        let old_pending = state
+            .prepare_serving_lease(id, &serving, LEASE_DURATION, 7)
+            .with_write_fence(old_authority)
+            .unwrap();
+
+        database
+            .execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                &[&token],
+            )
+            .await
+            .unwrap();
+        let successor_fence = WriteFence::new(token, 2);
+        pool.rebind_fence(successor_fence.clone());
+        let successor = state
+            .prepare_serving_lease(id, &serving, LEASE_DURATION, 7)
+            .with_write_fence(pool.capture_fence_for(&successor_fence).unwrap())
+            .unwrap();
+        successor.activate().await.unwrap();
+        successor.renew().await.unwrap();
+
+        let acknowledgement = async || {
+            database
+                .query_one(
+                    "SELECT to_jsonb(ack)::text FROM embedding_generation_acks AS ack
+                     WHERE daemon_instance_id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        };
+        let before = acknowledgement().await;
+        let assert_stale = |result: Result<(), Error>| {
+            assert!(matches!(
+                result,
+                Err(Error::Storage(TransactionError::Stale(StaleAuthority {
+                    expected: Some(1),
+                    found: Some(2),
+                })))
+            ));
+        };
+        assert_stale(old_pending.activate().await);
+        assert_eq!(acknowledgement().await, before);
+        assert_stale(old.renew().await);
+        assert_eq!(acknowledgement().await, before);
+        assert!(matches!(old.assert_serving(), Err(Error::LeaseLost)));
+        successor.assert_serving().unwrap();
     });
 }
 

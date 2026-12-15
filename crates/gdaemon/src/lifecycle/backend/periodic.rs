@@ -141,7 +141,7 @@ fn daemon_lease(
 ) -> (Arc<Registry>, AdmissionDeps) {
     let groups = |native_cron| {
         let mut groups = CronRuntime::group_specs(native_cron);
-        if embedding.is_some() {
+        if embedding.is_some() && fence.is_some() {
             groups.push(ServingRegistration::group());
         }
         groups
@@ -198,7 +198,8 @@ fn daemon_lease(
     );
     if deps.hub
         && let Some(embedding) = embedding
-        && let Err(error) = embedding.bind(&registry)
+        && let Some(fence) = fence
+        && let Err(error) = embedding.bind(&registry, fence)
     {
         tracing::warn!(target: "gobby.lifecycle", ?error, "embedding serving native unbound");
     }

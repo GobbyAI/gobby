@@ -10,8 +10,9 @@ use gobby_core::{
         EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
         EmbeddingServingLease, EmbeddingServingSlot, ServingGeneration,
     },
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool},
     route_family::BoxFut,
+    write_fence::WriteFence,
 };
 use tokio::{
     sync::watch,
@@ -90,12 +91,19 @@ impl ServingRegistration {
         group(LEASE_DURATION / 3)
     }
 
-    pub(crate) fn bind(&self, registry: &Registry) -> Result<(), BindRefused> {
+    pub(crate) fn bind(&self, registry: &Registry, fence: &WriteFence) -> Result<(), BindRefused> {
+        let Some(authority) = self.pool.capture_fence_for(fence) else {
+            tracing::warn!(
+                "embedding serving native unbound: serve pool has no matching write fence"
+            );
+            return Ok(());
+        };
         let owner = Arc::new(ServingOwner::new(
             EmbeddingGenerationState::new(Arc::clone(&self.pool)),
             self.daemon_id,
             LEASE_DURATION,
             Arc::clone(&self.consumer.source),
+            authority,
         ));
         bind(registry, Some(Arc::clone(&owner)))?;
         let previous = {
@@ -115,6 +123,7 @@ impl ServingRegistration {
 
 pub(crate) struct ServingOwner {
     state: EmbeddingGenerationState,
+    authority: FenceCapture,
     daemon_id: Uuid,
     duration: Duration,
     source: Arc<dyn ServingSource>,
@@ -136,9 +145,11 @@ impl ServingOwner {
         daemon_id: Uuid,
         duration: Duration,
         source: Arc<dyn ServingSource>,
+        authority: FenceCapture,
     ) -> Self {
         Self {
             state,
+            authority,
             daemon_id,
             duration,
             source,
@@ -181,12 +192,16 @@ impl ServingOwner {
                 return Err(Error::StaleRetarget);
             }
         }
-        let lease = Arc::new(self.state.prepare_serving_lease(
-            self.daemon_id,
-            &binding,
-            self.duration,
-            binding.caught_up_watermark,
-        ));
+        let lease = Arc::new(
+            self.state
+                .prepare_serving_lease(
+                    self.daemon_id,
+                    &binding,
+                    self.duration,
+                    binding.caught_up_watermark,
+                )
+                .with_write_fence(self.authority.clone())?,
+        );
         lease.activate().await?;
         self.slot.publish_retarget(capture, binding, lease)
     }

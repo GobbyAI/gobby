@@ -6,7 +6,7 @@ use std::{
 use uuid::Uuid;
 
 use super::{EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding};
-use crate::postgres_pool::TransactionError;
+use crate::postgres_pool::{FenceCapture, Transaction, TransactionError};
 
 // Same conservative margin as the Python lease.
 const MAX_DEADLINE_MARGIN: Duration = Duration::from_secs(3);
@@ -21,6 +21,7 @@ enum LeaseStatus {
 /// A single serving acknowledgement and a conservative local deadline.
 pub struct EmbeddingServingLease {
     state: EmbeddingGenerationState,
+    authority: Option<FenceCapture>,
     daemon_instance_id: Uuid,
     generation: String,
     revision: i64,
@@ -41,6 +42,7 @@ impl EmbeddingGenerationState {
     ) -> EmbeddingServingLease {
         EmbeddingServingLease {
             state: self.clone(),
+            authority: None,
             daemon_instance_id,
             generation: binding.generation.clone(),
             revision: binding.revision,
@@ -74,6 +76,15 @@ impl EmbeddingGenerationState {
 }
 
 impl EmbeddingServingLease {
+    /// Keeps the daemon's admitted write authority for this acknowledgement's lifetime.
+    pub fn with_write_fence(mut self, authority: FenceCapture) -> Result<Self, Error> {
+        if !authority.is_armed_for(&self.state.pool) {
+            return Err(TransactionError::Unfenced.into());
+        }
+        self.authority = Some(authority);
+        Ok(self)
+    }
+
     /// Record a new acknowledgement only after proving catch-up.
     pub async fn activate(&self) -> Result<(), Error> {
         let _write = self.write.lock().await;
@@ -89,12 +100,8 @@ impl EmbeddingServingLease {
 
         let deadline = self.next_deadline()?;
         let updated = self
-            .state
-            .pool
-            .transaction::<_, TransactionError, _>(None, async |transaction| {
-                transaction
-                    .execute(
-                        "INSERT INTO embedding_generation_acks (
+            .write_acknowledgement(
+                "INSERT INTO embedding_generation_acks (
                              daemon_instance_id, generation, committed_revision, acknowledged,
                              lease_expires_at, updated_at
                          ) VALUES ($1, $2, $3, TRUE,
@@ -111,15 +118,7 @@ impl EmbeddingServingLease {
                             OR (embedding_generation_acks.committed_revision
                                     = EXCLUDED.committed_revision
                                 AND embedding_generation_acks.generation = EXCLUDED.generation)",
-                        &[
-                            &self.daemon_instance_id,
-                            &self.generation,
-                            &self.revision,
-                            &self.duration.as_secs_f64(),
-                        ],
-                    )
-                    .await
-            })
+            )
             .await?;
         self.finish_write(deadline, updated, false)
     }
@@ -130,34 +129,52 @@ impl EmbeddingServingLease {
         self.assert_serving()?;
         let deadline = self.next_deadline()?;
         let updated = self
-            .state
-            .pool
-            .transaction::<_, TransactionError, _>(None, async |transaction| {
-                transaction
-                    .execute(
-                        "UPDATE embedding_generation_acks
+            .write_acknowledgement(
+                "UPDATE embedding_generation_acks
                          SET lease_expires_at =
                                  CURRENT_TIMESTAMP + ($4::float8 * INTERVAL '1 second'),
                              updated_at = CURRENT_TIMESTAMP
                          WHERE daemon_instance_id = $1 AND generation = $2
                            AND committed_revision = $3 AND acknowledged IS TRUE
                            AND lease_expires_at > CURRENT_TIMESTAMP",
-                        &[
-                            &self.daemon_instance_id,
-                            &self.generation,
-                            &self.revision,
-                            &self.duration.as_secs_f64(),
-                        ],
-                    )
-                    .await
-            })
+            )
             .await;
         match updated {
             Ok(updated) => self.finish_write(deadline, updated, true),
+            Err(error @ TransactionError::Stale(_)) if self.authority.is_some() => {
+                self.fence();
+                Err(error.into())
+            }
             Err(error) => {
                 self.assert_serving()?;
                 Err(Error::LeaseRenewTransient(error))
             }
+        }
+    }
+
+    async fn write_acknowledgement(&self, sql: &str) -> Result<u64, TransactionError> {
+        let pool = &self.state.pool;
+        let write = async |transaction: &Transaction<'_>| {
+            transaction
+                .execute(
+                    sql,
+                    &[
+                        &self.daemon_instance_id,
+                        &self.generation,
+                        &self.revision,
+                        &self.duration.as_secs_f64(),
+                    ],
+                )
+                .await
+        };
+        match &self.authority {
+            Some(authority) => {
+                authority
+                    .clone()
+                    .scope(pool.fenced_transaction(None, write))
+                    .await
+            }
+            None => pool.transaction(None, write).await,
         }
     }
 
