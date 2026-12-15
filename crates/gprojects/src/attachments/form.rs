@@ -14,6 +14,11 @@ use axum::body::{Body, HttpBody as _};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 
+use gobby_core::route_family::multipart::{
+    MultipartConsumer, MultipartError, MultipartLimits, MultipartReader, PartHeaders, decode,
+    options,
+};
+
 use crate::user_document::{Refused, blocking};
 
 const MAX_FILES: usize = 1000;
@@ -97,7 +102,7 @@ impl Parser {
     /// An unfinished multipart part is dropped, and the body's end is not an error.
     fn finish(self) -> Result<Form, Refused> {
         match self {
-            Self::Multipart(parser) => Ok(parser.form),
+            Self::Multipart(parser) => Ok(parser.reader.into_consumer().form),
             Self::Urlencoded(mut parser) => {
                 parser.end_field()?;
                 Ok(Form::default())
@@ -148,21 +153,10 @@ impl Urlencoded {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Start,
-    /// A body that begins with a line break is skipped up to its first `-`.
-    Preamble,
-    Boundary,
-    Headers,
-    Data,
-    /// Everything after the closing boundary is ignored.
-    End,
-}
-
 /// The part being read.
 struct Part {
     name: String,
+    utf8: bool,
     size: u64,
     content: Content,
 }
@@ -207,167 +201,56 @@ fn spool_failed(error: std::io::Error) -> Refused {
 }
 
 struct Multipart {
-    /// The line break, the two hyphens and the boundary.
-    delimiter: Vec<u8>,
-    utf8: bool,
-    state: State,
-    /// Received bytes. Those before `at` are consumed.
-    buffer: Vec<u8>,
-    at: usize,
-    files: usize,
-    fields: usize,
-    headers: usize,
-    disposition: Vec<u8>,
-    content_type: Option<Vec<u8>>,
-    part: Option<Part>,
-    form: Form,
+    reader: MultipartReader<AttachmentParts>,
 }
 
 impl Multipart {
     fn new(parameters: &HashMap<Vec<u8>, Vec<u8>>) -> Result<Self, Refused> {
-        let boundary = parameters
-            .get(&b"boundary"[..])
-            .ok_or_else(|| refuse("Missing boundary in multipart."))?;
-        if boundary.len() > MAX_BOUNDARY_BYTES {
-            return Err(invalid());
-        }
-        let utf8 = parameters.get(&b"charset"[..]).is_none_or(|charset| {
-            let charset = charset.to_ascii_lowercase();
-            matches!(charset.as_slice(), b"utf-8" | b"utf8" | b"utf_8")
-        });
-        Ok(Self {
-            delimiter: [b"\r\n--", boundary.as_slice()].concat(),
-            utf8,
-            state: State::Start,
-            buffer: Vec::new(),
-            at: 0,
-            files: 0,
-            fields: 0,
-            headers: 0,
-            disposition: Vec::new(),
-            content_type: None,
-            part: None,
-            form: Form::default(),
-        })
+        let limits = MultipartLimits {
+            boundary_bytes: MAX_BOUNDARY_BYTES,
+            headers: MAX_PART_HEADERS,
+            header_bytes: MAX_HEADER_BYTES,
+        };
+        let reader = MultipartReader::new(parameters, limits, AttachmentParts::default())
+            .map_err(multipart_refusal)?;
+        Ok(Self { reader })
     }
 
     fn push(&mut self, data: &[u8]) -> Result<(), Refused> {
-        self.buffer.extend_from_slice(data);
-        while self.step()? {}
-        self.buffer.drain(..self.at);
-        self.at = 0;
-        Ok(())
+        self.reader.push(data).map_err(multipart_refusal)
     }
+}
 
-    /// Consumes what it can. False once the rest needs more bytes.
-    fn step(&mut self) -> Result<bool, Refused> {
-        match self.state {
-            State::Start => {
-                let Some(first) = self.buffer.get(self.at) else {
-                    return Ok(false);
-                };
-                self.state = if matches!(first, b'\r' | b'\n') {
-                    State::Preamble
-                } else {
-                    State::Boundary
-                };
-                Ok(true)
-            }
-            State::Preamble => {
-                let rest = &self.buffer[self.at..];
-                let hyphen = rest.iter().position(|&byte| byte == b'-');
-                self.at += hyphen.unwrap_or(rest.len());
-                if hyphen.is_some() {
-                    self.state = State::Boundary;
-                }
-                Ok(hyphen.is_some())
-            }
-            State::Boundary => self.opening_boundary(),
-            State::Headers => self.header_line(),
-            State::Data => self.part_data(),
-            State::End => {
-                self.at = self.buffer.len();
-                Ok(false)
-            }
-        }
-    }
-
-    fn opening_boundary(&mut self) -> Result<bool, Refused> {
-        let opening = &self.delimiter[2..];
-        let rest = &self.buffer[self.at..];
-        let seen = rest.len().min(opening.len());
-        if rest[..seen] != opening[..seen] {
-            return Err(invalid());
-        }
-        let after = &rest[seen..rest.len().min(opening.len() + 2)];
-        self.state = match after {
-            b"\r\n" => State::Headers,
-            b"--" => State::End,
-            b"" | b"\r" | b"-" => return Ok(false),
-            _ => return Err(invalid()),
-        };
-        self.at += seen + 2;
-        Ok(true)
-    }
-
-    fn header_line(&mut self) -> Result<bool, Refused> {
-        let rest = &self.buffer[self.at..];
-        match rest {
-            [] | [b'\r'] => return Ok(false),
-            [b'\r', b'\n', ..] => {
-                self.at += 2;
-                self.begin_part()?;
-                self.state = State::Data;
-                return Ok(true);
-            }
-            [b'\r', ..] => return Err(invalid()),
-            _ => {}
-        }
-        if self.headers == MAX_PART_HEADERS {
-            return Err(invalid());
-        }
-        let colon = rest.iter().position(|&byte| byte == b':');
-        let name = &rest[..colon.unwrap_or(rest.len())];
-        if name.is_empty() || !name.iter().all(|&byte| is_token(byte)) {
-            return Err(invalid());
-        }
-        let end = rest.iter().position(|&byte| byte == b'\r');
-        if end.unwrap_or(rest.len()) > MAX_HEADER_BYTES {
-            return Err(invalid());
-        }
-        // A token holds no CR, so a line that ends has its colon.
-        let (Some(colon), Some(end)) = (colon, end) else {
-            return Ok(false);
-        };
-        match rest.get(end + 1) {
-            None => return Ok(false),
-            Some(b'\n') => {}
-            Some(_) => return Err(invalid()),
-        }
-        let value = &rest[colon + 1..end];
-        let spaces = value.iter().take_while(|&&byte| byte == b' ').count();
-        let value = value[spaces..].to_vec();
-        if name.eq_ignore_ascii_case(b"content-disposition") {
-            self.disposition = value;
-        } else if name.eq_ignore_ascii_case(b"content-type") {
-            // Starlette reads a repeated header's first value.
-            self.content_type.get_or_insert(value);
-        }
-        self.headers += 1;
-        self.at += end + 2;
-        Ok(true)
-    }
-
-    /// Opens the part its headers describe.
-    fn begin_part(&mut self) -> Result<(), Refused> {
-        self.headers = 0;
-        let (_, parameters) = options(&std::mem::take(&mut self.disposition));
-        let content_type = self.content_type.take();
-        let name = parameters.get(&b"name"[..]).ok_or_else(|| {
+fn multipart_refusal(error: MultipartError<Refused>) -> Refused {
+    match error {
+        MultipartError::MissingBoundary => refuse("Missing boundary in multipart."),
+        MultipartError::MissingName => {
             refuse("The Content-Disposition header field \"name\" must be provided.")
-        })?;
-        let name = decode(name, self.utf8);
-        let content = if let Some(filename) = parameters.get(&b"filename"[..]) {
+        }
+        MultipartError::Invalid => invalid(),
+        MultipartError::Consumer(refusal) => refusal,
+    }
+}
+
+#[derive(Default)]
+struct AttachmentParts {
+    files: usize,
+    fields: usize,
+    part: Option<Part>,
+    form: Form,
+}
+
+impl MultipartConsumer for AttachmentParts {
+    type Error = Refused;
+
+    fn begin(&mut self, headers: PartHeaders) -> Result<(), Refused> {
+        let PartHeaders {
+            name,
+            filename,
+            content_type,
+            utf8,
+        } = headers;
+        let content = if let Some(filename) = filename {
             self.files += 1;
             if self.files > MAX_FILES {
                 return Err(refuse(format!(
@@ -380,8 +263,8 @@ impl Multipart {
                 None
             };
             Content::File {
-                filename: decode(filename, self.utf8),
-                content_type: content_type.map(|value| decode(&value, false)),
+                filename,
+                content_type,
                 spool,
             }
         } else {
@@ -393,58 +276,23 @@ impl Multipart {
         };
         self.part = Some(Part {
             name,
+            utf8,
             size: 0,
             content,
         });
         Ok(())
     }
 
-    fn part_data(&mut self) -> Result<bool, Refused> {
-        let part = self.part.as_mut().ok_or_else(invalid)?;
-        let rest = &self.buffer[self.at..];
-        let length = self.delimiter.len();
-        let Some(found) = find(rest, &self.delimiter) else {
-            // The end may hold the start of a delimiter. Only its first byte is a CR.
-            let tail = rest.len().saturating_sub(length - 1);
-            let data = rest[tail..]
-                .iter()
-                .rposition(|&byte| byte == b'\r')
-                .map(|cr| tail + cr)
-                .filter(|&cr| self.delimiter.starts_with(&rest[cr..]))
-                .unwrap_or(rest.len());
-            part.write(&rest[..data])?;
-            self.at += data;
-            return Ok(false);
-        };
-        let after = &rest[found + length..rest.len().min(found + length + 2)];
-        let next = match after {
-            b"\r\n" => State::Headers,
-            b"--" => State::End,
-            b"" | b"\r" | b"-" => {
-                part.write(&rest[..found])?;
-                self.at += found;
-                return Ok(false);
-            }
-            // The delimiter's bytes were data.
-            _ => {
-                part.write(&rest[..found + length])?;
-                self.at += found + length;
-                return Ok(true);
-            }
-        };
-        part.write(&rest[..found])?;
-        self.at += found + length + 2;
-        self.state = next;
-        self.end_part()?;
-        Ok(true)
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Refused> {
+        self.part.as_mut().ok_or_else(invalid)?.write(bytes)
     }
 
-    fn end_part(&mut self) -> Result<(), Refused> {
+    fn end(&mut self) -> Result<(), Refused> {
         let Some(part) = self.part.take() else {
             return Ok(());
         };
         let (file, text) = match part.content {
-            Content::Text(value) => (None, Some(decode(&value, self.utf8))),
+            Content::Text(value) => (None, Some(decode(&value, part.utf8))),
             Content::File {
                 filename,
                 content_type,
@@ -469,96 +317,6 @@ impl Multipart {
         }
         Ok(())
     }
-}
-
-/// Where `needle`, which begins with a CR, starts in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let mut from = 0;
-    while let Some(cr) = haystack[from..].iter().position(|&byte| byte == b'\r') {
-        from += cr;
-        if haystack[from..].starts_with(needle) {
-            return Some(from);
-        }
-        from += 1;
-    }
-    None
-}
-
-fn is_token(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
-
-/// The text of a form value: UTF-8 when the form declares it, and Latin-1 otherwise or when the
-/// bytes are not UTF-8.
-fn decode(bytes: &[u8], utf8: bool) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) if utf8 => text.to_owned(),
-        _ => bytes.iter().copied().map(char::from).collect(),
-    }
-}
-
-/// A header's value and its parameters, as python-multipart's `parse_options_header` reads them.
-/// The value is lowercased only when it has no parameters. An RFC 2231 parameter is ignored.
-fn options(header: &[u8]) -> (Vec<u8>, HashMap<Vec<u8>, Vec<u8>>) {
-    if !header.contains(&b';') {
-        return (header.trim_ascii().to_ascii_lowercase(), HashMap::new());
-    }
-    let mut segments = Vec::new();
-    let (mut start, mut quoted) = (0, false);
-    for (index, &byte) in header.iter().enumerate() {
-        if byte == b'"' && !header[..index].ends_with(b"\\") {
-            quoted = !quoted;
-        } else if byte == b';' && !quoted {
-            segments.push(header[start..index].trim_ascii());
-            start = index + 1;
-        }
-    }
-    segments.push(header[start..].trim_ascii());
-
-    let mut parameters = HashMap::new();
-    for segment in &segments[1..] {
-        let (key, value) = match segment.iter().position(|&byte| byte == b'=') {
-            Some(equals) => (
-                segment[..equals].trim_ascii().to_ascii_lowercase(),
-                segment[equals + 1..].trim_ascii(),
-            ),
-            None => (segment.to_vec(), &b""[..]),
-        };
-        if key.contains(&b'*') {
-            continue;
-        }
-        let mut value = match value {
-            [b'"', inner @ .., b'"'] => unescape(&unescape(inner, b'\\'), b'"'),
-            _ => value.to_vec(),
-        };
-        // Internet Explorer sent a file's full path.
-        let full_path = value.get(1..3) == Some(b":\\") || value.starts_with(b"\\\\");
-        if key == b"filename" && full_path {
-            value = value
-                .rsplit(|&byte| byte == b'\\')
-                .next()
-                .unwrap_or_default()
-                .to_vec();
-        }
-        parameters.insert(key, value);
-    }
-    (segments[0].to_vec(), parameters)
-}
-
-/// `value` with each backslash before `escaped` removed.
-fn unescape(value: &[u8], escaped: u8) -> Vec<u8> {
-    let mut plain = Vec::with_capacity(value.len());
-    let mut rest = value;
-    while let Some((&byte, tail)) = rest.split_first() {
-        if byte == b'\\' && tail.first() == Some(&escaped) {
-            plain.push(escaped);
-            rest = &tail[1..];
-        } else {
-            plain.push(byte);
-            rest = tail;
-        }
-    }
-    plain
 }
 
 #[cfg(test)]
