@@ -45,6 +45,13 @@ pub async fn turn_started_at(
         .and_then(parse_turn_start))
 }
 
+pub async fn turn_started_at_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, TransactionError> {
+    Ok(None)
+}
+
 fn parse_turn_start(timestamp: &str) -> Option<DateTime<Utc>> {
     if let Ok(aware) = DateTime::parse_from_rfc3339(timestamp) {
         return Some(aware.to_utc());
