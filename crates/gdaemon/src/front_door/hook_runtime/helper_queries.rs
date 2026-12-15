@@ -1,5 +1,5 @@
 //! The reads one hook rule pass gives its condition helpers: the hub's session reads paired
-//! with the caller's definition reads. It stays dormant: no pass binds it yet.
+//! with the caller's definition reads. The hook door and the MCP gateway build one per pass.
 
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,

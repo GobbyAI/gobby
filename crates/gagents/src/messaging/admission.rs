@@ -238,8 +238,12 @@ impl MessagingService {
             metadata,
             project_id,
         } = request;
-        let content = content.trim();
-        if content.is_empty() {
+        let content = if attachment.is_some() {
+            content.as_str()
+        } else {
+            content.trim()
+        };
+        if content.trim().is_empty() {
             return Err(DomainError::new(
                 DomainErrorClass::Validation,
                 "content is required",

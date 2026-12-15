@@ -71,6 +71,8 @@ mod ag4_checkouts_delete;
 #[path = "suite/ag4_tree_adoption.rs"]
 mod ag4_tree_adoption;
 
+#[path = "ai_decisions.rs"]
+mod ai_decisions;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
@@ -269,6 +271,10 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 
 #[cfg(unix)]
+#[path = "native_daemon_notices.rs"]
+mod native_daemon_notices;
+
+#[cfg(unix)]
 #[path = "mcp_rest.rs"]
 mod mcp_rest;
 
@@ -425,6 +431,8 @@ mod ui_dispatch;
 #[path = "ui_lifecycle.rs"]
 #[cfg(unix)]
 mod ui_lifecycle;
+
+mod voice_registration;
 
 #[cfg(unix)]
 mod webui_replay;

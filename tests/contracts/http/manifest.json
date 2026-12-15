@@ -56,6 +56,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "voice": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "terminal_ws": {
       "parity": "native",
       "origin": "python"

@@ -2644,11 +2644,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "time",
  "tokio",
  "tower-service",
  "tracing",
  "url",
+ "uuid",
  "winapi-util",
 ]
 
@@ -2900,6 +2902,7 @@ dependencies = [
  "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
+ "gobby-voice",
  "gobby-workflows",
  "hmac 0.12.1",
  "http-body-util",
@@ -3079,6 +3082,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-cron",
+ "gobby-test-support",
  "http-body-util",
  "icu_casemap",
  "icu_locale_core",
@@ -3294,6 +3298,25 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "ureq",
+]
+
+[[package]]
+name = "gobby-voice"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "fancy-regex",
+ "futures-util",
+ "gobby-core",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6673,6 +6696,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

@@ -218,7 +218,7 @@ impl Scope for HandlerScope<'_, '_> {
                 PassProject::GlobalOnly => None,
             };
             let result = match &mut self.checkout {
-                Some(checkout) => checkout.call(project, &self.variables, name, args),
+                Some(checkout) => checkout.call(project, None, &self.variables, name, args),
                 None => Err(HelperError::UnavailableReader),
             };
             return Box::pin(async move { result });

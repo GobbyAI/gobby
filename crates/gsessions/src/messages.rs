@@ -25,6 +25,7 @@ use crate::browser::{MESSAGES, session_read};
 use crate::family::{SessionServices, SessionsHost};
 use crate::mcp::{Transcripts, context_project, failed};
 use crate::model::SessionRow;
+use crate::owner::{OwnerMessages, http_answer, remote_owned};
 use crate::refs::{python_uuid, resolve_session_ref};
 use crate::rendered::{Snapshot, empty, require_local};
 use crate::transcript_service::{RENDERED_LIMIT_MAX, TranscriptHost};
@@ -279,7 +280,22 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let window = match row {
         None => empty(),
         Some(row) => {
-            if let Err(error) = require_local(&row, home_machine(&services)) {
+            let local = home_machine(&services);
+            // The owning machine answers for its session; nothing is read here.
+            if remote_owned(&row, local) {
+                let request = OwnerMessages {
+                    machine_id: row.machine_id,
+                    session_id: row.id,
+                    query: parts.uri.query().unwrap_or_default().to_owned(),
+                };
+                let reply = match services.owner_channel() {
+                    Some(channel) => Some(channel.session_messages(request).await),
+                    None => None,
+                };
+                let (status, body) = http_answer(reply, &row);
+                return json_response(status, &body);
+            }
+            if let Err(error) = require_local(&row, local) {
                 return detail(StatusCode::FORBIDDEN, &error);
             }
             let Some(host) = services.transcripts() else {

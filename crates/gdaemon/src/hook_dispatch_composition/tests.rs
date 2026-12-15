@@ -1,0 +1,827 @@
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use gobby_core::{
+    hook_ledger::EpochScope,
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
+    route_family::BoxFut,
+    schema::{SchemaRunner, schema_identity},
+};
+use gobby_ingress::{
+    pipeline::{
+        DispatchError,
+        compaction::UnboundCompactionReader,
+        health::{HealthMonitor, HealthStatus},
+        ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
+        project::{ProjectCheckout, ProjectReads, ProjectSession},
+    },
+    seams::{HandlerError, HookHandlers},
+    sessions::{
+        activation::UnboundDeferredMaterialization,
+        coordinator::{SessionCoordinator, StartupKey, StartupMark, StartupRegistration},
+        lookup::{BindingRow, BoundSession, TerminalChecks},
+        preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
+    },
+};
+use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink, processor::Processor};
+use gobby_test_support::{
+    database::{RunDatabase, start_migrated_run_database},
+    hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
+};
+use gobby_workflows::{
+    definitions::RuleTriggerEvent,
+    engine::{
+        compiled::HubRuleSource,
+        driver::{AdmissionRelease, DriverError, DriverOutcome, PassProject},
+        native_driver::{
+            DriverLifecycle, LifecycleContext, NativeRuleDriver, OwnedHubDriverStore, PassMode,
+            PassRunner,
+        },
+        tool_class::ToolClassPolicy,
+    },
+    event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
+};
+use serde_json::json;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::HookDispatchComposition;
+use crate::{
+    hook_definition_reads::hook_definition_reads, hook_preparation_composition::test_processor,
+    hook_session_end::unregister_session_end_processor, lifecycle::worker_ops::WorkerOps,
+};
+
+const HUB: Uuid = Uuid::from_u128(201);
+const FOREIGN: Uuid = Uuid::from_u128(202);
+const PROJECT: Uuid = Uuid::from_u128(203);
+const LOCAL_SESSION: Uuid = Uuid::from_u128(204);
+const FOREIGN_SESSION: Uuid = Uuid::from_u128(205);
+const RECEIPT_VARIABLE: &str = "fixture_receipt_settled";
+
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Rule(Option<Uuid>, PassProject),
+    Handler(serde_json::Value),
+    ReceiptVariable(Option<serde_json::Value>),
+}
+
+#[derive(Default)]
+struct Fixture {
+    seen: Mutex<Vec<Seen>>,
+    end_processor: Option<Processor>,
+    block_end: AtomicBool,
+}
+
+impl DriverLifecycle for Fixture {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(Seen::Rule(context.session_id, context.project));
+            let trigger = if context.event.event_type == HookEventType::BeforeTool {
+                self.seen.lock().unwrap().push(Seen::ReceiptVariable(
+                    context.variables.get(RECEIPT_VARIABLE).cloned(),
+                ));
+                RuleTriggerEvent::BeforeTool
+            } else {
+                RuleTriggerEvent::BeforeAgent
+            };
+            let decision = pass
+                .evaluate(
+                    &[trigger],
+                    &context.event.data,
+                    context.variables,
+                    &Default::default(),
+                    PassMode::Full,
+                )
+                .await?;
+            Ok(DriverOutcome {
+                response: decision.response,
+                eager_changes: decision.eager_changes,
+                staged_effects: Default::default(),
+                outcome: decision.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+impl HookHandlers for Fixture {
+    fn has_handler(&self, event: HookEventType) -> bool {
+        matches!(
+            event,
+            HookEventType::BeforeAgent | HookEventType::BeforeTool
+        ) || (event == HookEventType::SessionEnd && self.end_processor.is_some())
+    }
+
+    fn handle_session_start<'a>(
+        &'a self,
+        _: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        panic!("dispatch selected the start handler")
+    }
+
+    fn handle_session_end<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            let processor = self.end_processor.as_ref().expect("end handler is enabled");
+            let admitted_id = &event.metadata["_platform_session_id"];
+            assert_eq!(admitted_id, &json!(LOCAL_SESSION));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(Seen::Handler(admitted_id.clone()));
+            unregister_session_end_processor(processor, LOCAL_SESSION);
+            Ok(HookResponse::default())
+        })
+    }
+
+    fn handle_event<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(Seen::Handler(
+                event.metadata["_platform_session_id"].clone(),
+            ));
+            Ok(HookResponse {
+                reason: Some("handled fixture delivery".into()),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+impl HealthMonitor for Fixture {
+    fn cached_status(&self) -> Result<HealthStatus, DispatchError> {
+        Ok(HealthStatus {
+            ready: true,
+            status: "healthy".into(),
+            reason: None,
+        })
+    }
+
+    fn check_now(&self) -> BoxFut<'_, Result<bool, DispatchError>> {
+        panic!("cached health is ready")
+    }
+    fn sleep(&self, _: Duration) -> BoxFut<'_, ()> {
+        panic!("cached health is ready")
+    }
+    fn restart_source(&self, _: Duration) -> Result<Option<String>, DispatchError> {
+        panic!("cached health is ready")
+    }
+}
+
+impl ProjectReads for Fixture {
+    fn by_session_id<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn cached_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn active_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn recover_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn checkouts<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Vec<ProjectCheckout>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn current_context(&self) -> BoxFut<'_, Result<Option<String>, DispatchError>> {
+        panic!("project is admitted")
+    }
+    fn local_project<'a>(
+        &'a self,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        panic!("project is admitted")
+    }
+}
+
+impl StartupRegistration for Fixture {
+    fn read_mark<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupMark>, DispatchError>> {
+        panic!("the sessions owner reads startup marks")
+    }
+    fn register<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+        _: &'a HookEvent,
+        _: Option<StartupMark>,
+    ) -> BoxFut<'a, Result<BindingRow, DispatchError>> {
+        panic!("the sessions owner registers sessions")
+    }
+    fn delete_mark<'a>(&'a self, _: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        panic!("the sessions owner deletes startup marks")
+    }
+}
+
+impl PreparationOwner for Fixture {
+    fn select<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: EpochScope,
+        _: Selection<'a>,
+    ) -> BoxFut<'a, Result<SelectedSession, DispatchError>> {
+        panic!("the sessions owner selects rows")
+    }
+
+    fn effect<'a>(
+        &'a self,
+        _: &'a mut HookEvent,
+        _: EpochScope,
+        _: Option<&'a BoundSession>,
+        _: PreparationEffect,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reconcile<'a>(&'a self, _: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn tool_classes<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
+        Box::pin(async { Ok(ToolClassPolicy::default()) })
+    }
+}
+
+impl TerminalChecks for Fixture {
+    fn recorded_process_is_alive<'a>(&'a self, _: &'a BindingRow) -> BoxFut<'a, bool> {
+        assert!(
+            self.end_processor.is_some(),
+            "this is not a terminal delivery"
+        );
+        Box::pin(async { false })
+    }
+    fn sender_belongs_to_seat<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a BindingRow,
+    ) -> BoxFut<'a, bool> {
+        panic!("this is not a terminal delivery")
+    }
+}
+
+impl ResponseObservers for Fixture {
+    fn enrich<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a mut HookResponse,
+        _: &'a [ContextPart],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn broadcast<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Webhooks for Fixture {
+    fn blocking<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        _: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async move {
+            Ok((event.event_type == HookEventType::SessionEnd
+                && self.block_end.load(Ordering::Relaxed))
+            .then(|| HookResponse {
+                decision: HookDecision::Block,
+                reason: Some("fixture blocked SessionEnd".into()),
+                ..Default::default()
+            }))
+        })
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&self, _: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Release;
+
+impl AdmissionRelease for Release {
+    fn release(&mut self) {}
+}
+
+async fn seed(pool: &Pool) -> anyhow::Result<()> {
+    let user = Uuid::from_u128(206);
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'dispatch@example.invalid', 'Fixture', 'unused')",
+            &[&user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)",
+            &[&HUB, &FOREIGN, &user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'dispatch-fixture')",
+            &[&PROJECT],
+        )
+        .await?;
+    for (id, machine) in [(LOCAL_SESSION, HUB), (FOREIGN_SESSION, FOREIGN)] {
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1, $2, $3, 'claude', $4, 'active')",
+                &[&id, &id.to_string(), &machine, &PROJECT],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn event(session: Uuid) -> HookEvent {
+    HookEvent {
+        event_type: HookEventType::BeforeAgent,
+        session_id: session.to_string(),
+        source: SessionSource::Claude,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        machine_id: Some(HUB.to_string()),
+        project_id: Some(PROJECT.to_string()),
+        user_id: None,
+        task_id: None,
+        workflow_id: None,
+        cwd: None,
+        data: Default::default(),
+        metadata: [("_platform_session_id".into(), json!(session))]
+            .into_iter()
+            .collect(),
+        lifecycle: Default::default(),
+    }
+}
+
+async fn deliver(
+    composition: &HookDispatchComposition<'_>,
+    manager: &mut HookManager,
+    session: Uuid,
+) -> Result<HookResponse, DispatchError> {
+    deliver_event(composition, manager, &mut event(session)).await
+}
+
+async fn deliver_event(
+    composition: &HookDispatchComposition<'_>,
+    manager: &mut HookManager,
+    event: &mut HookEvent,
+) -> Result<HookResponse, DispatchError> {
+    composition
+        .dispatch(
+            manager,
+            AdmittedDelivery {
+                event,
+                scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Project {
+                    caller_project: PROJECT,
+                    admitted_project: Some(PROJECT),
+                }),
+                received_at: OffsetDateTime::UNIX_EPOCH,
+                deadline: Instant::now() + Duration::from_secs(5),
+                admission: &mut Release,
+            },
+        )
+        .await
+}
+
+fn database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    Ok(start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?)
+}
+
+#[test]
+fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
+-> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-dispatch-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            let fixture = Arc::new(Fixture::default());
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                fixture.clone(),
+            );
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker: WorkerOps = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
+                terminal: fixture.as_ref(),
+                refs: None,
+                project_reads: fixture.as_ref(),
+                health: fixture.as_ref(),
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: fixture.as_ref(),
+                rules: &driver,
+                observers: fixture.as_ref(),
+                webhooks: fixture.as_ref(),
+            };
+            let mut manager = HookManager::default();
+            let admitted = deliver(&composition, &mut manager, LOCAL_SESSION).await;
+            assert_eq!(
+                admitted.map(|response| (response.decision, response.reason)),
+                Ok((HookDecision::Allow, Some("handled fixture delivery".into())))
+            );
+            let foreign = deliver(&composition, &mut manager, FOREIGN_SESSION).await;
+            assert!(matches!(foreign, Err(DispatchError::CallerScopeRefused)));
+            assert_eq!(
+                *fixture.seen.lock().unwrap(),
+                [
+                    Seen::Rule(Some(LOCAL_SESSION), PassProject::Project(PROJECT)),
+                    Seen::Handler(json!(LOCAL_SESSION))
+                ]
+            );
+            Ok(())
+        })
+}
+
+#[test]
+fn dormant_dispatch_tears_down_processor_only_on_allowed_session_end() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let transcript = root.join(format!("{LOCAL_SESSION}.jsonl"));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-session-end-processor-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            let processor = test_processor(root, HUB, vec![LOCAL_SESSION]);
+            processor
+                .register(LOCAL_SESSION, &transcript, "claude")
+                .await?;
+            assert!(processor.state(LOCAL_SESSION).is_some());
+            let fixture = Arc::new(Fixture {
+                end_processor: Some(processor),
+                block_end: AtomicBool::new(true),
+                ..Default::default()
+            });
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                fixture.clone(),
+            );
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker: WorkerOps = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
+                terminal: fixture.as_ref(),
+                refs: None,
+                project_reads: fixture.as_ref(),
+                health: fixture.as_ref(),
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: fixture.as_ref(),
+                rules: &driver,
+                observers: fixture.as_ref(),
+                webhooks: fixture.as_ref(),
+            };
+            let processor = fixture.end_processor.as_ref().unwrap();
+            let mut end = event(LOCAL_SESSION);
+            end.event_type = HookEventType::SessionEnd;
+            let handler = Seen::Handler(json!(LOCAL_SESSION));
+            let mut blocked_event = end.clone();
+            let blocked = deliver_event(
+                &composition,
+                &mut HookManager::default(),
+                &mut blocked_event,
+            )
+            .await?;
+            assert_eq!(blocked.decision, HookDecision::Block);
+            assert_eq!(
+                blocked.reason.as_deref(),
+                Some("fixture blocked SessionEnd")
+            );
+            assert!(processor.state(LOCAL_SESSION).is_some());
+            assert!(!fixture.seen.lock().unwrap().contains(&handler));
+
+            fixture.block_end.store(false, Ordering::Relaxed);
+            let allowed =
+                deliver_event(&composition, &mut HookManager::default(), &mut end).await?;
+            assert_eq!(allowed.decision, HookDecision::Allow);
+            assert!(fixture.seen.lock().unwrap().contains(&handler));
+            assert!(
+                processor.state(LOCAL_SESSION).is_none(),
+                "allowed SessionEnd should unregister the processor"
+            );
+            Ok(())
+        })
+}
+
+async fn seed_receipt(
+    pool: &Pool,
+    inbox: &Path,
+    session: Uuid,
+    ack_generation: i32,
+    payload: serde_json::Value,
+) -> anyhow::Result<Uuid> {
+    let receipt = Uuid::new_v4();
+    let carrier = receipt.to_string();
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO hook_receipt_effects
+                 (receipt_id, original_envelope_id, current_envelope_id,
+                  session_id, delivery_generation, state, staged_payload)
+             VALUES ($1, $2, $2, $3, 2, 'prepared', $4)",
+            &[&receipt, &carrier, &session, &payload],
+        )
+        .await?;
+    let ack = json!({
+        "schema_version": 1,
+        "kind": "delivery-receipt",
+        "enqueued_at": "2026-01-01T00:00:00Z",
+        "receipt_id": receipt,
+        "original_envelope_id": carrier,
+        "delivery_generation": ack_generation
+    });
+    std::fs::write(
+        inbox.join(format!("{carrier}.json")),
+        serde_json::to_vec(&ack)?,
+    )?;
+    Ok(receipt)
+}
+
+async fn receipt_state(pool: &Pool, receipt: Uuid) -> anyhow::Result<(String, String)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT state, transition_at::text FROM hook_receipt_effects WHERE receipt_id = $1",
+            &[&receipt],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+#[test]
+fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<()> {
+    let database = database()?;
+    let inbox = tempfile::tempdir()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-receipt-settlement-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            let exact = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({"session_variables": {(RECEIPT_VARIABLE): "committed"}}),
+            )
+            .await?;
+            let exact_carrier = inbox.path().join(format!("{exact}.json"));
+            let exact_ack = std::fs::read(&exact_carrier)?;
+            let stale = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                1,
+                json!({"session_variables": {"fixture_stale_receipt": true}}),
+            )
+            .await?;
+            let foreign = seed_receipt(
+                &pool,
+                inbox.path(),
+                FOREIGN_SESSION,
+                2,
+                json!({"session_variables": {"fixture_foreign_receipt": true}}),
+            )
+            .await?;
+            let cross_session = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_id": FOREIGN_SESSION,
+                    "session_variables": {"fixture_cross_session_receipt": true}
+                }),
+            )
+            .await?;
+            let cross_startup = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_partial_receipt": true},
+                    "startup_context": {
+                        "session_id": FOREIGN_SESSION,
+                        "generation": 1,
+                        "owner_token": "fixture-owner"
+                    }
+                }),
+            )
+            .await?;
+            let mixed = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_mixed_receipt": true},
+                    "pending_message_ids": [Uuid::new_v4()],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
+
+            let fixture = Arc::new(Fixture::default());
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                fixture.clone(),
+            );
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: fixture.as_ref(),
+                receipt_inbox: Some(inbox.path()),
+                terminal: fixture.as_ref(),
+                refs: None,
+                project_reads: fixture.as_ref(),
+                health: fixture.as_ref(),
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: fixture.as_ref(),
+                rules: &driver,
+                observers: fixture.as_ref(),
+                webhooks: fixture.as_ref(),
+            };
+            let mut manager = HookManager::default();
+            let mut tool = event(LOCAL_SESSION);
+            tool.event_type = HookEventType::BeforeTool;
+            tool.data.insert("tool_name".into(), json!("Read"));
+            let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            let committed = receipt_state(&pool, exact).await?;
+            assert_eq!(committed.0, "acknowledged");
+            assert!(
+                fixture
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .contains(&Seen::ReceiptVariable(Some(json!("committed"))))
+            );
+            for receipt in [stale, foreign, cross_session, cross_startup, mixed] {
+                assert_eq!(receipt_state(&pool, receipt).await?.0, "prepared");
+            }
+            let client = pool.get().await?;
+            let no_refused_effects: bool = client
+                .query_one(
+                    "SELECT NOT EXISTS (
+                         SELECT 1 FROM session_variables
+                         WHERE session_id IN ($1, $2)
+                           AND variables ?| ARRAY[
+                               'fixture_stale_receipt', 'fixture_foreign_receipt',
+                               'fixture_cross_session_receipt', 'fixture_partial_receipt',
+                               'fixture_mixed_receipt'
+                           ])",
+                    &[&LOCAL_SESSION, &FOREIGN_SESSION],
+                )
+                .await?
+                .try_get(0)?;
+            assert!(no_refused_effects);
+            drop(client);
+
+            std::fs::write(exact_carrier, exact_ack)?;
+            let mut repeated = event(LOCAL_SESSION);
+            repeated.event_type = HookEventType::BeforeTool;
+            repeated.data.insert("tool_name".into(), json!("Read"));
+            assert_eq!(
+                deliver_event(&composition, &mut manager, &mut repeated)
+                    .await?
+                    .decision,
+                HookDecision::Allow
+            );
+            assert_eq!(receipt_state(&pool, exact).await?, committed);
+            Ok(())
+        })
+}

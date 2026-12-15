@@ -1,4 +1,4 @@
-//! Native definition activation contracts through the production MCP registry.
+//! Native agent tool contracts through the production MCP registry.
 
 use std::fs;
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::family::Extensions;
-use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -19,8 +19,237 @@ const PROJECT: &str = "a3100000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "a3100000-0000-4000-8000-000000000002";
 const SESSION: &str = "a3200000-0000-4000-8000-000000000001";
 const MISSING_SESSION: &str = "a3200000-0000-4000-8000-000000000002";
+const RECIPIENT: &str = "a3200000-0000-4000-8000-000000000003";
+const BYSTANDER: &str = "a3200000-0000-4000-8000-000000000004";
 const PROJECT_NAME: &str = "fixture-definition-project";
 const DEFINITION: &str = "fixture-mcp-definition";
+
+#[test]
+fn send_attachment_persists_one_document_through_native_mcp() {
+    const DOCUMENT: &str = "Résumé\n";
+
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+
+        // Invoke only the native registry so a Python fallback cannot satisfy the test.
+        let response = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "session",
+                    "target_id": RECIPIENT,
+                    "content": "Attached notes",
+                    "filename": "notes.md",
+                    "document": DOCUMENT,
+                    "wake": false
+                }),
+            )
+            .await;
+        assert!(
+            matches!(&response, Ok(answer) if answer["success"] == true),
+            "native send_attachment must succeed: {response:?}"
+        );
+        let answer = response.expect("successful attachment response");
+        assert_eq!(answer["target"], "session");
+        assert_eq!(answer["target_id"], RECIPIENT);
+        assert_eq!(answer["recipient_count"], 1);
+        assert_eq!(answer["delivery_status"], "sent");
+        assert_eq!(answer["attachment"]["filename"], "notes.md");
+        assert_eq!(answer["attachment"]["media_type"], "text/markdown");
+        assert_eq!(answer["attachment"]["size_bytes"], DOCUMENT.len());
+        assert!(answer["attachment"].get("content").is_none());
+
+        let ids = answer["message_ids"].as_array().expect("message IDs");
+        assert_eq!(ids.len(), 1);
+        let id = ids[0].as_str().expect("message ID");
+        let rows = pool
+            .get()
+            .await
+            .expect("read committed attachment connection")
+            .query(
+                "SELECT a.message_id::text, m.from_session::text, m.to_session::text,
+                        a.content, m.metadata_json ->> 'wake_requested', a.sha256
+                   FROM inter_session_attachments a
+                   JOIN inter_session_messages m ON m.id = a.message_id",
+                &[],
+            )
+            .await
+            .expect("read committed attachments");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get::<_, String>(0), id);
+        assert_eq!(row.get::<_, String>(1), SESSION);
+        assert_eq!(row.get::<_, String>(2), RECIPIENT);
+        assert_eq!(row.get::<_, String>(3), DOCUMENT);
+        assert_eq!(row.get::<_, String>(4), "false");
+        assert_eq!(answer["attachment"]["sha256"], row.get::<_, String>(5));
+
+        let expected = json!({"success": true, "attachment": {
+            "message_id": id, "filename": "notes.md", "media_type": "text/markdown",
+            "size_bytes": DOCUMENT.len(), "sha256": answer["attachment"]["sha256"], "content": DOCUMENT,
+        }});
+        for participant in [SESSION, RECIPIENT] {
+            assert_eq!(
+                get_attachment(&registry, attachment_context(participant), id).await,
+                expected
+            );
+        }
+        let not_found = json!({
+            "success": false,
+            "error": "No attachment for that message ID is readable by this session.",
+            "error_code": "attachment_not_found",
+        });
+        let mut mismatch = attachment_context(BYSTANDER);
+        mismatch.session_id = Some(RECIPIENT.into());
+        for (context, message_id) in [
+            (mismatch, id),
+            (attachment_context(BYSTANDER), id),
+            (attachment_context(SESSION), "not-a-uuid"),
+            (attachment_context(SESSION), MISSING_SESSION),
+        ] {
+            assert_eq!(
+                get_attachment(&registry, context, message_id).await,
+                not_found
+            );
+        }
+        assert_eq!(
+            get_attachment(&registry, ToolContext::default(), id).await,
+            json!({"success": false, "error": "No calling session is available for attachment retrieval.",
+                "error_code": "missing_session_context"}),
+        );
+    });
+}
+
+#[test]
+fn send_attachment_reports_a_non_live_recipient_when_wake_is_requested() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "expired").await;
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "session", "target_id": RECIPIENT, "content": "Attached notes",
+                    "filename": "notes.md", "document": "notes", "wake": true,
+                }),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(answer["success"], true);
+        assert_eq!(answer["delivery_status"], "sent_recipient_not_live");
+        assert_eq!(answer["recipient_status"], "expired");
+        let id = answer["message_ids"][0]
+            .as_str()
+            .expect("committed message ID");
+        assert_eq!(
+            get_attachment(&registry, attachment_context(RECIPIENT), id).await["success"],
+            true
+        );
+    });
+}
+
+#[test]
+fn send_attachment_project_fanout_has_one_copy_per_message() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+        let result = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({
+                    "target": "project", "content": "Attached notes", "filename": "notes.txt",
+                    "document": "notes", "media_type": "text/plain", "brief": false,
+                }),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(result["success"], true);
+        assert_eq!(
+            result["recipient_session_ids"],
+            json!([RECIPIENT, BYSTANDER])
+        );
+        assert_eq!(result["message"], Value::Null);
+        assert_eq!(result["wake_results"], json!([]));
+        let ids = result["message_ids"]
+            .as_array()
+            .expect("fanout message IDs");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        for (id, session) in ids.iter().zip([RECIPIENT, BYSTANDER]) {
+            let id = id.as_str().expect("fanout message ID");
+            let answer = get_attachment(&registry, attachment_context(session), id).await;
+            assert_eq!(answer["attachment"]["message_id"], id);
+            assert_eq!(answer["attachment"]["content"], "notes");
+        }
+    });
+}
+
+#[test]
+fn send_attachment_refuses_the_default_empty_draft_before_sending() {
+    fixture(async |pool, registry| {
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                attachment_context(SESSION),
+                json!({}),
+            )
+            .await
+            .expect("attachment tool answer");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "attachment_invalid_filename");
+        let row = pool.get().await.expect("read mailbox connection").query_one(
+            "SELECT (SELECT count(*) FROM inter_session_messages), (SELECT count(*) FROM inter_session_attachments)",
+            &[],
+        ).await.expect("read mailbox counts");
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+    });
+}
+
+fn attachment_context(session: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.into(),
+            user_id: None,
+            project_id: PROJECT.into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+async fn seed_attachment_seat(pool: &Pool, id: &str, seq: i32, status: &str) {
+    pool.get()
+        .await
+        .expect("seed recipient connection")
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             SELECT $1::text::uuid, $1::text, machine_id, source, project_id, $3::int, $4
+               FROM sessions WHERE id = $2::text::uuid",
+            &[&id, &SESSION, &seq, &status],
+        )
+        .await
+        .expect("seed attachment recipient");
+}
+
+async fn get_attachment(registry: &ToolRegistry, context: ToolContext, id: &str) -> Value {
+    registry
+        .call(
+            "gobby-agents",
+            "get_attachment",
+            context,
+            json!({"message_id": id}),
+        )
+        .await
+        .expect("attachment read answer")
+}
 
 fn registry(pool: Arc<Pool>) -> ToolRegistry {
     production_registry(&mut ServeDeps {

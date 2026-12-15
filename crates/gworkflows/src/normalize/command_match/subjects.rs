@@ -52,7 +52,7 @@ pub enum LanguageBodies {
 }
 
 /// A token, or a token with its span, as the stage helpers read it.
-pub(super) trait AsToken {
+pub(crate) trait AsToken {
     fn token(&self) -> &ShellToken;
 }
 
@@ -73,7 +73,7 @@ fn is_unquoted(token: &ShellToken, value: &str) -> bool {
 }
 
 /// The indices of each pipeline stage's tokens, without unquoted newlines.
-pub(super) fn pipeline_stages<T: AsToken>(tokens: &[T]) -> Vec<Vec<usize>> {
+pub(crate) fn pipeline_stages<T: AsToken>(tokens: &[T]) -> Vec<Vec<usize>> {
     let mut stages = vec![Vec::new()];
     for (index, token) in tokens.iter().enumerate() {
         let token = token.token();
@@ -87,7 +87,7 @@ pub(super) fn pipeline_stages<T: AsToken>(tokens: &[T]) -> Vec<Vec<usize>> {
 }
 
 /// Shell control prefixes removed to expose a stage's command position.
-fn command_tokens<'a, T: AsToken>(tokens: &[T], mut stage: &'a [usize]) -> &'a [usize] {
+pub(crate) fn command_tokens<'a, T: AsToken>(tokens: &[T], mut stage: &'a [usize]) -> &'a [usize] {
     while let Some(&first) = stage.first() {
         let token = tokens[first].token();
         if token.quoted || !CONTROL_PREFIXES.contains(&token.value.as_str()) {
@@ -148,7 +148,7 @@ fn runs_substitution_output(tokens: &[ShellToken]) -> bool {
 }
 
 /// `(first, last)` token indices of each segment between unquoted sequencing tokens.
-pub(super) fn split_segments(tokens: &[ShellToken]) -> Vec<(usize, usize)> {
+pub(crate) fn split_segments(tokens: &[ShellToken]) -> Vec<(usize, usize)> {
     let mut segments = Vec::new();
     let mut first = None;
     for (index, token) in tokens.iter().enumerate() {

@@ -726,6 +726,112 @@ fn collection_listing_is_sorted_and_deduplicated() {
 }
 
 #[test]
+fn alias_operations_round_trip() {
+    let changed = json!({"result": true, "status": "ok"});
+    let (base_url, requests) = spawn_qdrant_responses(vec![
+        (200, changed.clone()),
+        (
+            200,
+            json!({"result": {"aliases": [{
+                "alias_name": "memories", "collection_name": "memories@1024-cafe4080"
+            }]}, "status": "ok"}),
+        ),
+        (200, changed),
+        (200, json!({"result": {"aliases": []}, "status": "ok"})),
+        (
+            404,
+            json!({"status": {"error": "collection does not exist"}}),
+        ),
+    ]);
+    let config = QdrantConfig {
+        url: Some(base_url),
+        api_key: None,
+    };
+    let create = AliasAction::Create {
+        alias_name: "memories",
+        collection_name: "memories@1024-cafe4080",
+    };
+    update_aliases(&config, &[create]).expect("create the alias");
+    let aliases = list_aliases(&config).expect("list the alias");
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases["memories"], "memories@1024-cafe4080");
+    update_aliases(
+        &config,
+        &[AliasAction::Delete {
+            alias_name: "memories",
+        }],
+    )
+    .expect("delete the alias");
+    assert!(list_aliases(&config).unwrap().is_empty());
+    let error = update_aliases(&config, &[create]).expect_err("missing target");
+    assert!(matches!(
+        error.downcast_ref::<QdrantError>(),
+        Some(QdrantError::HttpStatus {
+            status: StatusCode::NOT_FOUND,
+            ..
+        })
+    ));
+    let requests = requests.join().expect("request thread").unwrap();
+    assert_eq!(requests.len(), 5);
+    for (index, request) in requests.iter().enumerate() {
+        let expected = if index == 1 || index == 3 {
+            "GET /aliases HTTP/1.1"
+        } else {
+            "POST /collections/aliases HTTP/1.1"
+        };
+        assert!(request.starts_with(expected), "{request}");
+    }
+}
+
+#[test]
+fn alias_flip_is_one_request_and_uses_existing_transport() {
+    let (base_url, requests) =
+        spawn_qdrant_responses(vec![(200, json!({"result": true, "status": "ok"}))]);
+    let config = QdrantConfig {
+        url: Some(base_url),
+        api_key: Some("fixture-alias-key".into()),
+    };
+    update_aliases(
+        &config,
+        &[
+            AliasAction::Delete {
+                alias_name: "memories",
+            },
+            AliasAction::Create {
+                alias_name: "memories",
+                collection_name: "memories@1024-cafe4080",
+            },
+            AliasAction::Delete {
+                alias_name: "tool_embeddings",
+            },
+            AliasAction::Create {
+                alias_name: "tool_embeddings",
+                collection_name: "tool_embeddings@1024-cafe4080",
+            },
+        ],
+    )
+    .expect("apply the complete alias flip");
+    let requests = requests.join().expect("request thread").unwrap();
+    assert_eq!(requests.len(), 1);
+    let (headers, body) = requests[0].split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("POST /collections/aliases HTTP/1.1"));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("api-key: fixture-alias-key")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({"actions": [
+            {"delete_alias": {"alias_name": "memories"}},
+            {"create_alias": {"alias_name": "memories", "collection_name": "memories@1024-cafe4080"}},
+            {"delete_alias": {"alias_name": "tool_embeddings"}},
+            {"create_alias": {"alias_name": "tool_embeddings", "collection_name": "tool_embeddings@1024-cafe4080"}}
+        ]})
+    );
+}
+
+#[test]
 fn collection_listing_rejects_missing_collections_field() {
     let (base_url, request_handle) =
         spawn_qdrant_response(200, json!({"result": {"status": "ok"}}));
@@ -795,6 +901,78 @@ fn healthz_does_not_follow_redirects() {
     );
     let requests = first.join().expect("join the first listener");
     assert_eq!(requests.len(), 1, "one request reached the first listener");
+}
+
+/// reqwest keeps a custom header such as `api-key` on a redirect to another origin. Python never
+/// follows one: qdrant_client 1.19.0 builds plain httpx clients (`http/api_client.py:74,161`),
+/// and httpx 0.28.1 defaults `follow_redirects` to false (`_client.py:654,1367`).
+#[test]
+fn requests_with_the_api_key_do_not_follow_redirects() {
+    const KEY_HEADER: &str = "api-key: synthetic-qdrant-key";
+    type Call = fn(&QdrantConfig) -> anyhow::Result<()>;
+    let calls: [(&str, Call); 5] = [
+        ("list collections", |config| {
+            list_collections(config).map(drop)
+        }),
+        ("list aliases", |config| list_aliases(config).map(drop)),
+        ("update aliases", |config| {
+            update_aliases(
+                config,
+                &[AliasAction::Delete {
+                    alias_name: "memories",
+                }],
+            )
+        }),
+        ("search", |config| {
+            let request = SearchRequest {
+                vector: vec![0.25],
+                limit: 1,
+                filter: None,
+            };
+            search(config, "memories", request).map(drop)
+        }),
+        ("upsert", |config| {
+            let point = UpsertRequest {
+                id: "point-1".to_string(),
+                vector: vec![0.25],
+                payload: Map::new(),
+            };
+            upsert(config, "memories", vec![point]).map(drop)
+        }),
+    ];
+
+    let observed = calls.map(|(name, call)| {
+        let (port, redirected) = recording_listener();
+        // 307 keeps the method and the body, so every call could be replayed in full.
+        let target = format!("http://127.0.0.1:{port}/redirected");
+        let (base, first) = serve_statuses(vec![(307, Some(target))]);
+        let config = QdrantConfig {
+            url: Some(base),
+            api_key: Some("synthetic-qdrant-key".to_string()),
+        };
+
+        let refused = call(&config).is_err_and(|error| {
+            matches!(
+                error.downcast_ref::<QdrantError>(),
+                Some(QdrantError::HttpStatus { status, .. })
+                    if *status == StatusCode::TEMPORARY_REDIRECT
+            )
+        });
+
+        let first = first.join().expect("join the first listener");
+        let sent_key = first.len() == 1 && first[0].contains(KEY_HEADER);
+        let redirected = recorded(&redirected);
+        let leaked_key = redirected
+            .iter()
+            .any(|request| request.contains(KEY_HEADER));
+        (name, sent_key, redirected.len(), leaked_key, refused)
+    });
+
+    assert_eq!(
+        observed,
+        calls.map(|(name, _)| (name, true, 0, false, true)),
+        "(call, key sent to Qdrant, redirected requests, key sent to the target, 307 returned)"
+    );
 }
 
 #[test]

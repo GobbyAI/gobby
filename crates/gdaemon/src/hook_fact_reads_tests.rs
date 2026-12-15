@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::HookFactReads;
 use anyhow::Result;
+use gobby_ai::llm::generation::{CapabilityUnavailable, GenerationError};
 use gobby_core::git_child::{GitChildError, GitExit, run_git};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -18,6 +20,7 @@ use gobby_workflows::engine::FactReads;
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::evidence::ReverseRequest;
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use serde_json::{Map, json};
 use uuid::Uuid;
 
 const PROJECT: Uuid = Uuid::from_u128(101);
@@ -603,6 +606,116 @@ async fn found_work_confirmation_without_a_provider_is_unavailable() -> Result<(
     let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
     let verdict = reads
         .confirm_found_work_shirk("The build failed. Should I fix it?", "Check the build.")
+        .await;
+    assert_eq!(verdict, Read::Unavailable);
+    Ok(())
+}
+
+const CONFIRMATION_MESSAGE: &str = "The build failed. Should I fix it?";
+const CONFIRMATION_PROMPT: &str = "Check the build.";
+
+fn confirmation_host(deadline: Instant) -> Result<HookFactReads<UnreachableNode>> {
+    Ok(host(
+        pool("postgresql://test@127.0.0.1:1/test")?,
+        EpochScope::Local,
+        deadline,
+    ))
+}
+
+async fn confirmation_verdict(block: bool) -> Result<Read<bool>> {
+    let mut reads = confirmation_host(Instant::now() + BUDGET)?;
+    reads.stop_confirmation = Some(Box::new(move |message, prompt, remaining| {
+        assert_eq!(
+            (message, prompt),
+            (CONFIRMATION_MESSAGE, CONFIRMATION_PROMPT)
+        );
+        assert!(!remaining.is_zero() && remaining <= BUDGET);
+        Box::pin(async move {
+            Ok(Map::from_iter([
+                ("block".into(), json!(block)),
+                ("reason".into(), json!("test verdict")),
+            ]))
+        })
+    }));
+    Ok(reads
+        .confirm_found_work_shirk(CONFIRMATION_MESSAGE, CONFIRMATION_PROMPT)
+        .await)
+}
+
+#[tokio::test]
+async fn found_work_confirmation_accepts_explicit_block() -> Result<()> {
+    assert_eq!(confirmation_verdict(true).await?, Read::Available(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_confirmation_accepts_explicit_allow() -> Result<()> {
+    assert_eq!(confirmation_verdict(false).await?, Read::Available(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_confirmation_refuses_unusable_output() -> Result<()> {
+    let cases = [
+        Err(GenerationError::Unavailable(CapabilityUnavailable {
+            provider: None,
+            model: None,
+            reason: None,
+        })),
+        Err(GenerationError::Failed("test failure".into())),
+        Ok(Map::from_iter([("reason".into(), json!("test verdict"))])),
+        Ok(Map::from_iter([
+            ("block".into(), json!("true")),
+            ("reason".into(), json!("test verdict")),
+        ])),
+    ];
+
+    let mut received = Vec::new();
+    for output in cases {
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&called);
+        let mut reads = confirmation_host(Instant::now() + BUDGET)?;
+        reads.stop_confirmation = Some(Box::new(move |_, _, _| {
+            observed.store(true, Ordering::Relaxed);
+            let output = output.clone();
+            Box::pin(async move { output })
+        }));
+        let verdict = reads
+            .confirm_found_work_shirk(CONFIRMATION_MESSAGE, CONFIRMATION_PROMPT)
+            .await;
+        received.push((called.load(Ordering::Relaxed), verdict));
+    }
+    assert_eq!(received, vec![(true, Read::Unavailable); 4]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn found_work_confirmation_refuses_after_deadline() -> Result<()> {
+    let called = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&called);
+    let mut reads = confirmation_host(Instant::now() + BUDGET)?;
+    reads.stop_confirmation = Some(Box::new(move |_, _, _| {
+        observed.store(true, Ordering::Relaxed);
+        Box::pin(std::future::pending())
+    }));
+    let verdict = tokio::time::timeout(
+        BUDGET * 2,
+        reads.confirm_found_work_shirk(CONFIRMATION_MESSAGE, CONFIRMATION_PROMPT),
+    )
+    .await?;
+    assert_eq!(
+        (called.load(Ordering::Relaxed), verdict),
+        (true, Read::Unavailable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_confirmation_skips_provider_after_expiry() -> Result<()> {
+    let mut reads = confirmation_host(Instant::now() - BUDGET)?;
+    reads.stop_confirmation = Some(Box::new(|_, _, _| panic!("confirmation budget expired")));
+    let verdict = reads
+        .confirm_found_work_shirk(CONFIRMATION_MESSAGE, CONFIRMATION_PROMPT)
         .await;
     assert_eq!(verdict, Read::Unavailable);
     Ok(())

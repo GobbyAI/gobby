@@ -1868,8 +1868,15 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) =
-        super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home,
+        NATIVE_STEPS,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2680,6 +2687,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
             fence.as_ref(),
             family.as_ref(),
             false,
+            None,
         );
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
@@ -2756,6 +2764,7 @@ async fn job_runs_only_when_native_and_single_owner() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert!(deps.hub, "read the hub bootstrap");
         assert_session_expiry_bindings(
@@ -2793,6 +2802,7 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
             None,
             Some(&family),
             false,
+            None,
         );
         assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
         assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
@@ -2803,8 +2813,15 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
 async fn sessions_expiry_stays_unbound_without_family_context() {
     let home = lease_home("datastore_mode: local\nhub: true\n");
     let families = BTreeSet::from(["sessions"]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(deps.hub, "read the hub bootstrap");
     assert_session_expiry_bindings(&registry, false, "no family context");
 }
@@ -2817,8 +2834,15 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) =
-        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    let (registry, deps) = super::daemon_lease(
+        home.path(),
+        NATIVE_STEPS,
+        &families,
+        None,
+        None,
+        false,
+        None,
+    );
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2883,6 +2907,7 @@ fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
             None,
             Some(&family),
             false,
+            None,
         );
         let groups = registry.groups();
         let group = groups
@@ -2933,7 +2958,15 @@ fn native_context_carries_lease_home() {
         native_group,
         recording,
     )];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, None, false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        None,
+        None,
+        false,
+        None,
+    );
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -2965,6 +2998,7 @@ fn native_context_carries_lease_fence() {
         Some(&fence),
         None,
         false,
+        None,
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
@@ -3259,8 +3293,15 @@ fn claim_sweep_binds_only_for_native_tasks_on_hub() {
             family: &TASKS_FAMILY,
             backend,
         }]);
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            None,
+            false,
+            None,
+        );
         assert_eq!(deps.hub, hub);
         assert_eq!(
             registry
@@ -3299,6 +3340,7 @@ async fn lease_captures_the_current_config_epoch_per_attempt() {
         None,
         Some(&family),
         false,
+        None,
     );
     let before = registry.capture_attempt().expect("first lease capture");
     let epoch = ConfigEpoch {

@@ -220,6 +220,11 @@ pub enum Interrupt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEventKind {
+    ControlWrite {
+        terminal_id: String,
+        host_terminal_id: String,
+        connection_id: String,
+    },
     TerminalExited {
         terminal_id: String,
         host_terminal_id: String,
@@ -249,6 +254,11 @@ impl HostEvent {
     pub fn from_value(value: &Value) -> Result<Self, EventError> {
         let event = event_str(value, "event")?;
         let kind = match event.as_str() {
+            "control_write" => HostEventKind::ControlWrite {
+                terminal_id: event_str(value, "terminal_id")?,
+                host_terminal_id: event_str(value, "host_terminal_id")?,
+                connection_id: event_str(value, "connection_id")?,
+            },
             "terminal_exited" => HostEventKind::TerminalExited {
                 terminal_id: event_str(value, "terminal_id")?,
                 host_terminal_id: event_str(value, "host_terminal_id")?,

@@ -50,7 +50,18 @@ class InputActivityEvent:
     edit_summary_present: bool = False
 
 
-HostEvent = TerminalExitedEvent | InputActivityEvent
+@dataclass(frozen=True)
+class ControlWriteEvent:
+    """Accepted control input, distinct from viewer input and without its text."""
+
+    terminal_id: str
+    host_terminal_id: str
+    connection_id: str
+    epoch: str
+    seq: int
+
+
+HostEvent = TerminalExitedEvent | InputActivityEvent | ControlWriteEvent
 GAP_BUFFER_ENTRIES = 4_096
 GAP_BUFFER_BYTES = 4 * 1024 * 1024
 
@@ -85,6 +96,16 @@ def _input_effect(value: object) -> InputEffect:
 
 def decode_host_event(payload: dict[str, Any]) -> HostEvent:
     event = str(payload.get("event", ""))
+    if event == "control_write":
+        terminal, host_id = payload["terminal_id"], payload["host_terminal_id"]
+        connection, epoch, seq = payload["connection_id"], payload["epoch"], payload["seq"]
+        if (
+            not all(isinstance(key, str) and key for key in (terminal, host_id, epoch, connection))
+            or type(seq) is not int
+            or seq <= 0
+        ):
+            raise ValueError("invalid control write event")
+        return ControlWriteEvent(terminal, host_id, connection, epoch, seq)
     if event == "terminal_exited":
         return TerminalExitedEvent(
             terminal_id=str(payload["terminal_id"]),
@@ -111,6 +132,25 @@ def decode_host_event(payload: dict[str, Any]) -> HostEvent:
     raise ValueError(f"unknown host event: {event}")
 
 
+def decode_composer_gap(proof: object, since: int | None, through: int) -> frozenset[str] | None:
+    """Only a complete account of this subscription's missing interval is usable."""
+    if not isinstance(proof, dict) or since is None or not 0 <= since < through:
+        return None
+    start, end, changed = proof.get("since"), proof.get("through"), proof.get("changed")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or start != since
+        or end != through
+        or not isinstance(changed, list)
+        or len(changed) > through - since
+        or not all(isinstance(key, str) and key for key in changed)
+    ):
+        return None
+    terminals = frozenset(changed)
+    return terminals if len(terminals) == len(changed) else None
+
+
 class HostEventStream(AsyncIterator[HostEvent]):
     def __init__(
         self,
@@ -119,11 +159,15 @@ class HostEventStream(AsyncIterator[HostEvent]):
         epoch: str,
         seq: int,
         gap: bool,
+        composer_gap: frozenset[str] | None = None,
+        composer_floor: int | None = None,
     ) -> None:
         self._client = client
         self.epoch = epoch
         self.seq = seq
         self.gap = gap
+        self.composer_gap = composer_gap
+        self.composer_floor = composer_floor
 
     def __aiter__(self) -> HostEventStream:
         return self

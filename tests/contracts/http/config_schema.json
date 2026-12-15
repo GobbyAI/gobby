@@ -6162,6 +6162,26 @@
           "default": 180,
           "description": "Maximum text characters per TTS synthesis chunk before splitting on clause boundaries or whitespace."
         },
+        "voice.tts_crane_reference_max_bytes": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine."
+        },
+        "voice.tts_crane_reply_queue_capacity": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1,
+          "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine."
+        },
         "voice.tts_crane_url": {
           "type": "string",
           "namespace": "voice",
@@ -6468,6 +6488,16 @@
           "default": 10,
           "description": "Pong timeout in seconds before considering connection dead"
         },
+        "workflow.checkout_root_cache_max_entries": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1024,
+          "description": "Maximum worktree roots the rule driver caches; least recently used evicted"
+        },
         "workflow.debug_echo_context": {
           "type": "boolean",
           "namespace": "workflow",
@@ -6497,6 +6527,26 @@
           "machineExport": false,
           "default": true,
           "description": "Enable workflow engine"
+        },
+        "workflow.ownership_release_lock_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1000,
+          "description": "PostgreSQL lock timeout in milliseconds for releasing task ownership"
+        },
+        "workflow.ownership_release_statement_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "PostgreSQL statement timeout in milliseconds for releasing task ownership"
         },
         "workflow.tdd_skill": {
           "type": [

@@ -4,7 +4,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
 use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
 use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
 use gobby_sessions::model::SessionRow;
@@ -205,8 +205,14 @@ fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
                 .await?;
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
-            let owner =
-                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
             let mut event = event();
             event.event_type = kind;
             event
@@ -260,4 +266,218 @@ fn preparation_session_end_backfills_without_reviving() -> anyhow::Result<()> {
     assert_eq!(row.status.as_deref(), Some("expired"));
     assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/new"})));
     Ok(())
+}
+
+#[test]
+fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let transcript = directory.path().join("rollout.jsonl");
+    std::fs::write(
+        &transcript,
+        json!({
+            "type": "session_meta",
+            "payload": {"id": THREAD, "originator": "codex-tui"}
+        })
+        .to_string(),
+    )?;
+    let path = transcript.to_str().expect("UTF-8 fixture path");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-recheck-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let other_project = Uuid::new_v4();
+            let id = Uuid::new_v4();
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                     VALUES ($1, $2, $3, 'codex', $4, 'active')",
+                    &[&id, &THREAD, &machine, &project],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1, 'reassigned-transcript-fixture')",
+                    &[&other_project],
+                )
+                .await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            let mut event = event();
+            event.event_type = HookEventType::BeforeTool;
+            event.data.insert("transcript_path".into(), json!(path));
+            let scope = EpochScope::Local;
+            let binding = bind_lookup_row(
+                &mut event,
+                scope,
+                MACHINE,
+                Some(BindingRow {
+                    id: id.to_string(),
+                    machine_id: Some(MACHINE.into()),
+                    session_type: "terminal".into(),
+                    terminal_context: None,
+                }),
+                BindingOrigin::Ordinary,
+            )
+            .expect("fixture owns the session row");
+            let applied = owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::RecheckTranscript,
+                )
+                .await;
+            let row = rows.get(id).await?.expect("admitted row");
+            assert_eq!(row.transcript_path.as_deref(), Some(path));
+            assert!(applied?.is_none());
+
+            client
+                .execute(
+                    "UPDATE sessions SET project_id = $2, transcript_path = NULL WHERE id = $1",
+                    &[&id, &other_project],
+                )
+                .await?;
+            let refused = owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::RecheckTranscript,
+                )
+                .await;
+            let row = rows.get(id).await?.expect("reassigned row");
+            assert_eq!(row.project_id, other_project);
+            assert_eq!(row.transcript_path, None);
+            assert!(matches!(refused, Err(DispatchError::CallerScopeRefused)));
+            Ok(())
+        })
+}
+
+#[test]
+fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-budget-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            let scope = EpochScope::Local;
+            let client = pool.get().await?;
+
+            for (thread, misses) in [("exhausted", 8), ("independent", 7)] {
+                let id = Uuid::new_v4();
+                let transcript = directory.path().join(format!("{thread}.jsonl"));
+                std::fs::write(
+                    &transcript,
+                    json!({"type": "session_meta", "payload": {"id": thread, "originator": "fixture"}})
+                        .to_string(),
+                )?;
+                let path = transcript.to_str().expect("UTF-8 fixture path");
+                client
+                    .execute(
+                        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, transcript_path)
+                         VALUES ($1, $2, $3, 'codex', $4, $5)",
+                        &[&id, &thread, &machine, &project, &path],
+                    )
+                    .await?;
+                let mut event = event();
+                event.session_id = thread.into();
+                event.event_type = HookEventType::BeforeTool;
+                let binding = bind_lookup_row(
+                    &mut event,
+                    scope,
+                    MACHINE,
+                    Some(BindingRow {
+                        id: id.to_string(),
+                        machine_id: Some(MACHINE.into()),
+                        session_type: "terminal".into(),
+                        terminal_context: None,
+                    }),
+                    BindingOrigin::Ordinary,
+                )
+                .expect("fixture owns the session row");
+                let recheck = async |event: &mut HookEvent| {
+                    owner
+                        .effect(
+                            event,
+                            scope,
+                            Some(&binding),
+                            PreparationEffect::RecheckTranscript,
+                        )
+                        .await
+                };
+
+                let remove_transcript = async || {
+                    client
+                        .execute("UPDATE sessions SET transcript_path = NULL WHERE id = $1", &[&id])
+                        .await
+                };
+                recheck(&mut event).await?;
+                assert_eq!(rows.get(id).await?.expect("admitted row").transcript_path.as_deref(), Some(path));
+                remove_transcript().await?;
+                for _ in 0..misses {
+                    recheck(&mut event).await?;
+                }
+                event.data.insert("transcript_path".into(), json!(path));
+                recheck(&mut event).await?;
+                let associated = rows.get(id).await?.expect("admitted row").transcript_path;
+                if misses == 8 {
+                    assert_eq!(
+                        associated, None,
+                        "the ninth unresolved delivery must not discover the transcript",
+                    );
+                    continue;
+                }
+                assert_eq!(associated.as_deref(), Some(path), "the independent session can use its eighth attempt after a usable-path delivery");
+
+                remove_transcript().await?;
+                recheck(&mut event).await?;
+                assert_eq!(
+                    rows.get(id).await?.expect("admitted row").transcript_path.as_deref(),
+                    Some(path),
+                    "a successful association must clear the exhausted budget",
+                );
+            }
+            Ok(())
+        })
 }

@@ -50,9 +50,7 @@ wakes, and `wake=false` queues any target without a live wake.
 Recipient admission comes from installed agent definitions. A recipient's
 `message_sender_capabilities` requires any listed capability from the sender's
 definition; an empty list admits every sender. The daemon's system sender and
-the operator's own unspawned terminal are exempt. The bundled Orchestrator
-requires `message_restricted_seats`, granted to the Assistant, Triage,
-DevOps and Orchestrator definitions. A refused direct send returns
+the operator's own unspawned terminal are exempt. A refused direct send returns
 `message_recipient_not_allowed`; fanout withholds that recipient. Omitted
 `wake` follows the ordinary direct-target default for every definition. A seat on a
 node-hosted terminal never takes a typed wake; its message stays queued until its

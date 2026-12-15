@@ -359,6 +359,16 @@ impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
 /// DAEMON BACK, sent through the worker's mailbox.
 pub struct WorkerNotices<C = WorkerLink>(WorkerOps<C>);
 
+/// Bind both lifecycle notices to the daemon-owned native mailbox.
+#[cfg(unix)]
+pub fn mailbox_notices(
+    pool: std::sync::Arc<gobby_core::postgres_pool::Pool>,
+    machine_id: uuid::Uuid,
+    worker: WorkerOps,
+) -> impl NoticePort {
+    crate::agent_tools::daemon_notices::MailboxNotices::new(pool, machine_id, worker)
+}
+
 impl<C: WorkerChannel + Send + 'static> WorkerNotices<C> {
     pub fn new(ops: WorkerOps<C>) -> Self {
         Self(ops)
