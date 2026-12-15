@@ -178,6 +178,11 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
 }
 
 fn decision_state(active_values: Map<String, Value>, host: Arc<dyn AiHost>) -> Arc<AiState> {
+    let (_, config) = watch::channel(Some(decision_snapshot(41, active_values)));
+    AiState::new(config, Arc::new(NoSecrets), host)
+}
+
+fn decision_snapshot(revision: i64, active_values: Map<String, Value>) -> Arc<AiConfigSnapshot> {
     let document = serde_json::from_value(json!({
         "active_values": active_values,
         "active_bindings": {},
@@ -188,16 +193,10 @@ fn decision_state(active_values: Map<String, Value>, host: Arc<dyn AiHost>) -> A
         "failed_live_keys": {},
     }))
     .expect("active state document");
-    let snapshot = AiConfigSnapshot::from_active(
-        ActiveState {
-            revision: 41,
-            document,
-        },
-        "decision-type-routing",
+    Arc::new(
+        AiConfigSnapshot::from_active(ActiveState { revision, document }, "decision-type-routing")
+            .expect("test decision configuration"),
     )
-    .expect("recorded decision configuration");
-    let (_, config) = watch::channel(Some(Arc::new(snapshot)));
-    AiState::new(config, Arc::new(NoSecrets), host)
 }
 
 fn questions(recording: &Value, names: &[&str]) -> Vec<(String, Value)> {
@@ -536,4 +535,45 @@ async fn decision_deadline_includes_requests_and_retry_backoff() {
     assert_eq!(result["reason"], "timeout");
     assert_eq!(result["detail"], "no answer within 0.3s");
     assert_eq!(host.attempts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn decision_cooldown_survives_consumer_policy_edits() {
+    let host = Arc::new(DelayedRetryHost {
+        attempts: AtomicUsize::new(0),
+    });
+    let mut values: Map<String, Value> = serde_json::from_value(json!({
+        "ai.decisions.api_base": "http://decision.test",
+        "ai.decisions.model": "synthetic-decision-model",
+        "ai.decisions.timeout_seconds": 2,
+        "ai.decisions.failure_cooldown_seconds": 12,
+        "ai.decisions.tool_rerank.min_probability": 0.2,
+    }))
+    .expect("synthetic endpoint and consumer settings");
+    let (publisher, config) = watch::channel(Some(decision_snapshot(1, values.clone())));
+    let ai = AiState::new(config, Arc::new(NoSecrets), host.clone());
+    let questions = [(
+        "ready".to_owned(),
+        json!({"type": "noul", "instructions": "Check readiness."}),
+    )];
+    let state = json!({});
+
+    let first = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(first["reason"], "http_status");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 3);
+
+    values.insert(
+        "ai.decisions.tool_rerank.min_probability".into(),
+        json!(0.8),
+    );
+    publisher.send_replace(Some(decision_snapshot(2, values.clone())));
+    let unchanged_endpoint = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(unchanged_endpoint["reason"], "cooldown");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 3);
+
+    values.insert("ai.decisions.model".into(), json!("other-decision-model"));
+    publisher.send_replace(Some(decision_snapshot(3, values)));
+    let changed_endpoint = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(changed_endpoint["reason"], "http_status");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 6);
 }
