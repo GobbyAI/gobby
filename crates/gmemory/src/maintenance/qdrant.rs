@@ -169,6 +169,7 @@ impl Vectors {
             .extend(["collections", &self.collection, "points", "scroll"]);
         let client =
             gobby_core::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(TIMEOUT)
                 .build()
                 .map_err(|_| FAILED)?;
