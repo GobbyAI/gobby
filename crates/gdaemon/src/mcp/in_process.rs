@@ -21,11 +21,13 @@ use gobby_core::family::FamilyContext;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::definitions::ToolScope;
 use serde_json::{Map, Value};
 
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatError};
+use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch};
 use super::intercept::{self, Invoked, NativeTools};
 use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
@@ -52,13 +54,13 @@ enum Outbound {
 }
 
 /// A carrier's hold on its receipt.
-struct Lease(Weak<Receipt>);
+struct Lease(Weak<Receipt>, Option<ToolScope>);
 
 #[cfg(test)]
-fn dispatch_tool_scope(
-    _authority: &DispatchAuthority,
-) -> Option<gobby_workflows::definitions::ToolScope> {
-    None
+fn dispatch_tool_scope(authority: &DispatchAuthority) -> Option<ToolScope> {
+    let lease = authority.receipt::<Lease>()?;
+    let receipt = lease.0.upgrade()?;
+    lease.1.filter(|_| !receipt.ended.load(Ordering::Acquire))
 }
 
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
@@ -86,7 +88,7 @@ impl BoundDispatch {
             outbound,
             ended: AtomicBool::new(false),
         });
-        let authority = DispatchAuthority::new(Lease(Arc::downgrade(&receipt)));
+        let authority = DispatchAuthority::new(Lease(Arc::downgrade(&receipt), None));
         Self { receipt, authority }
     }
 
@@ -94,6 +96,45 @@ impl BoundDispatch {
     pub(crate) fn authority(&self) -> &DispatchAuthority {
         &self.authority
     }
+}
+
+/// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
+pub(super) async fn bind_native_dispatch(
+    inbound: &Parts,
+    context: &CallContext,
+    call: &CanonicalCall,
+    policy: Option<&dyn PreDispatch>,
+) -> Result<Option<BoundDispatch>, PolicyError> {
+    let Some(scope) = context.authorized_scope.get() else {
+        return Ok(None);
+    };
+    let Ok(mut bound) = bind_verified_dispatch(inbound, scope) else {
+        return Ok(None);
+    };
+    if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
+        policy,
+        context.policy_not_after.get(),
+        admission::of(inbound),
+    ) && context.effect_authority.as_ref() == Some(scope.authority())
+        && context.session_id == claims.session_id
+        && context.project_id.as_deref() == Some(claims.project_id.as_str())
+        && scope.session_id() == Some(claims.session_id.as_str())
+        && scope.project_id() == Some(claims.project_id.as_str())
+        && scope.dispatch_project_id() == Some(claims.project_id.as_str())
+    {
+        let tool_scope =
+            tokio::time::timeout_at(*deadline, policy.evaluate_tool_scope(context, call))
+                .await
+                .map_err(|_| PolicyError::Unavailable)?;
+        if tokio::time::Instant::now() >= *deadline {
+            return Err(PolicyError::Unavailable);
+        }
+        if let Some(tool_scope) = tool_scope {
+            bound.authority =
+                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(tool_scope)));
+        }
+    }
+    Ok(Some(bound))
 }
 
 /// Mints the dispatch authority of the verified request `parts`, whose admission the
@@ -243,9 +284,12 @@ async fn dispatch(
     args: Map<String, Value>,
     authority: &DispatchAuthority,
 ) -> Result<Value, InProcessDispatchError> {
-    let Some(receipt) = authority
-        .receipt::<Lease>()
-        .and_then(|lease| lease.0.upgrade())
+    let Some(lease) = authority.receipt::<Lease>() else {
+        return Err(InProcessDispatchError::Unauthorized);
+    };
+    let Some(receipt) = lease
+        .0
+        .upgrade()
         .filter(|receipt| !receipt.ended.load(Ordering::Acquire))
     else {
         return Err(InProcessDispatchError::Unauthorized);
@@ -260,7 +304,12 @@ async fn dispatch(
                 project_id: receipt.dispatch_project_id.clone(),
                 principal: receipt.principal.clone(),
                 caller: Some(receipt.caller.clone()),
-                dispatch_authority: Some(authority.clone()),
+                // A nested call keeps the underlying identity, but starts a new operation.
+                dispatch_authority: Some(if lease.1.is_some() {
+                    DispatchAuthority::new(Lease(lease.0.clone(), None))
+                } else {
+                    authority.clone()
+                }),
                 ..ToolContext::default()
             };
             let arguments = Value::Object(args);

@@ -224,7 +224,9 @@ impl PreDispatch for Scoping {
 /// The caller's session, carrying the authority the request verified.
 struct Verified(Pool);
 
-struct AgentScopePolicy;
+struct AgentScopePolicy {
+    pending_scope: bool,
+}
 
 impl PreDispatch for AgentScopePolicy {
     fn deadline(&self) -> Duration {
@@ -260,6 +262,9 @@ impl PreDispatch for AgentScopePolicy {
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Option<ToolScope>> {
         Box::pin(async move {
+            if self.pending_scope {
+                return std::future::pending().await;
+            }
             let caller = context.effect_authority.as_ref()?.tool_caller();
             (caller == expected_caller(&agent_bearer())
                 && context.session_id == SESSION
@@ -455,9 +460,7 @@ fn handled(tool: &'static str) -> Handled {
     }
 }
 
-#[tokio::test]
-async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
-    let gateway = Gateway::with_policy(Arc::new(AgentScopePolicy)).await;
+async fn call_agent_echo(gateway: &Gateway) -> Option<Value> {
     let tools = gateway.runtime.tools().expect("the gateway tools");
     let cancel = gateway
         .runtime
@@ -470,7 +473,7 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
     );
     let caller = agent_bearer();
     let inbound = admitted(&caller);
-    let answer = entry
+    entry
         .call(EntryCall {
             inbound: &inbound,
             scope: None,
@@ -483,14 +486,21 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
                 arguments: Map::new(),
             },
         })
-        .await;
+        .await
+}
 
-    assert_eq!(answer, Some(json!({"echo": true})));
+#[tokio::test]
+async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
+    let gateway = Gateway::with_policy(Arc::new(AgentScopePolicy {
+        pending_scope: false,
+    }))
+    .await;
+    assert_eq!(call_agent_echo(&gateway).await, Some(json!({"echo": true})));
     assert_eq!(
         gateway.probe.handled(),
         [Handled {
             tool: "echo",
-            caller: Some(expected_caller(&caller)),
+            caller: Some(expected_caller(&agent_bearer())),
             session_id: Some(SESSION.into()),
             project_id: Some(PROJECT.into()),
             principal: None,
@@ -498,6 +508,21 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
         }],
         "the canonical handler sees the independently evaluated typed scope"
     );
+}
+
+#[tokio::test]
+async fn an_expired_tool_scope_evaluation_refuses_the_dispatch() {
+    let gateway = Gateway::with_policy(Arc::new(AgentScopePolicy {
+        pending_scope: true,
+    }))
+    .await;
+    assert_eq!(
+        call_agent_echo(&gateway).await,
+        Some(crate::mcp::call_tool::failure(
+            "policy evaluation unavailable"
+        ))
+    );
+    assert!(gateway.probe.handled().is_empty());
 }
 
 #[tokio::test]

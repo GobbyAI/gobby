@@ -399,6 +399,16 @@ impl Call<'_> {
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
+        let bound = if matches!(&target, Target::Native) {
+            let Ok(bound) =
+                in_process::bind_native_dispatch(self.parts, &context, &call, Some(&*policy)).await
+            else {
+                return failure("policy evaluation unavailable".into());
+            };
+            bound
+        } else {
+            None
+        };
         if !admits_effect(&*policy, &context) {
             return failure("policy evaluation unavailable".into());
         }
@@ -446,10 +456,6 @@ impl Call<'_> {
                 }
                 _ => {
                     let pair = handler_pair(&context);
-                    let bound = context
-                        .authorized_scope
-                        .get()
-                        .and_then(|scope| in_process::bind_verified_dispatch(&inbound, scope).ok());
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
