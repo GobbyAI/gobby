@@ -4314,6 +4314,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:MEM-2 -->
+- **Invalidate rebuild tracking** (`HTTP POST /api/memories/invalidate`, `memory.http-invalidate.tracked-rebuild`, #24963). An idle native invalidate reserves the tracked rebuild slot and publishes its status. While the slot is occupied, each invalidate clears once and returns Python’s HTTP 200 report with `rebuild_status: "started"`. The active job keeps its ID and status. MEM-2 ruling §5 preserves this occupied behavior. The Python capture is `tests/contracts/v3/memory_invalidate_ok.json`, and the native tests-first case is `crossrefs_and_invalidate_report_progress` in `crates/gmemory/tests/maintenance.rs` at `66b769c65cd822e0c4d0eab224288d87cf5f9214` (order 2652).
 <!-- gport:end debt:MEM-2 -->
 
 ### MEM-3: Memory 3: dream consolidation
