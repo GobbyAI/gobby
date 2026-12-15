@@ -219,6 +219,8 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         vec![
             "apply_persona".to_owned(),
             "apply_agent_definition".to_owned(),
+            "send_attachment".to_owned(),
+            "get_attachment".to_owned(),
         ],
     ));
     assert_eq!(fragments, expected);
@@ -275,13 +277,20 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
             "Agent spawning - start, monitor, and manage subagents"
         ))
     );
-    assert!(
-        registry
-            .tools("gobby-agents")
-            .map(|tool| tool.name())
-            .eq(["apply_persona", "apply_agent_definition"])
-    );
+    assert!(registry.tools("gobby-agents").map(|tool| tool.name()).eq([
+        "apply_persona",
+        "apply_agent_definition",
+        "send_attachment",
+        "get_attachment"
+    ]));
     let backends = BackendTable::compiled_default(&registry);
+    for (name, read_only) in [("send_attachment", false), ("get_attachment", true)] {
+        let tool = registry
+            .tool("gobby-agents", name)
+            .expect("attachment tool");
+        assert_eq!(tool.read_only(), read_only);
+        assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
+    }
     for (name, recorded) in [
         (
             "apply_persona",

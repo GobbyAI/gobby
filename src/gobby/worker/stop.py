@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from gobby.worker.mailbox import close_wake_jobs
+
 __all__ = [
     "arm_stop",
     "frame_abandoned",
@@ -112,24 +114,27 @@ async def settle_stop(runner: object, *, channel_ended: bool = False) -> None:
     """
     state = _state(runner)
     task = state.task
-    if task is None or task.done():
-        return
-    if getattr(runner, "_shutdown_requested", False):
-        state.event.set()
-    if not state.event.is_set() and channel_ended:
-        from gobby.shutdown_intent import ShutdownIntent
+    try:
+        if task is None or task.done():
+            return
+        if getattr(runner, "_shutdown_requested", False):
+            state.event.set()
+        if not state.event.is_set() and channel_ended:
+            from gobby.shutdown_intent import ShutdownIntent
 
-        target: Any = runner
-        # A channel end does not prove gdaemon died, so the stop stays local: the shared intent
-        # marker belongs to the supervisor, whose crash handling decides what follows.
-        logger.warning(
-            "worker stop: %s with no stop requested; stopping locally", CHANNEL_EOF_SOURCE
-        )
-        target.request_shutdown(ShutdownIntent.STOP)
-        state.event.set()
-    if not state.event.is_set():
-        task.cancel()
-    await asyncio.wait({task})
+            target: Any = runner
+            # A channel end does not prove gdaemon died, so the stop stays local: the shared
+            # intent marker belongs to the supervisor, whose crash handling decides what follows.
+            logger.warning(
+                "worker stop: %s with no stop requested; stopping locally", CHANNEL_EOF_SOURCE
+            )
+            target.request_shutdown(ShutdownIntent.STOP)
+            state.event.set()
+        if not state.event.is_set():
+            task.cancel()
+        await asyncio.wait({task})
+    finally:
+        await close_wake_jobs(runner)
 
 
 async def _stop_when_requested(
@@ -149,6 +154,7 @@ async def _stop_when_requested(
         runner.request_shutdown()
     logger.info(SHUTDOWN_ENTRY)
     try:
+        await close_wake_jobs(runner)
         await _shutdown_runner(runner)
     except Exception:
         logger.exception("worker stop: the shutdown sequence raised")
