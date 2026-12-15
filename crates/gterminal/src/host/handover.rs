@@ -72,6 +72,10 @@ pub struct UpgradeAttempt {
 pub struct CarriedEvents {
     pub cursor: u64,
     pub ring: Vec<Value>,
+    /// Optional evidence for composer recovery. Decode separately so an
+    /// unreadable checkpoint blocks wakes without losing the carried panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer_history: Option<Value>,
 }
 
 /// One committed native pane.
