@@ -1,7 +1,7 @@
 //! The guard's Unix opens, marker writes, flock attempt, recovery scan and stale-temp sweep.
 //!
-//! `.gobby` is opened by path with `O_NOFOLLOW`. Opens and marker mutations use the held
-//! directory descriptor. Existing objects are classified with `fstat` before they are used.
+//! `.gobby` is opened with `O_NOFOLLOW`. Opens and marker mutations use the held directory
+//! descriptor. Existing objects are classified with `fstat` before they are used.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Permissions};
@@ -19,6 +19,7 @@ use super::{Metadata, MetadataRefusal, classify_entries};
 pub(super) type Dir = File;
 
 const SIDECAR: &CStr = c".project.json.lock";
+const GOBBY: &CStr = c".gobby";
 const METADATA: &CStr = c"project.json";
 const RECOVERY: &CStr = c".project-update-recovery";
 const TEMP_PREFIX: &[u8] = b".project.json.";
@@ -49,6 +50,59 @@ pub(super) fn open_gobby(path: &Path) -> Result<Option<Dir>, MetadataRefusal> {
         return Err(MetadataRefusal::DirectoryInvalid);
     }
     Ok(Some(dir))
+}
+
+pub(super) fn create_or_open_gobby(checkout: &File) -> Result<Dir, MetadataRefusal> {
+    let anchor = checkout.as_fd();
+    // SAFETY: the checkout descriptor and static NUL-terminated component are live.
+    if unsafe { libc::mkdirat(anchor.as_raw_fd(), GOBBY.as_ptr(), 0o755) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(MetadataRefusal::Unreadable(error.kind()));
+        }
+    }
+    let dir = open_writable_gobby_in(checkout)?;
+    // Sync even on EEXIST, when another initializer might have just created the entry.
+    checkout
+        .sync_all()
+        .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+    Ok(dir)
+}
+
+pub(super) fn open_writable_gobby_in(checkout: &File) -> Result<Dir, MetadataRefusal> {
+    let dir = open_gobby_in(checkout)?;
+    require_private_writer(&dir).map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+    Ok(dir)
+}
+
+fn open_gobby_in(checkout: &File) -> Result<Dir, MetadataRefusal> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    openat(checkout.as_fd(), GOBBY, flags, 0)
+        .map(File::from)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => MetadataRefusal::DirectoryInvalid,
+            _ => MetadataRefusal::Unreadable(error.kind()),
+        })
+}
+
+pub(super) fn is_current_gobby(checkout: &File, held: &Dir) -> Result<bool, MetadataRefusal> {
+    let identity = |directory: &Dir| {
+        directory
+            .metadata()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(|error| MetadataRefusal::Unreadable(error.kind()))
+    };
+    let current = match open_gobby_in(checkout) {
+        Ok(current) => current,
+        Err(
+            MetadataRefusal::Unreadable(io::ErrorKind::NotFound)
+            | MetadataRefusal::DirectoryInvalid,
+        ) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(identity(held)? == identity(&current)?)
 }
 
 /// Opens or creates the sidecar and validates it before any mode change: a regular file of the

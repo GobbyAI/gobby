@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use crate::checkout_files::CHECKOUT_FREE;
 
+use super::repository::{CheckoutWrite, write_checkout};
+
 pub struct CwdMarkerCheckout<'a> {
     pub machine_id: Uuid,
     pub project_id: &'a str,
@@ -240,7 +242,7 @@ fn local_machine(
 
 /// Python's `validate_checkout_root`: the path's shape, then the session, isolation and
 /// overlay refusals, then the marker. Answers the canonical root.
-async fn validate_checkout_root(
+pub(super) async fn validate_checkout_root(
     store: &dyn RegistrationStore,
     context: &RegistrationContext<'_>,
     machine: Uuid,
@@ -319,7 +321,7 @@ fn marker_context(start: &Path) -> Option<Map<String, Value>> {
     }
 }
 
-fn marker_path(root: &Path) -> PathBuf {
+pub(super) fn marker_path(root: &Path) -> PathBuf {
     root.join(".gobby").join("project.json")
 }
 
@@ -387,7 +389,7 @@ fn read_marker_file(file: &Path) -> Option<Map<String, Value>> {
 /// `os.path.normpath(path) == path` for an absolute POSIX path: no empty, `.` or `..`
 /// component and no trailing slash, except the root and POSIX's two leading slashes.
 #[cfg(unix)]
-fn is_normalized(path: &str) -> bool {
+pub(super) fn is_normalized(path: &str) -> bool {
     let rest = match path.strip_prefix("//") {
         Some(rest) if !rest.starts_with('/') => rest,
         _ => path.strip_prefix('/').unwrap_or(path),
@@ -397,7 +399,7 @@ fn is_normalized(path: &str) -> bool {
 
 /// Off unix the path's own components must rebuild it unchanged.
 #[cfg(not(unix))]
-fn is_normalized(path: &str) -> bool {
+pub(super) fn is_normalized(path: &str) -> bool {
     let parts = Path::new(path).components();
     parts.clone().collect::<PathBuf>().as_os_str() == path
         && !parts
@@ -406,7 +408,7 @@ fn is_normalized(path: &str) -> bool {
 }
 
 /// Python's `repr` of a `str`: single quotes unless only a single quote appears.
-fn python_repr(text: &str) -> String {
+pub(super) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -590,48 +592,20 @@ impl RegistrationStore for Arc<Pool> {
     ) -> BoxFut<'a, Result<CheckoutInsert, CheckoutRegistrationError>> {
         Box::pin(async move {
             let root = root.to_string_lossy().into_owned();
-            self.transaction(None, async |tx| -> Result<_, CheckoutRegistrationError> {
-                let overlay = tx
-                    .query_opt(
-                        "SELECT 1 FROM worktrees WHERE machine_id = $1 AND worktree_path = $2
-                         UNION ALL
-                         SELECT 1 FROM clones WHERE machine_id = $1 AND clone_path = $2
-                         LIMIT 1",
-                        &[&machine, &root],
-                    )
-                    .await?;
-                if overlay.is_some() {
-                    return Err(CheckoutRegistrationError::OverlayRejected(format!(
-                        "root {root} is a registered overlay on machine {machine}"
-                    )));
-                }
-                let inserted = tx
-                    .query_opt(
-                        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-                         VALUES ($1, $2, $3)
-                         ON CONFLICT DO NOTHING
-                         RETURNING root_path",
-                        &[&machine, &id, &root],
-                    )
-                    .await?;
-                if inserted.is_some() {
-                    return Ok(CheckoutInsert::Registered);
-                }
-                let existing = tx
-                    .query_opt(
-                        "SELECT root_path FROM project_checkouts
-                         WHERE machine_id = $1 AND project_id = $2
-                         FOR UPDATE",
-                        &[&machine, &id],
-                    )
-                    .await?
-                    .map(|row| row.try_get::<_, String>(0))
-                    .transpose()
-                    .map_err(store_error)?;
-                Ok(match existing {
-                    Some(existing) if existing == root => CheckoutInsert::Registered,
-                    Some(existing) => CheckoutInsert::Conflict(PathBuf::from(existing)),
-                    None => CheckoutInsert::RootTaken,
+            self.transaction(None, async |tx| {
+                Ok(match write_checkout(tx, machine, id, &root, false).await? {
+                    CheckoutWrite::Inserted | CheckoutWrite::Existing | CheckoutWrite::Rebound => {
+                        CheckoutInsert::Registered
+                    }
+                    CheckoutWrite::OtherRoot(existing) => {
+                        CheckoutInsert::Conflict(PathBuf::from(existing))
+                    }
+                    CheckoutWrite::RootTaken => CheckoutInsert::RootTaken,
+                    CheckoutWrite::Overlay => {
+                        return Err(CheckoutRegistrationError::OverlayRejected(format!(
+                            "root {root} is a registered overlay on machine {machine}"
+                        )));
+                    }
                 })
             })
             .await

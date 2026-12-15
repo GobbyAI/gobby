@@ -1,32 +1,52 @@
 //! Ordinary checkout mutations through the Projects route family.
 
+use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
+use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope};
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::ProjectsFamily;
-use gobby_projects::projects::cwd_marker_checkout::{CheckoutInsert, RegistrationStore};
+use gobby_projects::projects::register_admitted_checkout;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::attachment_upload::{
-    Fixture, MACHINE, PROJECT, configured_limits, database, json_response, request,
+    Fixture, MACHINE, PROJECT, configured_limits, confined_caller, database, json_response, request,
 };
 
 const INIT: &str = "/api/projects/init";
 const FOREIGN: &str = "21000000-0000-4000-8000-0000000000f9";
 
+#[derive(Default)]
+struct ProjectEvents(Mutex<Vec<Value>>);
+
+impl FramePublisher for ProjectEvents {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        let [frame] = frames.as_slice() else {
+            panic!("expected one project event frame");
+        };
+        let event = serde_json::from_str(frame).unwrap();
+        assert_eq!(filter, &event);
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
 struct Checkouts {
     family: ProjectsFamily,
     pool: Arc<Pool>,
     directory: tempfile::TempDir,
+    events: Arc<ProjectEvents>,
     _home: Fixture,
     _db: RunDatabase,
 }
@@ -35,16 +55,27 @@ impl Checkouts {
     async fn new() -> Option<Self> {
         let (db, pool) = database().await?;
         let home = Fixture::new();
+        let events = Arc::new(ProjectEvents::default());
         let family = home
-            .start(None, configured_limits(), Some(Arc::clone(&pool)))
+            .start_with_publisher(
+                None,
+                configured_limits(),
+                Some(Arc::clone(&pool)),
+                events.clone(),
+            )
             .await;
         Some(Self {
             family,
             pool,
             directory: tempfile::tempdir().unwrap(),
+            events,
             _home: home,
             _db: db,
         })
+    }
+
+    fn events(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.events.0.lock().unwrap())
     }
 
     fn root(&self, name: &str) -> PathBuf {
@@ -59,12 +90,11 @@ impl Checkouts {
     }
 
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        let mut request = request(
-            Method::POST,
-            path,
-            Body::from(body.to_string()),
-            Caller::BreakGlass,
-        );
+        self.post_body(path, Body::from(body.to_string())).await
+    }
+
+    async fn post_body(&self, path: &str, body: Body) -> (StatusCode, Value) {
+        let mut request = request(Method::POST, path, body, Caller::BreakGlass);
         request.headers_mut().insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
@@ -131,6 +161,39 @@ async fn rest_init_matches_python() {
         serde_json::from_slice(&fs::read(root.join(".gobby/project.json")).unwrap()).unwrap();
     assert_eq!(marker["id"], PROJECT);
     assert_eq!(fixture.persisted_checkout().await.0, root.to_str().unwrap());
+    let events = fixture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "project_event");
+    assert_eq!(events[0]["event"], "checkout_registered");
+    assert_eq!(events[0]["project_id"], PROJECT);
+    assert_eq!(events[0]["checkout"], checkout(&root));
+}
+
+#[tokio::test]
+async fn concurrent_rest_init_publishes_one_marker_and_checkout() {
+    let Some(fixture) = Checkouts::new().await else {
+        return;
+    };
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fresh");
+    fs::create_dir(&root).unwrap();
+    let body = json!({"path": root});
+    let (first, second) = tokio::join!(fixture.post(INIT, body.clone()), fixture.post(INIT, body));
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first, second);
+    let marker: Value =
+        serde_json::from_slice(&fs::read(root.join(".gobby/project.json")).unwrap()).unwrap();
+    assert_eq!(marker["id"], first.1["id"]);
+    assert_eq!(marker["name"], "fresh");
+    assert_eq!(first.1["checkout"], checkout(&root));
+    let events = fixture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "checkout_registered");
+    assert_eq!(events[0]["project_id"], marker["id"]);
 }
 
 #[tokio::test]
@@ -149,6 +212,10 @@ async fn register_is_idempotent() {
     let original = fixture.persisted_checkout().await;
     assert_eq!(fixture.post(&path, body).await, (StatusCode::OK, response));
     assert_eq!(fixture.persisted_checkout().await, original);
+    let events = fixture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "checkout_registered");
+    assert_eq!(events[0]["checkout"], checkout(&root));
 }
 
 #[tokio::test]
@@ -196,6 +263,7 @@ async fn rebind_preserves_guards_and_resets_index() {
         )
     );
     assert_eq!(fixture.persisted_checkout().await, original);
+    assert!(fixture.events().is_empty());
 
     assert_eq!(
         fixture
@@ -217,6 +285,10 @@ async fn rebind_preserves_guards_and_resets_index() {
         .await
         .unwrap();
     assert!(indexed.is_none(), "rebind must clear the old index state");
+    let events = fixture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "checkout_rebound");
+    assert_eq!(events[0]["checkout"], checkout(&new));
 }
 
 #[tokio::test]
@@ -240,12 +312,16 @@ async fn foreign_checkout_service_stores_the_admitted_machine() {
         .join("only-on-the-node");
     let admitted_machine = Uuid::parse_str(FOREIGN).unwrap();
     let project = Uuid::parse_str(PROJECT).unwrap();
-    let result = fixture
-        .pool
-        .register(admitted_machine, project, &foreign_root)
+    let root = foreign_root.to_str().unwrap();
+    let created = register_admitted_checkout(&fixture.pool, admitted_machine, project, root)
         .await
         .unwrap();
-    assert!(matches!(result, CheckoutInsert::Registered));
+    assert!(created);
+    assert!(
+        !register_admitted_checkout(&fixture.pool, admitted_machine, project, root)
+            .await
+            .unwrap()
+    );
     let rows = connection
         .query(
             "SELECT machine_id, root_path FROM project_checkouts WHERE project_id = $1",
@@ -259,8 +335,8 @@ async fn foreign_checkout_service_stores_the_admitted_machine() {
     assert!(!foreign_root.exists());
 }
 
-#[test]
-fn confined_non_get_refuses_before_mutation() {
+#[tokio::test]
+async fn confined_non_get_refuses_before_mutation() {
     let family = ProjectsFamily::new();
     let routes: &dyn RouteFamily<()> = &family;
     let scope = routes.browser_scope().unwrap();
@@ -272,5 +348,59 @@ fn confined_non_get_refuses_before_mutation() {
             Some(ObjectScope::Refuse),
             "the front door must refuse POST {path} before invoking Projects"
         );
+        let polls = Arc::new(AtomicUsize::new(0));
+        let body_polls = Arc::clone(&polls);
+        let body = Body::from_stream(stream::once(async move {
+            body_polls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        }));
+        let request = request(Method::POST, path, body, confined_caller());
+        let response = gobby_projects::projects::serve(None, request)
+            .await
+            .expect_err(
+                "the native handler must refuse the confined POST before accessing services",
+            );
+
+        assert_eq!(
+            json_response(*response).await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"code": "browser_route_forbidden", "error": "Request rejected"})
+            )
+        );
+        assert_eq!(
+            polls.load(Ordering::Relaxed),
+            0,
+            "POST {path} polled its body"
+        );
     }
+}
+
+#[tokio::test]
+async fn project_mutations_bound_streamed_bodies_before_parsing() {
+    let Some(fixture) = Checkouts::new().await else {
+        return;
+    };
+    let chunk = Bytes::from(vec![b' '; 1024 * 1024]);
+    for path in [
+        INIT.to_owned(),
+        format!("/api/projects/{PROJECT}/checkouts"),
+        format!("/api/projects/{PROJECT}/checkouts/{MACHINE}/rebind"),
+        "/api/projects/not-a-uuid/checkouts".to_owned(),
+    ] {
+        let body = Body::from_stream(stream::iter([
+            Ok::<_, Infallible>(chunk.clone()),
+            Ok(chunk.clone()),
+            Ok(Bytes::from_static(b" ")),
+        ]));
+        assert_eq!(
+            fixture.post_body(&path, body).await,
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"detail": "Project mutation body exceeds wire limit"}),
+            ),
+            "POST {path} must reject the cumulative body without Content-Length"
+        );
+    }
+    assert!(fixture.events().is_empty());
 }

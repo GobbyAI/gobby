@@ -16,6 +16,7 @@ use std::path::Path;
 use axum::body::{Body, to_bytes};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use futures_util::StreamExt as _;
 use gobby_core::admission::{
     Admission, Caller, Refusal, json_decode_error, json_media_type, json_text, of,
 };
@@ -58,7 +59,8 @@ pub(crate) async fn serve(
                     .into_response(),
             ));
         }
-        let [project, path, content] = read_body(&parts.headers, body).await?;
+        let [project, path, content] =
+            read_fields(&parts.headers, body, ["project_id", "path", "content"]).await?;
         let root = checkout_root(services, &project).await?;
         let size = content.len();
         let path = write(root, path, content).await?;
@@ -70,13 +72,50 @@ pub(crate) async fn serve(
     answer.await.unwrap_or_else(|refused| *refused)
 }
 
-async fn read_body(headers: &HeaderMap, body: Body) -> Result<[String; 3], WriteRefusal> {
-    let bytes = to_bytes(body, usize::MAX).await.map_err(|_| {
-        Box::new(reply(
-            StatusCode::BAD_REQUEST,
-            &json!({"detail": "There was an error parsing the body"}),
-        ))
-    })?;
+async fn read_fields<const N: usize>(
+    headers: &HeaderMap,
+    body: Body,
+    names: [&str; N],
+) -> Result<[String; N], Box<Response<Body>>> {
+    let bytes = to_bytes(body, usize::MAX)
+        .await
+        .map_err(|_| body_read_error())?;
+    parse_fields(headers, &bytes, names)
+}
+
+pub(crate) async fn read_bounded_fields<const N: usize>(
+    headers: &HeaderMap,
+    body: Body,
+    names: [&str; N],
+    limit: usize,
+) -> Result<[String; N], WriteRefusal> {
+    let mut chunks = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| body_read_error())?;
+        if chunk.len() > limit - bytes.len() {
+            return Err(Box::new(reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({"detail": "Project mutation body exceeds wire limit"}),
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    parse_fields(headers, &bytes, names)
+}
+
+fn body_read_error() -> WriteRefusal {
+    Box::new(reply(
+        StatusCode::BAD_REQUEST,
+        &json!({"detail": "There was an error parsing the body"}),
+    ))
+}
+
+fn parse_fields<const N: usize>(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    names: [&str; N],
+) -> Result<[String; N], WriteRefusal> {
     let value: Value = if bytes.is_empty() {
         return Err(validation(
             json!([{"type": "missing", "loc": ["body"], "msg": "Field required", "input": null}]),
@@ -85,18 +124,13 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<[String; 3], Write
         .get(CONTENT_TYPE)
         .is_none_or(|header| json_media_type(header.as_bytes()))
     {
-        let text = json_text(&bytes).ok_or_else(|| {
-            Box::new(reply(
-                StatusCode::BAD_REQUEST,
-                &json!({"detail": "There was an error parsing the body"}),
-            ))
-        })?;
+        let text = json_text(bytes).ok_or_else(body_read_error)?;
         serde_json::from_str(&text).map_err(|error| {
             let (at, message) = json_decode_error(&text).unwrap_or((error.column().saturating_sub(1), "Invalid JSON"));
             validation(json!([{"type": "json_invalid", "loc": ["body", at], "msg": "JSON decode error", "input": {}, "ctx": {"error": message}}]))
         })?
     } else {
-        Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        Value::String(String::from_utf8_lossy(bytes).into_owned())
     };
     let Some(fields) = value.as_object() else {
         return Err(validation(
@@ -104,7 +138,7 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<[String; 3], Write
         ));
     };
     let mut errors = Vec::new();
-    let fields = ["project_id", "path", "content"].map(|name| match fields.get(name) {
+    let fields = names.map(|name| match fields.get(name) {
         Some(Value::String(value)) => value.clone(),
         Some(value) => {
             errors.push(json!({"type": "string_type", "loc": ["body", name], "msg": "Input should be a valid string", "input": value}));

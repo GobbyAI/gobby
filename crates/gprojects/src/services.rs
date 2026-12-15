@@ -3,10 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Utc;
 use gobby_core::admission::NodeAdmissionAuthority;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::{find_project_root, read_project_id};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::files_owner::FilesOwner;
@@ -88,6 +90,20 @@ impl ProjectServices {
     /// The daemon's home directory.
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    pub(crate) fn checkout_event(&self, event: &str, project: Uuid, checkout: &Value) {
+        let message = json!({
+            "type": "project_event", "event": event, "project_id": project.to_string(),
+            "timestamp": Utc::now().to_rfc3339(), "checkout": checkout,
+        });
+        if let Err(error) = self
+            .context
+            .publisher()
+            .publish_frames(&message, vec![message.to_string()])
+        {
+            log::warn!("Could not broadcast project event {event} for {project}: {error:?}");
+        }
     }
 }
 
