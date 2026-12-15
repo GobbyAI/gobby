@@ -58,6 +58,8 @@ use crate::{
     hook_session_end::unregister_session_end_processor, lifecycle::worker_ops::WorkerOps,
 };
 
+mod recorded_receipt;
+
 const HUB: Uuid = Uuid::from_u128(201);
 const FOREIGN: Uuid = Uuid::from_u128(202);
 const PROJECT: Uuid = Uuid::from_u128(203);
