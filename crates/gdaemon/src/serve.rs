@@ -751,6 +751,15 @@ pub(crate) async fn install_mcp_runtime(
         extensions: parts.extensions.clone(),
     });
     // Before admission, so no family dispatches through an empty slot.
+    if let Some(consumer) = ctx.extension::<ServingConsumer>() {
+        parts.extensions.insert_shared(consumer.slot());
+    }
+    if let (Some(pool), Some(inputs)) = (
+        ctx.serve_pool(),
+        ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
+    ) {
+        parts.extensions.insert(inputs.coordinator(pool));
+    }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
