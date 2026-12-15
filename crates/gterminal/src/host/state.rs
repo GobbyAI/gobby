@@ -619,6 +619,23 @@ impl HostState {
             .unwrap_or(0)
             .saturating_sub(usize::from(replacing_user_here));
         let is_proxy = matches!(owner, AttachmentOwner::Proxy);
+        if let Some(limit) = self.config.max_attachments_total {
+            let used = inner.attachments.len() - usize::from(previous.is_some());
+            if used >= limit {
+                return Err("capacity");
+            }
+            if !matches!(owner, AttachmentOwner::Observer(_)) {
+                let ordinary = inner
+                    .attachments
+                    .values()
+                    .filter(|item| item.reservation_id.is_none())
+                    .count()
+                    - usize::from(previous.is_some_and(|item| item.reservation_id.is_none()));
+                if ordinary >= limit.saturating_sub(LIFECYCLE_RESERVED_SLOTS) {
+                    return Err("capacity");
+                }
+            }
+        }
         let reservation_id = if let AttachmentOwner::Observer(rid) = owner {
             let res = inner.reservations.get(&rid).ok_or("invalid_reservation")?;
             if res.identity.as_ref() != Some(&identity) && res.terminal_id != identity.terminal_id {
@@ -626,20 +643,19 @@ impl HostState {
             }
             Some(rid)
         } else {
-            if user_count as u32 >= self.config.max_attachments_per_terminal {
-                return Err("capacity");
-            }
-            let queue_used = (inner.attachments.len() - usize::from(previous.is_some())) as u32;
-            if queue_used
-                >= self
-                    .config
-                    .max_attachments_total
-                    .saturating_sub(LIFECYCLE_RESERVED_SLOTS as u32)
-            {
+            if user_count >= self.config.max_attachments_per_terminal {
                 return Err("capacity");
             }
             None
         };
+        // The frame socket is already open. Keep one descriptor available for
+        // the next connection so it can receive a refusal too.
+        #[cfg(unix)]
+        if std::fs::File::open("/dev/null")
+            .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)))
+        {
+            return Err("descriptor_exhausted");
+        }
         let mailbox = FrameMailbox::new();
         let id = inner.next_attachment;
         inner.next_attachment = id.checked_add(1).ok_or("capacity")?;

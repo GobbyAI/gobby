@@ -53,16 +53,14 @@ class TerminalHostConfig(BaseModel):
         description="Maximum wait for the host to acknowledge a frame attachment.",
     )
     max_attachments_per_terminal: int = Field(
-        default=8,
+        default=32,
         ge=1,
-        le=8,
         description="Maximum user frame attachments on one terminal.",
     )
-    max_attachments_total: int = Field(
-        default=128,
+    max_attachments_total: int | None = Field(
+        default=None,
         ge=4,
-        le=128,
-        description="Attachment pool including four reserved lifecycle slots.",
+        description="Optional attachment ceiling including four reserved lifecycle slots.",
     )
     native_scrollback_max_lines: int = Field(
         default=10_000,

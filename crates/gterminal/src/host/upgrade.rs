@@ -91,17 +91,29 @@ pub(crate) struct UpgradeContext {
 
 impl UpgradeContext {
     /// The running argv without the resume flags a restored image ran with.
-    pub(crate) fn new(socket_dir: PathBuf, control_fd: RawFd, frames_fd: RawFd) -> Self {
+    pub(crate) fn new(
+        socket_dir: PathBuf,
+        control_fd: RawFd,
+        frames_fd: RawFd,
+        config: super::config::HostConfig,
+    ) -> Self {
         let mut argv = Vec::new();
         let mut args = std::env::args();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--resume-state" => {
+                "--resume-state" | "--max-attachments-per-terminal" | "--max-attachments-total" => {
                     args.next();
                 }
                 "--resume-fallback" => {}
                 _ => argv.push(arg),
             }
+        }
+        argv.extend([
+            "--max-attachments-per-terminal".to_owned(),
+            config.max_attachments_per_terminal.to_string(),
+        ]);
+        if let Some(limit) = config.max_attachments_total {
+            argv.extend(["--max-attachments-total".to_owned(), limit.to_string()]);
         }
         Self {
             argv,

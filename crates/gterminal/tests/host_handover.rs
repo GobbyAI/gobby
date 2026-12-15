@@ -1100,6 +1100,96 @@ fn wait_death(host: &mut HostProc, within: Duration) -> (std::process::ExitStatu
     (status, Instant::now())
 }
 
+#[test]
+fn handover_replaces_inherited_attachment_limits_and_preserves_an_explicit_ceiling() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for (attempt_id, ceiling) in [("unlimited", None), ("explicit", Some(128))] {
+        let dir = temp_socket_dir();
+        write_token(dir.path(), UPGRADE_TOKEN);
+        let mut host = spawn_host_with_env(
+            dir.path(),
+            &[
+                "--max-attachments-total",
+                "128",
+                "--max-attachments-per-terminal",
+                "8",
+            ],
+            &[],
+            &[],
+        );
+        wait_socket(&dir.path().join(CONTROL_SOCKET));
+        let mut ctl = connect_control(dir.path(), UPGRADE_TOKEN);
+        let panes = echo_panes(&mut host, &mut ctl, 4);
+        let before = ping(&mut ctl);
+        let rows = expected_rows(&panes);
+        let mut limits = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("gterm-handover-attachment-limits.json"))
+            .expect("create owner-only handover settings");
+        serde_json::to_writer(
+            &mut limits,
+            &json!({
+                "attempt_id": attempt_id,
+                "max_attachments_total": ceiling,
+                "max_attachments_per_terminal": 32,
+            }),
+        )
+        .expect("write handover settings");
+        drop(limits);
+        let accepted = host_upgrade(&mut ctl, &gterm_bin(), attempt_id, Value::Null);
+        assert_eq!(accepted["accepted"], true, "{accepted}");
+        let after = wait_outcome(dir.path(), UPGRADE_TOKEN, attempt_id, OUTCOME_WAIT);
+        assert_outcome(&after, attempt_id, "succeeded", None);
+        assert_eq!(after["host_pid"], before["host_pid"]);
+        assert_eq!(after["host_epoch"], before["host_epoch"]);
+        let mut ctl = connect_control(dir.path(), UPGRADE_TOKEN);
+        assert_eq!(pane_rows(&mut ctl), rows);
+
+        let mut frames = Vec::new();
+        for pane in &panes {
+            for _ in 0..31 {
+                frames.push(attach(dir.path(), &pane.host_terminal_id, None));
+            }
+        }
+        if ceiling.is_none() {
+            frames.push(attach(dir.path(), &panes[0].host_terminal_id, None));
+            assert_eq!(ping(&mut ctl)["attachment_counts"]["total"], 125);
+        } else {
+            let mut extra = connect(&dir.path().join(FRAMES_SOCKET));
+            write_msg(
+                &mut extra,
+                &ClientMessage::Hello {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::TerminalAnsi,
+                    local_token: "local-token".into(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            assert!(matches!(
+                read_msg(&mut extra),
+                ServerMessage::Welcome { .. }
+            ));
+            write_msg(
+                &mut extra,
+                &ClientMessage::AttachTerminal {
+                    host_terminal_id: panes[0].host_terminal_id.clone(),
+                    reservation_id: None,
+                },
+            );
+            assert!(
+                matches!(read_msg(&mut extra), ServerMessage::Error { code, .. } if code == "capacity")
+            );
+            assert_eq!(ping(&mut ctl)["attachment_counts"]["total"], 124);
+        }
+        drop(frames);
+        shutdown(&mut host, &mut ctl);
+    }
+}
+
 /// Plan gterm-host-handover 1.3.1. The second upgrade starts from a restored
 /// host, whose argv must not carry the first state file.
 #[test]
