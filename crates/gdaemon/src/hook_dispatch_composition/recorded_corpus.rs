@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -70,6 +70,15 @@ const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
 struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
+    terminal_steps: Mutex<Vec<TerminalStep>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalStep {
+    Pass(HookEventType),
+    EventHandler(HookEventType),
+    EndHandler(HookEventType),
+    Broadcast(HookEventType),
 }
 
 impl DriverLifecycle for ReplayPorts {
@@ -82,15 +91,28 @@ impl DriverLifecycle for ReplayPorts {
             assert_eq!(context.session_id, Some(LOCAL_SESSION));
             assert_eq!(context.project, PassProject::Project(PROJECT));
             self.passes.fetch_add(1, Ordering::Relaxed);
+            let kind = context.event.event_type;
+            let triggers: &[RuleTriggerEvent] = match kind {
+                HookEventType::BeforeTool => &[RuleTriggerEvent::BeforeTool],
+                HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
+                HookEventType::SessionEnd => &[RuleTriggerEvent::SessionEnd],
+                other => panic!("unexpected recorded event: {other:?}"),
+            };
             let outcome = pass
                 .evaluate(
-                    &[RuleTriggerEvent::BeforeTool],
+                    triggers,
                     &context.event.data,
                     context.variables,
                     &Default::default(),
                     PassMode::Full,
                 )
                 .await?;
+            if kind != HookEventType::BeforeTool {
+                self.terminal_steps
+                    .lock()
+                    .unwrap()
+                    .push(TerminalStep::Pass(kind));
+            }
             Ok(DriverOutcome {
                 response: outcome.response,
                 eager_changes: outcome.eager_changes,
@@ -105,7 +127,10 @@ impl DriverLifecycle for ReplayPorts {
 
 impl HookHandlers for ReplayPorts {
     fn has_handler(&self, kind: HookEventType) -> bool {
-        kind == HookEventType::BeforeTool
+        matches!(
+            kind,
+            HookEventType::BeforeTool | HookEventType::Stop | HookEventType::SessionEnd
+        )
     }
 
     fn handle_session_start<'a>(
@@ -117,16 +142,27 @@ impl HookHandlers for ReplayPorts {
 
     fn handle_session_end<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        panic!("the recorded delivery selects the tool handler")
+        self.terminal_steps
+            .lock()
+            .unwrap()
+            .push(TerminalStep::EndHandler(event.event_type));
+        Box::pin(async { Ok(HookResponse::default()) })
     }
 
     fn handle_event<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.handlers.fetch_add(1, Ordering::Relaxed);
+        if event.event_type == HookEventType::BeforeTool {
+            self.handlers.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.terminal_steps
+                .lock()
+                .unwrap()
+                .push(TerminalStep::EventHandler(event.event_type));
+        }
         Box::pin(async { Ok(HookResponse::default()) })
     }
 }
@@ -257,7 +293,7 @@ impl PreparationOwner for ReplayPorts {
 
 impl TerminalChecks for ReplayPorts {
     fn recorded_process_is_alive<'a>(&'a self, _: &'a BindingRow) -> BoxFut<'a, bool> {
-        panic!("this is a tool delivery")
+        Box::pin(async { false })
     }
 
     fn sender_belongs_to_seat<'a>(
@@ -265,7 +301,7 @@ impl TerminalChecks for ReplayPorts {
         _: &'a HookEvent,
         _: &'a BindingRow,
     ) -> BoxFut<'a, bool> {
-        panic!("this is a tool delivery")
+        panic!("the seeded session has no live process")
     }
 }
 
@@ -281,9 +317,18 @@ impl ResponseObservers for ReplayPorts {
 
     fn broadcast<'a>(
         &'a self,
-        _: &'a HookEvent,
+        event: &'a HookEvent,
         _: &'a HookResponse,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
+        if matches!(
+            event.event_type,
+            HookEventType::Stop | HookEventType::SessionEnd
+        ) {
+            self.terminal_steps
+                .lock()
+                .unwrap()
+                .push(TerminalStep::Broadcast(event.event_type));
+        }
         Box::pin(async { Ok(()) })
     }
 }
@@ -348,10 +393,10 @@ async fn seed(pool: &Pool, row: &Value) -> Result<()> {
             &[&id, &external, &machine, &PROJECT],
         ).await?;
     }
-    let mut body = row["rules"][0]
-        .as_object()
-        .context("recorded rule")?
-        .clone();
+    let Some(rules) = row.get("rules") else {
+        return Ok(());
+    };
+    let mut body = rules[0].as_object().context("recorded rule")?.clone();
     let name = body.remove("name").context("recorded rule name")?;
     let priority: i32 =
         serde_json::from_value(body.remove("priority").context("recorded rule priority")?)?;
@@ -416,19 +461,10 @@ async fn dispatch(
         .await
 }
 
-#[test]
-fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
-    let corpus: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/contracts/pipeline/cases/edge.json"
-    )))?;
-    let row = corpus["cases"]
-        .as_array()
-        .context("pipeline cases")?
-        .iter()
-        .find(|row| row["id"] == "claude-rule-block-short-circuits-handler")
-        .context("recorded rule-block case")?;
-    assert_eq!(row["rules"].as_array().context("recorded rules")?.len(), 1);
+fn with_replay(
+    row: &Value,
+    replay: impl AsyncFnOnce(&HookDispatchComposition<'_>, &ReplayPorts, &Path) -> Result<()>,
+) -> Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
     anyhow::ensure!(
@@ -491,42 +527,149 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
                 observers: fixture.as_ref(),
                 webhooks: fixture.as_ref(),
             };
-            let mut manager = HookManager::default();
-            let mut blocked =
-                normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout.path())?;
-            let response = dispatch(&composition, &mut manager, &mut blocked).await?;
-            assert_eq!(
-                json!({"decision": response.decision.as_str(), "reason": response.reason}),
-                row["expect"]["response"]
-            );
-            assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
-            assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+            replay(&composition, fixture.as_ref(), checkout.path()).await
+        })
+}
 
-            let mut allowed_payload = row["payload"].clone();
-            allowed_payload["tool_input"]["command"] = json!("pwd");
-            allowed_payload["tool_use_id"] = json!("toolu_control_allow");
-            let mut allowed =
-                normalized_event(row, allowed_payload, LOCAL_SESSION, checkout.path())?;
-            assert_eq!(
-                dispatch(&composition, &mut manager, &mut allowed)
-                    .await?
-                    .decision,
-                HookDecision::Allow
-            );
-            assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
-            assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+fn recorded_case<'a>(corpus: &'a Value, id: &str) -> Result<&'a Value> {
+    corpus["cases"]
+        .as_array()
+        .context("pipeline cases")?
+        .iter()
+        .find(|row| row["id"] == id)
+        .with_context(|| format!("recorded case {id}"))
+}
 
-            let mut foreign_payload = row["payload"].clone();
-            foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
-            foreign_payload["tool_use_id"] = json!("toolu_control_foreign");
-            let mut foreign =
-                normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout.path())?;
+#[test]
+fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/edge.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-rule-block-short-circuits-handler")?;
+    assert_eq!(row["rules"].as_array().context("recorded rules")?.len(), 1);
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let mut blocked = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let response = dispatch(composition, &mut manager, &mut blocked).await?;
+        assert_eq!(
+            json!({"decision": response.decision.as_str(), "reason": response.reason}),
+            row["expect"]["response"]
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+
+        let mut allowed_payload = row["payload"].clone();
+        allowed_payload["tool_input"]["command"] = json!("pwd");
+        allowed_payload["tool_use_id"] = json!("toolu_control_allow");
+        let mut allowed = normalized_event(row, allowed_payload, LOCAL_SESSION, checkout)?;
+        assert_eq!(
+            dispatch(composition, &mut manager, &mut allowed)
+                .await?
+                .decision,
+            HookDecision::Allow
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+
+        let mut foreign_payload = row["payload"].clone();
+        foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
+        foreign_payload["tool_use_id"] = json!("toolu_control_foreign");
+        let mut foreign = normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout)?;
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut foreign).await,
+            Err(DispatchError::CallerScopeRefused)
+        ));
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let stop = recorded_case(&corpus, "claude-stop")?;
+    let end = recorded_case(&corpus, "claude-session-end")?;
+    assert_eq!(stop["payload"]["session_id"], end["payload"]["session_id"]);
+    with_replay(stop, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let cases = [
+            (
+                stop,
+                HookEventType::Stop,
+                TerminalStep::EventHandler(HookEventType::Stop),
+            ),
+            (
+                end,
+                HookEventType::SessionEnd,
+                TerminalStep::EndHandler(HookEventType::SessionEnd),
+            ),
+        ];
+        for (row, kind, handler) in cases {
+            let mut admitted =
+                normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+            assert_eq!(admitted.event_type.as_str(), row["expect"]["event_type"]);
+            let response = dispatch(composition, &mut manager, &mut admitted).await?;
+
+            let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+            let local = LocalCheckout::default();
+            let mut backend = ScriptedCheckout::default();
+            let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+            let hook = row["hook_type"].as_str().context("recorded hook type")?;
+            let output = ClaudeAdapter::new(hook, EpochScope::Local, &mut reads)
+                .translate_from_hook_response(response)
+                .map_err(|error| anyhow::anyhow!("render recorded Claude response: {error}"))?;
+            assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+            assert_eq!(
+                std::mem::take(&mut *fixture.terminal_steps.lock().unwrap()),
+                [
+                    TerminalStep::Pass(kind),
+                    handler,
+                    TerminalStep::Broadcast(kind)
+                ],
+            );
+
+            let mut payload = row["payload"].clone();
+            payload["session_id"] = json!(FOREIGN_EXTERNAL);
+            let mut foreign = normalized_event(row, payload, FOREIGN_SESSION, checkout)?;
             assert!(matches!(
-                dispatch(&composition, &mut manager, &mut foreign).await,
+                dispatch(composition, &mut manager, &mut foreign).await,
                 Err(DispatchError::CallerScopeRefused)
             ));
-            assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
-            assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
-            Ok(())
-        })
+            assert!(fixture.terminal_steps.lock().unwrap().is_empty());
+        }
+
+        // Give the seeded session a current managed run and replay older envelopes.
+        let run = Uuid::from_u128(0x56000000_0000_4000_8000_000000000001);
+        let stale_run = Uuid::from_u128(0x56000000_0000_4000_8000_000000000002);
+        let client = composition.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
+             VALUES ($1, $2, $3, 'claude', 'synthetic')",
+                &[&run, &HUB, &LOCAL_SESSION],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[&run, &LOCAL_SESSION],
+            )
+            .await?;
+        drop(client);
+
+        for row in [stop, end] {
+            let mut payload = row["payload"].clone();
+            payload["terminal_context"] = json!({"gobby_agent_run_id": stale_run});
+            let mut stale = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
+            let response = dispatch(composition, &mut manager, &mut stale).await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            assert!(fixture.terminal_steps.lock().unwrap().is_empty());
+        }
+        Ok(())
+    })
 }
