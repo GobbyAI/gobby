@@ -930,6 +930,7 @@ async fn periodic_admission_waits_for_open_and_sealed_or_superseded_generations_
                 port: Arc::new(Port(tx.clone())),
                 succeeded: Default::default(),
                 held: Default::default(),
+                owner_proof: None,
             },
             handle.clone(),
             generation,

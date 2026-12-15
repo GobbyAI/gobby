@@ -1,6 +1,11 @@
 mod actions;
 mod binding;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+pub(crate) mod test_support;
+
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +24,14 @@ pub use binding::{CronBinding, CronSettings};
 
 const TICK_GROUP: &str = "cron-tick";
 const CLEANUP_GROUP: &str = "cron-cleanup";
+
+pub(crate) fn legacy_periodic_step(group: &str) -> Option<&'static str> {
+    match group {
+        TICK_GROUP => Some("check-due-jobs"),
+        CLEANUP_GROUP => Some("run-history-cleanup"),
+        _ => None,
+    }
+}
 
 pub struct CronRuntime {
     scheduler: Scheduler,
