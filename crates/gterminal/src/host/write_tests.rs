@@ -366,6 +366,57 @@ async fn attach_accepting_child(
 
 #[cfg(feature = "vt-engine")]
 #[tokio::test]
+async fn composer_restart_control_writes_survive_replay_and_ring_eviction() {
+    let state = state();
+    for id in ["single", "batch", "other"] {
+        crate::host::state::insert_native_slot(&state, id, 24, 80).await;
+    }
+    let mut single = attach_accepting_child(&state, "single").await;
+    let mut batch = attach_accepting_child(&state, "batch").await;
+    let mut other = attach_accepting_child(&state, "other").await;
+    let (_, saved) = state.events.cursor().await;
+    let request = json!({"host_terminal_id": "single", "kind": "text", "data": "eA=="});
+    let targets = json!({"targets": [target("r", "batch")]});
+    assert_eq!(
+        state.write(request.as_object().unwrap()).await["written"],
+        true
+    );
+    let response = state.write_batch(targets.as_object().unwrap()).await;
+    assert_eq!(response["results"][0]["written"], true);
+    assert_eq!(single.try_recv().unwrap().as_ref(), b"x");
+    assert_eq!(batch.try_recv().unwrap().as_ref(), b"x");
+
+    // The daemon stopped after the saved cut, before either write was persisted.
+    let (ack, mut replay) = state.subscribe_events(Some(saved)).await;
+    assert_eq!(ack["gap"], false);
+    assert_eq!(ack["seq"], saved + 2);
+    for id in ["term-single", "term-batch"] {
+        let event = timeout(Duration::from_secs(1), replay.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["event"], "control_write");
+        assert_eq!(event["terminal_id"], id);
+        assert!(event.get("data").is_none());
+    }
+    drop(replay);
+
+    let noise = json!({"host_terminal_id": "other", "kind": "text", "data": "eA=="});
+    for _ in 0..crate::protocol::EVENT_QUEUE_ENTRIES {
+        let response = state.write(noise.as_object().unwrap()).await;
+        assert_eq!(response["written"], true);
+        assert_eq!(other.try_recv().unwrap().as_ref(), b"x");
+    }
+    let (ack, _) = state.subscribe_events(Some(saved)).await;
+    assert_eq!(ack["gap"], true);
+    assert_eq!(
+        ack["composer_gap"]["changed"],
+        json!(["term-batch", "term-other", "term-single"])
+    );
+}
+
+#[cfg(feature = "vt-engine")]
+#[tokio::test]
 async fn native_write_refuses_enter_when_compact_is_queued() {
     let state = state();
     crate::host::state::insert_native_slot(&state, "ht-1", 24, 80).await;
