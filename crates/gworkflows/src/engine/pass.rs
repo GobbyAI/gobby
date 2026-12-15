@@ -33,6 +33,9 @@ use super::eval_context::{TASK_VARIABLE_DEFAULTS, is_fact_name};
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
+#[path = "pass/config_patch.rs"]
+pub(super) mod config_patch;
+
 #[cfg(test)]
 #[path = "pass/mcp_conditions_tests.rs"]
 mod mcp_conditions_tests;

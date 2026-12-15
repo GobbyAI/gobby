@@ -24,6 +24,7 @@ class TestRuleTriggerEvent:
             "turn_end",
             "task_close",
             "task_land",
+            "config_patch_authorization",
         }
 
     def test_enum_values(self) -> None:

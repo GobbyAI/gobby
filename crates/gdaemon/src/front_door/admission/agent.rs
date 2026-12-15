@@ -138,6 +138,17 @@ pub async fn classify(
     authority: &dyn AgentAuthority,
     request: &AgentRequest<'_>,
 ) -> Admission {
+    classify_for_route(token, gobby_home, now, authority, request, false).await
+}
+
+pub(super) async fn classify_for_route(
+    token: &str,
+    gobby_home: &Path,
+    now: i64,
+    authority: &dyn AgentAuthority,
+    request: &AgentRequest<'_>,
+    native_config_patch: bool,
+) -> Admission {
     let key = read_capability_signing_key(gobby_home).ok();
     let verified = match classify_agent_token(token, key.as_ref(), now) {
         Ok(verified) => verified,
@@ -151,8 +162,13 @@ pub async fn classify(
             return refused(refusal.code());
         }
     };
-    let Some(entry) = capability_allows(request.method, request.path) else {
-        return refused("route_not_permitted");
+    let bind_identity = if native_config_patch {
+        true
+    } else {
+        let Some(entry) = capability_allows(request.method, request.path) else {
+            return refused("route_not_permitted");
+        };
+        entry.bind_identity
     };
     let claims = agent_claims(verified);
     match authority.is_live(&claims).await {
@@ -160,7 +176,7 @@ pub async fn classify(
         Ok(false) => return refused("run_inactive"),
         Ok(true) => {}
     }
-    match identity_matches(authority, &claims, request.headers, entry.bind_identity).await {
+    match identity_matches(authority, &claims, request.headers, bind_identity).await {
         Err(AuthorityUnavailable) => lookup_unavailable(),
         Ok(false) => refused("identity_mismatch"),
         Ok(true) => Admission::Admitted(Caller::Agent(claims)),

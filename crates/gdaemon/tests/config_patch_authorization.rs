@@ -5,6 +5,7 @@ use std::fs;
 use axum::http::Method;
 use gobby_core::grant::GRANT_HEADER;
 use gobby_daemon::front_door::admission::matrix::capability_allows;
+use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
@@ -113,7 +114,7 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
     );
     let allowed = stored_config(&daemon);
     assert_eq!(allowed.0, initial.0 + 1);
-    assert_eq!(allowed.1[PUBLIC_KEY]["value"], 1234);
+    assert_eq!(allowed.1[PUBLIC_KEY]["value"], "1234");
 
     let (status, body) = patch(
         &daemon,
@@ -170,6 +171,55 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
     assert_eq!(stored_config(&daemon), allowed);
 
     let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let (front_door, ..) = daemon.replay_target();
+    let url = format!("{front_door}{PATH}");
+    let client = agent();
+    let valid_body =
+        json!({"expected_revision": allowed.0, "values": {PUBLIC_KEY: 2345}}).to_string();
+    let wrong_shape = json!({"expected_revision": allowed.0, "values": [2345]}).to_string();
+    for (case, content_type, payload, expected_status) in [
+        ("missing media type", None, valid_body.as_str(), 415),
+        (
+            "wrong media type",
+            Some("text/plain"),
+            valid_body.as_str(),
+            415,
+        ),
+        ("malformed JSON", Some("application/json"), "{", 400),
+        (
+            "wrong shape",
+            Some("application/json"),
+            wrong_shape.as_str(),
+            422,
+        ),
+    ] {
+        let mut request = client.request("PATCH", &url).set("host", "localhost").set(
+            "authorization",
+            operator["authorization"].as_str().expect("operator bearer"),
+        );
+        if let Some(content_type) = content_type {
+            request = request.set("content-type", content_type);
+        }
+        let response = request
+            .send_bytes(payload.as_bytes())
+            .expect_err(case)
+            .into_response()
+            .expect("request returned an HTTP error");
+        assert_eq!(response.status(), expected_status, "{case}");
+        assert_eq!(stored_config(&daemon), allowed, "{case} must not write");
+    }
+
+    let (status, body) = patch(
+        &daemon,
+        operator.clone(),
+        allowed.0,
+        "ai.generation.endpoints.fixture.model",
+        json!("fixture-model"),
+    );
+    assert_eq!(status, 403, "native endpoint patch must be refused: {body}");
+    assert_eq!(body["error"]["code"], "probe_required");
+    assert_eq!(stored_config(&daemon), allowed);
+
     let (status, body) = patch(&daemon, operator, allowed.0, PUBLIC_KEY, json!(2345));
     assert_eq!(
         status, 200,
@@ -177,7 +227,7 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
     );
     let after_operator = stored_config(&daemon);
     assert_eq!(after_operator.0, allowed.0 + 1);
-    assert_eq!(after_operator.1[PUBLIC_KEY]["value"], 2345);
+    assert_eq!(after_operator.1[PUBLIC_KEY]["value"], "2345");
     daemon.teardown();
 }
 
