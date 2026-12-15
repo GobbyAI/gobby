@@ -54,6 +54,13 @@ enum Outbound {
 /// A carrier's hold on its receipt.
 struct Lease(Weak<Receipt>);
 
+#[cfg(test)]
+fn dispatch_tool_scope(
+    _authority: &DispatchAuthority,
+) -> Option<gobby_workflows::definitions::ToolScope> {
+    None
+}
+
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
 /// carrier it lent out, and every clone of that carrier, stops authorizing.
 pub(crate) struct BoundDispatch {

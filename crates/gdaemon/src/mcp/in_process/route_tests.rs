@@ -9,10 +9,12 @@ use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
 };
+use gobby_workflows::definitions::ToolScope;
 use tokio::sync::{Notify, watch};
 
 use super::*;
-use crate::mcp::in_process::shared_dispatch;
+use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
+use crate::mcp::in_process::{dispatch_tool_scope, shared_dispatch};
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use crate::mcp::runtime::{self, NativeRuntime};
@@ -46,6 +48,7 @@ struct Handled {
     session_id: Option<String>,
     project_id: Option<String>,
     principal: Option<String>,
+    tool_scope: Option<ToolScope>,
 }
 
 #[derive(Default)]
@@ -67,6 +70,10 @@ impl Probe {
             session_id: ctx.session_id.clone(),
             project_id: ctx.project_id.clone(),
             principal: ctx.principal.clone(),
+            tool_scope: ctx
+                .dispatch_authority
+                .as_ref()
+                .and_then(dispatch_tool_scope),
         });
         self.carriers
             .lock()
@@ -217,6 +224,67 @@ impl PreDispatch for Scoping {
 /// The caller's session, carrying the authority the request verified.
 struct Verified(Pool);
 
+struct AgentScopePolicy;
+
+impl PreDispatch for AgentScopePolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(2)
+    }
+
+    fn before<'a>(
+        &'a self,
+        context: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move {
+            let authority = context
+                .effect_authority
+                .clone()
+                .ok_or(PolicyError::Refused)?;
+            context
+                .authorized_scope
+                .set(AuthorizedScope::new(
+                    authority,
+                    Some(context.session_id.clone()),
+                    context.project_id.clone(),
+                    context.project_id.clone(),
+                ))
+                .map_err(|_| PolicyError::Refused)?;
+            Ok(PolicyOutcome::Allow)
+        })
+    }
+
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        context: &'a CallContext,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Option<ToolScope>> {
+        Box::pin(async move {
+            let caller = context.effect_authority.as_ref()?.tool_caller();
+            (caller == expected_caller(&agent_bearer())
+                && context.session_id == SESSION
+                && context.project_id.as_deref() == Some(PROJECT)
+                && call.server == CARRIER
+                && call.tool == "echo"
+                && call.arguments.is_empty())
+            .then_some(ToolScope::Restrict)
+        })
+    }
+}
+
+struct UnusedUpstream;
+
+impl Upstream for UnusedUpstream {
+    fn send<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Value> {
+        panic!("the fixture dispatches its echo tool natively")
+    }
+}
+
 impl CallerSessions for Verified {
     fn resolve<'a>(
         &'a self,
@@ -291,13 +359,16 @@ struct Gateway {
 
 impl Gateway {
     async fn new() -> Self {
+        Self::with_policy(Arc::new(Scoping)).await
+    }
+
+    async fn with_policy(policy: Arc<dyn PreDispatch>) -> Self {
         let probe = Arc::new(Probe::default());
         let registry = ToolRegistry::new(vec![Box::new(CarrierFamily(Arc::clone(&probe)))])
             .expect("the carrier registry");
         let entries = ["relay", "echo", wait_tool()]
             .map(|tool| (ToolKey::new(CARRIER, tool), Backend::Native));
-        let table = BackendTable::new(entries, Some(Arc::new(Scoping) as Arc<dyn PreDispatch>))
-            .expect("the carrier table");
+        let table = BackendTable::new(entries, Some(policy)).expect("the carrier table");
         let tools = NativeTools::new(
             registry,
             table,
@@ -380,7 +451,53 @@ fn handled(tool: &'static str) -> Handled {
         session_id: Some(OTHER_SESSION.into()),
         project_id: Some(DISPATCH_PROJECT.into()),
         principal: Some("operator".into()),
+        tool_scope: None,
     }
+}
+
+#[tokio::test]
+async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
+    let gateway = Gateway::with_policy(Arc::new(AgentScopePolicy)).await;
+    let tools = gateway.runtime.tools().expect("the gateway tools");
+    let cancel = gateway
+        .runtime
+        .cancel()
+        .expect("the gateway cancel registry");
+    let entry = CallEntry::new(
+        Arc::clone(tools),
+        Arc::clone(cancel),
+        Arc::new(UnusedUpstream),
+    );
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let answer = entry
+        .call(EntryCall {
+            inbound: &inbound,
+            scope: None,
+            call_id: None,
+            session_ref: SESSION,
+            project: Some(PROJECT),
+            call: CanonicalCall {
+                server: CARRIER.into(),
+                tool: "echo".into(),
+                arguments: Map::new(),
+            },
+        })
+        .await;
+
+    assert_eq!(answer, Some(json!({"echo": true})));
+    assert_eq!(
+        gateway.probe.handled(),
+        [Handled {
+            tool: "echo",
+            caller: Some(expected_caller(&caller)),
+            session_id: Some(SESSION.into()),
+            project_id: Some(PROJECT.into()),
+            principal: None,
+            tool_scope: Some(ToolScope::Restrict),
+        }],
+        "the canonical handler sees the independently evaluated typed scope"
+    );
 }
 
 #[tokio::test]
