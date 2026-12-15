@@ -23,8 +23,7 @@ pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value
             let raw = answers
                 .get(question.name)
                 .ok_or_else(|| Failure::new("parse_error", "answers do not match the questions"))?;
-            let answer = normalize(&question.payload, raw)
-                .ok_or_else(|| Failure::new("parse_error", "decision answer is invalid"))?;
+            let answer = normalize(&question.payload, raw)?;
             Ok((
                 question.index,
                 json!({
@@ -50,17 +49,31 @@ pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value
     Ok(outcomes)
 }
 
-fn normalize(question: &Value, raw: &Value) -> Option<Value> {
-    let kind = question["type"].as_str()?;
-    if raw["type"].as_str()? != kind {
-        return None;
+fn normalize(question: &Value, raw: &Value) -> Result<Value, Failure> {
+    let kind = question["type"].as_str().ok_or_else(invalid_answer)?;
+    if raw["type"].as_str() != Some(kind) {
+        return Err(invalid_answer());
     }
     match kind {
-        "choice" => choice(question["criteria"].as_object()?, raw),
-        "noul" => Some(json!({"probability": unit(&raw["noul"])?})),
-        "score" => score(question["criteria"].as_array()?, raw),
-        _ => None,
+        "choice" => choice(
+            question["criteria"]
+                .as_object()
+                .ok_or_else(invalid_answer)?,
+            raw,
+        ),
+        "noul" => unit(&raw["noul"])
+            .map(|probability| json!({"probability": probability}))
+            .ok_or_else(invalid_answer),
+        "score" => question["criteria"]
+            .as_array()
+            .and_then(|levels| score(levels, raw))
+            .ok_or_else(invalid_answer),
+        _ => Err(invalid_answer()),
     }
+}
+
+fn invalid_answer() -> Failure {
+    Failure::new("parse_error", "decision answer is invalid")
 }
 
 fn unit(value: &Value) -> Option<f64> {
@@ -75,20 +88,28 @@ fn probabilities(raw: &Value, count: usize) -> Option<&Map<String, Value>> {
     (values.len() == count && (sum - 1.0).abs() <= SUM_TOLERANCE).then_some(values)
 }
 
-fn choice(options: &Map<String, Value>, raw: &Value) -> Option<Value> {
-    let choice = raw["choice"].as_str()?;
-    let probabilities = probabilities(raw, options.len())?;
-    let confidence = unit(&raw["confidence"])?;
-    let selected = unit(probabilities.get(choice)?)?;
-    if !options.keys().all(|key| probabilities.contains_key(key))
-        || probabilities
-            .values()
-            .filter_map(unit)
-            .any(|value| value > selected + TIE_TOLERANCE)
-    {
-        return None;
+fn choice(options: &Map<String, Value>, raw: &Value) -> Result<Value, Failure> {
+    let choice = raw["choice"].as_str().ok_or_else(invalid_answer)?;
+    let probabilities = probabilities(raw, options.len()).ok_or_else(invalid_answer)?;
+    let confidence = unit(&raw["confidence"]).ok_or_else(invalid_answer)?;
+    let selected = probabilities
+        .get(choice)
+        .and_then(unit)
+        .ok_or_else(invalid_answer)?;
+    if !options.keys().all(|key| probabilities.contains_key(key)) {
+        return Err(invalid_answer());
     }
-    Some(json!({"choice": choice, "probabilities": probabilities, "confidence": confidence}))
+    if probabilities
+        .values()
+        .filter_map(unit)
+        .any(|value| value > selected + TIE_TOLERANCE)
+    {
+        return Err(Failure::new(
+            "parse",
+            "choice is not the most probable option",
+        ));
+    }
+    Ok(json!({"choice": choice, "probabilities": probabilities, "confidence": confidence}))
 }
 
 fn score(levels: &[Value], raw: &Value) -> Option<Value> {
