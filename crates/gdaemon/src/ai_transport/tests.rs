@@ -430,3 +430,89 @@ fn response_debug_shows_metadata_without_payload() {
     assert!(diagnostic.contains("x-fixture"));
     assert!(diagnostic.contains("body_len: 12"));
 }
+
+#[test]
+fn explicit_ports_must_be_valid_and_nonzero() {
+    for base in [
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:99999",
+        "http://provider.invalid:",
+        "https://provider.invalid:0",
+        "http://[::1]:",
+    ] {
+        assert!(
+            Destination::new(base, PeerScope::Loopback).is_none(),
+            "{base} was accepted"
+        );
+    }
+    for base in [
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:65535",
+        "https://provider.invalid",
+        "http://[::1]:8080",
+    ] {
+        assert!(
+            Destination::new(base, PeerScope::Loopback).is_some(),
+            "{base} was refused"
+        );
+    }
+}
+
+#[test]
+fn public_scope_admits_global_unicast_only() {
+    use crate::ai_transport::peer_in_scope;
+    use std::net::IpAddr;
+
+    for refused in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.0.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "::7f00:1",
+        "::a00:1",
+        "64:ff9b::a00:1",
+        "::ffff:10.0.0.1",
+        "::ffff:127.0.0.1",
+        "2002:a00:1::1",
+        "2001:db8::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "ff0e::1",
+    ] {
+        let ip: IpAddr = refused.parse().unwrap();
+        assert!(!peer_in_scope(PeerScope::Public, ip), "{refused} admitted");
+    }
+    for admitted in ["1.1.1.1", "::ffff:1.1.1.1", "2606:4700::1111"] {
+        let ip: IpAddr = admitted.parse().unwrap();
+        assert!(peer_in_scope(PeerScope::Public, ip), "{admitted} refused");
+    }
+}
+
+#[tokio::test]
+async fn unrepresentable_budgets_are_refused_before_resolution() {
+    let resolver = Arc::new(FixtureResolver::default());
+    let adapter = AiHttpTransport::new(
+        vec![Destination::new("http://provider.invalid:8080", PeerScope::Loopback).unwrap()],
+        resolver.clone(),
+        client_config(),
+        64,
+    );
+    let out_of_range = TransportError::Other(crate::ai_transport::TIMEOUT_OUT_OF_RANGE.into());
+
+    for (connect, read) in [
+        (Duration::MAX, FIXTURE_LIMIT),
+        (FIXTURE_LIMIT, Duration::MAX),
+    ] {
+        let mut outbound = request("http://provider.invalid:8080/models".into());
+        outbound.timeouts = HostTimeouts { connect, read };
+        assert_eq!(adapter.send(outbound).await.unwrap_err(), out_of_range);
+    }
+    assert_eq!(resolver.calls.load(Ordering::Relaxed), 0);
+}
