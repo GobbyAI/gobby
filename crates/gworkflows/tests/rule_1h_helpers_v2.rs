@@ -505,6 +505,46 @@ fn remote_fetch_read_limits() -> Result<(), String> {
 }
 
 #[test]
+fn remote_fetch_work_limits() {
+    const INPUT_LIMIT: usize = 64 * 1024;
+    let benign = |len: usize| {
+        let mut command = String::from("echo synthetic");
+        command.push_str(&" ".repeat(len - command.len()));
+        command
+    };
+
+    // The collision adds one underscore to each marker prefix. The resulting
+    // 834 marker words and 88 padding bytes reach the 128 KiB rendered limit.
+    let rendered_boundary = |padding| {
+        format!(
+            "echo __gobby_fetch_capture_{} {}{}",
+            "_".repeat(128),
+            "$(:) ".repeat(834),
+            " ".repeat(padding),
+        )
+    };
+
+    let mut failures = Vec::new();
+    for (label, command, expected) in [
+        ("input at limit", benign(INPUT_LIMIT), false),
+        ("input above limit", benign(INPUT_LIMIT + 1), true),
+        ("render at limit", rendered_boundary(88), false),
+        ("render above limit", rendered_boundary(89), true),
+    ] {
+        let result = run(
+            HelperCase::RemoteFetch,
+            json!({"command": command}),
+            &mut |call| panic!("unexpected remote fetch seam call: {call:?}"),
+            &mut |_| panic!("unexpected remote fetch evaluator callback"),
+        );
+        if result != Ok(json!(expected)) {
+            failures.push((label, expected, result));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn delivery_tool_classification_is_pure() -> Result<(), String> {
     // enforcement/blocking.py:106–110,203–215 classifies a fixed tool set.
     for (name, expected) in [
