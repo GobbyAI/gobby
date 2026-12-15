@@ -1,6 +1,9 @@
 //! Dormant delegation of an eligible AfterTool handoff to the terminal owner.
 
-use gobby_terminals::{family::RouteLatch, write_api::Route};
+use gobby_terminals::{
+    family::{RouteLatch, SupervisorMode},
+    write_api::Route,
+};
 use uuid::Uuid;
 
 /// The session and attempt from a classified, eligible completion.
@@ -10,11 +13,18 @@ pub struct HandoffDeliveryRequest<'a> {
     pub attempt_id: &'a str,
 }
 
+/// Request delivery for the admitted session when the terminal owner is available.
 pub fn delegate_after_tool_handoff<'a>(
-    _terminals: &RouteLatch,
-    _route: Option<&Route>,
-    _admitted_session: Uuid,
-    _completion: Option<HandoffDeliveryRequest<'a>>,
-    _claim_and_schedule: impl FnOnce(&Route, HandoffDeliveryRequest<'a>),
+    terminals: &RouteLatch,
+    route: Option<&Route>,
+    admitted_session: Uuid,
+    completion: Option<HandoffDeliveryRequest<'a>>,
+    claim_and_schedule: impl FnOnce(&Route, HandoffDeliveryRequest<'a>),
 ) {
+    if let (SupervisorMode::Owner, Some(route), Some(completion)) =
+        (terminals.mode(), route, completion)
+        && completion.session_id == admitted_session
+    {
+        claim_and_schedule(route, completion);
+    }
 }

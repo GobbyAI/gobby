@@ -41,23 +41,23 @@ const FALKOR: &str = "databases.falkordb.password";
 const EMBEDDINGS: &str = "ai.embeddings.api_key";
 const JOURNAL: &str = "ai.embeddings.switch_run";
 
-const BAD_NAME: &str = "Invalid secret name: must start with a letter or underscore and contain only letters, digits, and underscores";
+pub(super) const BAD_NAME: &str = "Invalid secret name: must start with a letter or underscore and contain only letters, digits, and underscores";
 
 /// `(key, value, source, is_secret, revision)`.
 type ConfigRow = (String, String, String, bool, i64);
 
 /// The family and a secret store over one hub and one home, so each reads what the other
 /// encrypts.
-struct Hub {
-    family: RuntimeFamily,
+pub(super) struct Hub {
+    pub(super) family: RuntimeFamily,
     pool: Arc<Pool>,
-    store: SecretStore,
-    admin: Client,
+    pub(super) store: SecretStore,
+    pub(super) admin: Client,
     home: TempDir,
 }
 
 impl Hub {
-    async fn new(db: &TestDb) -> Result<Self> {
+    pub(super) async fn new(db: &TestDb) -> Result<Self> {
         let hub = Self::without_key_material(db).await?;
         hub.store.ensure_ready().await?;
         Ok(hub)
@@ -83,7 +83,7 @@ impl Hub {
     }
 
     /// Stores a global secret of category `llm`, described as `Seeded`.
-    async fn seed_secret(&self, name: &str, plaintext: &str) -> Result<()> {
+    pub(super) async fn seed_secret(&self, name: &str, plaintext: &str) -> Result<()> {
         self.pool
             .transaction(None, async |tx| {
                 secret_write::set(tx, &self.store, name, plaintext, "llm", Some("Seeded")).await
@@ -174,7 +174,7 @@ impl Hub {
 
     /// Every secret row with its ciphertext and times, every config row and the revision,
     /// one line each. Two equal states mean that nothing was written between them.
-    async fn state(&self) -> Result<Vec<String>> {
+    pub(super) async fn state(&self) -> Result<Vec<String>> {
         let rows = self
             .admin
             .query(
@@ -289,7 +289,7 @@ fn internal() -> (StatusCode, Value) {
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-fn bad_category(category: &str) -> (StatusCode, Value) {
+pub(super) fn bad_category(category: &str) -> (StatusCode, Value) {
     detail(
         StatusCode::BAD_REQUEST,
         format!(

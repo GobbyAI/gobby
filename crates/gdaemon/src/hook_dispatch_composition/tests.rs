@@ -97,7 +97,7 @@ struct Fixture {
 struct HandoffFixture {
     terminals: RouteLatch,
     route: Option<Arc<Route>>,
-    eligible_attempt: Option<&'static str>,
+    eligible_attempt: Option<(Uuid, &'static str)>,
     requested: Mutex<Vec<HandoffDeliveryRequest<'static>>>,
 }
 
@@ -190,13 +190,12 @@ impl HookHandlers for Fixture {
                     .parse::<Uuid>()
                     .unwrap();
                 // The fixture supplies the classified result independently of hook text.
-                let completion =
-                    handoff
-                        .eligible_attempt
-                        .map(|attempt_id| HandoffDeliveryRequest {
-                            session_id: LOCAL_SESSION,
-                            attempt_id,
-                        });
+                let completion = handoff.eligible_attempt.map(|(session_id, attempt_id)| {
+                    HandoffDeliveryRequest {
+                        session_id,
+                        attempt_id,
+                    }
+                });
                 delegate_after_tool_handoff(
                     &handoff.terminals,
                     handoff.route.as_deref(),
@@ -605,7 +604,7 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     "compiled default",
                     OWNERSHIP_DEFAULT,
                     true,
-                    Some(ATTEMPT),
+                    Some((LOCAL_SESSION, ATTEMPT)),
                     LOCAL_SESSION,
                     SupervisorMode::Observer,
                     false,
@@ -614,7 +613,7 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     "compare",
                     RouteBackend::Compare,
                     true,
-                    Some(ATTEMPT),
+                    Some((LOCAL_SESSION, ATTEMPT)),
                     LOCAL_SESSION,
                     SupervisorMode::Observer,
                     false,
@@ -623,7 +622,7 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     "missing route",
                     RouteBackend::Native,
                     false,
-                    Some(ATTEMPT),
+                    Some((LOCAL_SESSION, ATTEMPT)),
                     LOCAL_SESSION,
                     SupervisorMode::Owner,
                     false,
@@ -641,8 +640,17 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     "foreign delivery",
                     RouteBackend::Native,
                     true,
-                    Some(ATTEMPT),
+                    Some((LOCAL_SESSION, ATTEMPT)),
                     FOREIGN_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "completion for a different session",
+                    RouteBackend::Native,
+                    true,
+                    Some((FOREIGN_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
                     SupervisorMode::Owner,
                     false,
                 ),
@@ -650,7 +658,7 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     "eligible owner",
                     RouteBackend::Native,
                     true,
-                    Some(ATTEMPT),
+                    Some((LOCAL_SESSION, ATTEMPT)),
                     LOCAL_SESSION,
                     SupervisorMode::Owner,
                     true,
