@@ -15,7 +15,7 @@ use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
-use gobby_runtime::{NATIVE_ROUTES, RuntimeFamily};
+use gobby_runtime::{NATIVE_ROUTES, NativeConfigPatch, RuntimeFamily};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -155,7 +155,13 @@ fn document(active_values: Value) -> Value {
 
 /// A request as the front door hands it to the family, with `caller` admitted.
 fn request(method: Method, path: &str, caller: Option<admission::Caller>) -> Request<Body> {
+    let native_config_patch = method == Method::PATCH && path == "/api/config/values";
     let builder = Request::builder().method(method).uri(path);
+    let builder = if native_config_patch {
+        builder.extension(NativeConfigPatch)
+    } else {
+        builder
+    };
     let builder = match caller {
         None => builder,
         Some(caller) => builder.extension(Admission::Admitted(caller)),
@@ -543,6 +549,12 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
         let route = format!("{} {}", row.method, row.path);
         // Written out here, so a widened manifest row fails this test.
         let callers: &[CallerClass] = match row.path {
+            "/api/config/values" if row.method == Method::PATCH => &[
+                CallerClass::ApiKey,
+                CallerClass::BreakGlass,
+                CallerClass::Browser,
+                CallerClass::Agent,
+            ],
             // R23: confined browsers join with their project selector (row 14).
             "/api/config/schema"
             | "/api/config/values"

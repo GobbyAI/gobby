@@ -122,6 +122,7 @@ pub enum RuleTriggerEvent {
     TeammateIdle,
     InstructionsLoaded,
     ConfigChange,
+    ConfigPatchAuthorization,
     CwdChanged,
     FileChanged,
     WorktreeCreate,
@@ -130,7 +131,7 @@ pub enum RuleTriggerEvent {
     ElicitationResult,
 }
 
-const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 40] = {
+const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 41] = {
     use RuleTriggerEvent::*;
     [
         (TurnStart, "turn_start"),
@@ -167,6 +168,7 @@ const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 40] = {
         (TeammateIdle, "teammate_idle"),
         (InstructionsLoaded, "instructions_loaded"),
         (ConfigChange, "config_change"),
+        (ConfigPatchAuthorization, "config_patch_authorization"),
         (CwdChanged, "cwd_changed"),
         (FileChanged, "file_changed"),
         (WorktreeCreate, "worktree_create"),

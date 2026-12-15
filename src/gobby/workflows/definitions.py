@@ -162,6 +162,7 @@ class RuleTriggerEvent(str, Enum):
     TEAMMATE_IDLE = "teammate_idle"
     INSTRUCTIONS_LOADED = "instructions_loaded"
     CONFIG_CHANGE = "config_change"
+    CONFIG_PATCH_AUTHORIZATION = "config_patch_authorization"
     CWD_CHANGED = "cwd_changed"
     FILE_CHANGED = "file_changed"
     WORKTREE_CREATE = "worktree_create"

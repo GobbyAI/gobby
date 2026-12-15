@@ -1,0 +1,15 @@
+version: "1.0.0"
+tags: [configuration, default]
+
+rules:
+  allow-public-config-patch:
+    description: "Permit public daemon configuration patches for sessions with the configured capability"
+    event: config_patch_authorization
+    enabled: true
+    mandatory: true
+    priority: 100
+    when: >-
+      session_has_capability(event.metadata.get('_platform_session_id'), 'modify_daemon_config')
+    effects:
+      - type: set_permission_response
+        permission_decision: allow
