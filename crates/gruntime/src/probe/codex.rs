@@ -22,7 +22,8 @@ use crate::classifier::shlex;
 use crate::json::{self, Json};
 use crate::pystr;
 
-const KEY_VARIABLE: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
+/// The child-only environment variable that carries a Responses endpoint's key to Codex.
+pub const KEY_VARIABLE: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
 const EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 const EXEC_GRACE: Duration = Duration::from_secs(2);
 /// How long a killed child may take to be reaped.
@@ -33,7 +34,7 @@ const ONE_SHOT_DIRECTIVE: &str = "Non-interactive one-shot request: answer direc
      Reply with only the requested output.";
 
 /// The endpoint's key, which a reference that did not resolve is not.
-pub(super) fn api_key(endpoint: &ProbeEndpoint) -> Result<&str, Failure> {
+pub fn api_key(endpoint: &ProbeEndpoint) -> Result<&str, String> {
     endpoint
         .api_key
         .as_deref()
@@ -41,6 +42,27 @@ pub(super) fn api_key(endpoint: &ProbeEndpoint) -> Result<&str, Failure> {
         .ok_or_else(|| {
             "Generation endpoint API key is unavailable; configure its referenced secret".to_owned()
         })
+}
+
+/// The Responses endpoint's `-c` overrides (Python `codex_endpoint_config_overrides`). They
+/// name the key's variable and never hold the key.
+pub fn config_overrides(endpoint: &ProbeEndpoint) -> Vec<String> {
+    let quoted = |text: &str| json::dumps(&string(text));
+    let provider = provider_id(&endpoint.name);
+    let setting = |name: &str, value: String| format!("model_providers.{provider}.{name}={value}");
+    vec![
+        format!("model_provider={}", quoted(&provider)),
+        format!("model={}", quoted(&endpoint.model)),
+        setting("name", quoted(&display_name(&endpoint.name))),
+        setting("base_url", quoted(&endpoint.api_base)),
+        setting("env_key", quoted(KEY_VARIABLE)),
+        setting("wire_api", quoted("responses")),
+        format!(
+            "shell_environment_policy.exclude={}",
+            json::dumps(&Json::Array(vec![string(KEY_VARIABLE)]))
+        ),
+        "features.shell_snapshot=false".to_owned(),
+    ]
 }
 
 pub(super) fn provider_id(endpoint_name: &str) -> String {
@@ -109,23 +131,7 @@ impl<'a> Codex<'a> {
 
     /// The `-c` overrides, which name the key's variable and never hold the key.
     pub(super) fn config_overrides(&self) -> Vec<String> {
-        let quoted = |text: &str| json::dumps(&string(text));
-        let provider = provider_id(&self.endpoint.name);
-        let setting =
-            |name: &str, value: String| format!("model_providers.{provider}.{name}={value}");
-        vec![
-            format!("model_provider={}", quoted(&provider)),
-            format!("model={}", quoted(&self.endpoint.model)),
-            setting("name", quoted(&display_name(&self.endpoint.name))),
-            setting("base_url", quoted(&self.endpoint.api_base)),
-            setting("env_key", quoted(KEY_VARIABLE)),
-            setting("wire_api", quoted("responses")),
-            format!(
-                "shell_environment_policy.exclude={}",
-                json::dumps(&Json::Array(vec![string(KEY_VARIABLE)]))
-            ),
-            "features.shell_snapshot=false".to_owned(),
-        ]
+        config_overrides(self.endpoint)
     }
 
     /// The executable that Python's `shutil.which("codex")` finds on the host's `PATH`.
