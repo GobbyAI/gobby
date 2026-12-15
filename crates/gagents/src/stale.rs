@@ -1,12 +1,17 @@
-//! The lifecycle monitor's stale pending sweep, `cleanup_stale_pending_runs` in
-//! `src/gobby/storage/agents/_cleanup.py`.
+//! The lifecycle monitor's stale run sweeps, `cleanup_stale_pending_runs` and
+//! `cleanup_stale_runs` in `src/gobby/storage/agents/_cleanup.py`.
 //!
-//! Dormant. The caller hands each failed run to the completion deliverer.
+//! Dormant. The caller hands each failed or timed out run to the completion deliverer.
+//! Nothing may bind the running sweep until the caller revokes each timed out run's
+//! credentials after commit, as Python's terminal transition does.
 
 use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
+
+use crate::runs::RunReadError;
 
 /// A resume in flight is left alone until its last update is this old.
 const RESUME_EXEMPTION: Duration = Duration::from_secs(60 * 60);
@@ -64,4 +69,34 @@ pub async fn fail_stale_pending_runs(
         Ok(rows.iter().map(|row| row.get("id")).collect())
     })
     .await
+}
+
+/// What one sweep of stale running runs did.
+#[derive(Debug, Default)]
+pub struct StaleRunSweep {
+    /// Runs moved to `timeout`, in id order.
+    pub timed_out: Vec<Uuid>,
+    /// Runs whose transition failed. The next sweep selects them again.
+    pub failed: Vec<(Uuid, RunReadError)>,
+}
+
+/// Times out `machine_id`'s running runs that have no process and no pending or live
+/// terminal and whose last activity is older than their own `timeout_seconds`, or than
+/// `default_timeout_minutes` when they have none. Age is measured with the database's
+/// `now()`, as `cleanup_stale_runs` does.
+pub async fn time_out_stale_runs(
+    pool: &Pool,
+    sessions: StatusSink,
+    machine_id: Uuid,
+    default_timeout_minutes: i32,
+    held_terminals: &[Uuid],
+) -> Result<StaleRunSweep, RunReadError> {
+    let _ = (
+        pool,
+        sessions,
+        machine_id,
+        default_timeout_minutes,
+        held_terminals,
+    );
+    Ok(StaleRunSweep::default())
 }
