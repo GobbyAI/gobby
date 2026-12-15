@@ -18,9 +18,12 @@ use uuid::Uuid;
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::websocket::broker::BroadcastBroker;
 
+mod assignment;
 mod attachment_facts;
 mod attachment_wakes;
 mod attachments;
+
+pub use assignment::assignment_notifier;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";

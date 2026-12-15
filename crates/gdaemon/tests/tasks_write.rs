@@ -9,7 +9,7 @@ use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
-use gobby_core::hub_identity::system_session_id;
+use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
@@ -95,6 +95,15 @@ fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<
             .await?;
         let pool = Arc::new(pool.with_fence(WriteFence::new(FENCE, 1)));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let mut extensions = Extensions::new();
+        #[cfg(unix)]
+        let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+        extensions.insert(gobby_daemon::assignment_notifier(
+            Arc::clone(&pool),
+            CLAIM_MACHINE.parse()?,
+            #[cfg(unix)]
+            gobby_daemon::lifecycle::worker_ops::WorkerOps::new(worker_rx),
+        ));
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
             backend: None,
@@ -106,7 +115,7 @@ fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<
             degraded: DegradedServices::default(),
             config_publisher,
             startup: None,
-            extensions: Extensions::new(),
+            extensions,
         });
         let family = TasksFamily::new();
         RouteFamily::<()>::start(&family, &context)
@@ -154,7 +163,9 @@ async fn http_response(router: &mut Router, request: Request<Body>) -> Result<(S
 }
 
 async fn seed_claim_recipient(pool: &Pool) -> Result<uuid::Uuid> {
-    let sender = system_session_id(CLAIM_MACHINE.parse()?);
+    let machine = CLAIM_MACHINE.parse()?;
+    let sender = system_session_id(machine);
+    let sender_external_id = system_session_external_id(machine);
     pool.get()
         .await?
         .batch_execute(&format!(
@@ -166,7 +177,7 @@ async fn seed_claim_recipient(pool: &Pool) -> Result<uuid::Uuid> {
              INSERT INTO machines (id, owner_user_id) SELECT '{CLAIM_MACHINE}', id FROM owner;
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
              VALUES ('{CLAIM_SESSION}', 'claim-recipient', '{CLAIM_MACHINE}', 'claude', '{PROJECT}', 1, 'idle'),
-                    ('{sender}', 'claim-system', '{CLAIM_MACHINE}', 'system', '{PROJECT}', 2, 'active');"
+                    ('{sender}', '{sender_external_id}', '{CLAIM_MACHINE}', 'system', '{PROJECT}', 2, 'active');"
         ))
         .await?;
     Ok(sender)
