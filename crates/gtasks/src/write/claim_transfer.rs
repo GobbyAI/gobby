@@ -87,9 +87,18 @@ pub trait CheckoutProbe: Send + Sync {
         task_id: &'a str,
     ) -> BoxFut<'a, CheckoutState>;
 
+    /// The absolute checkout root trusted code binds the `recipient` session to, spelled as
+    /// the edit ledger stores roots. Never derived from the recipient's ledger. Unbound by
+    /// default: nothing is adopted.
+    fn recipient_checkout<'a>(&'a self, _recipient: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// Each of `paths` under the checkout `root` as it is now
-    /// (`path_fingerprints`, src/gobby/workflows/checkout_fingerprint.py:35-43). Unbound by
-    /// default: no observation.
+    /// (`path_fingerprints`, src/gobby/workflows/checkout_fingerprint.py:35-43). Asked only
+    /// with the root [`Self::recipient_checkout`] returned and with lexically confined
+    /// relative paths; the implementation keeps every read inside `root`, symlinks included.
+    /// Unbound by default: no observation.
     fn recipient_fingerprints<'a>(
         &'a self,
         _root: &'a str,

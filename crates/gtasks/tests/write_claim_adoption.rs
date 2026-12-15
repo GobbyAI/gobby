@@ -90,10 +90,12 @@ struct Drift {
     value: Value,
 }
 
-/// A clean holder checkout and a scripted recipient read that records every question. A root
-/// in `unavailable` gets no observation. With `drift`, it writes to the recipient while it
-/// answers and keeps the database snapshot taken right after.
+/// A clean holder checkout and a scripted recipient read that records every question. The
+/// recipient session SECOND is bound to `checkout`. A root in `unavailable` gets no
+/// observation. With `drift`, it writes to the recipient while it answers and keeps the
+/// database snapshot taken right after.
 struct Scripted {
+    checkout: Option<String>,
     answers: BTreeMap<String, Fingerprint>,
     unavailable: Vec<String>,
     drift: Option<Drift>,
@@ -103,6 +105,7 @@ struct Scripted {
 
 fn scripted(answers: &[(&str, Fingerprint)]) -> Scripted {
     Scripted {
+        checkout: Some(CHECKOUT.to_owned()),
         answers: answers
             .iter()
             .map(|(path, answer)| ((*path).to_owned(), answer.clone()))
@@ -134,6 +137,10 @@ impl CheckoutProbe for Scripted {
         _task_id: &'a str,
     ) -> BoxFut<'a, CheckoutState> {
         Box::pin(async { CheckoutState::Clean })
+    }
+
+    fn recipient_checkout<'a>(&'a self, recipient: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move { self.checkout.clone().filter(|_| recipient == SECOND) })
     }
 
     fn recipient_fingerprints<'a>(
@@ -727,6 +734,37 @@ fn refuses_unconfined(path: &'static str) -> Result<()> {
     })
 }
 
+/// Candidates recorded under `root` while trusted code binds the recipient to `checkout` are
+/// refused before any fingerprint read unless the two are the same absolute root.
+fn refuses_binding(checkout: Option<&'static str>, root: &'static str) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let mut probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        probe.checkout = checkout.map(str::to_owned);
+        let seeded = json!({
+            "session_unclaimed_edits": {root: {"a.rs": record(None, 1.0)}},
+            "session_dirty_file_checkouts": {root: ["a.rs"]},
+        });
+        refuses_unadopted(&client, &pool, &probe, seeded).await?;
+        assert_eq!(probe.asked(), Vec::<(String, Vec<String>)>::new());
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unbound_recipient_refuses_without_asking() -> Result<()> {
+    refuses_binding(None, CHECKOUT)
+}
+
+#[test]
+fn a_root_other_than_the_bound_checkout_refuses_without_asking() -> Result<()> {
+    refuses_binding(Some(CHECKOUT), "/synthetic/other")
+}
+
+#[test]
+fn a_relative_binding_refuses_without_asking() -> Result<()> {
+    refuses_binding(Some("synthetic/checkout"), "synthetic/checkout")
+}
+
 /// Hand off with one adoptable `a.rs` record and return the recipient's variables.
 async fn adopted(client: &Client, pool: &Pool, seeded: Value) -> Result<Value> {
     seed_recipient(client, seeded).await?;
@@ -837,6 +875,13 @@ fn a_null_edited_at_refuses_without_settling() -> Result<()> {
 #[test]
 fn a_non_numeric_edited_at_refuses_without_settling() -> Result<()> {
     refuses_stamp(json!("soon"))
+}
+
+/// A deliberate difference, like every non-finite refusal: Python's `float()` reads non-ASCII
+/// decimal digits (here Arabic-Indic "1700"), but only ASCII decimal text is adopted.
+#[test]
+fn a_non_ascii_decimal_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(json!("\u{661}\u{667}\u{660}\u{660}"))
 }
 
 #[test]

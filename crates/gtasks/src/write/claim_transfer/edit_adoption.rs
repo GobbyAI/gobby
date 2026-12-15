@@ -1,18 +1,23 @@
 //! A hand-off recipient's adoption of its pre-claim edits (`adopt_unclaimed_edits`,
 //! src/gobby/workflows/task_claim_state.py:824-870 at fa7fa2a83f).
 //!
-//! [`observe`] reads the recipient's candidate inputs and asks the probe about each candidate
-//! root before any lock. [`adopt`] runs under the transfer lock. It rereads those inputs
-//! through the session-variable mutation and refuses
-//! [`TransferRefusal::RecipientEditsChanged`] if any moved. If a root with candidates got no
-//! observation, it writes nothing, so the shared claim body refuses the unadopted edits.
-//! Otherwise it attributes each root's unchanged candidates to the task
-//! (`attribute_paths_to_task`, :720-800) and settles every pending record.
+//! [`observe`] reads the recipient's candidate inputs before any lock. It asks the probe for
+//! fingerprints only when the candidates lie in one root that equals the checkout trusted code
+//! binds the recipient to ([`CheckoutProbe::recipient_checkout`]) and every candidate path
+//! stays inside it; anything else is no observation. [`adopt`] runs under the transfer lock.
+//! It rereads those inputs through the session-variable mutation and refuses
+//! [`TransferRefusal::RecipientEditsChanged`] if any moved. With no observation, or an adopted
+//! record whose `edited_at` Python could not convert or persist, it writes nothing, so the
+//! shared claim body refuses the unadopted edits. Otherwise it attributes each root's
+//! unchanged candidates to the task (`attribute_paths_to_task`, :720-800) and settles every
+//! pending record.
 //!
 //! Fingerprints are snapshots: the recheck catches ledger drift, not a later change on disk,
 //! which Python's adoption cannot see either. Roots and paths are compared as the ledger
-//! stores them (`record_unclaimed_edits` normalized each root when it wrote it). Ledger
-//! entries of a shape Python would raise on are skipped and left as stored.
+//! stores them (`record_unclaimed_edits` normalized each root when it wrote it). Confinement
+//! here is lexical; the probe owns containment at the actual read, symlinks included. Ledger
+//! entries of a shape Python would raise on are skipped and left as stored. A non-finite
+//! `edited_at` always refuses, although Python persists one that `max` happens to drop.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,24 +98,44 @@ pub(super) async fn observe(
     let inputs = pool
         .transaction(None, async |tx| read_inputs(tx, recipient).await)
         .await?;
-    let mut current = Some(BTreeMap::new());
-    for (root, records) in candidates(&inputs, task_id) {
-        let paths: BTreeSet<String> = records.into_iter().map(|(path, _)| path).collect();
-        let read = match probe {
-            Some(probe) => probe.recipient_fingerprints(&root, &paths).await,
-            None => FingerprintRead::Unavailable,
-        };
-        match (read, current.as_mut()) {
-            (FingerprintRead::Observed(answers), Some(roots)) => {
-                roots.insert(root, answers);
-            }
-            _ => {
-                current = None;
-                break;
-            }
-        }
-    }
+    let chosen = candidates(&inputs, task_id);
+    let current = match probe {
+        _ if chosen.is_empty() => Some(BTreeMap::new()),
+        Some(probe) => fingerprints(probe, &recipient.to_string(), chosen).await,
+        None => None,
+    };
     Ok(Observed { inputs, current })
+}
+
+/// The probe's answers for the one candidate root, asked only when that root is the checkout
+/// trusted code binds `recipient` to and every candidate path is confined to it.
+async fn fingerprints(
+    probe: &dyn CheckoutProbe,
+    recipient: &str,
+    chosen: Candidates,
+) -> Option<BTreeMap<String, BTreeMap<String, Fingerprint>>> {
+    let [(root, records)] = <[_; 1]>::try_from(chosen).ok()?;
+    let paths: BTreeSet<String> = records.into_iter().map(|(path, _)| path).collect();
+    if !paths.iter().all(|path| confined(path)) {
+        return None;
+    }
+    let bound = probe.recipient_checkout(recipient).await?;
+    if !bound.starts_with('/') || bound != root {
+        return None;
+    }
+    match probe.recipient_fingerprints(&root, &paths).await {
+        FingerprintRead::Observed(answers) => Some(BTreeMap::from([(root, answers)])),
+        FingerprintRead::Unavailable => None,
+    }
+}
+
+/// A repo-relative path that names something inside its checkout: no NUL, and no empty, `.`
+/// or `..` segment, which also refuses a leading `/`.
+fn confined(path: &str) -> bool {
+    !path.contains('\0')
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 /// Under the transfer lock: refuse drift since [`observe`], keep everything when a candidate
@@ -128,8 +153,12 @@ pub(super) async fn adopt(
         if inputs(variables) != observed.inputs {
             return (Err(TransferRefusal::RecipientEditsChanged), false);
         }
-        match &observed.current {
-            Some(current) => (Ok(()), settle(variables, task_id, current, now)),
+        let adoptions = observed
+            .current
+            .as_ref()
+            .and_then(|current| plan(variables, task_id, current));
+        match adoptions {
+            Some(adoptions) => (Ok(()), settle(variables, task_id, adoptions, now)),
             None => (Ok(()), false),
         }
     })
@@ -199,18 +228,23 @@ fn candidates(variables: &Map<String, Value>, task_id: &str) -> Candidates {
         .collect()
 }
 
-/// Settle the pending ledger and attribute each root's unchanged candidates. Returns whether
-/// anything changed.
-fn settle(
-    variables: &mut Map<String, Value>,
+/// One root's unchanged candidates, sorted, with the digests and stamp to attribute.
+struct Adoption {
+    root: String,
+    paths: Vec<String>,
+    digests: Map<String, Value>,
+    stamp: f64,
+}
+
+/// Every root's adoption, or `None` when an adopted record's `edited_at` is one Python cannot
+/// convert or persist: its adoption raises before any write.
+fn plan(
+    variables: &Map<String, Value>,
     task_id: &str,
     current: &BTreeMap<String, BTreeMap<String, Fingerprint>>,
-    now: f64,
-) -> bool {
-    let chosen = candidates(variables, task_id);
-    let previous = variables.insert(PENDING.to_owned(), Value::Null);
-    let mut changed = previous != Some(Value::Null);
-    for (root, records) in chosen {
+) -> Option<Vec<Adoption>> {
+    let mut adoptions = Vec::new();
+    for (root, records) in candidates(variables, task_id) {
         let answers = current.get(&root);
         let adopted: BTreeMap<String, Map<String, Value>> = records
             .into_iter()
@@ -221,15 +255,10 @@ fn settle(
         if adopted.is_empty() {
             continue;
         }
-        let stamp = adopted
-            .values()
-            .map(|record| {
-                record
-                    .get("edited_at")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-            })
-            .fold(f64::NEG_INFINITY, f64::max);
+        let mut stamp = f64::NEG_INFINITY;
+        for record in adopted.values() {
+            stamp = stamp.max(edited_at(record)?);
+        }
         let digests: Map<String, Value> = adopted
             .iter()
             .map(|(path, record)| {
@@ -239,11 +268,66 @@ fn settle(
                 )
             })
             .collect();
-        let paths: Vec<String> = adopted.into_keys().collect();
+        adoptions.push(Adoption {
+            root,
+            paths: adopted.into_keys().collect(),
+            digests,
+            stamp,
+        });
+    }
+    Some(adoptions)
+}
+
+/// Settle the pending ledger and attribute each adoption. Returns whether anything changed.
+fn settle(
+    variables: &mut Map<String, Value>,
+    task_id: &str,
+    adoptions: Vec<Adoption>,
+    now: f64,
+) -> bool {
+    let previous = variables.insert(PENDING.to_owned(), Value::Null);
+    let mut changed = previous != Some(Value::Null);
+    for adoption in adoptions {
+        let Adoption {
+            root,
+            paths,
+            digests,
+            stamp,
+        } = adoption;
         attribute(variables, task_id, &paths, &root, digests, stamp, now);
         changed = true;
     }
     changed
+}
+
+/// `float(record.get("edited_at", 0.0))`, finite: `None` where Python raises, and where
+/// `json.dumps` would write `NaN` or `Infinity`, which the jsonb cast rejects.
+fn edited_at(record: &Map<String, Value>) -> Option<f64> {
+    let stamp = match record.get("edited_at") {
+        None => 0.0,
+        Some(Value::Bool(flag)) => f64::from(u8::from(*flag)),
+        Some(Value::Number(number)) => number.as_f64()?,
+        Some(Value::String(text)) => python_float(text)?,
+        Some(_) => return None,
+    };
+    stamp.is_finite().then_some(stamp)
+}
+
+/// Python's `float(str)` for decimal text: surrounding whitespace, and single `_` between
+/// digits. Non-ASCII digits, which Python also reads, are refused.
+fn python_float(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let grouped = bytes.iter().enumerate().all(|(index, byte)| {
+        *byte != b'_'
+            || (index > 0
+                && bytes[index - 1].is_ascii_digit()
+                && bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+    });
+    if !grouped {
+        return None;
+    }
+    text.replace('_', "").parse().ok()
 }
 
 /// `current.get(path) == record.get("digest")`: an unreadable or unanswered path is `None`.
