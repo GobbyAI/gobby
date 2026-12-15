@@ -270,7 +270,7 @@ fn malformed(prepared: &PreparedEmbedding) -> EmbedError {
     ))
 }
 
-fn vector(value: &Value) -> Option<Vec<f64>> {
+pub(crate) fn vector(value: &Value) -> Option<Vec<f64>> {
     match value {
         Value::Array(items) => items
             .iter()

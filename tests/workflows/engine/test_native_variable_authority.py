@@ -87,6 +87,23 @@ def _definition(db: HubDatabase, role: str, *, granted: bool, enabled: bool = Tr
     )
 
 
+def test_generic_write_cannot_queue_a_step_notice_for_another_session(
+    sessions: SessionManager,
+) -> None:
+    role = "fixture-variable-writer"
+    _definition(sessions.db, role, granted=True)
+    variables = SessionVariableManager(sessions.db)
+    variables.set_variable(CALLER, "_agent_type", role)
+    _instance(sessions.db, role, "serve")
+
+    key = "_pending_step_transition_notice"
+    result = set_variable(sessions, sessions.db, key, "fixture text", OTHER)
+
+    assert result["success"] is False
+    assert f"reserved variable '{key}'" in result["error"]
+    assert key not in variables.get_variable_subset(OTHER, (key,))
+
+
 @pytest.mark.parametrize("role", ["fixture-helper", "fixture-coordinator", "custom-seat"])
 @pytest.mark.parametrize("granted", [False, True])
 def test_native_variable_authority_comes_from_definition(

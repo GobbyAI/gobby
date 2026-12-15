@@ -83,7 +83,12 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
             CallerClass::BreakGlass,
             CallerClass::Agent,
         ],
-        gate: Some(|parts| parts.extensions.get::<NativeConfigPatch>().is_some()),
+        gate: Some(|parts| {
+            parts.extensions.get::<NativeConfigPatch>().is_some()
+                || admission::of(parts)
+                    .class()
+                    .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
+        }),
     },
     NativeRoute {
         method: Method::GET,
@@ -395,6 +400,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
             .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
         {
             match (&parts.method, parts.uri.path()) {
+                (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => {
+                    return Box::pin(config_patch::check_proxied(
+                        &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
                 (&Method::POST, config_documents::EXPORT_PATH) => {
                     return Box::pin(config_documents::check_export(
                         &self.state,
