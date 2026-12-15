@@ -8,6 +8,8 @@
 //! The caller must pass the run id admitted for the hook that ended the session, never one
 //! looked up from the session afterwards.
 
+use std::time::SystemTime;
+
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -351,7 +353,7 @@ pub async fn record_termination_intent(
         .await
 }
 
-async fn store_intent(
+pub(crate) async fn store_intent(
     tx: &Transaction<'_>,
     intent: &TerminationIntent<'_>,
 ) -> Result<IntentOutcome, RunReadError> {
@@ -415,6 +417,30 @@ pub async fn store_capture(
     expected: &CaptureState,
     capture: &TerminalCapture<'_>,
 ) -> Result<Option<CaptureState>, RunReadError> {
+    store_capture_as(pool, run_id, expected, capture, None).await
+}
+
+/// The run instance a terminator admitted. A write made for it lands only while the run
+/// keeps this start time, child session and terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Admitted {
+    pub started_at: SystemTime,
+    pub child_session: Uuid,
+    pub terminal_id: Uuid,
+}
+
+/// [`store_capture`], which with `admitted` also stores nothing once the run is another
+/// instance.
+pub(crate) async fn store_capture_as(
+    pool: &Pool,
+    run_id: Uuid,
+    expected: &CaptureState,
+    capture: &TerminalCapture<'_>,
+    admitted: Option<&Admitted>,
+) -> Result<Option<CaptureState>, RunReadError> {
+    let started_at = admitted.map(|admitted| admitted.started_at);
+    let child_session = admitted.map(|admitted| admitted.child_session);
+    let terminal_id = admitted.map(|admitted| admitted.terminal_id);
     let capture_id = expected
         .capture_id
         .clone()
@@ -462,6 +488,9 @@ pub async fn store_capture(
                        OR (capture_id = $4::text AND capture_revision = $5::bigint)
                    )
                    AND (capture_id IS NULL OR STRPOS(COALESCE(result, ''), $3::text) > 0)
+                   AND ($6::timestamptz IS NULL
+                        OR (started_at = $6 AND child_session_id = $7::uuid
+                            AND terminal_id = $8::uuid))
                  RETURNING result, capture_id, capture_revision",
                 &[
                     &run_id,
@@ -469,6 +498,9 @@ pub async fn store_capture(
                     &marker,
                     &capture_id,
                     &expected.capture_revision,
+                    &started_at,
+                    &child_session,
+                    &terminal_id,
                 ],
             )
             .await?;
