@@ -1,4 +1,5 @@
 use std::{
+    io::Cursor,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -16,7 +17,13 @@ use gobby_core::{
     schema::{SchemaRunner, schema_identity},
 };
 use gobby_ingress::{
-    adapters::{Adapter, claude::ClaudeAdapter},
+    adapters::{
+        Adapter,
+        agy::AgyAdapter,
+        claude::ClaudeAdapter,
+        grok::GrokAdapter,
+        help_routing::{HelpRouting, SkillExpansion},
+    },
     envelope::AdapterDelivery,
     pipeline::{
         DispatchError,
@@ -49,7 +56,7 @@ use gobby_workflows::{
         },
         tool_class::ToolClassPolicy,
     },
-    event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse},
+    event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
     seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheckout},
 };
 use serde_json::{Value, json};
@@ -70,11 +77,11 @@ const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
 struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
-    terminal_steps: Mutex<Vec<TerminalStep>>,
+    steps: Mutex<Vec<ReplayStep>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum TerminalStep {
+enum ReplayStep {
     Pass(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
@@ -96,6 +103,13 @@ impl DriverLifecycle for ReplayPorts {
                 HookEventType::BeforeTool => &[RuleTriggerEvent::BeforeTool],
                 HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
                 HookEventType::SessionEnd => &[RuleTriggerEvent::SessionEnd],
+                HookEventType::AfterAgent => {
+                    &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::AfterAgent]
+                }
+                HookEventType::PostCompact => &[
+                    RuleTriggerEvent::PostCompact,
+                    RuleTriggerEvent::SessionStart,
+                ],
                 other => panic!("unexpected recorded event: {other:?}"),
             };
             let outcome = pass
@@ -108,10 +122,7 @@ impl DriverLifecycle for ReplayPorts {
                 )
                 .await?;
             if kind != HookEventType::BeforeTool {
-                self.terminal_steps
-                    .lock()
-                    .unwrap()
-                    .push(TerminalStep::Pass(kind));
+                self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
             Ok(DriverOutcome {
                 response: outcome.response,
@@ -129,7 +140,11 @@ impl HookHandlers for ReplayPorts {
     fn has_handler(&self, kind: HookEventType) -> bool {
         matches!(
             kind,
-            HookEventType::BeforeTool | HookEventType::Stop | HookEventType::SessionEnd
+            HookEventType::BeforeTool
+                | HookEventType::Stop
+                | HookEventType::SessionEnd
+                | HookEventType::AfterAgent
+                | HookEventType::PostCompact
         )
     }
 
@@ -144,10 +159,10 @@ impl HookHandlers for ReplayPorts {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.terminal_steps
+        self.steps
             .lock()
             .unwrap()
-            .push(TerminalStep::EndHandler(event.event_type));
+            .push(ReplayStep::EndHandler(event.event_type));
         Box::pin(async { Ok(HookResponse::default()) })
     }
 
@@ -158,12 +173,22 @@ impl HookHandlers for ReplayPorts {
         if event.event_type == HookEventType::BeforeTool {
             self.handlers.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.terminal_steps
+            self.steps
                 .lock()
                 .unwrap()
-                .push(TerminalStep::EventHandler(event.event_type));
+                .push(ReplayStep::EventHandler(event.event_type));
         }
         Box::pin(async { Ok(HookResponse::default()) })
+    }
+}
+
+impl HelpRouting for ReplayPorts {
+    fn help_prefix(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _: &SkillExpansion<'_>) -> Option<String> {
+        None
     }
 }
 
@@ -320,14 +345,11 @@ impl ResponseObservers for ReplayPorts {
         event: &'a HookEvent,
         _: &'a HookResponse,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
-        if matches!(
-            event.event_type,
-            HookEventType::Stop | HookEventType::SessionEnd
-        ) {
-            self.terminal_steps
+        if event.event_type != HookEventType::BeforeTool {
+            self.steps
                 .lock()
                 .unwrap()
-                .push(TerminalStep::Broadcast(event.event_type));
+                .push(ReplayStep::Broadcast(event.event_type));
         }
         Box::pin(async { Ok(()) })
     }
@@ -363,7 +385,14 @@ impl AdmissionRelease for Release {
 
 async fn seed(pool: &Pool, row: &Value) -> Result<()> {
     let user = Uuid::from_u128(306);
-    let external = row["payload"]["session_id"]
+    let source = row["source"].as_str().context("recorded source")?;
+    let session_key = match source {
+        "claude" => "session_id",
+        "agy" => "conversationId",
+        "grok" => "sessionId",
+        other => anyhow::bail!("unexpected recorded source: {other}"),
+    };
+    let external = row["payload"][session_key]
         .as_str()
         .context("recorded session")?;
     let client = pool.get().await?;
@@ -389,8 +418,8 @@ async fn seed(pool: &Pool, row: &Value) -> Result<()> {
         (FOREIGN_SESSION, FOREIGN_MACHINE, FOREIGN_EXTERNAL),
     ] {
         client.execute(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES ($1, $2, $3, 'claude', $4, 'active')",
-            &[&id, &external, &machine, &PROJECT],
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES ($1, $2, $3, $4, $5, 'active')",
+            &[&id, &external, &machine, &source, &PROJECT],
         ).await?;
     }
     let Some(rules) = row.get("rules") else {
@@ -602,12 +631,12 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
             (
                 stop,
                 HookEventType::Stop,
-                TerminalStep::EventHandler(HookEventType::Stop),
+                ReplayStep::EventHandler(HookEventType::Stop),
             ),
             (
                 end,
                 HookEventType::SessionEnd,
-                TerminalStep::EndHandler(HookEventType::SessionEnd),
+                ReplayStep::EndHandler(HookEventType::SessionEnd),
             ),
         ];
         for (row, kind, handler) in cases {
@@ -626,12 +655,8 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
                 .map_err(|error| anyhow::anyhow!("render recorded Claude response: {error}"))?;
             assert_eq!(Value::Object(output), row["expect"]["native_output"]);
             assert_eq!(
-                std::mem::take(&mut *fixture.terminal_steps.lock().unwrap()),
-                [
-                    TerminalStep::Pass(kind),
-                    handler,
-                    TerminalStep::Broadcast(kind)
-                ],
+                std::mem::take(&mut *fixture.steps.lock().unwrap()),
+                [ReplayStep::Pass(kind), handler, ReplayStep::Broadcast(kind)],
             );
 
             let mut payload = row["payload"].clone();
@@ -641,7 +666,7 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
                 dispatch(composition, &mut manager, &mut foreign).await,
                 Err(DispatchError::CallerScopeRefused)
             ));
-            assert!(fixture.terminal_steps.lock().unwrap().is_empty());
+            assert!(fixture.steps.lock().unwrap().is_empty());
         }
 
         // Give the seeded session a current managed run and replay older envelopes.
@@ -669,8 +694,111 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
             let mut stale = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
             let response = dispatch(composition, &mut manager, &mut stale).await?;
             assert_eq!(response.decision, HookDecision::Allow);
-            assert!(fixture.terminal_steps.lock().unwrap().is_empty());
+            assert!(fixture.steps.lock().unwrap().is_empty());
         }
         Ok(())
     })
+}
+
+#[test]
+fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let cases = [
+        (
+            "agy-post-invocation",
+            SessionSource::Agy,
+            "conversationId",
+            [
+                ReplayStep::Pass(HookEventType::AfterAgent),
+                ReplayStep::EventHandler(HookEventType::AfterAgent),
+                ReplayStep::Broadcast(HookEventType::AfterAgent),
+            ],
+        ),
+        (
+            "grok-post-compact",
+            SessionSource::Grok,
+            "sessionId",
+            [
+                ReplayStep::EventHandler(HookEventType::PostCompact),
+                ReplayStep::Pass(HookEventType::PostCompact),
+                ReplayStep::Broadcast(HookEventType::PostCompact),
+            ],
+        ),
+    ];
+    for (id, source, session_key, expected_steps) in cases {
+        let row = recorded_case(&corpus, id)?;
+        with_replay(row, async |composition, fixture, checkout| {
+            let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+            let hook = row["hook_type"].as_str().context("recorded hook type")?;
+            let agy = AgyAdapter::new(EpochScope::Local, Default::default(), fixture);
+            let grok = GrokAdapter::new(EpochScope::Local);
+            let local = LocalCheckout::default();
+            let mut backend = ScriptedCheckout::default();
+            let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+            let mut normalize = |session: Uuid| -> Result<HookEvent> {
+                let mut payload = row["payload"].clone();
+                payload["machine_id"] = json!(HUB);
+                if session == FOREIGN_SESSION {
+                    payload[session_key] = json!(FOREIGN_EXTERNAL);
+                }
+                match source {
+                    SessionSource::Agy => {
+                        for key in ["artifactDirectoryPath", "transcriptPath"] {
+                            let path = payload[key].as_str().context("recorded AGY path")?;
+                            payload[key] = json!(path.replace("<project>", root));
+                        }
+                        payload["workspacePaths"][0] = json!(root);
+                    }
+                    SessionSource::Grok => {
+                        payload["cwd"] = json!(root);
+                        payload["workspaceRoot"] = json!(root);
+                    }
+                    other => anyhow::bail!("unexpected replay source: {other:?}"),
+                }
+                let delivery = AdapterDelivery {
+                    source: source.as_str(),
+                    hook_type: hook,
+                    key: None,
+                    platform_session_id: Some(session.to_string()),
+                    enqueued_at: None,
+                    input_data: payload,
+                };
+                match source {
+                    SessionSource::Agy => {
+                        agy.translate_event::<_, Cursor<&[u8]>>(&delivery, &mut reads, None)?
+                    }
+                    SessionSource::Grok => grok.translate_event(&delivery, &mut reads, None)?,
+                    other => anyhow::bail!("unexpected replay source: {other:?}"),
+                }
+                .context("the recorded hook translates to an event")
+            };
+            let mut manager = HookManager::default();
+            let mut event = normalize(LOCAL_SESSION)?;
+            assert_eq!(event.source, source);
+            assert_eq!(event.event_type.as_str(), row["expect"]["event_type"]);
+            let response = dispatch(composition, &mut manager, &mut event).await?;
+            let output = match source {
+                SessionSource::Agy => agy.translate_response(hook, response)?,
+                SessionSource::Grok => grok.translate_response(hook, response)?,
+                other => anyhow::bail!("unexpected replay source: {other:?}"),
+            };
+            assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+            assert_eq!(
+                std::mem::take(&mut *fixture.steps.lock().unwrap()),
+                expected_steps
+            );
+
+            let mut foreign = normalize(FOREIGN_SESSION)?;
+            assert!(matches!(
+                dispatch(composition, &mut manager, &mut foreign).await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert!(fixture.steps.lock().unwrap().is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
