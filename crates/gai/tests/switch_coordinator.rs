@@ -359,7 +359,7 @@ fn coordinator_matches_python() {
             .await
             .unwrap();
         let mut aborted = journal(SwitchPhase::Aborted);
-        aborted.error = Some("cleanup needs retry".into());
+        aborted.error = Some("cleanup needs retry: api_key=fixture-placeholder".into());
         db.persist(Some(RUN_ID), Some(&aborted)).await;
         launch
             .finish
@@ -375,7 +375,7 @@ fn coordinator_matches_python() {
             idle(&coordinator).await,
             Some(RUN_ID),
             "aborted",
-            "Embedding switch is persisted and idle; last error: cleanup needs retry",
+            "Embedding switch is persisted and idle; last error: cleanup needs retry: api_key=<redacted>",
         );
 
         let retry = spawn_abort(&coordinator);

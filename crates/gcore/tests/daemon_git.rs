@@ -28,6 +28,7 @@ case "$3" in
     printf '%s' "${GIT_OPTIONAL_LOCKS-unset}" > "$dir/optional_locks"
     printf '%s' "${GOBBY_PROBE_VALUE-unset}" > "$dir/probe_value"
     printf '%s' "${GOBBY_BASE_ONLY-unset}" > "$dir/base_only"
+    printf '%s' "${GIT_INDEX_FILE-unset}" > "$dir/index_file"
     pwd -P > "$dir/pwd"
     ;;
   fail)
@@ -262,6 +263,38 @@ async fn git_argv_cwd_and_env_match_python() {
     assert_eq!(value(&env, "ONLY"), Some("e"));
     assert_eq!(value(&env, "KEEP"), None);
     assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
+}
+
+#[tokio::test]
+async fn git_index_runner_overlays_only_the_inherited_index() {
+    let fx = Fixture::new();
+    let git = fx.base(&[
+        ("GIT_INDEX_FILE", "original-index"),
+        ("GOBBY_BASE_ONLY", "inherited"),
+        (GIT_OPTIONAL_LOCKS_ENV, "1"),
+    ]);
+    let scratch = fx.repo.join("scratch index");
+    let indexed = git.with_index_file(&scratch);
+
+    let outcome = indexed.run(request(&fx.repo, &["probe"], LONG)).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("base_only"), "inherited");
+    assert_eq!(fx.read("optional_locks"), "0");
+    assert_eq!(fx.read("index_file"), scratch.to_str().unwrap());
+
+    let outcome = git.run(request(&fx.repo, &["probe"], LONG)).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("index_file"), "original-index");
+
+    let explicit = request(&fx.repo, &["probe"], LONG).with_env([
+        ("PATH", fx.bin.to_str().unwrap()),
+        ("GOBBY_PROBE_DIR", fx.probe.to_str().unwrap()),
+        ("GIT_INDEX_FILE", "explicit-index"),
+    ]);
+    let outcome = indexed.run(explicit).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("base_only"), "unset");
+    assert_eq!(fx.read("index_file"), "explicit-index");
 }
 
 #[tokio::test]

@@ -91,19 +91,15 @@ advance its workflow step; coordinate the holder's recovery separately.
 
 Source: `src/gobby/mcp_proxy/tools/tasks/_claim_release.py::release_task_claim`.
 
-## Hand off a claim within a team
+## Hand off a claim
 
-The task's Dev Team Lead calls
+A claim coordinator calls
 `gobby-tasks:hand_off_task_claim(task_id, holder_session_ref, recipient_session_ref, reason)`
-to move the task claim from one seat to another. Discover the schema first. The
+to move the task claim from one session to another. Discover the schema first. The
 caller needs `manage_task_claims` in its installed definition, within that
-definition's task claim scope. A spawned caller, one with an agent run or a nonzero
-agent depth, is confined to its own team: the task must belong to the team the caller
-was admitted for, or to a leaf team whose `parent_team_id` is that team. Otherwise the
-call returns `team_manager_required`. The holder and the recipient must each be a seat
-of the caller's team or of the task's team, read from their declared team binding, not
-from definition names. Otherwise the call returns `team_seat_required`. Both refusals
-move nothing. An unspawned local root keeps project-wide authority.
+definition's task claim scope (`claim_authority_required` otherwise), whether or not
+it was spawned. The holder and the recipient must belong to the caller's project and
+machine (`claim_participant_scope` otherwise).
 
 The holder must still own the open task (`task_claim_conflict` otherwise) and have
 no dirty task-attributed paths (`task_has_uncommitted_changes`, naming them). The
@@ -130,6 +126,6 @@ requested scope. Use closing guidance for no-work dispositions.
 
 Guide: [Create and Claim](../../../../../../../../docs/guides/tasks.md#create-and-claim).
 
-_Version: 3.0.0_
+_Version: 4.0.0_
 
 _Last verified: 2026-11-08_

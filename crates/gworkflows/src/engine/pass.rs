@@ -17,7 +17,7 @@ use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
-use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
@@ -49,6 +49,8 @@ mod tool_outcomes_tests;
 #[cfg(test)]
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
+
+pub mod tool_scope;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -256,6 +258,7 @@ pub struct PassOutcome {
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
+    pub tool_scope: Option<ToolScope>,
 }
 
 pub(super) struct AllowEvaluation {
@@ -354,6 +357,7 @@ impl PassDriver {
             response: HookResponse::default(),
             context: Vec::new(),
             proxy_hooks: Vec::new(),
+            tool_scope: None,
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -387,6 +391,7 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
+    pub(super) tool_scope: Option<ToolScope>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -482,6 +487,11 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         } else {
             Outcome::ZeroMatch
         };
+        let tool_scope = if gates.is_empty() {
+            self.tool_scope
+        } else {
+            None
+        };
         PassOutcome {
             outcome,
             response: self.response,
@@ -491,6 +501,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             receipt_variables: self.receipt_variables,
             proxy_hooks: self.proxy_hooks,
             gates,
+            tool_scope,
         }
     }
 

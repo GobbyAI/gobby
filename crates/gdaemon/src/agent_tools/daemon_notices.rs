@@ -15,6 +15,50 @@ use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_ops::WorkerOps;
 
+#[cfg(test)]
+mod selection_tests;
+
+/// Notice delivery available at the selected activation stage.
+#[derive(Clone, Copy, Debug)]
+pub enum DaemonNoticeMode {
+    Legacy,
+    MailboxWithWorkerWake,
+    MailboxWithNativeWake,
+}
+
+/// Lifecycle point that owns one daemon announcement.
+#[derive(Clone, Copy, Debug)]
+pub enum DaemonNoticeEvent {
+    Hold { worker_stopping: bool },
+    BackAfterHealthyAdmission,
+}
+
+/// The sole route that persists and attempts to wake recipients of a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonNoticeRoute {
+    PythonShutdown,
+    WorkerOperation,
+    MailboxWithWorkerWake,
+    MailboxWithNativeWake,
+}
+
+/// Select HOLD and BACK together so activation assigns each notice one producer.
+/// Before native wake, a stopping worker sends HOLD from its existing shutdown
+/// sequence. The stop fence has already closed its operation channel.
+pub fn select_daemon_notice(mode: DaemonNoticeMode, event: DaemonNoticeEvent) -> DaemonNoticeRoute {
+    match (mode, event) {
+        (
+            DaemonNoticeMode::Legacy | DaemonNoticeMode::MailboxWithWorkerWake,
+            DaemonNoticeEvent::Hold {
+                worker_stopping: true,
+            },
+        ) => DaemonNoticeRoute::PythonShutdown,
+        (DaemonNoticeMode::Legacy, _) => DaemonNoticeRoute::WorkerOperation,
+        (DaemonNoticeMode::MailboxWithWorkerWake, _) => DaemonNoticeRoute::MailboxWithWorkerWake,
+        (DaemonNoticeMode::MailboxWithNativeWake, _) => DaemonNoticeRoute::MailboxWithNativeWake,
+    }
+}
+
 const HOLD: &str = concat!(
     "DAEMON HOLD: a daemon restart or cutover is in progress. ",
     "gobby-sessions:get_handoff stays allowed and is required: consume a pending handoff now, ",

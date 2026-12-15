@@ -13,7 +13,6 @@ use axum::http::request::Parts;
 use axum::http::{Method, Response, StatusCode};
 use axum::routing::post;
 use gobby_core::admission::{self, Admission, Caller, Refusal};
-use gobby_core::machine::read_machine_id_from_home;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -22,7 +21,6 @@ use super::{admit, detail, internal_error, json_response};
 use crate::family::{SessionServices, SessionsHost};
 use crate::model::SessionRow;
 use crate::owner::{OwnerSummary, http_answer, remote_owned};
-use crate::refs::python_uuid;
 use crate::rendered::require_local;
 use crate::summaries::{CoreResult, INVALID_SUMMARY, SummaryDeps, SummaryFlights};
 use crate::summary_options::{
@@ -95,7 +93,8 @@ async fn generate<S: SessionsHost>(
         (Ok(None), true) => return not_found(),
         (Err(_), true) => return internal_error(),
     };
-    let local = home_machine(&services);
+    // A nil identity reads as unknown, so the refusal says `unavailable`.
+    let local = services.local_machine();
     if remote_owned(&session, local) {
         return forward(&services, &session, &parts, &bytes).await;
     }
@@ -228,14 +227,6 @@ fn not_found() -> Response<Body> {
 
 fn no_model() -> Response<Body> {
     detail(StatusCode::SERVICE_UNAVAILABLE, "LLM service not available")
-}
-
-/// This machine's identity; a nil one reads as unknown, so the refusal says `unavailable`.
-fn home_machine(services: &SessionServices) -> Option<Uuid> {
-    read_machine_id_from_home(services.home())
-        .ok()
-        .and_then(|machine| python_uuid(machine.trim()))
-        .filter(|machine| !machine.is_nil())
 }
 
 /// The owning machine answers for its session. Nothing is read, generated or written here.

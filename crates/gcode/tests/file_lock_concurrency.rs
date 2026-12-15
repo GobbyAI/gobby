@@ -596,6 +596,139 @@ mod serial_db {
         ignore = "requires PostgreSQL test database URL"
     )]
     #[serial_test::serial(serial_db)]
+    fn linked_worktree_evidence_returns_within_bound_with_many_stale_files() {
+        let fixture = LinkedReadFixture::new("evidence-stale-budget");
+        fixture.write_unindexed_files(400);
+        let request = serde_json::json!({
+            "schema_version": 1,
+            "operation": "read",
+            "read": {"kind": "range", "path": "src/held.rs", "start_line": 1, "end_line": 1},
+        })
+        .to_string();
+        let (output, completed) = fixture.read_within(
+            fixture.command(&["evidence", "--request-json", &request]),
+            Duration::from_secs(20),
+        );
+        assert!(
+            completed,
+            "evidence must return within 20s over 400 stale files: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("stale for 401 path(s)") && stderr.contains("`gcode index`"),
+            "evidence must report the stale backlog and its recovery command: {stderr}"
+        );
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).expect("evidence JSON");
+        assert!(
+            response.to_string().contains("1| pub fn held()"),
+            "an unchanged path stays citable while the backlog is stale: {response}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn linked_worktree_evidence_never_reindexes_and_fails_stale_paths_typed() {
+        // The fixture edits src/free.rs after indexing, so its rows are stale.
+        let fixture = LinkedReadFixture::new("evidence-no-reindex");
+        let read = |path: &str, binding: Option<&Value>| {
+            let mut request = serde_json::json!({
+                "schema_version": 1,
+                "operation": "read",
+                "read": {"kind": "range", "path": path, "start_line": 1, "end_line": 1},
+            });
+            if let Some(binding) = binding {
+                request["binding"] = binding.clone();
+            }
+            let request = request.to_string();
+            let (output, completed) = fixture.read_within(
+                fixture.command(&["evidence", "--request-json", &request]),
+                Duration::from_secs(20),
+            );
+            assert!(
+                completed,
+                "evidence {path} must return within 20s: {output:?}"
+            );
+            output
+        };
+        let assert_typed = |output: &Output, code: &str| {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let error: Value = stderr
+                .lines()
+                .rev()
+                .find_map(|line| serde_json::from_str(line).ok())
+                .expect("typed evidence error on stderr");
+            assert_eq!(error["error"], code, "{error}");
+            assert!(
+                error["recovery"]
+                    .as_str()
+                    .is_some_and(|recovery| recovery.contains("`gcode index`")),
+                "a stale or new path must name the owner's recovery command: {error}"
+            );
+        };
+
+        assert_typed(&read("src/free.rs", None), "stale_range");
+        // A file added since the last index is not cited and names the same recovery.
+        std::fs::write(
+            fixture.checkout.path().join("src/added.rs"),
+            "pub fn added() {}\n",
+        )
+        .expect("write unindexed file");
+        assert_typed(&read("src/added.rs", None), "invalid_selector");
+
+        let unchanged = read("src/held.rs", None);
+        assert!(unchanged.status.success(), "{unchanged:?}");
+        let response: Value = serde_json::from_slice(&unchanged.stdout).expect("evidence JSON");
+        assert!(
+            response.to_string().contains("1| pub fn held()"),
+            "{response}"
+        );
+
+        let rev_parse = |spec: &str| {
+            let output = Command::new("git")
+                .current_dir(fixture.checkout.path())
+                .args(["rev-parse", spec])
+                .output()
+                .expect("git rev-parse");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .expect("oid")
+                .trim()
+                .to_string()
+        };
+        let binding = serde_json::json!({
+            "project_id": response["binding"]["project_id"],
+            "commit_oid": rev_parse("HEAD"),
+            "tree_oid": rev_parse("HEAD^{tree}"),
+        });
+        // A commit-bound read answers from the blob, a stale path included.
+        for (path, line) in [
+            ("src/held.rs", "1| pub fn held()"),
+            ("src/free.rs", "1| pub fn free()"),
+        ] {
+            let bound = read(path, Some(&binding));
+            assert!(bound.status.success(), "{bound:?}");
+            let response: Value =
+                serde_json::from_slice(&bound.stdout).expect("bound evidence JSON");
+            assert!(response.to_string().contains(line), "{response}");
+        }
+
+        // No read reindexed the stale path: it still fails the same typed way.
+        assert_typed(&read("src/free.rs", None), "stale_range");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
     fn linked_parent_grep_reads_read_only_and_leaves_out_stale_files_past_budget() {
         let fixture = LinkedReadFixture::new("parent-grep-stale-budget");
         write_unindexed_files_in(fixture.parent.root.path(), 400);

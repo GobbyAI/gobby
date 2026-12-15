@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -13,15 +13,25 @@ use axum::http::{Method, Request, Response, StatusCode};
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::stream;
+use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::start_families;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
-use gobby_core::route_family::RouteFamily;
-use gobby_daemon::front_door::auth::AuthState;
+use gobby_core::grant::presentation::sign_grant;
+use gobby_core::grant::{
+    AiCapability, EXPECTED_API_CONTRACT, FalkorCapability, GRANT_VERSION, GrantBundle,
+    GrantCapabilities, GrantDeployment, GrantPrincipal, PostgresCapability, PrincipalKind,
+    QdrantCapability, encode_grant_header, expected_schema_identity,
+};
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::agent::LookupError;
+use gobby_daemon::front_door::admission::grant::{GrantContext, GrantService, GrantTable};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
 use gobby_daemon::front_door::registry::{FAMILIES, activation_plan};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_voice::VoiceStatusSnapshot;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -32,6 +42,11 @@ use tokio::task::JoinHandle;
 const VOICE: &str = "voice";
 const STATUS_PATH: &str = "/api/voice/status";
 const PROXY_RESPONSE: &str = "python voice status";
+const STATUS_DEPLOYMENT: &str = "deploytoken00001";
+const STATUS_EPOCH: i64 = 3;
+const STATUS_SIGNING_SECRET: &str = "fixture-voice-status-grant-signing-secret";
+const STATUS_MACHINE: &str = "4c000000-0000-4000-8000-000000000001";
+const STATUS_PROJECT: &str = "4b000000-0000-4000-8000-000000000001";
 type Seen = (Method, String);
 
 fn voice_families() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
@@ -87,8 +102,7 @@ async fn assert_status_proxies(
         AuthState::new("fixture-voice".into(), None, Default::default()).expect("fixture auth");
     let mut state = FrontDoorState::new(proxy.address, BackendState::Down, Arc::new(auth));
     state.context = context;
-    let table = RouteTable::new(families, &native_routes(), &state);
-    assert!(!families[0].claim_enabled(&state));
+    let table = RouteTable::new(families, &BTreeMap::new(), &state);
     let door = FrontDoor::new(state, table);
     let reply = door
         .handle(
@@ -128,6 +142,233 @@ async fn voice_family_registers_dormant() {
         "unbound voice must leave Python serving"
     );
     assert_status_proxies(&families, Arc::new(FamilyContext::unconfigured())).await;
+}
+
+struct StatusKey(String);
+
+impl KeyResolver for StatusKey {
+    fn resolve<'a>(&'a self, hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            Ok((hash == self.0).then(|| KeyIdentity {
+                user_id: "fixture-user".into(),
+                machine_id: STATUS_MACHINE.into(),
+                key_id: "fixture-key".into(),
+            }))
+        })
+    }
+}
+
+struct StatusGrants;
+
+impl GrantService for StatusGrants {
+    fn context(&self) -> Option<GrantContext> {
+        Some(GrantContext {
+            deployment_token: STATUS_DEPLOYMENT.into(),
+            fencing_epoch: STATUS_EPOCH,
+            signing_secret: STATUS_SIGNING_SECRET.into(),
+            local_machine_id: Some(STATUS_MACHINE.into()),
+        })
+    }
+
+    fn principal_revoked<'a>(
+        &'a self,
+        _grant: &'a GrantBundle,
+    ) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+fn status_grant(audio_transcribe: AiCapability) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("fixture clock")
+        .as_secs() as i64;
+    let bundle = GrantBundle {
+        version: GRANT_VERSION,
+        api_contract: EXPECTED_API_CONTRACT,
+        config_revision: 1,
+        deployment: GrantDeployment {
+            token: STATUS_DEPLOYMENT.into(),
+            fencing_epoch: STATUS_EPOCH,
+        },
+        schema_identity: expected_schema_identity(),
+        principal: GrantPrincipal {
+            kind: PrincipalKind::Interactive,
+            machine_id: STATUS_MACHINE.into(),
+            project_id: STATUS_PROJECT.into(),
+            execution_id: None,
+            session_id: None,
+            code_overlay_project_id: None,
+        },
+        capabilities: GrantCapabilities {
+            postgres: PostgresCapability::Unavailable {},
+            falkordb: FalkorCapability::Unavailable {},
+            qdrant: QdrantCapability::Unavailable {},
+            embed: AiCapability::Unavailable {},
+            text_generate: AiCapability::Unavailable {},
+            tool_chat: AiCapability::Unavailable {},
+            audio_transcribe,
+            broker_operations: Vec::new(),
+        },
+        issued_at: now - 10,
+        expires_at: now + 300,
+        payload_checksum: String::new(),
+        signature: String::new(),
+    };
+    let signed = sign_grant(&bundle, STATUS_SIGNING_SECRET.as_bytes()).expect("sign fixture grant");
+    encode_grant_header(&signed).expect("encode fixture grant")
+}
+
+struct StatusFixture {
+    door: FrontDoor,
+    key: String,
+    requests: UnboundedReceiver<Seen>,
+    _proxy: Loopback,
+    _home: tempfile::TempDir,
+}
+
+impl StatusFixture {
+    async fn get(&self, key: Option<&str>, grant: Option<&str>) -> Response<Body> {
+        let mut request = Request::get(STATUS_PATH).header("host", "127.0.0.1");
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        if let Some(grant) = grant {
+            request = request.header("x-gobby-runtime-grant", grant);
+        }
+        self.door
+            .handle(
+                request.body(Body::empty()).expect("status request"),
+                SocketAddr::from(([127, 0, 0, 1], 49152)),
+                false,
+            )
+            .await
+    }
+}
+
+async fn status_fixture(snapshot: Option<VoiceStatusSnapshot>) -> StatusFixture {
+    let home = tempfile::tempdir().expect("voice fixture home");
+    let families = voice_families();
+    let routes = native_routes();
+    let mut extensions = Extensions::new();
+    extensions.insert(GrantTable::build(&families, &[]).expect("fixture grant table"));
+    let grants: Arc<dyn GrantService> = Arc::new(StatusGrants);
+    extensions.insert(grants);
+    if let Some(snapshot) = snapshot {
+        extensions.insert(snapshot);
+    }
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = Arc::new(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }));
+    start_families(
+        &activation_plan(&families, &routes),
+        &context,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("fixture family startup");
+
+    let (seen, requests) = unbounded_channel();
+    let proxy = listen(Router::new().fallback(proxy_response).with_state(seen)).await;
+    let key = api_key_format::encode(&[0x47; 32]);
+    let auth = AuthState::new(
+        "fixture-voice".into(),
+        Some(Arc::new(StatusKey(api_key_format::hash(&key)))),
+        Default::default(),
+    )
+    .expect("fixture auth");
+    let mut state = FrontDoorState::new(proxy.address, BackendState::Down, Arc::new(auth));
+    state.context = context;
+    let table = RouteTable::new(&families, &routes, &state);
+    StatusFixture {
+        door: FrontDoor::new(state, table),
+        key,
+        requests,
+        _proxy: proxy,
+        _home: home,
+    }
+}
+
+fn bound_status() -> VoiceStatusSnapshot {
+    VoiceStatusSnapshot {
+        enabled: true,
+        stt_enabled: false,
+        tts_enabled: false,
+    }
+}
+
+async fn status_json(reply: Response<Body>) -> Value {
+    let body = reply.into_body().collect().await.expect("status body");
+    serde_json::from_slice(&body.to_bytes()).expect("JSON voice status")
+}
+
+#[tokio::test]
+async fn configured_native_voice_serves_status_without_proxying() {
+    let mut fixture = status_fixture(Some(bound_status())).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = fixture.get(Some(&fixture.key), Some(&grant)).await;
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        reply
+            .headers()
+            .get(SERVED_BY_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("gdaemon"),
+        "configured native Voice must serve status"
+    );
+    let status = status_json(reply).await;
+    assert_eq!(status["enabled"], json!(true));
+    assert_eq!(status["stt_enabled"], json!(false));
+    assert_eq!(status["tts_enabled"], json!(false));
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn native_voice_status_refuses_missing_and_wrong_grants() {
+    let mut fixture = status_fixture(Some(bound_status())).await;
+    let wrong_grant = status_grant(AiCapability::Unavailable {});
+    let rejected = [
+        ("missing_grant", fixture.get(Some(&fixture.key), None).await),
+        (
+            "wrong_capability",
+            fixture.get(Some(&fixture.key), Some(&wrong_grant)).await,
+        ),
+        ("missing_auth", fixture.get(None, None).await),
+    ];
+    assert_eq!(
+        rejected.each_ref().map(|(_, reply)| reply.status()),
+        [StatusCode::UNAUTHORIZED; 3],
+        "key without a grant, wrong capability, and anonymous"
+    );
+    for (code, reply) in rejected {
+        assert_eq!(status_json(reply).await["code"], json!(code));
+    }
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn admitted_native_voice_status_without_snapshot_is_unavailable() {
+    let mut fixture = status_fixture(None).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = fixture.get(Some(&fixture.key), Some(&grant)).await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        status_json(reply).await["code"],
+        json!("voice_status_unavailable")
+    );
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
 }
 
 // A complete, nonempty mono PCM16 WAV at 24 kHz, from three synthetic samples.

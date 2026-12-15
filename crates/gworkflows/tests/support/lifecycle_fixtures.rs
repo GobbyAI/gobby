@@ -145,6 +145,7 @@ impl PassRunner for ScriptedPass {
                 audit_order: matched.clone(),
                 matched,
                 proxy_hooks: Vec::new(),
+                tool_scope: None,
                 gates: self
                     .gates
                     .iter()

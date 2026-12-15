@@ -119,9 +119,41 @@ pub fn search(
     collection: &str,
     request: SearchRequest,
 ) -> anyhow::Result<Vec<SearchHit>> {
-    let collection_path = encoded_collection(collection);
-    let request_path = format!("/collections/{collection_path}/points/search");
-    let req = qdrant_request(config, reqwest::Method::POST, &request_path)?;
+    search_with_timeout(config, collection, request, QDRANT_TIMEOUT)
+}
+
+/// Search with the request budget of the owning search pipeline.
+pub fn search_with_timeout(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<SearchHit>> {
+    let data = search_response(config, collection, request, timeout)?;
+    Ok(response_hits(&data).filter_map(parse_search_hit).collect())
+}
+
+/// Search for scored point IDs without narrowing the response scores to `f32`.
+pub fn search_scores_with_timeout(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<(String, f64)>> {
+    let data = search_response(config, collection, request, timeout)?;
+    Ok(response_hits(&data)
+        .filter_map(parse_search_score)
+        .collect())
+}
+
+fn search_response(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let request_path = format!("{}/points/search", collection_request_path(collection));
+    let req = qdrant_request(config, reqwest::Method::POST, &request_path)?.timeout(timeout);
 
     let body = serde_json::json!({
         "vector": request.vector,
@@ -145,19 +177,82 @@ pub fn search(
         .into());
     }
 
-    let data: Value = resp.json()?;
-    let hits = data
-        .get("result")
-        .and_then(Value::as_array)
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(parse_search_hit)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    Ok(resp.json()?)
+}
 
-    Ok(hits)
+fn response_hits(data: &Value) -> impl Iterator<Item = &Value> {
+    data.get("result")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Retrieve raw vectors with a typed HTTP error for a missing collection.
+pub fn retrieve_point_vectors(
+    config: &QdrantConfig,
+    collection: &str,
+    ids: &[String],
+    timeout: Duration,
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<f32>>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let path = format!("{}/points", collection_request_path(collection));
+    let response = qdrant_request(config, reqwest::Method::POST, &path)?
+        .timeout(timeout)
+        .json(&serde_json::json!({"ids": ids, "with_vector": true, "with_payload": false}))
+        .send()?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(qdrant_http_error(
+            "retrieve points",
+            status,
+            response,
+            collection,
+            path,
+        ));
+    }
+    let body: Value = response.json()?;
+    let points = body["result"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid Qdrant retrieve response"))?;
+    Ok(points
+        .iter()
+        .filter_map(|point| {
+            let id = parse_point_id(point.get("id")?)?;
+            let vector = point["vector"]
+                .as_array()?
+                .iter()
+                .map(|entry| {
+                    let coordinate = entry.as_f64()? as f32;
+                    coordinate.is_finite().then_some(coordinate)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((id, vector))
+        })
+        .collect())
+}
+
+/// Count all points in a collection through Qdrant's exact count operation.
+pub fn exact_point_count(config: &QdrantConfig, collection: &str) -> anyhow::Result<u64> {
+    let path = format!("{}/points/count", collection_request_path(collection));
+    let response = qdrant_request(config, reqwest::Method::POST, &path)?
+        .json(&serde_json::json!({"exact": true}))
+        .send()?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(qdrant_http_error(
+            "count points",
+            status,
+            response,
+            collection,
+            path,
+        ));
+    }
+    let body: Value = response.json()?;
+    body["result"]["count"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("invalid Qdrant count response"))
 }
 
 /// Ensure a Qdrant collection exists with the expected vector schema.
@@ -237,20 +332,63 @@ pub fn delete_points_by_filter(
     collection: &str,
     filter: Value,
 ) -> anyhow::Result<()> {
+    delete_selected(config, collection, &serde_json::json!({ "filter": filter }))
+}
+
+/// Delete points by ID. Points in a missing collection are already deleted.
+pub fn delete_points(
+    config: &QdrantConfig,
+    collection: &str,
+    ids: &[String],
+) -> anyhow::Result<()> {
+    delete_selected(config, collection, &serde_json::json!({ "points": ids }))
+}
+
+/// Merge `payload` into each point's payload, leaving its other keys and its vector alone.
+pub fn set_payload(
+    config: &QdrantConfig,
+    collection: &str,
+    ids: &[String],
+    payload: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let body = serde_json::json!({ "payload": payload, "points": ids });
+    write_points(config, collection, "set payload", "payload", &body)
+}
+
+fn delete_selected(
+    config: &QdrantConfig,
+    collection: &str,
+    selector: &Value,
+) -> anyhow::Result<()> {
+    let result = write_points(config, collection, "delete points", "delete", selector);
+    if let Err(error) = &result
+        && let Some(QdrantError::HttpStatus { status, .. }) = error.downcast_ref()
+        && *status == StatusCode::NOT_FOUND
+    {
+        return Ok(());
+    }
+    result
+}
+
+/// Run a point write and require Qdrant to report it completed.
+fn write_points(
+    config: &QdrantConfig,
+    collection: &str,
+    operation: &'static str,
+    action: &str,
+    body: &Value,
+) -> anyhow::Result<()> {
     let request_path = format!(
-        "{}/points/delete?wait=true",
+        "{}/points/{action}?wait=true",
         collection_request_path(collection)
     );
     let resp = qdrant_request(config, reqwest::Method::POST, &request_path)?
-        .json(&serde_json::json!({ "filter": filter }))
+        .json(body)
         .send()?;
     let status = resp.status();
-    if status == StatusCode::NOT_FOUND {
-        return Ok(());
-    }
     if !status.is_success() {
         return Err(qdrant_http_error(
-            "delete points",
+            operation,
             status,
             resp,
             collection,
@@ -259,38 +397,20 @@ pub fn delete_points_by_filter(
     }
 
     let data: Value = resp.json()?;
-    let Some(result) = data.get("result") else {
-        return Err(QdrantError::OperationStatus {
-            operation: "delete points",
-            operation_status: "<missing result>".to_string(),
-            collection: Some(collection.to_string()),
-            request: Some(format!("POST {request_path}")),
-        }
-        .into());
+    let operation_status = match data.get("result").map(|result| result.get("status")) {
+        None => "<missing result>".to_string(),
+        Some(None) => "<missing>".to_string(),
+        Some(Some(Value::String(status))) if status == "completed" => return Ok(()),
+        Some(Some(Value::String(status))) => status.clone(),
+        Some(Some(status)) => status.to_string(),
     };
-    let Some(operation_status) = result.get("status").and_then(Value::as_str) else {
-        let operation_status = result
-            .get("status")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "<missing>".to_string());
-        return Err(QdrantError::OperationStatus {
-            operation: "delete points",
-            operation_status,
-            collection: Some(collection.to_string()),
-            request: Some(format!("POST {request_path}")),
-        }
-        .into());
-    };
-    if operation_status != "completed" {
-        return Err(QdrantError::OperationStatus {
-            operation: "delete points",
-            operation_status: operation_status.to_string(),
-            collection: Some(collection.to_string()),
-            request: Some(format!("POST {request_path}")),
-        }
-        .into());
+    Err(QdrantError::OperationStatus {
+        operation,
+        operation_status,
+        collection: Some(collection.to_string()),
+        request: Some(format!("POST {request_path}")),
     }
-    Ok(())
+    .into())
 }
 
 /// Delete a whole Qdrant collection. Missing collections are already purged.
@@ -563,15 +683,24 @@ fn parse_upsert_result(data: &Value) -> anyhow::Result<UpsertResult> {
 }
 
 fn parse_search_hit(hit: &Value) -> Option<SearchHit> {
-    let id = parse_point_id(hit.get("id")?)?;
-    let score = hit.get("score")?.as_f64()? as f32;
+    let (id, score) = parse_search_score(hit)?;
     let payload = hit
         .get("payload")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
 
-    Some(SearchHit { id, score, payload })
+    Some(SearchHit {
+        id,
+        score: score as f32,
+        payload,
+    })
+}
+
+fn parse_search_score(hit: &Value) -> Option<(String, f64)> {
+    let id = parse_point_id(hit.get("id")?)?;
+    let score = hit.get("score")?.as_f64()?;
+    Some((id, score))
 }
 
 fn parse_point_id(id: &Value) -> Option<String> {
