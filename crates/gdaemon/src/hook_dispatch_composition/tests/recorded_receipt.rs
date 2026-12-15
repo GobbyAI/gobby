@@ -5,10 +5,19 @@ use gobby_core::family::{
 use gobby_ingress::{
     adapter_execution::{AdapterExecution, AdmittedDelivery as AdapterAdmission},
     envelope::Envelope,
+    pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
     receipt_store::HubReceiptPreparation,
 };
-use gobby_workflows::engine::receipt_effects::StagedEffects;
-use serde_json::Value;
+use gobby_workflows::engine::{
+    lifecycle::{
+        EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity, ProxyContext,
+        ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
+    },
+    observers::{ObservationKind, ObserverResult, Observers},
+    pass::{CheckoutHelpers, DeferredProxyHook},
+    receipt_effects::StagedEffects,
+};
+use serde_json::{Map, Value};
 
 use super::*;
 use crate::{
@@ -57,7 +66,259 @@ impl DriverLifecycle for RecordedAfterTool {
     }
 }
 
-async fn seed_recorded_rule(pool: &Pool, recorded: &Value) -> Result<()> {
+struct ReceiptLifecyclePorts;
+
+impl Observers for ReceiptLifecyclePorts {
+    fn observe<'a>(
+        &'a self,
+        _kind: ObservationKind,
+        _event: &'a HookEvent,
+        _variables: &'a Map<String, Value>,
+        _session_id: Option<Uuid>,
+    ) -> BoxFut<'a, ObserverResult> {
+        Box::pin(async { ObserverResult::Unchanged })
+    }
+}
+
+impl ToolEnforcement for ReceiptLifecyclePorts {
+    fn agent<'a>(
+        &'a self,
+        _input: EnforcementInput<'a>,
+        _base_merge_write: bool,
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn step<'a>(
+        &'a self,
+        _input: EnforcementInput<'a>,
+        _checkout: Option<&'a mut dyn CheckoutHelpers>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
+        Box::pin(async { Ok(StepVerdict::default()) })
+    }
+}
+
+impl ProxyHooks for ReceiptLifecyclePorts {
+    fn run<'a>(
+        &'a self,
+        _hooks: &'a [DeferredProxyHook],
+        _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        panic!("recorded receipt rule must not invoke proxy hooks")
+    }
+}
+
+impl ProcessIdentity for ReceiptLifecyclePorts {
+    fn token(&self) -> String {
+        "receipt-replay".into()
+    }
+}
+
+fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
+    let ports = Arc::new(ReceiptLifecyclePorts);
+    Arc::new(NativeLifecycle::new(
+        ports.clone(),
+        ports.clone(),
+        ports.clone(),
+        ports,
+    ))
+}
+
+fn recorded_staged_case() -> Result<Value> {
+    let delivery: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/rules/cases/delivery.json"
+    )))?;
+    delivery["cases"]
+        .as_array()
+        .and_then(|cases| {
+            cases
+                .iter()
+                .find(|case| case["id"] == "synthetic-onreceipt-stage")
+        })
+        .cloned()
+        .context("recorded native on_receipt case")
+}
+
+struct ReceiptProbe {
+    store: Option<HubReceiptPreparation>,
+    requests: Mutex<Vec<(EpochScope, String, String, StagedEffects)>>,
+    prepared: Mutex<Vec<PreparedReceipt>>,
+}
+
+impl ReceiptPreparation for ReceiptProbe {
+    fn prepare<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async move {
+            self.requests.lock().unwrap().push((
+                request.scope,
+                request.session_id.to_owned(),
+                request.envelope_id.to_owned(),
+                request.staged_effects.clone(),
+            ));
+            let store = self.store.as_ref().ok_or(DispatchError::SeamUnavailable)?;
+            let receipt = store.prepare(request).await?;
+            if let Some(receipt) = &receipt {
+                self.prepared.lock().unwrap().push(receipt.clone());
+            }
+            Ok(receipt)
+        })
+    }
+}
+
+const DORMANT_DELIVERY_ID: &str = "recorded-dormant-native-receipt";
+
+#[test]
+fn dormant_manager_returns_the_single_receipt_for_native_staged_effects() -> Result<()> {
+    dormant_native_receipt(false, |result, probe| {
+        let response =
+            result.expect("dormant manager must return the prepared native staged receipt");
+        assert_eq!(response.decision, HookDecision::Allow);
+        let prepared = probe.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1);
+        let receipt = &prepared[0];
+        assert_eq!(
+            response.metadata["_gobby_delivery_receipt"],
+            json!({
+                "receipt_id": receipt.receipt_id,
+                "original_envelope_id": DORMANT_DELIVERY_ID,
+                "delivery_generation": receipt.delivery_generation,
+            })
+        );
+    })
+}
+
+#[test]
+fn dormant_manager_attempts_receipt_preparation_and_refuses_unprepared_effects() -> Result<()> {
+    dormant_native_receipt(true, |result, probe| {
+        assert_eq!(
+            probe.requests.lock().unwrap().len(),
+            1,
+            "dormant manager must attempt receipt preparation exactly once before reporting refusal"
+        );
+        assert_eq!(result.unwrap_err(), DispatchError::SeamUnavailable);
+        assert!(probe.prepared.lock().unwrap().is_empty());
+    })
+}
+
+fn dormant_native_receipt(
+    refuse: bool,
+    check: impl FnOnce(Result<HookResponse, DispatchError>, &ReceiptProbe),
+) -> Result<()> {
+    let case = recorded_staged_case()?;
+    let mut definition = case["rules"][0].clone();
+    let name = definition
+        .as_object_mut()
+        .and_then(|rule| rule.remove("name"))
+        .context("recorded staged rule name")?;
+    let name = name.as_str().context("recorded staged rule name string")?;
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-native-receipt-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            insert_recorded_rule(&pool, name, &definition).await?;
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                native_receipt_lifecycle(),
+            );
+            let fixture = Fixture::default();
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: &fixture,
+                receipt_inbox: None,
+                terminal: &fixture,
+                refs: None,
+                project_reads: &fixture,
+                health: &fixture,
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: &fixture,
+                rules: &driver,
+                observers: &fixture,
+                webhooks: &fixture,
+            };
+            let probe = Arc::new(ReceiptProbe {
+                store: (!refuse).then(|| {
+                    HubReceiptPreparation::new(Arc::clone(&pool), Arc::new(chrono::Utc::now))
+                }),
+                requests: Mutex::default(),
+                prepared: Mutex::default(),
+            });
+            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let mut delivery = before_tool(LOCAL_SESSION);
+            delivery.data = serde_json::from_value(case["event"]["data"].clone())?;
+            delivery.data.insert(
+                "source_event_id".into(),
+                json!("untrusted-provider-delivery-id"),
+            );
+            let result = composition
+                .dispatch(
+                    &mut manager,
+                    AdmittedDelivery {
+                        event: &mut delivery,
+                        receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
+                        scope: EpochScope::Local,
+                        caller: Some(HookCallerScope::Project {
+                            caller_project: PROJECT,
+                            admitted_project: Some(PROJECT),
+                        }),
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        admission: &mut Release,
+                    },
+                )
+                .await;
+            check(result, &probe);
+            let receipt_id = probe
+                .prepared
+                .lock()
+                .unwrap()
+                .first()
+                .map(|receipt| Uuid::parse_str(&receipt.receipt_id))
+                .transpose()?;
+            if let Some(receipt_id) = receipt_id {
+                assert_eq!(receipt_state(&pool, receipt_id).await?.0, "prepared");
+            }
+            let requests = probe.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1);
+            let (scope, session_id, envelope_id, effects) = &requests[0];
+            assert_eq!(*scope, EpochScope::Local);
+            assert_eq!(session_id, &LOCAL_SESSION.to_string());
+            assert_eq!(envelope_id, DORMANT_DELIVERY_ID);
+            let recorded = &case["expect"]["on_receipt_payload"]["session_variables"];
+            assert_eq!(effects.session_variables.as_ref(), Some(recorded));
+            let persisted = variables(&pool, LOCAL_SESSION).await?;
+            assert!(persisted.get("synthetic_staged").is_none());
+            Ok(())
+        })
+}
+
+async fn seed_recorded_rule(pool: &Pool, recorded: &Value, native: bool) -> Result<()> {
     let manifest: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/manifest.json"
@@ -69,6 +330,14 @@ async fn seed_recorded_rule(pool: &Pool, recorded: &Value) -> Result<()> {
         .context("recorded synthetic AfterTool rule")?;
     let variables = &recorded["seed"][1]["principal"]["variables"];
     assert_eq!(variables["synthetic_vector"], "set_variable");
+    let mut definition = rule["definition"].clone();
+    if native {
+        let case = recorded_staged_case()?;
+        definition["effects"]
+            .as_array_mut()
+            .context("recorded AfterTool effects")?
+            .push(case["rules"][0]["effects"][0].clone());
+    }
     let client = pool.get().await?;
     client
         .execute(
@@ -76,11 +345,18 @@ async fn seed_recorded_rule(pool: &Pool, recorded: &Value) -> Result<()> {
             &[&LOCAL_SESSION, &variables],
         )
         .await?;
-    client
+    drop(client);
+    insert_recorded_rule(pool, name, &definition).await?;
+    Ok(())
+}
+
+async fn insert_recorded_rule(pool: &Pool, name: &str, definition: &Value) -> Result<()> {
+    pool.get()
+        .await?
         .execute(
             "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
              VALUES ($1, $2, 100, $3, true, '[\"default\"]'::jsonb, $4)",
-            &[&Uuid::new_v4(), &name, &rule["definition"], &PROJECT],
+            &[&Uuid::new_v4(), &name, definition, &PROJECT],
         )
         .await?;
     Ok(())
@@ -90,6 +366,7 @@ async fn execute_recorded_after_tool(
     pool: &Arc<Pool>,
     home: &Path,
     recorded: &Value,
+    lifecycle: Arc<dyn DriverLifecycle>,
 ) -> Result<Value> {
     let mut extensions = Extensions::new();
     extensions.insert(RulePass {
@@ -97,7 +374,7 @@ async fn execute_recorded_after_tool(
             HubRuleSource::new(Arc::clone(pool)),
             OwnedHubDriverStore::new(Arc::clone(pool), HUB),
             hook_definition_reads(Arc::clone(pool)),
-            Arc::new(RecordedAfterTool),
+            lifecycle,
         )),
         tool_classes: ToolClassPolicy::default(),
         activation: Arc::new(UnboundActivation),
@@ -183,6 +460,21 @@ async fn variables(pool: &Pool, session: Uuid) -> Result<Value> {
 
 #[test]
 fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Result<()> {
+    assert_eq!(recorded_after_tool_receipt_round_trip(false)?, "committed");
+    Ok(())
+}
+
+#[test]
+fn recorded_after_tool_receipt_settles_native_staged_value_before_rules() -> Result<()> {
+    let case = recorded_staged_case()?;
+    assert_eq!(
+        recorded_after_tool_receipt_round_trip(true)?,
+        case["expect"]["on_receipt_payload"]["session_variables"]["synthetic_staged"]
+    );
+    Ok(())
+}
+
+fn recorded_after_tool_receipt_round_trip(native: bool) -> Result<Value> {
     let recorded: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/hooks_set_variable_applied.json"
@@ -204,8 +496,18 @@ fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Re
                 },
             )?);
             seed(&pool).await?;
-            seed_recorded_rule(&pool, &recorded).await?;
-            let mut response = execute_recorded_after_tool(&pool, home.path(), &recorded).await?;
+            seed_recorded_rule(&pool, &recorded, native).await?;
+            let (lifecycle, variable): (Arc<dyn DriverLifecycle>, &str) = if native {
+                let case = recorded_staged_case()?;
+                let effect = &case["rules"][0]["effects"][0];
+                assert_eq!(effect["variable"], "synthetic_staged");
+                assert_eq!(effect["delivery"], "on_receipt");
+                (native_receipt_lifecycle(), "synthetic_staged")
+            } else {
+                (Arc::new(RecordedAfterTool), RECEIPT_VARIABLE)
+            };
+            let mut response =
+                execute_recorded_after_tool(&pool, home.path(), &recorded, lifecycle).await?;
             let receipt = response["_gobby_delivery_receipt"].clone();
             let receipt_id: Uuid = serde_json::from_value(receipt["receipt_id"].clone())?;
             let original = receipt["original_envelope_id"]
@@ -218,11 +520,14 @@ fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Re
                 before["synthetic_seen"], true,
                 "the native rule writes eagerly"
             );
-            assert!(before.get(RECEIPT_VARIABLE).is_none());
+            assert!(before.get(variable).is_none());
             let prepared = receipt_state(&pool, receipt_id).await?;
             assert_eq!(prepared.0, "prepared");
 
-            let fixture = Arc::new(Fixture::default());
+            let fixture = Arc::new(Fixture {
+                receipt_variable: Some(variable),
+                ..Fixture::default()
+            });
             let driver = NativeRuleDriver::new(
                 HubRuleSource::new(Arc::clone(&pool)),
                 OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
@@ -279,6 +584,12 @@ fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Re
                 "delivery_generation": receipt["delivery_generation"],
             }))?;
             std::fs::write(&carrier, &ack)?;
+            assert!(
+                variables(&pool, LOCAL_SESSION)
+                    .await?
+                    .get(variable)
+                    .is_none()
+            );
             let observed = fixture.seen.lock().unwrap().len();
             assert!(matches!(
                 deliver_event(
@@ -298,13 +609,10 @@ fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Re
                     .decision,
                 HookDecision::Allow
             );
+            let staged = variables(&pool, LOCAL_SESSION).await?[variable].clone();
             assert!(
                 fixture.seen.lock().unwrap()[observed..]
-                    .contains(&Seen::ReceiptVariable(Some(json!("committed"))))
-            );
-            assert_eq!(
-                variables(&pool, LOCAL_SESSION).await?[RECEIPT_VARIABLE],
-                "committed"
+                    .contains(&Seen::ReceiptVariable(Some(staged.clone())))
             );
             let settled = receipt_state(&pool, receipt_id).await?;
             assert_eq!(settled.0, "acknowledged");
@@ -317,6 +625,6 @@ fn recorded_after_tool_receipt_settles_staged_fixture_value_before_rules() -> Re
                 HookDecision::Allow
             );
             assert_eq!(receipt_state(&pool, receipt_id).await?, settled);
-            Ok(())
+            Ok(staged)
         })
 }

@@ -134,6 +134,8 @@ impl HookCallerScope {
 
 pub struct AdmittedDelivery<'a> {
     pub event: &'a mut HookEvent,
+    /// Delivery identity supplied by the admitted ingress owner.
+    pub receipt_delivery_id: Option<&'a str>,
     pub scope: EpochScope,
     pub caller: Option<HookCallerScope>,
     pub received_at: OffsetDateTime,
@@ -147,6 +149,14 @@ pub struct HookManager {
 }
 
 impl HookManager {
+    /// Bind a receipt preparation owner for admitted deliveries.
+    pub fn with_receipt_preparation(
+        self,
+        _owner: std::sync::Arc<dyn super::receipt::ReceiptPreparation>,
+    ) -> Self {
+        self
+    }
+
     pub fn dispatch<'a>(
         &'a mut self,
         ports: &'a DispatchPorts<'a>,
@@ -155,6 +165,7 @@ impl HookManager {
         Box::pin(async move {
             let AdmittedDelivery {
                 event,
+                receipt_delivery_id: _,
                 scope,
                 caller,
                 received_at,

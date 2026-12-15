@@ -533,6 +533,7 @@ async fn dispatch_with_deadline(
             manager,
             AdmittedDelivery {
                 event,
+                receipt_delivery_id: None,
                 scope: EpochScope::Local,
                 caller: Some(HookCallerScope::Project {
                     caller_project: PROJECT,
