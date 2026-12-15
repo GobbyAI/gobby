@@ -29,6 +29,7 @@ use gobby_daemon::front_door::hook_execution::{
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
     session_codex_observations,
 };
+use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
@@ -485,6 +486,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
         extensions.insert(RulePass {
             driver,
             tool_classes: ToolClassPolicy::default(),
+            activation: Arc::new(UnboundActivation),
         });
     }
     if let Some(port) = parts.codex {

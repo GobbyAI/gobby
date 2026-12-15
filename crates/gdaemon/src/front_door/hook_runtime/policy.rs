@@ -22,7 +22,7 @@ use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverSto
 use gobby_workflows::engine::observers::{NativeObservers, ObserverReads};
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::SessionSource;
+use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -39,6 +39,34 @@ pub struct PolicySeams {
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
+    pub activation: Arc<dyn SessionActivation>,
+}
+
+/// The repair of a session's durable activation state that runs ahead of its rule pass
+/// (`reconcile_session_activation`, hooks/session_activation.py:112-129). It fails open: an
+/// error is logged and the pass runs as if it had not been called.
+pub trait SessionActivation: Send + Sync {
+    /// Reconcile session `session_id` in `project` for `event`.
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), DriverError>>;
+}
+
+/// The reconcile with no owner bound: it changes nothing.
+pub struct UnboundActivation;
+
+impl SessionActivation for UnboundActivation {
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session_id: Uuid,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Whether a hook already holds a pending tool context for a gateway call
@@ -75,6 +103,7 @@ pub fn rule_pass(
         helpers,
         runs,
         pending_tool_contexts,
+        activation,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     let enforcement = HubToolEnforcement::new(
@@ -113,6 +142,7 @@ pub fn rule_pass(
         hook: RulePass {
             driver,
             tool_classes,
+            activation,
         },
     }
 }

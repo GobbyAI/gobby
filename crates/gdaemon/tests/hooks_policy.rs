@@ -24,7 +24,7 @@ use gobby_daemon::front_door::hook_execution::{
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PendingToolContexts, PolicySeams, adapter_execution, rule_pass, status_sink,
+    PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
 };
 use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
@@ -1102,6 +1102,7 @@ fn seams() -> PolicySeams {
         helpers: Arc::new(NoHelpers),
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
+        activation: Arc::new(UnboundActivation),
     }
 }
 
@@ -1451,3 +1452,6 @@ fn path_host_is_filled_from_hub_facts() -> Result<()> {
 
 #[path = "hooks_policy_store.rs"]
 mod store;
+
+#[path = "hooks_policy_activation.rs"]
+mod activation;

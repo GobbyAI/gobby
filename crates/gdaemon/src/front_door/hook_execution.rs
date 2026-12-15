@@ -60,7 +60,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::helper_queries::HookRuleHelperQueries;
-use super::hook_runtime::policy::status_sink;
+use super::hook_runtime::policy::{SessionActivation, status_sink};
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
@@ -75,6 +75,7 @@ use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continu
 pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
     pub tool_classes: ToolClassPolicy,
+    pub activation: Arc<dyn SessionActivation>,
 }
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's
