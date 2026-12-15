@@ -432,44 +432,6 @@ fn helper_read_limits_match_python() -> Result<(), String> {
     Ok(())
 }
 
-// Keep the shell-helper pending cases executable and the pending inventory
-// explicit until their owning green binds them.
-type PendingCase = fn() -> Result<(), String>;
-
-const SHELL_HELPERS_PENDING: &[(&str, PendingCase)] = &[];
-
-#[test]
-fn shell_helpers_pending_inventory_is_exact() {
-    let names: Vec<_> = SHELL_HELPERS_PENDING
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    assert!(
-        names.is_empty(),
-        "unexpected pending shell helpers: {names:?}"
-    );
-}
-
-#[test]
-fn shell_helpers_pending_rows_remain_unbound() -> Result<(), String> {
-    // The pending inventory and the binding must agree as helpers graduate.
-    let expected = if SHELL_HELPERS_PENDING
-        .iter()
-        .any(|(name, _)| *name == "remote_fetch_read_limits")
-    {
-        Err(Failure::Unavailable)
-    } else {
-        Ok(json!(false))
-    };
-    check(
-        HelperCase::RemoteFetch,
-        json!({"command": "echo synthetic", "depth": 0}),
-        [],
-        expected,
-    )?;
-    Ok(())
-}
-
 #[test]
 fn remote_fetch_read_limits() -> Result<(), String> {
     // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the

@@ -18,6 +18,7 @@ pub mod posix_glob;
 pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
+mod remote_fetch;
 pub mod seats;
 pub(crate) mod selection_fence;
 pub mod sessions;
@@ -156,8 +157,6 @@ pub enum UnboundOwner {
     Evidence,
     /// Served by Python until its team binding.
     Dormant,
-    /// No module dispatches it yet.
-    Unwired,
 }
 
 impl UnboundOwner {
@@ -165,19 +164,12 @@ impl UnboundOwner {
         match self {
             Self::Evidence => "helper owned by the transcript evidence module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
-            Self::Unwired => "helper has no dispatcher yet",
         }
     }
 }
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
-const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Dormant, Unwired};
-    &[
-        ("dev_pod_launch_refusal", Dormant),
-        ("remote_fetch_execution", Unwired),
-    ]
-};
+const UNBOUND: &[(&str, UnboundOwner)] = &[("dev_pod_launch_refusal", UnboundOwner::Dormant)];
 
 /// Checks the exact instruction identity in its corresponding loaded ledger.
 pub(crate) fn instruction_is_loaded<'a>(
