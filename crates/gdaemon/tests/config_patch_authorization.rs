@@ -2,10 +2,14 @@
 
 use std::fs;
 
+use axum::http::Method;
+use gobby_core::grant::GRANT_HEADER;
+use gobby_daemon::front_door::admission::matrix::capability_allows;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
     AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
+    seed_project,
 };
 
 const PATH: &str = "/api/config/values";
@@ -14,11 +18,16 @@ const PUBLIC_KEY: &str = "workflow.ownership_release_lock_timeout_ms";
 const SECRET_KEY: &str = "ai.embeddings.api_key";
 const BLOCK_REASON: &str = "Fixture policy blocks this configuration change";
 const VARIABLE: &str = "fixture_config_authorization_effect";
+const INVALID_POLICY_PROJECT: &str = "4c000000-0000-4000-8000-000000002636";
 
-#[test]
-fn public_config_patch_uses_only_its_installed_authorization_policy() {
-    let daemon = GatewayHarness::start(HarnessOptions {
-        configure: Some(Box::new(|context| {
+fn config_harness(backend: &'static str) -> GatewayHarness {
+    GatewayHarness::start(HarnessOptions {
+        configure: Some(Box::new(move |context| {
+            seed_project(
+                context,
+                INVALID_POLICY_PROJECT,
+                "fixture-invalid-config-policy",
+            )?;
             let path = context.home.join("bootstrap.yaml");
             let text = fs::read_to_string(&path)
                 .map_err(|error| format!("read fixture bootstrap: {error}"))?;
@@ -26,17 +35,22 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
                 .map_err(|_| "parse the seeded fixture bootstrap as YAML".to_string())?;
             let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
                 .map_err(|_| "convert the seeded fixture bootstrap to JSON".to_string())?;
-            bootstrap["front_door"]["routes"]["runtime"] = json!("native");
+            bootstrap["front_door"]["routes"]["runtime"] = json!(backend);
             fs::write(path, bootstrap.to_string())
                 .map_err(|error| format!("write fixture runtime route override: {error}"))
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         ..HarnessOptions::default()
-    });
+    })
+}
+
+#[test]
+fn public_config_patch_uses_only_its_installed_authorization_policy() {
+    let daemon = config_harness("native");
     let permitted = daemon.agent_session(SEED_PROJECT_ID);
     let blocked = daemon.agent_session(SEED_PROJECT_ID);
     let unmatched = daemon.agent_session(SEED_PROJECT_ID);
-    let invalid_policy = daemon.agent_session(SEED_PROJECT_ID);
+    let invalid_policy = daemon.agent_session(INVALID_POLICY_PROJECT);
     let allow = json!({"type": "set_permission_response", "permission_decision": "allow"});
     install_rule(
         &daemon,
@@ -58,6 +72,13 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
         AUTH_EVENT,
         &blocked,
         json!([{"type": "block", "reason": BLOCK_REASON}]),
+    );
+    install_rule(
+        &daemon,
+        "fixture-patch-blocked-agent-grant",
+        AUTH_EVENT,
+        &blocked,
+        json!([allow]),
     );
     install_rule(
         &daemon,
@@ -160,6 +181,104 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
     daemon.teardown();
 }
 
+#[test]
+fn public_config_patch_deny_overrides_allow_in_both_rule_orders() {
+    let daemon = config_harness("native");
+    let deny_first = daemon.agent_session(SEED_PROJECT_ID);
+    let allow_first = daemon.agent_session(SEED_PROJECT_ID);
+    let allow = json!({"type": "set_permission_response", "permission_decision": "allow"});
+    let deny = json!({"type": "set_permission_response", "permission_decision": "deny"});
+    for (name, principal, effect) in [
+        ("fixture-first-deny", &deny_first, &deny),
+        ("fixture-later-allow", &deny_first, &allow),
+        ("fixture-first-allow", &allow_first, &allow),
+        ("fixture-later-deny", &allow_first, &deny),
+    ] {
+        install_rule(&daemon, name, AUTH_EVENT, principal, json!([effect]));
+    }
+    assert_eq!(
+        daemon.execute(
+            "UPDATE rule_definitions SET priority = 20 WHERE name IN ($1, $2)",
+            &[&"fixture-later-allow", &"fixture-later-deny"],
+        ),
+        2
+    );
+
+    let initial = stored_config(&daemon);
+    for principal in [&deny_first, &allow_first] {
+        let (status, body) = patch(
+            &daemon,
+            agent_headers(principal),
+            initial.0,
+            PUBLIC_KEY,
+            json!(2345),
+        );
+        assert_eq!(
+            status, 403,
+            "an explicit deny must dominate a grant: {body}"
+        );
+        assert_eq!(stored_config(&daemon), initial);
+    }
+    daemon.teardown();
+}
+
+#[test]
+fn public_config_patch_keeps_agent_admission_on_the_exact_native_route() {
+    assert!(
+        capability_allows(&Method::PATCH, PATH).is_none(),
+        "legacy and runtime-grant admission share this matrix"
+    );
+    for backend in ["proxy", "compare", "native"] {
+        let daemon = config_harness(backend);
+        let permitted = daemon.agent_session(SEED_PROJECT_ID);
+        install_rule(
+            &daemon,
+            "fixture-boundary-permit",
+            AUTH_EVENT,
+            &permitted,
+            json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+        );
+        let initial = stored_config(&daemon);
+        let payload = json!({"expected_revision": initial.0, "values": {PUBLIC_KEY: 2345}});
+        let path = if backend == "native" {
+            "/api/config/%76alues"
+        } else {
+            PATH
+        };
+        let (status, body) =
+            daemon.request("PATCH", path, agent_headers(&permitted), payload.clone());
+        assert_eq!(
+            status, 401,
+            "{backend} PATCH {path} may not admit the agent: {body}"
+        );
+        assert_eq!(stored_config(&daemon), initial);
+        if backend == "native" {
+            let mut grant_headers = agent_headers(&permitted);
+            grant_headers[GRANT_HEADER] = json!("fixture-presented-runtime-grant");
+            let (status, body) = daemon.request("PATCH", PATH, grant_headers, payload.clone());
+            assert_eq!(
+                status, 401,
+                "the native patch may not admit a runtime-grant request: {body}"
+            );
+            assert_eq!(stored_config(&daemon), initial);
+
+            let (_, body) = daemon.request(
+                "POST",
+                "/api/mcp/tools/call",
+                agent_headers(&permitted),
+                json!({"server_name": "gobby-config", "tool_name": "patch_config_values", "arguments": payload}),
+            );
+            assert!(
+                body.to_string()
+                    .contains("Agent API tokens cannot modify daemon configuration"),
+                "legacy MCP patch must retain its agent refusal: {body}"
+            );
+            assert_eq!(stored_config(&daemon), initial);
+        }
+        daemon.teardown();
+    }
+}
+
 fn install_rule(
     daemon: &GatewayHarness,
     name: &str,
@@ -175,7 +294,7 @@ fn install_rule(
     assert_eq!(daemon.execute(
         "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
          VALUES (gen_random_uuid(), $1, 10, $2::text::jsonb, true, '[\"default\"]'::jsonb, $3::text::uuid)",
-        &[&name, &definition.to_string(), &SEED_PROJECT_ID],
+        &[&name, &definition.to_string(), &agent.project_id],
     ), 1);
 }
 
