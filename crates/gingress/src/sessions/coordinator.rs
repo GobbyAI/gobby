@@ -10,6 +10,7 @@ use std::{
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::event::{HookEvent, SessionSource};
 use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
 
 use crate::{pipeline::DispatchError, seams::HandlerError};
 
@@ -29,6 +30,7 @@ const LIVE_STATUSES: &[&str] = &[
     "awaiting_handoff",
 ];
 const REREGISTER_LIMIT: usize = 1000;
+const MAX_TRANSCRIPT_RECHECKS: u8 = 8;
 const MISSING_TRANSCRIPT: &str = "missing_transcript";
 
 /// The live row projection needed to restart transcript processing.
@@ -62,6 +64,7 @@ pub struct SessionCoordinator {
     registered_sessions: Mutex<HashSet<String>>,
     messages: Mutex<HashMap<String, (String, SystemTime)>>,
     lookup_locks: Mutex<LookupLocks>,
+    transcript_rechecks: Mutex<HashMap<Uuid, u8>>,
 }
 
 type LookupLocks = HashMap<(String, SessionSource), Weak<AsyncMutex<()>>>;
@@ -158,6 +161,22 @@ impl SessionCoordinator {
 
     pub fn clear_cached_message(&self, session_id: &str) {
         lock_state(&self.messages).remove(session_id);
+    }
+
+    /// Reserve one discovery attempt for an admitted session with no usable transcript.
+    pub fn reserve_transcript_recheck(&self, session: Uuid) -> bool {
+        let mut rechecks = lock_state(&self.transcript_rechecks);
+        let attempts = rechecks.entry(session).or_default();
+        if *attempts >= MAX_TRANSCRIPT_RECHECKS {
+            return false;
+        }
+        *attempts += 1;
+        true
+    }
+
+    /// Drop the budget when the transcript is associated or its session lifecycle changes.
+    pub fn clear_transcript_rechecks(&self, session: Uuid) {
+        lock_state(&self.transcript_rechecks).remove(&session);
     }
 
     /// Recheck the mapping inside the keyed lookup lock before doing uncached work.

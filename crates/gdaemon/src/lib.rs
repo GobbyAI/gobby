@@ -5,6 +5,7 @@
 pub mod admin_lifecycle;
 pub mod agent_effects;
 mod agent_tools;
+pub use agent_tools::assignment_notifier;
 pub mod agent_workspaces;
 pub mod auth_family;
 mod casefold;
@@ -14,6 +15,7 @@ pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
 pub mod hook_definition_reads;
+pub mod hook_dispatch_composition;
 pub mod hook_fact_reads;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;

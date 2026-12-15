@@ -9,6 +9,7 @@ pub mod classifier;
 pub mod config;
 pub mod config_write;
 mod conninfo;
+pub mod embedding_switch;
 mod grant;
 mod handshake;
 pub mod json;

@@ -16,15 +16,40 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::agent_workspaces::AgentWorkspaceBinding;
+use crate::websocket::broker::BroadcastBroker;
+
+mod assignment;
+mod attachment_facts;
+mod attachment_wakes;
+mod attachments;
+
+pub use assignment::assignment_notifier;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
 
-pub(crate) fn family(pool: Arc<Pool>) -> Box<dyn ToolFamily> {
-    Box::new(AgentTools(pool))
+pub(crate) fn family(
+    pool: Arc<Pool>,
+    broker: Option<BroadcastBroker>,
+    #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
+) -> Box<dyn ToolFamily> {
+    let wakes = Arc::new(attachment_wakes::WorkerWake {
+        pool: Arc::clone(&pool),
+        #[cfg(unix)]
+        worker_ops,
+    });
+    Box::new(AgentTools {
+        pool,
+        wakes,
+        broker,
+    })
 }
 
-struct AgentTools(Arc<Pool>);
+struct AgentTools {
+    pool: Arc<Pool>,
+    wakes: Arc<attachment_wakes::WorkerWake>,
+    broker: Option<BroadcastBroker>,
+}
 
 #[derive(Deserialize)]
 struct ApplyAgentArgs {
@@ -54,8 +79,8 @@ impl JsonSchema for ApplyAgentArgs {
 
 impl ToolFamily for AgentTools {
     fn server(&self) -> ToolServer {
-        let persona_pool = Arc::clone(&self.0);
-        let definition_pool = Arc::clone(&self.0);
+        let persona_pool = Arc::clone(&self.pool);
+        let definition_pool = Arc::clone(&self.pool);
         ToolServer::new(
             "gobby-agents",
             "Agent spawning - start, monitor, and manage subagents",
@@ -76,6 +101,12 @@ impl ToolFamily for AgentTools {
                         async move { apply_definition_tool(&pool, &ctx, args).await }
                     },
                 ),
+                attachments::send_tool(
+                    Arc::clone(&self.pool),
+                    self.wakes.clone(),
+                    self.broker.clone(),
+                ),
+                attachments::get_tool(Arc::clone(&self.pool)),
             ],
         )
     }

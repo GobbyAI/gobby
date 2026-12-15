@@ -3,7 +3,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use gobby_agents::runs::{AgentRunRow, RunReadError, RunStatus};
+use gobby_agents::runs::{AgentRunRow, RunReadError, RunStatus, store::HubRuns};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{PoolSettings, Transaction};
@@ -239,7 +239,57 @@ impl TerminalChecks for PreparationFixture<'_> {
     }
 }
 
-async fn assert_preparation(pool: &Pool, provisional: &RunReader) {
+async fn seed_provisional_run(pool: &Pool) -> anyhow::Result<()> {
+    let user = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let machine = Uuid::parse_str(MACHINE)?;
+    let child = Uuid::parse_str(CHILD)?;
+    let run = Uuid::parse_str(RUN)?;
+    let metadata = json!({
+        "daemon_stop_resume_phase": "runtime_persisted",
+        "resumed_from_run_id": ORIGINAL,
+    });
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'resume@example.invalid', 'Fixture', 'unused')",
+            &[&user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&machine, &user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'resume-fixture')",
+            &[&project],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+             VALUES ($1, 'parent-fixture', $3, 'codex', $4),
+                    ($2, 'child-fixture', $3, 'codex', $4)",
+            &[&parent, &child, &machine, &project],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, status, prompt, resume_metadata_json)
+             VALUES ($1, $2, $3, $4, 'codex', 'running', 'fixture', $5)",
+            &[&run, &machine, &parent, &child, &metadata],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn assert_preparation(pool: &Pool) {
     use PreparationEffect::{BackfillTerminal, EnrichTaskContext, ReviveExpired, SettleReceipts};
 
     let worker_rig = rig([
@@ -248,7 +298,7 @@ async fn assert_preparation(pool: &Pool, provisional: &RunReader) {
     ]);
     let (_current, attached) = watch::channel(Some(worker_rig.ops.clone()));
     let worker = WorkerOps::new(attached);
-    let managed = ManagedResumeOwner::new(pool, provisional, &worker);
+    let managed = ManagedResumeOwner::new(pool, &HubRuns, &worker);
     let fixture = PreparationFixture {
         worker: &worker_rig.worker,
         effects: Mutex::default(),
@@ -364,7 +414,8 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
             let failed = gate(&persisted_owner, RUN).await;
             let after_failure = worker_rig.worker.frames();
 
-            assert_preparation(&pool, &runtime_persisted).await;
+            seed_provisional_run(&pool).await?;
+            assert_preparation(&pool).await;
 
             let timeout_rig = rig([Answer::Wedged]);
             let (_current, attached) = watch::channel(Some(timeout_rig.ops.clone()));

@@ -1,14 +1,15 @@
-//! The public listeners' connection layer: the accept loops, each connection's first-byte
+//! The public listeners' bind and connection layer: the accept loops, each connection's first-byte
 //! and TLS preauthentication, the HTTP/1 service, and the shutdown signal that stops them.
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
+use gobby_core::bootstrap::TlsMode;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -18,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use super::{TARGET, plaintext_allowed};
+use super::TARGET;
 use crate::front_door::FrontDoor;
 #[cfg(unix)]
 use crate::lifecycle::stop::control::StopControl;
@@ -37,6 +38,71 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Minimum spacing between transient accept-failure warnings.
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(super) async fn bind_listeners(
+    host: &str,
+    port: u16,
+    tls_mode: TlsMode,
+) -> Result<Vec<TcpListener>> {
+    let addr = bind_addr(host, port).await?;
+    // The bootstrap reader accepts a plaintext `localhost` by name; the resolver can answer it
+    // with any address.
+    if tls_mode == TlsMode::Off && !plaintext_allowed(addr.ip()) {
+        anyhow::bail!(
+            "refusing to bind {host}:{port} at {addr}: with front_door.tls.mode off, the front \
+             door binds only a loopback address"
+        );
+    }
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {host}:{port}"))?;
+    let bound = listener
+        .local_addr()
+        .context("bound listener has no address")?;
+    let mut listeners = vec![listener];
+    if let Some(companion) = companion_addr(bound) {
+        let listener = TcpListener::bind(companion)
+            .await
+            .with_context(|| format!("failed to bind the loopback companion {companion}"))?;
+        listeners.push(listener);
+    }
+    Ok(listeners)
+}
+
+/// The loopback address of the same family and port a concrete non-loopback
+/// bind adds. A wildcard or loopback bind already accepts loopback and gets none.
+pub fn companion_addr(bound: SocketAddr) -> Option<SocketAddr> {
+    let ip = bound.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    let loopback = match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    Some(SocketAddr::new(loopback, bound.port()))
+}
+
+/// Whether a connection that did not open with a TLS handshake may be served
+/// in plaintext: only from loopback, counting IPv4-mapped IPv6 peers.
+pub fn plaintext_allowed(peer: IpAddr) -> bool {
+    peer.to_canonical().is_loopback()
+}
+
+/// The address `host` binds, chosen as the Python daemon's uvicorn chooses it: an
+/// IPv6 literal binds IPv6 and anything else binds IPv4, so `localhost` is
+/// `127.0.0.1` even where the resolver lists `::1` first.
+pub(super) async fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    let ipv6 = host.contains(':');
+    tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("failed to resolve bind host {host}"))?
+        .find(|addr| addr.is_ipv6() == ipv6)
+        .with_context(|| {
+            let family = if ipv6 { "IPv6" } else { "IPv4" };
+            format!("bind host {host} has no {family} address")
+        })
+}
 
 /// Accept failures caused by resource exhaustion or one aborted connection; the
 /// listener itself is still usable, so the loop backs off and keeps accepting.

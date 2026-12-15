@@ -1,15 +1,18 @@
 name: support
 type: pipeline
-version: "2.0.0"
+version: "3.0.0"
 description: |
   Support runbook: launches the standing support seats into one Support tab in the shared
   checkout. Seats: release-manager, triage, archivist, security-auditor, recovery-steward and
   consolidator.
 
-  Re-runnable: the guard skips each seat whose agent already runs live in this project on
-  this machine, so a re-run launches only the missing seats and never duplicates one. The
-  first launched seat opens the Support tab when the workspace has none; every other seat
-  splits that tab. A failed runbook execution is never resumed; run it again.
+  Re-runnable: each seat is skipped when an agent of the same name already has an active run,
+  so a re-run launches only the missing seats. The check reads list_running_agents, which
+  covers every project and machine and returns at most 100 active runs: a same-named agent
+  in another project suppresses a launch here, and on a host with more active runs a live
+  seat beyond that page can be launched again. The first launched seat opens the Support tab
+  when the workspace has none; every other seat splits that tab. A failed runbook execution
+  is never resumed; run it again.
 tags: [runbook]
 resume_on_restart: true
 
@@ -104,39 +107,27 @@ inputs:
     description: "Seat reasoning effort; override to change the default"
 
 steps:
-  - id: guard
+  # Active runs, read once; each seat below skips itself when its agent name is listed.
+  - id: running
     mcp:
       server: gobby-agents
-      tool: check_runbook_seats
+      tool: list_running_agents
+      arguments:
+        status: active
+        limit: 100
+
+  # The target workspace's tabs, read once to learn whether the Support tab already exists.
+  - id: workspace-tabs
+    mcp:
+      server: gobby-workspaces
+      tool: get_workspace
       arguments:
         workspace: "${{ inputs.workspace }}"
-        requested: "${{ inputs.seats }}"
-        report_to: "${{ inputs.report_to }}"
-        require_report_to: true
-        skip_live_seats: true
-        tab_title: Support
-        catalogue:
-          - name: release-manager
-            title: Release Manager
-            agent: release-manager
-          - name: triage
-            title: Triage
-            agent: triage
-          - name: archivist
-            title: Archivist
-            agent: archivist
-          - name: security-auditor
-            title: Security Auditor
-            agent: security-auditor
-          - name: recovery-steward
-            title: Recovery Steward
-            agent: recovery-steward
-          - name: consolidator
-            title: Consolidator
-            agent: consolidator
 
   - id: release-manager
-    condition: "${{ 'release-manager' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'release-manager' in [s.strip() for s in inputs.seats.split(',')]
+      and 'release-manager' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -153,11 +144,13 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Release Manager'}}
-          if steps.guard.output.tab_exists
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   - id: triage
-    condition: "${{ 'triage' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'triage' in [s.strip() for s in inputs.seats.split(',')]
+      and 'triage' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -174,11 +167,14 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Triage'}}
-          if steps.guard.output.tab_exists or 'release-manager' in steps.guard.output.launch
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['release-manager'])
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   - id: archivist
-    condition: "${{ 'archivist' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'archivist' in [s.strip() for s in inputs.seats.split(',')]
+      and 'archivist' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -195,12 +191,14 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Archivist'}}
-          if steps.guard.output.tab_exists or 'release-manager' in steps.guard.output.launch
-          or 'triage' in steps.guard.output.launch
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['release-manager', 'triage'])
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   - id: security-auditor
-    condition: "${{ 'security-auditor' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'security-auditor' in [s.strip() for s in inputs.seats.split(',')]
+      and 'security-auditor' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -217,12 +215,14 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Security Auditor'}}
-          if steps.guard.output.tab_exists or 'release-manager' in steps.guard.output.launch
-          or 'triage' in steps.guard.output.launch or 'archivist' in steps.guard.output.launch
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['release-manager', 'triage', 'archivist'])
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   - id: recovery-steward
-    condition: "${{ 'recovery-steward' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'recovery-steward' in [s.strip() for s in inputs.seats.split(',')]
+      and 'recovery-steward' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -239,13 +239,15 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Recovery Steward'}}
-          if steps.guard.output.tab_exists or 'release-manager' in steps.guard.output.launch
-          or 'triage' in steps.guard.output.launch or 'archivist' in steps.guard.output.launch
-          or 'security-auditor' in steps.guard.output.launch
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['release-manager', 'triage', 'archivist',
+          'security-auditor'])
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   - id: consolidator
-    condition: "${{ 'consolidator' in steps.guard.output.launch }}"
+    condition: >-
+      ${{ 'consolidator' in [s.strip() for s in inputs.seats.split(',')]
+      and 'consolidator' not in [a.agent_name for a in steps.running.output.agents] }}
     mcp:
       server: gobby-agents
       tool: spawn_agent
@@ -262,16 +264,17 @@ steps:
         placement: >-
           ${{ {'split': {'workspace': inputs.workspace, 'tab_title': 'Support',
           'axis': 'right', 'title': 'Consolidator'}}
-          if steps.guard.output.tab_exists or 'release-manager' in steps.guard.output.launch
-          or 'triage' in steps.guard.output.launch or 'archivist' in steps.guard.output.launch
-          or 'recovery-steward' in steps.guard.output.launch
-          or 'security-auditor' in steps.guard.output.launch
+          if 'Support' in [t.title for t in steps['workspace-tabs'].output.tabs]
+          or any(steps[s].output is not None for s in ['release-manager', 'triage', 'archivist',
+          'security-auditor', 'recovery-steward'])
           else {'tab': {'workspace': inputs.workspace, 'title': 'Support'}} }}
 
   # Tiles the Support tab once the launched seats have joined it, on a first run or a re-run.
   # A refused layout (a resumed run has no request principal) is recorded; the seats stay launched.
   - id: arrange
-    condition: "${{ len(steps.guard.output.launch) > 0 }}"
+    condition: >-
+      ${{ any(steps[s].output is not None for s in ['release-manager', 'triage', 'archivist',
+      'security-auditor', 'recovery-steward', 'consolidator']) }}
     mcp:
       server: gobby-workspaces
       tool: rebalance_tab
