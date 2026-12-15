@@ -1,5 +1,7 @@
 //! Dormant owner composition for admitted hook session preparation.
 
+use std::path::Path;
+
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_ingress::{
     pipeline::DispatchError,
@@ -11,7 +13,7 @@ use gobby_ingress::{
 };
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
-    event::{HookEvent, HookResponse},
+    event::{HookEvent, HookEventType, HookResponse},
 };
 
 use crate::hook_preparation::HookPreparationOwner;
@@ -20,6 +22,7 @@ use crate::hook_preparation::HookPreparationOwner;
 pub struct ComposedPreparationOwner<'a> {
     sessions: HookPreparationOwner<'a>,
     remaining: &'a dyn PreparationOwner,
+    receipt_inbox: Option<&'a Path>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -27,7 +30,13 @@ impl<'a> ComposedPreparationOwner<'a> {
         Self {
             sessions,
             remaining,
+            receipt_inbox: None,
         }
+    }
+
+    pub(crate) fn with_receipt_inbox(mut self, inbox: Option<&'a Path>) -> Self {
+        self.receipt_inbox = inbox;
+        self
     }
 }
 
@@ -70,6 +79,12 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         session: Option<&'a BoundSession>,
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        if effect == PreparationEffect::SettleReceipts
+            && event.event_type == HookEventType::BeforeTool
+            && let (Some(inbox), Some(session)) = (self.receipt_inbox, session)
+        {
+            return Box::pin(self.sessions.settle_receipts(inbox, scope, session));
+        }
         match effect {
             PreparationEffect::BackfillTerminal
             | PreparationEffect::ReviveExpired

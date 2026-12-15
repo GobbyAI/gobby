@@ -324,7 +324,7 @@ pub(crate) async fn agent_end_handoff(
     }))
 }
 
-fn verified_markdown(stored: &Map<String, Value>) -> Option<String> {
+pub(crate) fn verified_markdown(stored: &Map<String, Value>) -> Option<String> {
     if stored.get("payload_version") != Some(&json!(1)) {
         return None;
     }

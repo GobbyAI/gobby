@@ -29,8 +29,6 @@ use gobby_core::route_family::RouteFamily;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 
-#[cfg(unix)]
-use crate::family_start::ActiveConfigSource;
 use crate::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
 use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::AuthState;
@@ -432,12 +430,13 @@ where
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
-        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
+        let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
             worker_ops: supervisor.worker_ops(),
-        })?;
+        };
+        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
         let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
@@ -540,6 +539,7 @@ where
         );
         extensions.insert(supervisor.worker_ops());
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
+        let epoch_source = ai::install(&mut extensions, &pool, home);
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -554,10 +554,7 @@ where
                     publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
-                    epoch_source: Arc::new(ActiveConfigSource {
-                        pool: Arc::clone(&pool),
-                        token: gobby_core::grant::deployment_token(home),
-                    }),
+                    epoch_source: Arc::clone(&epoch_source),
                     cpu_count: std::thread::available_parallelism()
                         .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
                     families: families.to_vec(),
@@ -628,10 +625,7 @@ where
         // The configuration poller runs once the doors are bound.
         let poller = started.as_ref().ok().map(|started| {
             crate::family_start::spawn_config_poller(
-                Arc::new(ActiveConfigSource {
-                    pool: Arc::clone(&pool),
-                    token: gobby_core::grant::deployment_token(home),
-                }),
+                epoch_source,
                 started.ctx.config_publisher(),
                 CONFIG_POLL,
                 first_read.take(),
@@ -944,6 +938,8 @@ async fn serve_with_runtime(
 
 #[cfg(unix)]
 mod admin_ports;
+#[cfg(unix)]
+mod ai;
 mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;

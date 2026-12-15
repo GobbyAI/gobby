@@ -1,0 +1,189 @@
+use std::sync::Arc;
+
+use gobby_agents::messaging::mailbox::{Message, WakeDispatcher, WakeOutcome};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use serde_json::{Value, json};
+
+use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
+
+pub(super) struct WorkerWake {
+    pub(super) pool: Arc<Pool>,
+    #[cfg(unix)]
+    pub(super) worker_ops: crate::lifecycle::worker_ops::WorkerOps,
+}
+
+impl WakeDispatcher for WorkerWake {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+        Box::pin(async move {
+            let recipients: Vec<_> = messages.iter().map(|message| message.to_session).collect();
+            let rows = self
+                .pool
+                .get()
+                .await
+                .map_err(DomainError::internal)?
+                .query(
+                    "SELECT id, status FROM sessions WHERE id = ANY($1)",
+                    &[&recipients],
+                )
+                .await
+                .map_err(DomainError::internal)?;
+            let mut states = std::collections::HashMap::with_capacity(rows.len());
+            for row in rows {
+                states.insert(
+                    row.try_get::<_, uuid::Uuid>(0)
+                        .map_err(DomainError::internal)?,
+                    row.try_get::<_, String>(1).map_err(DomainError::internal)?,
+                );
+            }
+            let live: Vec<_> = recipients
+                .iter()
+                .copied()
+                .filter(|id| {
+                    states
+                        .get(id)
+                        .is_some_and(|status| LIVE_SESSION_STATUSES.contains(&status.as_str()))
+                })
+                .collect();
+            let mut outcomes = match self.dispatch_live(&live).await {
+                Ok(outcomes) => outcomes.into_iter(),
+                Err(reason) => live
+                    .iter()
+                    .map(|session| json!({"session_id": session, "delivered": false, "error_code": reason, "decline_reason": reason}))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            };
+            Ok(messages.iter().map(|message| {
+                let status = states.get(&message.to_session).map(String::as_str);
+                let details = match status {
+                    Some(status) if LIVE_SESSION_STATUSES.contains(&status) => {
+                        outcomes.next().unwrap_or_else(|| json!({"error_code": "wake_dispatch_failed"}))
+                    }
+                    _ => {
+                        let code = if status == Some("expired") { "session_expired" } else { "session_not_live" };
+                        json!({"session_status": status, "method": null, "skipped": code, "error_code": code, "decline_reason": code})
+                    }
+                };
+                WakeOutcome {
+                    message_id: message.id,
+                    session_id: message.to_session,
+                    delivered: details["delivered"] == true,
+                    details,
+                }
+            }).collect())
+        })
+    }
+}
+
+impl WorkerWake {
+    async fn dispatch_live(&self, recipients: &[uuid::Uuid]) -> Result<Vec<Value>, &'static str> {
+        if recipients.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(unix)]
+        {
+            use std::time::Duration;
+            use tokio::time::Instant;
+
+            use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, OpError};
+
+            const RPC_BUDGET: Duration = Duration::from_secs(1);
+            const COMPLETION_BUDGET: Duration = Duration::from_secs(5);
+            const POLL_INTERVAL: Duration = Duration::from_millis(200);
+            const UNKNOWN: &str = "wake_completion_unknown";
+
+            let client = self
+                .worker_ops
+                .current()
+                .ok_or("wake_dispatch_unavailable")?;
+            let start = Instant::now();
+            let result = client
+                .invoke(
+                    "submit_live_wakes",
+                    json!({"session_ids": recipients}),
+                    start + RPC_BUDGET,
+                )
+                .await
+                .map_err(|error| match error {
+                    OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
+                        "wake_dispatch_unavailable"
+                    }
+                    _ => UNKNOWN,
+                })?;
+            let job_id =
+                match serde_json::from_value::<WakeSubmission>(result).map_err(|_| UNKNOWN)? {
+                    WakeSubmission::Submitted { job_id } => job_id,
+                    WakeSubmission::Capacity => return Err("wake_dispatch_capacity"),
+                };
+            // The dispatcher runs on the Python owner loop outside the exchange. A ticket
+            // belongs to that generation, so a lost reply or generation change ends polling.
+            let deadline = start + COMPLETION_BUDGET;
+            loop {
+                if self
+                    .worker_ops
+                    .current()
+                    .map(|current| current.generation())
+                    != Some(client.generation())
+                {
+                    return Err(UNKNOWN);
+                }
+                let now = Instant::now();
+                if deadline.saturating_duration_since(now) < MIN_WRITE_BUDGET {
+                    return Err("wake_completion_pending");
+                }
+                let reply = client
+                    .invoke(
+                        "poll_live_wakes",
+                        json!({"job_id": job_id}),
+                        (now + RPC_BUDGET).min(deadline),
+                    )
+                    .await
+                    .map_err(|_| UNKNOWN)?;
+                match serde_json::from_value::<WakePoll>(reply).map_err(|_| UNKNOWN)? {
+                    WakePoll::Pending => {
+                        tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline)).await;
+                    }
+                    WakePoll::Complete { outcomes } if outcomes_match(&outcomes, recipients) => {
+                        return Ok(outcomes);
+                    }
+                    _ => return Err(UNKNOWN),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        Err("wake_dispatch_unavailable")
+    }
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum WakeSubmission {
+    Submitted { job_id: uuid::Uuid },
+    Capacity,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum WakePoll {
+    Pending,
+    Unknown,
+    Complete { outcomes: Vec<Value> },
+}
+
+#[cfg(unix)]
+fn outcomes_match(outcomes: &[Value], recipients: &[uuid::Uuid]) -> bool {
+    outcomes.len() == recipients.len()
+        && outcomes.iter().zip(recipients).all(|(outcome, recipient)| {
+            outcome["delivered"].is_boolean()
+                && outcome["session_id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    == Some(*recipient)
+        })
+}

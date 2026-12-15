@@ -27,6 +27,47 @@ pub trait NativeTerminalRepair: Send + Sync {
 
 pub struct NativeTerminalRepairPort(pub std::sync::Arc<dyn NativeTerminalRepair>);
 
+/// One summary generation request: the rendered prompt, Python's fixed system prompt, the
+/// caller label and the `session_summary` feature configuration, passed through unread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummaryModelRequest {
+    pub prompt: String,
+    pub system_prompt: String,
+    pub caller: &'static str,
+    pub feature: Value,
+}
+
+/// Why a summary model produced no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummaryModelFailure {
+    /// No model can serve the feature; the text names the missing capability.
+    Unavailable(String),
+    /// The model failed; its text never leaves the process.
+    Failed,
+}
+
+/// The text model the generate-summary route calls. Dormant: nothing constructs one yet. The
+/// route reads it through `FamilyContext::extension::<SummaryModelPort>()`, and the daemon's
+/// adapter over `gobby_ai`'s text-generation service arrives with the route.
+pub trait SummaryModel: Send + Sync {
+    fn generate(
+        &self,
+        request: SummaryModelRequest,
+    ) -> BoxFut<'_, Result<String, SummaryModelFailure>>;
+}
+
+pub struct SummaryModelPort(pub std::sync::Arc<dyn SummaryModel>);
+
+/// Observes the generate-summary single-flight. Dormant: nothing constructs one yet. When a
+/// request finds a generation already running for its session and attaches to it, the route
+/// calls `attached` with the session id before it awaits the shared result. The route reads it
+/// through `FamilyContext::extension::<SummaryJoinPort>()` and skips the call when it is absent.
+pub trait SummaryJoinObserver: Send + Sync {
+    fn attached(&self, session_id: &str);
+}
+
+pub struct SummaryJoinPort(pub std::sync::Arc<dyn SummaryJoinObserver>);
+
 pub trait DefinitionCapabilities: Send + Sync {
     /// Whether the session's enabled installed definition grants the capability.
     fn holds<'a>(&'a self, session_id: Uuid, capability: &'a str) -> Read<'a, bool>;
