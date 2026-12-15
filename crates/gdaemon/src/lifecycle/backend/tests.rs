@@ -398,7 +398,7 @@ async fn bounded_spawn_never_hands_the_child_a_descriptor_reused_after_the_calle
 }
 
 /// A supervisor in Rust mode over a backend command that exits at once.
-fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
+pub(super) fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
     let pid_file = home.path().join("gobby.pid");
     let claim = claim_pid_file(&pid_file, Role::Daemon)
         .expect("pid file is writable")

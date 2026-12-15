@@ -258,7 +258,7 @@ class ContextHandoffConfig(BaseModel):
         description="Warning threshold for standard and unknown context windows",
     )
     block_tokens: int = Field(
-        default=256_000,
+        default=225_000,
         gt=0,
         description="Tool-block threshold for standard and unknown context windows",
     )

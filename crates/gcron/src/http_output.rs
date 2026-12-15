@@ -130,6 +130,53 @@ pub(crate) fn serve_unpublished(request: &Parts, active: bool) -> Response<Body>
     error_response(error)
 }
 
+/// Read a committed capture from its durable metadata and held output root.
+pub async fn serve_stored_output(
+    db: &Client,
+    project: Uuid,
+    run: Uuid,
+    request: &Parts,
+    files: Option<&OutputFiles>,
+) -> Response<Body> {
+    let spec = match http_spec(request) {
+        Ok(spec) => spec,
+        Err(error) => return error_response(error),
+    };
+    let partial = !matches!(spec, ReadSpec::Default);
+    let result = read_stored(db, project, run, files, spec).await;
+    render_output(partial, result)
+}
+
+async fn read_stored(
+    db: &Client,
+    project: Uuid,
+    run: Uuid,
+    files: Option<&OutputFiles>,
+    spec: ReadSpec,
+) -> Result<Chunk, OutputError> {
+    let stored = Runs::stored_output(db, project, run)
+        .await?
+        .ok_or_else(missing_capture)?;
+    if stored.active_shell {
+        return Err(active_capture().into());
+    }
+    let (bytes, reference) = match (stored.bytes_seen, stored.truncated, stored.reference) {
+        (None, None, None) => return Err(missing_capture().into()),
+        (Some(bytes), Some(_), Some(reference)) => (bytes, reference),
+        _ => {
+            return Err(
+                DomainError::new(Class::Unavailable, "Cron output capture is incomplete").into(),
+            );
+        }
+    };
+    let total = u64::try_from(bytes).map_err(|_| unavailable())?;
+    let files = files.ok_or_else(unavailable)?.clone();
+    read_file(files, spec, total, move |files| {
+        files.open_stored(run, &reference, total)
+    })
+    .await
+}
+
 pub(crate) enum OutputError {
     Domain(DomainError),
     Unsatisfiable(u64),
@@ -194,19 +241,35 @@ pub(crate) async fn read<'a>(
         CaptureState::Failed | CaptureState::Ready(_) => return Err(unavailable().into()),
     };
     let total = facts.bytes_seen;
-    let span = spec.span(total)?;
     let files = files.clone();
     let reference = facts.reference.clone();
     let identity = facts.identity;
+    read_file(files, spec, total, move |files| {
+        files.open_published(run, &reference, identity, total)
+    })
+    .await
+}
+
+async fn read_file(
+    files: OutputFiles,
+    spec: ReadSpec,
+    total: u64,
+    open: impl FnOnce(
+        &OutputFiles,
+    ) -> Result<
+        gobby_core::files_home::Admitted<std::fs::File>,
+        gobby_core::files_home::FilesHomeError,
+    > + Send
+    + 'static,
+) -> Result<Chunk, OutputError> {
+    let span = spec.span(total)?;
     let (reply, result) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
         if reply.is_closed() {
             return;
         }
         let result = (|| {
-            let file = files
-                .open_published(run, &reference, identity, total)
-                .map_err(|_| unavailable())?;
+            let file = open(&files).map_err(|_| unavailable())?;
             let length = span.end - span.start;
             let mut buffer = ReadBuffer {
                 reply: &reply,
@@ -247,7 +310,12 @@ pub async fn serve_output<'a>(
         Err(error) => return error_response(error),
     };
     let partial = !matches!(spec, ReadSpec::Default);
-    let mut response = match read(db, project, run, files, spec, capture).await {
+    let result = read(db, project, run, files, spec, capture).await;
+    render_output(partial, result)
+}
+
+fn render_output(partial: bool, result: Result<Chunk, OutputError>) -> Response<Body> {
+    let mut response = match result {
         Ok(chunk) => {
             let mut builder = Response::builder()
                 .status(if partial {

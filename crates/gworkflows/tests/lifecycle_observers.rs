@@ -896,11 +896,13 @@ async fn all_six_observers_match_expected_changes() {
 
     // Turn interrupt (turn_interrupt_observer.py:21-34; transcript_interrupt.py:52-97,186-197).
     let interrupted = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n";
-    let stop = event(
+    let mut stop = event(
         HookEventType::Stop,
         SessionSource::Claude,
         json!({"transcript_path": "fixture/claude.jsonl"}),
     );
+    stop.metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let (result, reads) = observe(
         ScriptedReads {
             transcript: Read::Available(interrupted.into()),
@@ -915,6 +917,7 @@ async fn all_six_observers_match_expected_changes() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/claude.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -1010,7 +1013,7 @@ async fn all_six_observers_match_expected_changes() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": warn("210k", "200k", "225k"),
         }))
     );
     let (result, _) = observe(
@@ -1136,11 +1139,15 @@ async fn node_transcript_plan_observation_matches_python() {
         "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"plan\"}}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
     );
-    let start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let none = Map::new();
     let trace = vec![
         ReadCall::Session,
         ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/node/rollout.jsonl".into(),
             tail: None,
         },
@@ -2150,7 +2157,7 @@ async fn turn_start_context_bands_match_python() {
     let none = Map::new();
 
     // Block writes the block message twice (:155-161, :432-437).
-    let block = red9c_block("260k", "200k", "256k");
+    let block = red9c_block("260k", "200k", "225k");
     let (result, _) = observe(usage(260_000, None), Kind::Context, &start, &none).await;
     assert_eq!(result, banded("block", &block, block.clone()));
 
@@ -2164,14 +2171,14 @@ async fn turn_start_context_bands_match_python() {
     .await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("300k", "200k", "256k"))
+        banded("warn", "", red9c_warn("300k", "200k", "225k"))
     );
 
     // Python round() is half to even: 202.5 rounds to 202 (:520-521).
     let (result, _) = observe(usage(202_500, None), Kind::Context, &start, &none).await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("202k", "200k", "256k"))
+        banded("warn", "", red9c_warn("202k", "200k", "225k"))
     );
 
     // A small window scales by the 0.50/0.75 ratios (:407-414).
@@ -2247,7 +2254,7 @@ async fn mid_turn_context_matches_python() {
         }),
         ..Default::default()
     };
-    let warn = red9c_warn("210k", "200k", "256k");
+    let warn = red9c_warn("210k", "200k", "225k");
     let blank = json!({
         "context_compact_guidance_kind": "",
         "context_compact_guidance_message": "",
@@ -2325,7 +2332,7 @@ async fn mid_turn_context_matches_python() {
     );
 
     // Block always announces (:234).
-    let block = red9c_block("300k", "200k", "256k");
+    let block = red9c_block("300k", "200k", "225k");
     let (result, _) = observe(
         usage(300_000),
         Kind::Context,
@@ -2800,7 +2807,7 @@ async fn observer_reads_ask_the_verified_session_id() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
         }))
     );
     assert_eq!(asked, vec![verified]);
@@ -4176,6 +4183,7 @@ async fn codex_and_denial_interrupts_match_python() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/rollout.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -4481,7 +4489,7 @@ async fn context_nudge_cadence_matches_python() {
         result,
         changed(json!({
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_tool_calls_since_nudge": 0,
@@ -5747,13 +5755,17 @@ fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::Rea
     calls
 }
 
-/// The forced claim repair and the claimed link of a preserved claim, then the refresh's read.
+/// The repair request carries the owner from the reconciler's task read.
+fn lineage_repair_request() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::ClaimTask {
+        id: LINEAGE_TASK.into(),
+        expected_owner: LINEAGE_OWNER,
+    }
+}
+
 fn lineage_repair() -> Vec<observer_reads::ReadCall> {
     vec![
-        observer_reads::ReadCall::ClaimTask {
-            id: LINEAGE_TASK.into(),
-            force: true,
-        },
+        lineage_repair_request(),
         observer_reads::ReadCall::LinkTask {
             id: LINEAGE_TASK.into(),
             action: "claimed".into(),
@@ -5776,7 +5788,7 @@ fn lineage_dropped() -> ObserverResult {
 // (observers.py:406-444). Python compares the lineage both ways, then loads this session and
 // the owner (:456-484). Nothing differs from the held values, so nothing is assigned.
 #[tokio::test]
-async fn claimed_tasks_lineage_forces_the_owners_claim() {
+async fn claimed_tasks_lineage_repairs_the_observed_owners_claim() {
     let (result, calls, asked) = observer_reads::observe_as(
         lineage_sessions(owner_is_ancestor()),
         Kind::ClaimedTasks,
@@ -6015,7 +6027,7 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ),
         (
             "link raised",
-            observer_reads::Read::Available(()),
+            observer_reads::Read::Available(observer_reads::ClaimRepair::Applied),
             observer_reads::Read::Unavailable,
         ),
     ] {
@@ -6036,6 +6048,46 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ));
     }
     assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_drops_a_stale_repair_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Available(observer_reads::ClaimRepair::Stale),
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            lineage_dropped(),
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_aborts_on_a_repair_deadline_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Deadline,
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            ObserverResult::Deadline,
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
 }
 
 // Born passing: an owner whose task is escalated is not actively claiming it, so the claim
@@ -6926,8 +6978,8 @@ fn refresh_criteria(criteria: &str) -> observer_reads::TaskRow {
     }
 }
 
-/// Run each case with its tasks claimed in order, and assert every row's result and reads once.
-async fn refresh_table(cases: Vec<RefreshCase>) {
+/// Run each case with its tasks claimed in order and collect the observed and expected rows.
+async fn refresh_table(cases: Vec<RefreshCase>) -> (Vec<ClaimRow>, Vec<ClaimRow>) {
     let mut observed: Vec<ClaimRow> = Vec::new();
     let mut expected: Vec<ClaimRow> = Vec::new();
     for (label, declared, unresolvable, tasks, values) in cases {
@@ -6958,7 +7010,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
             ids.iter().map(|id| claimed_task_call(id)).collect(),
         ));
     }
-    assert_eq!(observed, expected);
+    (observed, expected)
 }
 
 // Extras keep first-seen order over the claims: a task's own skills, stripped, then the declared
@@ -6967,7 +7019,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
 #[tokio::test]
 async fn extra_skills_keep_claim_order_once() {
     let tdd = Some(REFRESH_TDD);
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "a task's skills, then its TDD skill, then the next task's",
             tdd,
@@ -7023,6 +7075,7 @@ async fn extra_skills_keep_claim_order_once() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // What makes a claimed task need TDD (:36-51): the label, the declared skill listed or named in
@@ -7062,7 +7115,7 @@ async fn extra_skills_select_tdd_from_the_task() {
             refresh_values(extras, json!([]), needs_tdd, false),
         )
     };
-    refresh_table(
+    let (observed, expected) = refresh_table(
         required
             .into_iter()
             .map(|row| case(row, json!([REFRESH_TDD]), true))
@@ -7074,13 +7127,14 @@ async fn extra_skills_select_tdd_from_the_task() {
             .collect(),
     )
     .await;
+    assert_eq!(observed, expected);
 }
 
 // With no TDD skill declared the label and the phrases still mark the task, nothing is added to
 // the extras, and a listed or named skill selects nothing. Python always has a name (:33).
 #[tokio::test]
 async fn extra_skills_without_a_declared_tdd_skill() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "label",
             None,
@@ -7111,13 +7165,14 @@ async fn extra_skills_without_a_declared_tdd_skill() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // Held unresolvable skills come first and stay only while still an extra; an extra that is not
 // an instruction identity can never load, so it joins them (:88-93).
 #[tokio::test]
 async fn extra_skills_carry_the_unresolvable_ones() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "held and malformed",
             Some(REFRESH_TDD),
@@ -7161,6 +7216,7 @@ async fn extra_skills_carry_the_unresolvable_ones() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // A claimed code, refactor or test task is source work (:32, :74-76). A task that is gone or
@@ -7203,7 +7259,8 @@ async fn extra_skills_mark_source_work_and_skip_unread_tasks() {
         ],
         refresh_values(json!(["skill-a"]), json!([]), false, true),
     ));
-    refresh_table(cases).await;
+    let (observed, expected) = refresh_table(cases).await;
+    assert_eq!(observed, expected);
 }
 
 // The refresh on an update needs only a truthy `claimed_tasks` and any status but in_progress,
@@ -7991,7 +8048,9 @@ mod eval_context {
     use gobby_core::route_family::BoxFut;
     use gobby_workflows::definitions::StoredRule;
     use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
-    use gobby_workflows::engine::eval_context::{ProjectRecord, RuleConfig, SurveyScope};
+    use gobby_workflows::engine::eval_context::{
+        ProjectRecord, ReleaseBounds, RuleConfig, SurveyScope,
+    };
     use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::{HookEvent, SessionSource};
@@ -8344,9 +8403,11 @@ mod eval_context {
         use HookEventType::{AfterAgent, AfterTool, BeforeAgent, BeforeTool, Stop};
 
         let names = OWED.map(|(name, _)| name);
-        let (conflicts, turn_end) = names.split_at(2);
+        let turn_end = &names[2..];
+        // A global-only event fails Python's project gate before any host read, so both
+        // ownership facts are "" (hooks.py:582, :586-591, :619-620).
         for (kind, owed) in [
-            (BeforeTool, conflicts),
+            (BeforeTool, &[][..]),
             (AfterTool, &[][..]),
             (BeforeAgent, &[][..]),
             (AfterAgent, turn_end),
@@ -8392,8 +8453,8 @@ mod eval_context {
             &mut seen,
         )
         .await;
-        let names = OWED.map(|(name, _)| name);
-        let expected = [facts(true, &names[..2]), facts(false, &names[..2])];
+        // Global-only: both ownership facts are "" (hooks.py:582, :619-620).
+        let expected = [true, false].map(|admitted| facts(admitted, &[]));
         assert_eq!(seen.facts, expected);
     }
 
@@ -8404,9 +8465,32 @@ mod eval_context {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::Gobby,
+            release_bounds: ReleaseBounds {
+                lock_ms: 1000,
+                statement_ms: 5000,
+            },
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // Each release bound is a positive integer of milliseconds; anything else keeps its
+        // default.
+        let lock = "workflow.ownership_release_lock_timeout_ms";
+        let statement = "workflow.ownership_release_statement_timeout_ms";
+        assert_eq!(
+            read(json!({lock: 250, statement: 750})).release_bounds,
+            ReleaseBounds {
+                lock_ms: 250,
+                statement_ms: 750,
+            }
+        );
+        for value in [json!(0), json!(-5), json!(2.5), json!("250"), json!(null)] {
+            assert_eq!(
+                read(json!({lock: value, statement: value})),
+                defaults,
+                "{value}"
+            );
+        }
 
         // `is False` and `is not False`: only the literal turns a switch off.
         for value in [
@@ -8858,6 +8942,663 @@ mod eval_context {
             .await;
             assert_eq!(outcome.response.decision, HookDecision::Block, "{name}");
         }
+    }
+}
+
+/// hooks.py:581-620: the before-tool ownership facts, and the clean-ledger releases they find
+/// applied once, after both facts are built and before the rules run (ruling 9568cc47).
+mod ownership_facts {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{Duration, Instant};
+
+    use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
+    use gobby_runtime::classifier::ValidationDetectionConfig;
+    use gobby_workflows::engine::driver::PassProject;
+    use gobby_workflows::engine::eval_context::RuleConfig;
+    use gobby_workflows::engine::native_driver::{OwnershipHost, ReleaseError};
+    use gobby_workflows::engine::observers::Read;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::engine::{
+        ClaimedTaskCarriers, CleanLedgerRelease, FactReads, ForeignPathOwner,
+        FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError, PathOwners, StopSessionRow,
+        UnclaimedFoundWorkRow,
+    };
+    use gobby_workflows::event::{HookEvent, SessionSource};
+    use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
+    use gobby_workflows::seams::PathKind;
+    use lifecycle_rewrite::{RecordingEnforcement, ScriptedPasses, Seams, replay};
+    use observer_reads::event;
+    use serde_json::Value;
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    const SESSION: Uuid = Uuid::from_u128(540);
+    const PROJECT: Uuid = Uuid::from_u128(541);
+    const ROOT: &str = "/main";
+    const DIRTY: &str = "foreign_dirty_edit_conflict";
+    const STAGED: &str = "foreign_staged_commit_conflict";
+    const READ_DOWN: &str = "fixture ownership read down";
+    /// foreign_dirty_edit.rs:45-47 with READ_DOWN as the cause.
+    const EDIT_UNVERIFIED: &str = "Edit blocked: Gobby could not verify dirty-path ownership (fixture ownership read down). Fix that cause, or retry once the daemon and repository are available.";
+    /// foreign_staged_commit.rs:75-77, reached with no read.
+    const COMMIT_UNPROVABLE: &str = "Commit blocked: Gobby cannot prove this command's working directory or affected paths. Use valid shell syntax, a literal workdir and literal paths without patterns so checkout ownership can be verified.";
+
+    /// One checkout at ROOT whose reads answer by meaning, so the producers keep their own order.
+    #[derive(Default)]
+    struct World {
+        /// Live foreign owners by path; every path is git-backed and clean.
+        owners: PathOwners,
+        /// The cause every edit-target resolution fails with.
+        resolve_error: Option<&'static str>,
+    }
+
+    fn git_reply(code: i32, stdout: &str) -> Result<GitOutput, GitChildError> {
+        Ok(GitOutput {
+            status: GitExit::Code(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    impl FactReads for World {
+        fn checkout_root<'a>(&'a self, raw: &'a str) -> BoxFut<'a, Read<String>> {
+            Box::pin(async move { Read::Available(raw.to_owned()) })
+        }
+
+        fn worktree_branch_owner<'a>(
+            &'a self,
+            _project_id: &'a str,
+            _branch: &'a str,
+        ) -> BoxFut<'a, Read<Option<String>>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn clone_branch_owner<'a>(
+            &'a self,
+            _project_id: &'a str,
+            _branch: &'a str,
+        ) -> BoxFut<'a, Read<Option<String>>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        /// No operation in progress; a.rs is tracked and clean: ls-files lists it, and neither
+        /// diff nor status reports it.
+        fn git<'a>(
+            &'a self,
+            _cwd: &'a str,
+            args: &'a [&'a str],
+            _timeout: Duration,
+        ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+            let has = |word: &str| args.contains(&word);
+            let reply = if has("--verify") {
+                git_reply(128, "")
+            } else if has("--git-path") {
+                git_reply(0, ".git/rebase-merge\n.git/rebase-apply\n")
+            } else if has("--show-toplevel") {
+                git_reply(0, "/main\n")
+            } else if has("ls-files") {
+                git_reply(0, "a.rs\0")
+            } else if has("diff") || has("status") {
+                git_reply(0, "")
+            } else {
+                Err(GitChildError::SpawnFailed)
+            };
+            Box::pin(async move { reply })
+        }
+
+        fn main_checkout_target<'a>(
+            &'a self,
+            _project_id: &'a str,
+        ) -> BoxFut<'a, Read<(String, String)>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn session_has_capability<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _capability: &'a str,
+        ) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn active_coordination_wait_count<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> BoxFut<'a, Read<u64>> {
+            Box::pin(async { Read::Available(0) })
+        }
+
+        fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Available(false) })
+        }
+
+        fn all_tasks_have_durable_stop_wait<'a>(
+            &'a self,
+            _task_ids: &'a [&'a str],
+        ) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Available(false) })
+        }
+
+        /// The tool cwd is a directory; every operation marker is missing.
+        fn path_kinds<'a>(
+            &'a self,
+            cwd: Option<&'a str>,
+            paths: &'a [&'a str],
+        ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
+            let kind = if cwd.is_none() {
+                PathKind::Dir
+            } else {
+                PathKind::Missing
+            };
+            Box::pin(async move { Ok(vec![kind; paths.len()]) })
+        }
+
+        fn live_path_owners<'a>(
+            &'a self,
+            _root: &'a str,
+            _exclude_session_id: &'a str,
+            paths: Option<&'a BTreeSet<String>>,
+        ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
+            let owners = self
+                .owners
+                .iter()
+                .filter(|(path, _)| paths.is_none_or(|paths| paths.contains(*path)))
+                .map(|(path, holders)| (path.clone(), holders.clone()))
+                .collect();
+            Box::pin(async move { Ok(owners) })
+        }
+
+        fn operation_identity<'a>(
+            &'a self,
+            _root: &'a str,
+        ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn file_fingerprints<'a>(
+            &'a self,
+            _root: &'a str,
+            _paths: &'a BTreeSet<String>,
+        ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
+            Box::pin(async { BTreeMap::new() })
+        }
+
+        fn resolve_edit_target<'a>(
+            &'a self,
+            raw: &'a str,
+            _cwd: Option<&'a str>,
+            _project_id: &'a str,
+        ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
+            let reply = match self.resolve_error {
+                Some(cause) => Err(OwnershipReadError::Unavailable(cause.into())),
+                None => Ok(Some((ROOT.to_owned(), raw.to_owned()))),
+            };
+            Box::pin(async move { reply })
+        }
+
+        fn git_backed_targets<'a>(
+            &'a self,
+            _root: &'a str,
+            paths: &'a BTreeSet<String>,
+        ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
+            Box::pin(async move { Ok(paths.clone()) })
+        }
+
+        fn claimed_task_carriers<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _root: &'a str,
+            _paths: &'a BTreeSet<String>,
+        ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
+            Box::pin(async { Ok(ClaimedTaskCarriers::default()) })
+        }
+
+        fn has_calls_in_flight<'a>(
+            &'a self,
+            _root: &'a str,
+            _current_execution_id: Option<&'a str>,
+        ) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Available(false) })
+        }
+
+        fn unclaimed_found_work_candidates<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _armed_after: OffsetDateTime,
+        ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+            Box::pin(async { Read::Available(Vec::new()) })
+        }
+
+        fn found_work_assistant_row<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_linked_tasks<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
+            Box::pin(async { Read::Available(Vec::new()) })
+        }
+
+        fn found_work_stop_session<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> BoxFut<'a, Read<StopSessionRow>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_project_metadata<'a>(
+            &'a self,
+            _project_path: &'a str,
+        ) -> BoxFut<'a, Read<Map<String, Value>>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_transcript<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn confirm_found_work_shirk<'a>(
+            &'a self,
+            _message: &'a str,
+            _user_prompt: &'a str,
+        ) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Missing })
+        }
+
+        fn found_work_scratchpad_scope<'a>(
+            &'a self,
+            _project_path: Option<&'a str>,
+            _paths: &'a [&'a str],
+        ) -> BoxFut<'a, Read<bool>> {
+            Box::pin(async { Read::Missing })
+        }
+    }
+
+    /// Lends the host half and records the facts, the release calls and their order.
+    struct OwnershipPass {
+        inner: ScriptedPasses,
+        world: Option<World>,
+        project_path: Option<String>,
+        release_result: Result<(), ReleaseError>,
+        facts: Vec<Value>,
+        releases: Vec<Vec<CleanLedgerRelease>>,
+        log: Vec<&'static str>,
+    }
+
+    impl OwnershipPass {
+        fn new(world: Option<World>) -> Self {
+            Self {
+                inner: ScriptedPasses::new([replay(Vec::new())]),
+                world,
+                project_path: Some(ROOT.into()),
+                release_result: Ok(()),
+                facts: Vec::new(),
+                releases: Vec::new(),
+                log: Vec::new(),
+            }
+        }
+
+        /// The two ownership facts each pass saw; None is an unknown name.
+        fn conflicts(&self) -> Vec<(Option<Value>, Option<Value>)> {
+            self.facts
+                .iter()
+                .map(|facts| (facts.get(DIRTY).cloned(), facts.get(STAGED).cloned()))
+                .collect()
+        }
+    }
+
+    impl PassRunner for OwnershipPass {
+        fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+            let host = self.world.as_ref().map(|world| OwnershipHost {
+                reads: world,
+                project_path: self.project_path.clone(),
+                tool_cwd: Some(ROOT.into()),
+            });
+            Box::pin(async move { host })
+        }
+
+        fn release_clean_ledger<'a>(
+            &'a mut self,
+            releases: &'a [CleanLedgerRelease],
+        ) -> BoxFut<'a, Result<(), ReleaseError>> {
+            self.log.push("release");
+            self.releases.push(releases.to_vec());
+            let result = self.release_result;
+            Box::pin(async move { result })
+        }
+
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            self.log.push("evaluate");
+            self.facts.push(Value::Object(facts.clone()));
+            self.inner.evaluate(triggers, data, variables, facts, mode)
+        }
+    }
+
+    async fn run(
+        hook: &HookEvent,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        pass: &mut OwnershipPass,
+    ) -> DriverOutcome {
+        run_with(Seams::default(), hook, session_id, project, pass).await
+    }
+
+    async fn run_with(
+        seams: Seams,
+        hook: &HookEvent,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        pass: &mut OwnershipPass,
+    ) -> DriverOutcome {
+        DriverLifecycle::run(
+            &lifecycle_rewrite::subject(seams),
+            LifecycleContext {
+                event: hook,
+                session_id,
+                project,
+                tool_classes: &ToolClassPolicy::default(),
+                variables: &Map::new(),
+                can_rewrite_input: true,
+                is_spawned_agent: false,
+                deadline: Instant::now() + Duration::from_secs(5),
+                base_merge_write: false,
+                base_merge_git_step: false,
+                config: RuleConfig::default(),
+            },
+            pass,
+        )
+        .await
+        .expect("completed fixture event")
+    }
+
+    fn before_tool(data: Value) -> HookEvent {
+        event(HookEventType::BeforeTool, SessionSource::Claude, data)
+    }
+
+    /// A shell write of a.rs whose command is a git commit.
+    fn shell_write(command: &str) -> HookEvent {
+        before_tool(json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "canonical_tool_kind": "write",
+            "canonical_file_paths": ["a.rs"],
+        }))
+    }
+
+    fn failing_reads() -> Option<World> {
+        Some(World {
+            resolve_error: Some(READ_DOWN),
+            ..World::default()
+        })
+    }
+
+    fn holder(session: &str) -> ForeignPathOwner {
+        ForeignPathOwner {
+            path: "a.rs".into(),
+            session_ref: "gobby#11".into(),
+            task_ref: "#11".into(),
+            owner_session_id: session.into(),
+            owner_task_id: Some("task-11".into()),
+            ledger_task_id: Some("task-11".into()),
+            edited_at: Some(10.0),
+        }
+    }
+
+    /// a.rs is held by one live foreign session and git reports it clean.
+    fn clean_foreign_ledger() -> Option<World> {
+        Some(World {
+            owners: PathOwners::from([("a.rs".to_owned(), vec![holder("foreign-11")])]),
+            resolve_error: None,
+        })
+    }
+
+    fn release() -> CleanLedgerRelease {
+        CleanLedgerRelease {
+            owner_session_id: "foreign-11".into(),
+            checkout_root: ROOT.into(),
+            paths: BTreeSet::from(["a.rs".to_owned()]),
+        }
+    }
+
+    fn blank() -> (Option<Value>, Option<Value>) {
+        (Some(json!("")), Some(json!("")))
+    }
+
+    /// Python's gates answer "" before any host read, and before a missing host could leave
+    /// the facts unknown (hooks.py:582, :586-591, :619-620). The native session and project
+    /// are typed (`Option<Uuid>`, `PassProject`), so None and GlobalOnly are the forms an empty
+    /// Python session_id or project_id takes here.
+    #[tokio::test]
+    async fn python_gates_answer_before_the_host() {
+        let project = PassProject::Project(PROJECT);
+        for (label, world, session, project, project_path, expected) in [
+            (
+                "no session",
+                failing_reads(),
+                None,
+                project,
+                Some(ROOT),
+                blank(),
+            ),
+            (
+                "global only",
+                failing_reads(),
+                Some(SESSION),
+                PassProject::GlobalOnly,
+                Some(ROOT),
+                blank(),
+            ),
+            (
+                "no project path",
+                failing_reads(),
+                Some(SESSION),
+                project,
+                None,
+                blank(),
+            ),
+            (
+                "empty project path",
+                failing_reads(),
+                Some(SESSION),
+                project,
+                Some(""),
+                blank(),
+            ),
+            (
+                "no session, no host",
+                None,
+                None,
+                project,
+                Some(ROOT),
+                blank(),
+            ),
+            (
+                "global only, no host",
+                None,
+                Some(SESSION),
+                PassProject::GlobalOnly,
+                Some(ROOT),
+                blank(),
+            ),
+            (
+                "no host",
+                None,
+                Some(SESSION),
+                project,
+                Some(ROOT),
+                (None, None),
+            ),
+        ] {
+            let mut pass = OwnershipPass::new(world);
+            pass.project_path = project_path.map(str::to_owned);
+            run(
+                &shell_write("git commit '*.rs'"),
+                session,
+                project,
+                &mut pass,
+            )
+            .await;
+            assert_eq!(pass.conflicts(), [expected], "{label}");
+            assert_eq!(pass.log, ["evaluate"], "{label}");
+        }
+    }
+
+    /// Staged-commit runs on every admitted before-tool event; dirty-edit only for a write
+    /// with canonical paths (hooks.py:597-618).
+    #[tokio::test]
+    async fn both_producers_reach_the_pass() {
+        let unprovable = || Some(json!(COMMIT_UNPROVABLE));
+        for (label, data, expected) in [
+            (
+                "shell write",
+                json!({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git commit '*.rs'"},
+                    "canonical_tool_kind": "write",
+                    "canonical_file_paths": ["a.rs"],
+                }),
+                (Some(json!(EDIT_UNVERIFIED)), unprovable()),
+            ),
+            (
+                "shell read",
+                json!({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git commit '*.rs'"},
+                    "canonical_tool_kind": "read",
+                    "canonical_file_paths": ["a.rs"],
+                }),
+                (Some(json!("")), unprovable()),
+            ),
+            (
+                "shell write without paths",
+                json!({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git commit '*.rs'"},
+                    "canonical_tool_kind": "write",
+                    "canonical_file_paths": [],
+                }),
+                (Some(json!("")), unprovable()),
+            ),
+            (
+                "native write",
+                json!({
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": "a.rs", "content": "fixture"},
+                    "canonical_tool_kind": "write",
+                    "canonical_file_path": "a.rs",
+                }),
+                (Some(json!(EDIT_UNVERIFIED)), Some(json!(""))),
+            ),
+        ] {
+            let mut pass = OwnershipPass::new(failing_reads());
+            run(
+                &before_tool(data),
+                Some(SESSION),
+                PassProject::Project(PROJECT),
+                &mut pass,
+            )
+            .await;
+            assert_eq!(pass.conflicts(), [expected], "{label}");
+        }
+    }
+
+    /// Both producers release the same clean path for the same owner. The lists pass through
+    /// unmerged, staged first, in one call before the rules run; the release is idempotent (P4b).
+    #[tokio::test]
+    async fn clean_releases_apply_once_before_the_rules() {
+        let mut pass = OwnershipPass::new(clean_foreign_ledger());
+        run(
+            &shell_write("git commit a.rs"),
+            Some(SESSION),
+            PassProject::Project(PROJECT),
+            &mut pass,
+        )
+        .await;
+        assert_eq!(pass.releases, [vec![release(), release()]]);
+        assert_eq!(pass.log, ["release", "evaluate"]);
+        assert_eq!(pass.conflicts(), [blank()]);
+
+        let mut pass = OwnershipPass::new(Some(World::default()));
+        run(
+            &shell_write("git commit a.rs"),
+            Some(SESSION),
+            PassProject::Project(PROJECT),
+            &mut pass,
+        )
+        .await;
+        assert_eq!(pass.log, ["evaluate"], "no release found, no call");
+    }
+
+    /// Every ReleaseError kind is logged and passed over, as Python passes over OperationalError
+    /// and PoolTimeout (commit_guard.py:749-754); the rules still run on the same facts.
+    #[tokio::test]
+    async fn release_errors_are_logged_and_passed_over() {
+        for error in [ReleaseError::Database, ReleaseError::TimedOut] {
+            let mut pass = OwnershipPass::new(clean_foreign_ledger());
+            pass.release_result = Err(error);
+            let outcome = run(
+                &shell_write("git commit a.rs"),
+                Some(SESSION),
+                PassProject::Project(PROJECT),
+                &mut pass,
+            )
+            .await;
+            assert_eq!(pass.log, ["release", "evaluate"], "{error:?}");
+            assert_eq!(pass.conflicts(), [blank()], "{error:?}");
+            assert_eq!(outcome.response.decision, HookDecision::Allow, "{error:?}");
+        }
+    }
+
+    /// hooks.py:581-620 builds the facts, and applies their releases, before the observers
+    /// (:687) and before enforcement refuses the call (core.py:539-602). A refused native write
+    /// still releases the clean path its dirty-edit check found.
+    #[tokio::test]
+    async fn refused_by_enforcement_the_release_is_still_applied() {
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let mut pass = OwnershipPass::new(clean_foreign_ledger());
+        let outcome = run_with(
+            Seams {
+                enforcement: enforcement.clone(),
+                ..Seams::default()
+            },
+            &before_tool(json!({
+                "tool_name": "Write",
+                "tool_input": {"file_path": "a.rs", "content": "fixture"},
+                "canonical_tool_kind": "write",
+                "canonical_file_path": "a.rs",
+            })),
+            Some(SESSION),
+            PassProject::Project(PROJECT),
+            &mut pass,
+        )
+        .await;
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+        assert_eq!(enforcement.calls().len(), 1, "refused at agent enforcement");
+        assert_eq!(pass.releases, [vec![release()]]);
+        assert_eq!(pass.log, ["release"], "the rules never run");
     }
 }
 

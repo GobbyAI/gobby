@@ -103,7 +103,7 @@ fn refuses_callers_no_request_to_these_routes_produces() {
         },
         Caller::DaemonOwned {
             pipeline_execution_id: None,
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::unbound(),
         },
     ];
     for caller in refused {

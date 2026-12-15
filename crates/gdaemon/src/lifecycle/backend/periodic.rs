@@ -154,9 +154,17 @@ fn daemon_lease(
             .as_ref()
             .is_none_or(|bootstrap| bootstrap.mode != RunMode::Node),
     };
-    let registry = Arc::new(Registry::new(CronRuntime::group_specs(
-        native_cron && deps.hub,
-    )));
+    let registry = Registry::new(CronRuntime::group_specs(native_cron && deps.hub));
+    let registry = Arc::new(match family {
+        Some(family) => {
+            let config = family.subscribe_config();
+            registry.with_attempt_capture(move || crate::periodic::registry::AttemptContext {
+                epoch: config.borrow().clone(),
+                utc_anchor: SystemTime::now(),
+            })
+        }
+        None => registry,
+    });
     let Some(database_url) = bootstrap.and_then(|bootstrap| bootstrap.database_url) else {
         tracing::warn!(
             target: "gobby.lifecycle",
@@ -528,6 +536,14 @@ impl BackendSupervisor {
         self.lease_work.cron_source =
             (backend == RouteBackend::Native).then(|| (machine_id, Arc::new(binding)));
         self
+    }
+
+    pub(crate) fn with_worker_owners<S>(
+        self,
+        ctx: &FamilyContext,
+        activation: &[ActivationEntry<S>],
+    ) -> Result<Self, super::OwnerTableError> {
+        self.with_owner_table(crate::lifecycle::ownership::OWNER_TABLE, activation, ctx)
     }
 
     /// Binds each lease's family-gated periodic natives for the families `activation`

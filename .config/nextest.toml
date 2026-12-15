@@ -113,7 +113,7 @@ test-group = 'falkor-store'
 [[profile.default.overrides]]
 # These fixtures create hub roles under one advisory lock; run in parallel they
 # deadlock against each other's role writes.
-filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/) | test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^handshake_maintenance::/) | test(/^handshake_managed::/) | test(/^managed_credential::/) | test(/^managed_rotation::/) | test(/^renewal::/) | test(/^secrets::/) | test(=vectors_a1::capability_expiry_notice_row_byte_equal) | test(/^verify::/))'
+filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/) | test(/^active_reads::/) | test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^handshake_maintenance::/) | test(/^handshake_managed::/) | test(/^managed_credential::/) | test(/^managed_rotation::/) | test(/^renewal::/) | test(/^secrets::/) | test(=vectors_a1::capability_expiry_notice_row_byte_equal) | test(/^verify::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -143,7 +143,8 @@ test-group = 'gterm-pty'
 # (#24228) leaked in 13 of 80 full-binary iterations, 3 of them on explicit_drain;
 # the same probe leaked 0 of 40 with this group and 0 of 40 for explicit_drain
 # run alone. Group it with the other host_lifecycle module.
-filter = 'package(gobby-terminals) & binary(suite) & test(/^host_lifecycle::/)'
+# Host unit tests also spawn fixture children, so share the same group.
+filter = 'package(gobby-terminals) & ((binary(suite) & test(/^host_lifecycle::/)) | test(/^host::/))'
 test-group = 'gterm-pty'
 
 [[profile.default.overrides]]

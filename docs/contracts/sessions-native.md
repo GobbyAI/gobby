@@ -380,3 +380,47 @@ CHAT-2 at CP-WAVE3-CUT. That cut activates web chat and ACP, and permits native
 terminal host effects to Rust at CP-WAVE5-CUT. CP-NODE-CUT binds the remote
 checkout owner. Activation commits own route/default flips and the shared
 waiver and ledger updates.
+
+### Jobs: controls, placement and recovery
+
+Sessions ports two Python loops, the session expiry pass and transcript
+processing. Neither runs in `ActiveServices`. The expiry pass is a set of native steps
+that the lease's periodic driver binds before admission, so at most one daemon owns it
+at a time. Transcript processing has no native step yet (below).
+
+- Expiry controls. `NATIVE_STEPS` (`crates/gdaemon/src/periodic/natives.rs`)
+  registers five steps of the `session-expire` group: `idle-inactive-sessions`,
+  `expire-orphaned-handoffs`, `expire-stale-sessions`, `expire-empty-sessions` and
+  `prune-empty-sessions`. Each is gated on family `sessions` and cut `CP-WAVE2-CUT`,
+  and is hub-only. They bind as one cohort: they bind together when the `sessions`
+  backend resolves Native in this process, the lease has the family context and each
+  step's pool builds. Otherwise all five stay in the group's Python segment. There is
+  no runtime switch. Each run reads `session_lifecycle.active_session_pause_minutes`
+  and `session_lifecycle.stale_session_timeout_hours` from the current configuration
+  epoch, falling back to Python's defaults of 30 minutes and 24 hours. Status changes
+  go where the family's do: session events, plus the status worker when the daemon
+  binds one.
+- Single owner. Each step writes through its own pool under the lease's write fence,
+  so a replaced lease commits nothing, and a cancelled run commits nothing.
+- Foreign steps. The group's other steps stay Python ops in Python's order, between
+  and after the native ones: `compact-workflow-prune`, `expired-session-state`,
+  `retire-hook-effects`, `prune-startup-marks` and `prune-thread-hosts`. The native
+  `expired-session-variables` step is built but never bound, because Python's
+  `expired-session-state` runs the same delete together with the pending-interaction
+  update its owners hold.
+- Transcript processing. The `session-process` group has no native registration yet,
+  so Python's `transcript-processing` op stays its owner. The live message processor
+  is built dormant: no composition constructs it.
+- Placement. Only a hub or standalone lease can bind the expiry steps, and only under
+  the conditions above: `sessions` resolves Native, the lease has the family context
+  and the whole cohort builds. A node lease never binds them, and its worker's
+  hub-only rule keeps the pass off the node, so the hub expires every session,
+  including those of remote machines.
+- Activation and recovery. The steps take ownership only through the `sessions`
+  activation commit's compiled default, delivered by `gobby cutover`. A cutover that
+  goes wrong is fixed forward (ruling 36 in `docs/port/rulings.md`); no rollback is
+  prepared or rehearsed. A restore of a retained generation is an unrehearsed recovery
+  that runs only on Josh's word. Python owns the pass again from the next lease only
+  if the restored generation's compiled default elects Python for `sessions`. The rows
+  the native steps write stay readable by Python, so such a restore needs no data
+  change. The remaining activation conditions are recorded in `docs/port/record.md`.
