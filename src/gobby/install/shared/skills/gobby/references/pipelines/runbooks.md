@@ -37,18 +37,18 @@ launches only the missing seats into the one Support tab.
 
 ## DevTeam
 
-Run the single dev-team pipeline for either a task or epic with task, workspace
-and report_to. Seat models come from the project policy's `agent_model_defaults`
+Run the single dev-team pipeline for either a task or epic with task, workspace,
+project_path (the main checkout) and report_to. Seat models come from the project policy's `agent_model_defaults`
 map, or from each definition, unless a `<seat>_model` input overrides them. It launches developer,
-code-reviewer and dev-team-lead in Dev Team - #N. The pair uses the registered
-task tree; the lead stays in main. admit_team chooses single-task or epic mode.
+code-reviewer and dev-team-lead in Dev Team - #N. The pair uses the task's
+registered tree, read with gobby-worktrees:get_worktree_by_task or created with
+gobby-worktrees:create_worktree when none is linked; the lead stays in main.
 The bundled file is dev-team.yaml; there is no separate epic pipeline.
 
-claim_flow is declared in the pipeline and applied atomically by record_attestation:
-implement requires test-before, implementation and test-after; review requires
-independent-review and validation; a rejection returns
-the claim to implement; completed review moves it to the lead's validate stage.
-Each stage validates against task.validation_criteria with stage and a per-criterion
+The developer holds the claim through implementation (test-before, implementation
+and test-after) and review (independent-review and validation); a rejected review
+leaves it there. After review approval the lead takes the claim with
+hand_off_task_claim and hands it back for a fix. Each stage validates against task.validation_criteria with stage and a per-criterion
 [{criterion, met, how}] list. Results follow each kind's allowed_results and guidance.
 
 The lead checks attestations and security, lands, validates the integrated SHA
@@ -57,23 +57,22 @@ merge into the integration branch, close or delete worktrees. When the lead asks
 a developer merges the base into its own tree under its claim. The lead deletes only clean merged worktrees
 after associated seats end, without force. Superseded evidence remains in history.
 
-For an epic retain the primary pair and shared tree; the lead schedules ready
-leaves and parallel child teams through the same pipeline using parent_team_id.
-An epic has one lead. A run with parent_team_id launches developer and reviewer
-seats in its child tree but no lead: the guard maps its dev-team-lead seat to the
-epic team's live lead, connect-epic-lead messages that lead the child's team, tree
-and seats, and at validate the daemon hands the epic lead the leaf's claim. The
-epic lead lands the leaf into the epic branch under clean-tree coordination,
-validates, closes it and removes the clean child tree. Once every descendant is
-closed, an epic team seat may claim the epic root for final validation. The lead's named
+For an epic retain the primary pair and shared tree; the lead assigns ready
+leaves to that pair one at a time and launches no pipeline. An epic has one lead.
+For parallel leaves the lead asks its report_to, which may run dev-team per leaf
+with seats=developer,code-reviewer and the lead as report_to; that run's new tree
+is cut from the main checkout, not the epic branch. The lead takes each leaf's
+claim after review approval, lands the leaf under clean-tree coordination,
+validates, closes it and removes any clean per-leaf tree. Once every descendant
+is closed, the lead may claim the epic root for final validation. The lead's named
 integration-leaf step provides a claimable task for implementation repairs and
 final integration checks; the developer holding that leaf performs base merges
 under its claim. Final review is independent
 of all descendant code/test authors and binds the candidate and subtree_revision.
 
-Relaunch missing seats with seats and team_id, the original admission execution,
-preserving the task, tree and provider/model/effort defaults. Never duplicate a live
-team. Report through the configured report target and use durable waits.
+Relaunch only missing seats with seats, preserving the task, tree and
+provider/model/effort defaults; a rerun launches every requested seat, so never
+request a seat that is still live. Report through the configured report target and use durable waits.
 
 ## Planning
 
@@ -92,14 +91,8 @@ its seats work in the main checkout with no branch or worktree. The operator lau
 
 ## Guard, restart and stop
 
-The first step, `gobby-agents:check_runbook_seats(workspace, requested,
-catalogue)`, refuses a bad seat name, another live execution of the same
-runbook in the same project, workspace and machine (with a `task` input, only
-one for the same task, so teams for different tasks launch in parallel), a
-missing or disabled seat agent definition, a missing `report_to` where the
-runbook requires one, and any
-failed or truncated lookup. It checks no capacity and no title. Each later seat
-step is one placed `spawn_agent` call with `reserved_run_id: ${{ invocation_id }}`;
+A runbook runs no seat guard and checks no capacity and no title: it launches
+the seats its caller requests. Each seat step is one placed `spawn_agent` call with `reserved_run_id: ${{ invocation_id }}`;
 its output carries `run_id` and `pane_ref`. Seats are identified by
 `project#session_ref`, and titles never refuse a launch. Do not call
 `wait_for_agent` on a standing seat.
@@ -120,6 +113,6 @@ not reach seats once the pipeline child has ended.
 Guides: [runbooks](../../../../../../../../docs/guides/runbooks.md) and
 [pipelines](../../../../../../../../docs/guides/pipelines.md#runbooks).
 
-_Version: 7.0.0_
+_Version: 8.0.0_
 
 _Last verified: 2026-11-05_

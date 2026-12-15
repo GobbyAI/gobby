@@ -1,4 +1,4 @@
-version: "2.1.0"
+version: "3.0.0"
 tags: [skill-discovery, context, gobby, runbook]
 
 rules:
@@ -39,7 +39,7 @@ rules:
       )
       and not (
         event.data.get('mcp_server') == 'gobby-tasks'
-        and event.data.get('mcp_tool') in ['get_task', 'team_progress']
+        and event.data.get('mcp_tool') == 'get_task'
       )
       and event.data.get('mcp_server') != 'gobby-results'
     effects:
@@ -82,7 +82,7 @@ rules:
       )
       and not (
         event.data.get('mcp_server') == 'gobby-tasks'
-        and event.data.get('mcp_tool') in ['get_task', 'team_progress']
+        and event.data.get('mcp_tool') == 'get_task'
       )
       and event.data.get('mcp_server') != 'gobby-results'
     effects:
