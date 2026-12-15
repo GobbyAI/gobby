@@ -19,13 +19,16 @@ use gobby_ingress::{
     seams::HookHandlers,
     sessions::{
         activation::DeferredMaterialization,
-        coordinator::SessionCoordinator,
+        coordinator::{LiveTranscript, SessionCoordinator, TranscriptRegistration},
         lookup::TerminalChecks,
         preparation::{CoordinatedPreparation, PreparationOwner},
         refs::SessionRefResolver,
     },
 };
-use gobby_sessions::hook_rows::HookRows;
+use gobby_sessions::{
+    hook_rows::{HookList, HookRows},
+    processor::Processor,
+};
 use gobby_workflows::{
     engine::driver::{DriverError, PassProject, RuleDriver},
     event::{HookEvent, HookEventType, HookResponse},
@@ -61,6 +64,21 @@ pub struct HookDispatchComposition<'a> {
 }
 
 impl HookDispatchComposition<'_> {
+    /// Restore transcript registrations for the dormant manager's processor.
+    pub async fn initialize(&self, processor: Option<&Processor>) -> usize {
+        let registration = processor.map(|processor| HubTranscriptRegistration {
+            rows: self.rows,
+            machine: self.hub_machine,
+            processor,
+        });
+        let owner = registration
+            .as_ref()
+            .map(|owner| owner as &dyn TranscriptRegistration);
+        self.coordinator
+            .initialize(owner, &self.hub_machine.to_string())
+            .await
+    }
+
     /// Dispatch through the scoped owners and the caller's rule driver.
     pub fn dispatch<'a>(
         &'a self,
@@ -165,6 +183,59 @@ impl HookDispatchComposition<'_> {
             return Err(DispatchError::CallerScopeRefused);
         }
         Ok(())
+    }
+}
+
+struct HubTranscriptRegistration<'a> {
+    rows: &'a HookRows<'a>,
+    machine: Uuid,
+    processor: &'a Processor,
+}
+
+impl TranscriptRegistration for HubTranscriptRegistration<'_> {
+    fn list_live<'a>(
+        &'a self,
+        statuses: &'a [&'a str],
+        limit: usize,
+    ) -> BoxFut<'a, Result<Vec<LiveTranscript>, DispatchError>> {
+        Box::pin(async move {
+            let limit = i64::try_from(limit).map_err(|_| DispatchError::SeamUnavailable)?;
+            let rows = self
+                .rows
+                .list(HookList {
+                    statuses: Some(statuses),
+                    limit: Some(limit),
+                    machine_id: Some(self.machine),
+                    ..HookList::default()
+                })
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| LiveTranscript {
+                    id: row.id.to_string(),
+                    machine_id: Some(row.machine_id.to_string()),
+                    path: row.transcript_path,
+                    source: Some(row.source),
+                })
+                .collect())
+        })
+    }
+
+    fn register_transcript<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+        source: &'a str,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            let session =
+                Uuid::try_parse(session_id).map_err(|_| DispatchError::SeamUnavailable)?;
+            self.processor
+                .register(session, Path::new(path), source)
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)
+        })
     }
 }
 

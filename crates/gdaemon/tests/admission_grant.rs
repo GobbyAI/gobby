@@ -2008,16 +2008,28 @@ fn voice_and_code_index_bind_the_grant_class() {
             "invalidate_projection",
         ),
     ];
-    let voice = [GrantRequirement {
-        method: Method::GET,
-        path: "/api/voice/status",
-        effectful: false,
-        required: RequiredCapability {
-            name: "audio_transcribe",
-            mode: None,
-            operation: None,
+    let voice = [
+        GrantRequirement {
+            method: Method::GET,
+            path: "/api/voice/status",
+            effectful: false,
+            required: RequiredCapability {
+                name: "audio_transcribe",
+                mode: None,
+                operation: None,
+            },
         },
-    }];
+        GrantRequirement {
+            method: Method::POST,
+            path: "/api/voice/transcribe",
+            effectful: true,
+            required: RequiredCapability {
+                name: "audio_transcribe",
+                mode: Some("daemon"),
+                operation: None,
+            },
+        },
+    ];
     for family in families.iter().chain(&surfaces()).chain(FAMILIES) {
         let expected: &[GrantRequirement] = match family.name() {
             "voice" => &voice,

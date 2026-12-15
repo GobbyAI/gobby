@@ -79,6 +79,8 @@ struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
     stall_receipt_settlement: AtomicBool,
+    rule_error: Mutex<Option<DriverError>>,
+    webhook_response: Mutex<Option<HookResponse>>,
     steps: Mutex<Vec<ReplayStep>>,
 }
 
@@ -86,9 +88,12 @@ struct ReplayPorts {
 enum ReplayStep {
     ReceiptSettlement,
     Pass(HookEventType),
+    RuleError(HookEventType, DriverError),
+    BlockingWebhook(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
     Broadcast(HookEventType),
+    WebhookDispatch(HookDecision, Option<String>),
 }
 
 impl DriverLifecycle for ReplayPorts {
@@ -102,6 +107,13 @@ impl DriverLifecycle for ReplayPorts {
             assert_eq!(context.project, PassProject::Project(PROJECT));
             self.passes.fetch_add(1, Ordering::Relaxed);
             let kind = context.event.event_type;
+            if let Some(error) = *self.rule_error.lock().unwrap() {
+                self.steps
+                    .lock()
+                    .unwrap()
+                    .push(ReplayStep::RuleError(kind, error));
+                return Err(error);
+            }
             let triggers: &[RuleTriggerEvent] = match kind {
                 HookEventType::BeforeTool => &[RuleTriggerEvent::BeforeTool],
                 HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
@@ -124,7 +136,8 @@ impl DriverLifecycle for ReplayPorts {
                     PassMode::Full,
                 )
                 .await?;
-            if kind != HookEventType::BeforeTool {
+            if kind != HookEventType::BeforeTool || self.webhook_response.lock().unwrap().is_some()
+            {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
             Ok(DriverOutcome {
@@ -145,6 +158,7 @@ impl HookHandlers for ReplayPorts {
             kind,
             HookEventType::BeforeTool
                 | HookEventType::Stop
+                | HookEventType::StopFailure
                 | HookEventType::SessionEnd
                 | HookEventType::AfterAgent
                 | HookEventType::PostCompact
@@ -372,17 +386,30 @@ impl ResponseObservers for ReplayPorts {
 impl Webhooks for ReplayPorts {
     fn blocking<'a>(
         &'a self,
-        _: &'a HookEvent,
+        event: &'a HookEvent,
         _: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async { Ok(None) })
+        let response = self.webhook_response.lock().unwrap().clone();
+        if response.is_some() || self.rule_error.lock().unwrap().is_some() {
+            self.steps
+                .lock()
+                .unwrap()
+                .push(ReplayStep::BlockingWebhook(event.event_type));
+        }
+        Box::pin(async move { Ok(response) })
     }
 
     fn dispatch<'a>(
         &'a self,
         _: &'a HookEvent,
-        _: &'a HookResponse,
+        response: &'a HookResponse,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
+        if self.webhook_response.lock().unwrap().is_some() {
+            self.steps.lock().unwrap().push(ReplayStep::WebhookDispatch(
+                response.decision,
+                response.reason.clone(),
+            ));
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -519,10 +546,10 @@ async fn dispatch_with_deadline(
         .await
 }
 
-fn with_replay(
+fn with_replay<T>(
     row: &Value,
-    replay: impl AsyncFnOnce(&HookDispatchComposition<'_>, &ReplayPorts, &Path) -> Result<()>,
-) -> Result<()> {
+    replay: impl AsyncFnOnce(&HookDispatchComposition<'_>, &ReplayPorts, &Path) -> Result<T>,
+) -> Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
     anyhow::ensure!(
@@ -646,6 +673,75 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
 }
 
 #[test]
+fn dormant_dispatch_replays_the_recorded_blocking_webhook_deny() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/edge.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-blocking-webhook-denies-tool")?;
+    let reply = &row["webhook"]["reply"]["json"];
+    let decision = reply["decision"]
+        .as_str()
+        .and_then(HookDecision::from_wire)
+        .context("recorded webhook decision")?;
+    let reason = reply["reason"]
+        .as_str()
+        .context("recorded webhook reason")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let kind = HookEventType::BeforeTool;
+        *fixture.webhook_response.lock().unwrap() = Some(HookResponse {
+            decision,
+            reason: Some(reason.to_owned()),
+            ..Default::default()
+        });
+        let mut blocked = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let response = dispatch(composition, &mut manager, &mut blocked).await?;
+        assert_eq!(response.decision, HookDecision::Block);
+        assert_eq!(response.reason.as_deref(), Some(reason));
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            std::mem::take(&mut *fixture.steps.lock().unwrap()),
+            [
+                ReplayStep::ReceiptSettlement,
+                ReplayStep::Pass(kind),
+                ReplayStep::BlockingWebhook(kind),
+                ReplayStep::Broadcast(kind),
+                ReplayStep::WebhookDispatch(HookDecision::Block, Some(reason.to_owned())),
+            ],
+        );
+
+        let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+        let hook = row["hook_type"].as_str().context("recorded hook type")?;
+        let output = ClaudeAdapter::new(hook, EpochScope::Local, &mut reads)
+            .translate_from_hook_response(response)
+            .map_err(|error| anyhow::anyhow!("render recorded webhook denial: {error}"))?;
+        assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+
+        *fixture.webhook_response.lock().unwrap() = None;
+        let mut payload = row["payload"].clone();
+        payload["tool_use_id"] = json!("toolu_webhook_allow_control");
+        let mut allowed = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
+        assert_eq!(
+            dispatch(composition, &mut manager, &mut allowed)
+                .await?
+                .decision,
+            HookDecision::Allow
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *fixture.steps.lock().unwrap(),
+            [ReplayStep::ReceiptSettlement, ReplayStep::Broadcast(kind)],
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn dormant_before_tool_deadline_covers_session_preparation() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -707,11 +803,118 @@ fn dormant_before_tool_deadline_covers_session_preparation() -> Result<()> {
 }
 
 #[test]
-fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()> {
+fn dormant_claude_before_tool_propagates_rule_deadline() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/contracts/pipeline/cases/handlers.json"
+        "/../../tests/contracts/pipeline/cases/edge.json"
     )))?;
+    let row = recorded_case(&corpus, "claude-rule-block-short-circuits-handler")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let mut payload = row["payload"].clone();
+        payload["tool_input"]["command"] = json!("pwd");
+        payload["tool_use_id"] = json!("toolu_rule_deadline");
+        let mut event = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
+        let error = DriverError::DeadlineExceeded;
+        *fixture.rule_error.lock().unwrap() = Some(error);
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut event).await,
+            Err(DispatchError::Rule(DriverError::DeadlineExceeded))
+        ));
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            *fixture.steps.lock().unwrap(),
+            [
+                ReplayStep::ReceiptSettlement,
+                ReplayStep::RuleError(HookEventType::BeforeTool, error),
+            ],
+        );
+        Ok(())
+    })
+}
+
+fn claude_handler_corpus() -> Result<Value> {
+    Ok(serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?)
+}
+
+fn replay_claude_stop_rule_deadline(row: &Value, kind: HookEventType) -> Result<Value> {
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let mut event = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        assert_eq!(event.event_type, kind);
+        *fixture.rule_error.lock().unwrap() = Some(DriverError::DeadlineExceeded);
+        let response = dispatch(composition, &mut manager, &mut event)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{kind:?} must continue after a rule deadline: {error:?}")
+            });
+        assert_eq!(
+            *fixture.steps.lock().unwrap(),
+            [
+                ReplayStep::RuleError(kind, DriverError::DeadlineExceeded),
+                ReplayStep::BlockingWebhook(kind),
+                ReplayStep::EventHandler(kind),
+                ReplayStep::Broadcast(kind),
+            ],
+        );
+
+        let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+        let hook = row["hook_type"].as_str().context("recorded hook type")?;
+        let output = ClaudeAdapter::new(hook, EpochScope::Local, &mut reads)
+            .translate_from_hook_response(response)
+            .map_err(|error| anyhow::anyhow!("render {kind:?} Claude response: {error}"))?;
+        Ok(Value::Object(output))
+    })
+}
+
+#[test]
+fn dormant_claude_stop_continues_after_rule_deadline() -> Result<()> {
+    let corpus = claude_handler_corpus()?;
+    let row = recorded_case(&corpus, "claude-stop")?;
+    let output = replay_claude_stop_rule_deadline(row, HookEventType::Stop)?;
+    assert_eq!(output, row["expect"]["native_output"]);
+    Ok(())
+}
+
+#[test]
+fn dormant_claude_stop_failure_continues_after_rule_deadline() -> Result<()> {
+    let corpus = claude_handler_corpus()?;
+    let row = recorded_case(&corpus, "claude-stop-failure")?;
+    let output = replay_claude_stop_rule_deadline(row, HookEventType::StopFailure)?;
+    assert_eq!(output, row["expect"]["native_output"]);
+    Ok(())
+}
+
+#[test]
+fn dormant_claude_stop_propagates_other_driver_errors() -> Result<()> {
+    let corpus = claude_handler_corpus()?;
+    let row = recorded_case(&corpus, "claude-stop")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let mut event = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let error = DriverError::DefinitionsUnavailable;
+        *fixture.rule_error.lock().unwrap() = Some(error);
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut event).await,
+            Err(DispatchError::Rule(DriverError::DefinitionsUnavailable))
+        ));
+        assert_eq!(
+            *fixture.steps.lock().unwrap(),
+            [ReplayStep::RuleError(HookEventType::Stop, error)],
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()> {
+    let corpus = claude_handler_corpus()?;
     let stop = recorded_case(&corpus, "claude-stop")?;
     let end = recorded_case(&corpus, "claude-session-end")?;
     assert_eq!(stop["payload"]["session_id"], end["payload"]["session_id"]);
