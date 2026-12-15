@@ -1,7 +1,9 @@
 //! Speech-to-text engine contract for the Voice family.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use gobby_core::child::{LookupMode, resolve_executable};
 use gobby_core::route_family::BoxFut;
 
 /// The operation an engine performs on the input speech.
@@ -83,7 +85,35 @@ pub trait SttEngine: Send + Sync {
 /// Construct the local Whisper engine from the daemon home and its startup PATH snapshot.
 pub fn whisper_engine(
     _home: &Path,
-    _search_path: &[PathBuf],
+    search_path: &[PathBuf],
 ) -> Result<Box<dyn SttEngine>, SttError> {
-    Err(SttError::Unavailable)
+    if !cfg!(unix) {
+        return Err(SttError::Unavailable);
+    }
+    let search_path = std::env::join_paths(search_path).map_err(|_| SttError::Unavailable)?;
+    Ok(Box::new(WhisperReadiness { search_path }))
+}
+
+struct WhisperReadiness {
+    search_path: OsString,
+}
+
+impl SttEngine for WhisperReadiness {
+    fn is_available(&self) -> bool {
+        // AbsolutePathOnly ignores the cwd and skips relative and empty PATH entries.
+        resolve_executable(
+            OsStr::new("ffmpeg"),
+            Path::new(""),
+            Some(&self.search_path),
+            LookupMode::AbsolutePathOnly,
+        )
+        .is_some()
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        _request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        Box::pin(async { Err(SttError::Unavailable) })
+    }
 }
