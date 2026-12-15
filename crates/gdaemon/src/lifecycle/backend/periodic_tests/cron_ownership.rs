@@ -235,3 +235,6 @@ async fn manual_case(hub: &Hub) -> Result<()> {
 
 #[path = "cron_ownership/due_direct.rs"]
 mod due_direct;
+
+#[path = "cron_ownership/lease_takeover.rs"]
+mod lease_takeover;
