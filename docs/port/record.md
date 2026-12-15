@@ -7995,6 +7995,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 <!-- gport:kept found:AI-2 -->
 - The gcore Qdrant redirect pair (262c5e25ee, bc5a19af4d, task #26160) remains with AI-2 and lands with task #25988; coordinator ruling 55bcc46e excluded it from the separate redirect car because CIX-1 does not require it and its tests depend on the AI-2 alias API.
+- **Shared embedding serving slot** (#25988, dormant cutover). Normal owner retirement used whole-slot disposal, which prevented the successor from serving. The successor test at `841a2663be7609fbf568653e1d910947a2a0e326` failed with `StaleRetarget` in order 2669. The repair at `60ea11c986ecc936b05dab562bdb2135eacf5630` scopes retirement to the owner and fences rejected matching unpublished candidates. Order 2682 passed all 12 isolated tests and strict Clippy. Static and security review receipts are `395c9acc` and `33566679`. The repair landed at `949b19c4981b454ab7af38fb0f953e7a4566146f`.
+- **Shared-slot activation conditions** (#25988). Only the trusted supervisor may claim a serving owner. Candidate leases stay private to their owner until publication. Acknowledgement writes retain the immutable pool fence for the supervisor lifetime.
 <!-- gport:end found:AI-2 -->
 
 ### OBS
