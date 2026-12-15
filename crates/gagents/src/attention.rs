@@ -13,6 +13,10 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+mod roster;
+
+pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionState {
     pub entry_id: String,
