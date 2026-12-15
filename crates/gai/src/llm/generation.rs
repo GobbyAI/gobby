@@ -105,6 +105,24 @@ pub enum GenerationError {
     Failed(String),
 }
 
+/// The kind of a valid structured reply that is not a JSON object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonReplyKind {
+    Array,
+    String,
+    Boolean,
+    Integer,
+    Float,
+    Null,
+}
+
+/// A structured reply with only its kind retained when it is not an object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonGenerationOutcome {
+    Object(Map<String, Value>),
+    NonObject(JsonReplyKind),
+}
+
 /// A positive, representable budget in seconds.
 pub(super) fn budget(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
@@ -206,6 +224,16 @@ impl TextGenerationService {
             })
         })
         .await
+    }
+
+    /// Generate a structured JSON outcome through a configured OpenAI-compatible endpoint.
+    pub async fn generate_json_outcome(
+        &self,
+        request: TextGenerationRequest,
+    ) -> Result<JsonGenerationOutcome, GenerationError> {
+        self.generate_json(request)
+            .await
+            .map(JsonGenerationOutcome::Object)
     }
 
     /// `_generate_result` (_text_generation_service.py:375-407) with the candidate loop of
