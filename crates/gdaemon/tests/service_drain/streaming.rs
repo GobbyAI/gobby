@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Drain, Leg, assert_clean, case, start, test_hub, wait_until};
+use super::{Drain, assert_clean, case, start, test_hub, wait_until};
 
 /// The archive's size: random content, so it streams as large as it is.
 const MEBIBYTES: usize = 64;
@@ -99,9 +99,9 @@ fn a_streaming_response_cut_by_the_stop_is_not_sent_again_after_the_relaunch() {
         json!({"requests": SUFFIX}),
     );
     streaming["seed"]["transcripts"] = json!([{"session": "reader", "mebibytes": MEBIBYTES}]);
-    let mut drain = start(&streaming, Leg::Rust).expect("start");
+    let mut drain = start(&streaming).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
         failures.extend(drain.teardown());
         return assert_clean(&failures);
@@ -140,7 +140,7 @@ fn a_streaming_response_cut_by_the_stop_is_not_sent_again_after_the_relaunch() {
     }
     if let Err(error) = drain.daemon.relaunch() {
         failures.push(format!("relaunch: {error}"));
-    } else if let Err(failure) = drain.wait_served(Leg::Rust) {
+    } else if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     }
     // A replay would arrive after the relaunch serves; watch for it, then count.

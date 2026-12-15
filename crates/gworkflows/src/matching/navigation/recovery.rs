@@ -1,6 +1,9 @@
 //! Path- and operation-scoped filesystem fallback for indexed navigation
 //! (`code_navigation_recovery.py:96-152,155-624`).
 
+mod outcome;
+pub(crate) use outcome::annotate_navigation_outcome;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -10,7 +13,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_core::git_child::GitExit;
-use gobby_core::tool_outcomes::tool_outcome_from_data;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -19,7 +21,6 @@ use crate::normalize::path_scope::{
     code_navigation_may_touch_project, current_project_root, current_tool_cwd,
     shares_git_repository,
 };
-use crate::normalize::pyre::{py_splitlines, py_strip};
 use crate::normalize::segments::truthy;
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend, PathKind};
 
@@ -41,14 +42,6 @@ const INDEX_EXCLUDED_DIRS: [&str; 16] = [
     ".nuxt",
     "coverage",
     ".cache",
-];
-const OUTPUT_TEXT_FIELDS: [&str; 6] = [
-    "output",
-    "stdout",
-    "stderr",
-    "output_for_prompt",
-    "error",
-    "message",
 ];
 /// The bytes of a whole-file read that may be scanned to prove it short.
 pub(crate) const LINE_COUNT_SCAN_LIMIT: usize = 262_144;
@@ -403,110 +396,6 @@ pub(crate) fn local_line_count(
 
 fn newlines(data: &[u8]) -> u64 {
     data.iter().filter(|&&byte| byte == b'\n').count() as u64
-}
-
-/// Record gcode attempts, verified results, and the scopes that fail open.
-///
-/// An attempted scope stays open until verified gcode output arrives, and a reported
-/// failure opens its scope for the turn. Typed outages and a successful navigation that
-/// shows no covering symbol open scope only for output that only gcode printed, which
-/// needs `parse_shell_command`; until its port lands no output qualifies (coordinator
-/// ruling 81e0482e, recorded in `docs/port/record.md`).
-pub(crate) fn annotate_navigation_outcome(data: &mut Map<String, Value>) {
-    for field in [
-        "canonical_code_index_attempts",
-        "canonical_code_index_verified",
-        "canonical_code_index_recovery",
-    ] {
-        data.remove(field);
-    }
-    let attempts: Vec<Value> = match data.get("canonical_code_navigation_segments") {
-        Some(Value::Array(segments)) => segments
-            .iter()
-            .filter(|segment| {
-                segment
-                    .get("canonical_code_index_navigation")
-                    .is_some_and(truthy)
-                    && segment.get("canonical_file_paths").is_some_and(truthy)
-            })
-            .map(scope)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if attempts.is_empty() {
-        return;
-    }
-    let text = output_text(data);
-    let codes = gcode_error_codes(&text);
-    let failed = !codes.is_empty()
-        || tool_outcome_from_data(&Value::Object(data.clone())).succeeded() == Some(false);
-    let recovery = if failed { attempts.clone() } else { Vec::new() };
-    let verified = if failed || py_strip(&text).is_empty() {
-        Vec::new()
-    } else {
-        attempts.clone()
-    };
-    data.insert(
-        "canonical_code_index_attempts".into(),
-        Value::Array(attempts),
-    );
-    data.insert(
-        "canonical_code_index_verified".into(),
-        Value::Array(verified),
-    );
-    data.insert(
-        "canonical_code_index_recovery".into(),
-        Value::Array(recovery),
-    );
-}
-
-fn scope(segment: &Value) -> Value {
-    let action = if segment.get("canonical_code_index_command") == Some(&json!("gcode tree")) {
-        json!("enumerate")
-    } else {
-        segment
-            .get("canonical_code_navigation_action")
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    let paths = segment
-        .get("canonical_file_paths")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    json!({"action": action, "paths": paths})
-}
-
-/// Shell output from every provider carrier, joined into gcode's line contract.
-fn output_text(data: &Map<String, Value>) -> String {
-    let mut texts = Vec::new();
-    for field in ["tool_output", "error", "error_details"] {
-        match data.get(field) {
-            Some(Value::String(text)) => texts.push(text.clone()),
-            Some(value) if is_gcode_error(value) => texts.push(value.to_string()),
-            Some(Value::Object(fields)) => texts.extend(
-                OUTPUT_TEXT_FIELDS
-                    .iter()
-                    .filter_map(|name| fields.get(*name)?.as_str().map(str::to_owned)),
-            ),
-            _ => {}
-        }
-    }
-    texts.join("\n")
-}
-
-fn is_gcode_error(payload: &Value) -> bool {
-    payload.get("error").is_some_and(Value::is_string)
-        && payload.get("message").is_some_and(Value::is_string)
-}
-
-/// Error codes from gcode's one-line JSON failure contract.
-fn gcode_error_codes(text: &str) -> Vec<String> {
-    py_splitlines(text)
-        .into_iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(is_gcode_error)
-        .filter_map(|payload| payload["error"].as_str().map(str::to_owned))
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,9 +1,14 @@
 """Fail-closed worker handoff when the native owner checked bundled content."""
 
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from gobby.runner_init import StartRefusal
+from gobby.sync.integrity import dirty_bundled_content_refusal
 from gobby.worker.facade import WorkerFacade
+from gobby.worker.gate import should_check_bundled_content
 from gobby.worker.ops import OPS
 from gobby.worker.phase_ids import InitPhase
 from tests.worker.test_worker_protocol import (
@@ -77,6 +82,60 @@ async def test_content_refusal_default_still_refuses_dirty_checkout(
     reply = await send(facade, envelope("initialize", {"phase": "content_refusal", **(body or {})}))
     assert reply.get("result", {}).get("status") == "refused", reply
     assert reply["result"]["message"] == "synthetic dirty checkout"
+
+
+async def test_native_content_owner_keeps_worker_boot_unrefused_with_dirty_templates(
+    tmp_path: Path,
+) -> None:
+    git_config = [
+        "git",
+        "-c",
+        "user.name=Gobby Tests",
+        "-c",
+        "user.email=tests@gobby.local",
+        "-c",
+        f"core.hooksPath={tmp_path / 'no-hooks'}",
+    ]
+    subprocess.run([*git_config, "init", "-q"], cwd=tmp_path, check=True, timeout=10)
+    subprocess.run(
+        [*git_config, "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+    dirty = tmp_path / "shared" / "workflows" / "pipelines" / "fixture.yaml"
+    dirty.parent.mkdir(parents=True)
+    dirty.write_text("name: fixture\n", encoding="utf-8")
+
+    async def check_checkout() -> None:
+        if should_check_bundled_content() and (
+            refusal := dirty_bundled_content_refusal(tmp_path, environ={})
+        ):
+            raise StartRefusal(refusal)
+
+    def worker() -> WorkerFacade:
+        return WorkerFacade(
+            credential=CREDENTIAL,
+            ops=OPS,
+            create=fake_create({InitPhase.CONTENT_REFUSAL: check_checkout}),
+        )
+
+    python_owner = worker()
+    await bind_worker(python_owner)
+    refused = await send(python_owner, initialize_bytes("content_refusal"))
+    assert refused["result"]["status"] == "refused", refused
+    assert "untracked: shared/workflows/pipelines/fixture.yaml" in refused["result"]["message"]
+
+    native_owner = worker()
+    await bind_worker(native_owner)
+    content = (
+        {"phase": "content_refusal", "check_bundled_content": False},
+        {"phase": "startup_content", "sync_bundled": False},
+        *({"phase": phase} for phase in PHASES[3:]),
+    )
+    for body in content:
+        ready = await send(native_owner, envelope("initialize", body))
+        assert ready["result"]["status"] == "ready", ready
 
 
 async def test_failed_content_refusal_does_not_record_a_skipped_check() -> None:

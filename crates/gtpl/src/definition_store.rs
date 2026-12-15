@@ -264,7 +264,17 @@ pub async fn read_effective_agent_definition(
     name: &str,
     verified_project_id: &str,
 ) -> Result<Option<EffectiveAgentDefinition>, ReadFailed> {
-    Ok(get_by_name(pool, name, Some(verified_project_id))
+    read_named_agent_definition(pool, name, Some(verified_project_id)).await
+}
+
+/// The live row `name` resolves to (`AgentDefinitionManager.get_by_name`): the row in
+/// `project_id` shadows the global one, and with no project only the global row counts.
+pub async fn read_named_agent_definition(
+    pool: &Pool,
+    name: &str,
+    project_id: Option<&str>,
+) -> Result<Option<EffectiveAgentDefinition>, ReadFailed> {
+    Ok(get_by_name(pool, name, project_id)
         .await?
         .map(|row| EffectiveAgentDefinition {
             identity: AgentDefinitionIdentity {

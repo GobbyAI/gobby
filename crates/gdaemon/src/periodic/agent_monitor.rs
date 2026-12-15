@@ -29,6 +29,7 @@ impl NativeStep for Reclassify {
                 ok: false,
                 error: Some("agent reclassification requires a worker exchange".to_owned()),
                 next_delay: None,
+                count: None,
             }
         })
     }

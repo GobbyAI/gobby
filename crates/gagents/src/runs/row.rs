@@ -1,10 +1,30 @@
 //! The `agent_runs` row, field for field as `src/gobby/storage/agents/_models.py::AgentRun`
-//! stores it. Derived values and HTTP projections belong to the row's readers. Stored
-//! spellings and their fallible decode arrive with the row read.
+//! stores it. Derived values and HTTP projections belong to the row's readers.
 
 use std::time::SystemTime;
 
 use uuid::Uuid;
+
+macro_rules! stored_spellings {
+    ($kind:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $kind {
+            /// The exact spelling stored in the hub.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+
+            /// Read a stored spelling, returning `None` for unknown text.
+            pub fn parse(text: &str) -> Option<Self> {
+                match text {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
 
 /// `AgentRunStatus` in `src/gobby/storage/agents/_constants.py`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +38,16 @@ pub enum RunStatus {
     Cancelled,
 }
 
+stored_spellings!(RunStatus {
+    Queued => "queued",
+    Pending => "pending",
+    Running => "running",
+    Success => "success",
+    Error => "error",
+    Timeout => "timeout",
+    Cancelled => "cancelled",
+});
+
 /// `TerminalAction` in `src/gobby/storage/agents/_constants.py`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -26,6 +56,13 @@ pub enum TerminalAction {
     Timeout,
     Cancel,
 }
+
+stored_spellings!(TerminalAction {
+    Complete => "complete",
+    Fail => "fail",
+    Timeout => "timeout",
+    Cancel => "cancel",
+});
 
 /// One `agent_runs` row.
 ///
@@ -54,7 +91,9 @@ pub struct AgentRunRow {
     pub reasoning_message: Option<String>,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// The stored tool-call count, or zero when absent.
     pub tool_calls_count: i64,
+    /// The stored turn count, or zero when absent.
     pub turns_used: i64,
     pub started_at: Option<SystemTime>,
     pub completed_at: Option<SystemTime>,
@@ -73,8 +112,4 @@ pub struct AgentRunRow {
     pub pending_terminal_action: Option<TerminalAction>,
     pub pending_terminal_reason: Option<String>,
     pub termination_requested_at: Option<SystemTime>,
-    pub child_status: Option<String>,
-    pub wait_kind: Option<String>,
-    pub blocked_on_parent: Option<bool>,
-    pub last_progress_at: Option<SystemTime>,
 }

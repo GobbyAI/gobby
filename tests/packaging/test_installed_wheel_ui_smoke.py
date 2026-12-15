@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -13,8 +14,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
+
+from gobby.utils.native_bin import native_bin_name
+from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 
 # Evaluated before fixture setup, unlike a skip inside the test body: the shared
 # Postgres fixtures migrate a worker schema through gdaemon, so an opted-out run
@@ -79,43 +85,26 @@ def _venv_python(venv: Path) -> Path:
     return venv / "bin" / "python"
 
 
-def _bind_high_port_socket(attempts: int = 100) -> socket.socket:
-    last_error: OSError | None = None
-    for _ in range(attempts):
-        port = 49152 + secrets.randbelow(65535 - 49152)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(("127.0.0.1", port))
-            sock.listen(1)
-        except OSError as exc:
-            sock.close()
-            last_error = exc
-            logger.debug("Failed to bind candidate smoke-test port %s: %s", port, exc)
-            continue
-        return sock
-    raise RuntimeError(
-        f"could not allocate a high-numbered local port after {attempts} attempts; "
-        f"last error: {last_error}"
-    )
-
-
-def _allocate_high_port() -> int:
-    with _bind_high_port_socket() as sock:
-        return int(sock.getsockname()[1])
-
-
 def _allocate_distinct_high_ports() -> tuple[int, int]:
-    attempts = 100
-    for _ in range(attempts):
-        with _bind_high_port_socket() as http_sock, _bind_high_port_socket() as ws_sock:
-            http_port = http_sock.getsockname()[1]
-            ws_port = ws_sock.getsockname()[1]
-            if http_port != ws_port:
+    # The native front door uses public ports and binds its worker at public + 100.
+    for _ in range(100):
+        http_port, ws_port = (49_152 + secrets.randbelow(60_000 - 49_152) for _ in range(2))
+        ports = (http_port, ws_port, http_port + 100, ws_port + 100)
+        if len(set(ports)) != len(ports):
+            continue
+        try:
+            with (
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as http,
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ws,
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as worker_http,
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as worker_ws,
+            ):
+                for sock, port in zip((http, ws, worker_http, worker_ws), ports, strict=True):
+                    sock.bind(("127.0.0.1", port))
                 return http_port, ws_port
-    raise RuntimeError(
-        f"could not allocate distinct HTTP and WebSocket smoke-test ports after {attempts} attempts"
-    )
+        except OSError as exc:
+            logger.debug("Failed to bind candidate smoke-test ports %s: %s", ports, exc)
+    raise RuntimeError("could not allocate public and worker smoke-test ports after 100 attempts")
 
 
 def _write_config(
@@ -134,9 +123,8 @@ def _write_config(
                 f"daemon_port: {http_port}",
                 "test_mode: true",
                 'bind_host: "127.0.0.1"',
-                # This test launches a contained backend, without the native proxy.
                 "front_door:",
-                "  enabled: false",
+                "  enabled: true",
                 f"websocket_port: {ws_port}",
                 "ui_port: 60889",
                 "websocket:",
@@ -165,6 +153,7 @@ def _write_config(
             ]
         )
     )
+    config_path.chmod(0o600)
 
 
 def _wait_for_index(http_port: int, process: subprocess.Popen[bytes], log_path: Path) -> str:
@@ -173,9 +162,7 @@ def _wait_for_index(http_port: int, process: subprocess.Popen[bytes], log_path: 
     last_error = ""
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            pytest.fail(
-                f"gobby.runner exited early with {process.returncode}\n{log_path.read_text()}"
-            )
+            pytest.fail(f"gdaemon exited early with {process.returncode}\n{log_path.read_text()}")
         try:
             with urllib.request.urlopen(url, timeout=1.0) as response:  # nosec B310
                 body: str = response.read().decode("utf-8", errors="replace")
@@ -200,6 +187,7 @@ def test_installed_wheel_serves_packaged_index_html(
     worker schema from the shared Postgres fixtures stands in for a ``gobby install``.
     """
     wheel = _resolve_wheel_path()
+    checkout = Path(__file__).resolve().parents[2]
     database_url = _postgres_url_for_schema(postgres_database_url, postgres_schema)
 
     venv = tmp_path / "venv"
@@ -211,7 +199,7 @@ def test_installed_wheel_serves_packaged_index_html(
             "pip",
             "install",
             "--project",
-            str(Path(__file__).resolve().parents[2]),
+            str(checkout),
             "--python",
             str(python),
             str(wheel),
@@ -223,31 +211,35 @@ def test_installed_wheel_serves_packaged_index_html(
     home = tmp_path / "home"
     gobby_home = home / ".gobby"
     gobby_home.mkdir(parents=True)
+    (gobby_home / "machine_id").write_text(str(uuid4()))
     _seed_runtime_state(postgres_db, gobby_home)
-    config_path = tmp_path / "config.yaml"
+    config_path = gobby_home / "bootstrap.yaml"
     files_home = tmp_path / "files"
     files_home.mkdir()
     http_port, ws_port = _allocate_distinct_high_ports()
     _write_config(config_path, database_url, files_home, http_port, ws_port)
 
     env = os.environ.copy()
-    # The child daemon already has isolated HOME/GOBBY_HOME and an explicit config.
-    # Letting it inherit GOBBY_TEST_PROTECT can reject this smoke daemon because
-    # Path.home() is also isolated.
-    env.pop("GOBBY_TEST_PROTECT", None)
     env.pop("GOBBY_DATABASE_PATH", None)
+    env.pop("PYTHONPATH", None)
     env.update(
         {
             "HOME": str(home),
             "GOBBY_HOME": str(gobby_home),
+            "GOBBY_E2E_ISOLATED_HOME": str(gobby_home),
+            "GOBBY_CONFIG": str(config_path),
             "GOBBY_LOGGING_DIR": str(tmp_path / "logs"),
+            "GOBBY_BACKEND_COMMAND": json.dumps(
+                [str(python), "-m", "gobby.runner", "--config", str(config_path)]
+            ),
         }
     )
+    gdaemon = stable_checkout_gdaemon(checkout, os.environ, native_bin_name("gdaemon"))
 
-    log_path = tmp_path / "runner.log"
+    log_path = tmp_path / "daemon.log"
     with log_path.open("w") as log_file:
         process = subprocess.Popen(
-            [str(python), "-m", "gobby.runner", "--config", str(config_path)],
+            [str(gdaemon), "serve"],
             cwd=tmp_path,
             env=env,
             stdout=log_file,
@@ -263,4 +255,5 @@ def test_installed_wheel_serves_packaged_index_html(
                 process.kill()
                 process.wait(timeout=15)
 
-    assert "gobby" in body.lower()
+    with ZipFile(wheel) as archive:
+        assert body == archive.read("gobby/ui/web/dist/index.html").decode("utf-8")

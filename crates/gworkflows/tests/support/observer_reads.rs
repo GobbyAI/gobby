@@ -12,15 +12,17 @@ use uuid::Uuid;
 use crate::lifecycle_fixtures::{ObservationKind, ObserverResult, Observers, hook};
 
 pub use gobby_workflows::engine::observers::{
-    ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
+    ClaimRepair, ContextConfig, ObserverRead as Read, ObserverReads, SessionRow, TaskLink, TaskRow,
+    VariableMutator,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadCall {
     Session,
     TerminalLive,
-    /// The stored transcript path exactly as recorded, and an optional tail bound in bytes.
+    /// Verified session, requested transcript path and an optional tail bound in bytes.
     Transcript {
+        session_id: Uuid,
         path: String,
         tail: Option<u64>,
     },
@@ -57,7 +59,7 @@ pub enum ReadCall {
     /// A claim repair of a task for the session.
     ClaimTask {
         id: String,
-        force: bool,
+        expected_owner: Uuid,
     },
     /// A session-task link write.
     LinkTask {
@@ -93,7 +95,7 @@ pub struct ScriptedReads {
     /// Each lineage check's answer by (ancestor, descendant); a pair not listed is
     /// `Available(false)`.
     pub ancestry: HashMap<(Uuid, Uuid), Read<bool>>,
-    pub claim: Read<()>,
+    pub claim: Read<ClaimRepair>,
     pub link: Read<()>,
     pub calls: Mutex<Vec<ReadCall>>,
     /// Every session id a read was asked for, in order.
@@ -118,12 +120,16 @@ impl Default for ScriptedReads {
             claimed_tasks: Read::Missing,
             task_links: Read::Missing,
             ancestry: HashMap::new(),
-            claim: Read::Available(()),
+            claim: Read::Available(ClaimRepair::Applied),
             link: Read::Available(()),
             calls: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
         }
     }
+}
+
+pub fn deadline_read<T>() -> Read<T> {
+    Read::Deadline
 }
 
 /// The scripted outcome of a store call that did not go through.
@@ -132,6 +138,7 @@ fn refused<T>(outcome: &Read<()>) -> Option<Read<T>> {
         Read::Available(()) => None,
         Read::Missing => Some(Read::Missing),
         Read::Unavailable => Some(Read::Unavailable),
+        Read::Deadline => Some(Read::Deadline),
     }
 }
 
@@ -180,9 +187,15 @@ impl ObserverReads for ScriptedReads {
         })
     }
 
-    fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>> {
+    fn transcript<'a>(
+        &'a self,
+        session_id: Uuid,
+        path: &'a str,
+        tail: Option<u64>,
+    ) -> BoxFut<'a, Read<String>> {
         Box::pin(async move {
             self.record(ReadCall::Transcript {
+                session_id,
                 path: path.into(),
                 tail,
             });
@@ -327,13 +340,13 @@ impl ObserverReads for ScriptedReads {
         &'a self,
         task_id: &'a str,
         session_id: Uuid,
-        force: bool,
-    ) -> BoxFut<'a, Read<()>> {
+        expected_owner: Uuid,
+    ) -> BoxFut<'a, Read<ClaimRepair>> {
         Box::pin(async move {
             self.ask(session_id);
             self.record(ReadCall::ClaimTask {
                 id: task_id.into(),
-                force,
+                expected_owner,
             });
             self.claim.clone()
         })

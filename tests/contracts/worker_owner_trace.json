@@ -1,0 +1,23 @@
+[
+  {"protocol_version":1,"generation":7,"operation_id":"7:1","command":"initialize","body":{"phase":"storage_and_config"}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:2","command":"initialize","body":{"phase":"content_refusal"}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:3","command":"initialize","body":{"phase":"startup_content"}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:4","command":"initialize","body":{"phase":"config_runtime"}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:5","command":"initialize","body":{"phase":"runtime_services"}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:6","command":"invoke","body":{"op":"services.start.message_processor","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:7","command":"invoke","body":{"op":"services.start.owner_loop_bindings","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:8","command":"invoke","body":{"op":"services.start.coordination_waits","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:9","command":"invoke","body":{"op":"services.start.http_serve","params":{"lifespan":["pending_interaction_expire","interactive_attention_monitor","session_liveness_monitor"]}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:10","command":"invoke","body":{"op":"services.start.web_chat_runtime","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:11","command":"invoke","body":{"op":"services.start.generation_endpoint_health","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:12","command":"invoke","body":{"op":"services.start.terminal_host","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:13","command":"invoke","body":{"op":"services.start.websocket_server","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:14","command":"invoke","body":{"op":"services.start.mcp_connections","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:15","command":"invoke","body":{"op":"services.start.code_index_bm25","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:16","command":"invoke","body":{"op":"services.start.embedding_check","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:17","command":"invoke","body":{"op":"services.start.expansion_cleanup","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:18","command":"invoke","body":{"op":"services.start.vector_store","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:19","command":"invoke","body":{"op":"services.start.code_index_tasks","params":{"bm25_ready":true}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:20","command":"invoke","body":{"op":"services.start.ui_development_server","params":{}}},
+  {"protocol_version":1,"generation":7,"operation_id":"7:21","command":"invoke","body":{"op":"services.start.startup_ready","params":{}}}
+]

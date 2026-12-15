@@ -13,9 +13,30 @@ mod service;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use authority::{auto_link_commits, auto_link_session_commits};
+pub use service::{link_task_commit, unlink_task_commit};
+
+/// A `link_commit` call: the task reference, the commit and this daemon's machine.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkCommitRequest<'a> {
+    pub task_id: &'a str,
+    pub commit_sha: &'a str,
+    pub candidate: bool,
+    pub project_path: Option<&'a Path>,
+    pub machine_id: &'a str,
+}
+
+/// An `unlink_commit` call: the task reference, the commit, why, and this daemon's machine.
+#[derive(Debug, Clone, Copy)]
+pub struct UnlinkCommitRequest<'a> {
+    pub task_id: &'a str,
+    pub commit_sha: &'a str,
+    pub reason: &'a str,
+    pub project_path: Option<&'a Path>,
+    pub machine_id: &'a str,
+}
 
 /// Inputs to a task-filtered or project-wide commit history scan.
 ///

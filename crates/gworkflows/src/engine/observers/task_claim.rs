@@ -11,14 +11,19 @@
 //! Not ported: `_record_unresolved_close_ref` (:82-99), a process-global counter that only
 //! throttles a debug log. Python logs here; the native observers log nothing.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::claimed_tasks::{ARMED_AT, arm_time, isoformat_utc};
 use super::commit::{envelope_failed, successful_close_result};
 use super::extra_skills::refresh;
+use super::reads::ReadDeadline;
 use super::task_bindings::py_str;
-use super::{ObserverReads, ObserverResult, Read};
+use super::{ObserverRead, ObserverReads, ObserverResult};
 use crate::event::HookEvent;
 use crate::normalize::pyre::py_str_isdigit;
 use crate::normalize::segments::truthy;
@@ -34,6 +39,16 @@ const TIMED_LEDGERS: [&str; 2] = ["task_edited_file_times", "task_live_edit_star
 
 /// A Python raise inside the tracking: an observer failure (observers.py:167).
 struct Raised;
+
+enum CloseError {
+    Failed(Map<String, Value>),
+    Deadline,
+}
+
+enum CheckoutReadError {
+    Unavailable,
+    Deadline,
+}
 
 pub(super) async fn observe(
     reads: &dyn ObserverReads,
@@ -60,8 +75,9 @@ pub(super) async fn observe(
         return match close(reads, event, variables, tool_input, tool_output, project_id).await {
             Ok(delta) if delta.is_empty() => ObserverResult::Unchanged,
             Ok(delta) => ObserverResult::Changed(delta),
-            Err(written) if written.is_empty() => ObserverResult::Failed,
-            Err(written) => ObserverResult::FailedAfter(written),
+            Err(CloseError::Failed(written)) if written.is_empty() => ObserverResult::Failed,
+            Err(CloseError::Failed(written)) => ObserverResult::FailedAfter(written),
+            Err(CloseError::Deadline) => ObserverResult::Deadline,
         };
     }
     let Some(tool @ ("create_task" | "claim_task" | "update_task")) = tool else {
@@ -94,12 +110,12 @@ pub(super) async fn observe(
             if !first.is_some_and(truthy) {
                 return ObserverResult::Unchanged;
             }
-            tool_output
+            Ok(tool_output
                 .get("result")
                 .and_then(Value::as_object)
                 .and_then(|result| result.get("id"))
                 .filter(|id| truthy(id))
-                .map(py_str)
+                .map(py_str))
         }
         // :228-248. Any other status only refreshes the held claims, whose criteria, labels or
         // skills the update may have edited.
@@ -107,12 +123,18 @@ pub(super) async fn observe(
             if first.and_then(Value::as_str) != Some("in_progress") {
                 let held = variables.get(CLAIMED).filter(|held| truthy(held));
                 return match held {
-                    Some(_) => ObserverResult::Changed(refresh(reads, variables, held).await),
+                    Some(_) => match refresh(reads, variables, held).await {
+                        Ok(delta) => ObserverResult::Changed(delta),
+                        Err(ReadDeadline) => ObserverResult::Deadline,
+                    },
                     None => ObserverResult::Unchanged,
                 };
             }
             resolve_ref(reads, project_id, arguments.get("task_id")).await
         }
+    };
+    let Ok(task_id) = task_id else {
+        return ObserverResult::Deadline;
     };
     // :250-252.
     let Some(task_id) = task_id.filter(|id| !id.is_empty()) else {
@@ -123,9 +145,10 @@ pub(super) async fn observe(
     // store raise propagates after :256 observed the id and before anything was written, so the
     // id still reaches the fence with nothing assigned.
     let task = match reads.task_by_ref(project_id, &task_id).await {
-        Read::Available(task) => Some(task),
-        Read::Missing => None,
-        Read::Unavailable => {
+        ObserverRead::Available(task) => Some(task),
+        ObserverRead::Missing => None,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
+        ObserverRead::Unavailable => {
             return ObserverResult::ClaimObserved {
                 delta: Map::new(),
                 task_id,
@@ -138,7 +161,9 @@ pub(super) async fn observe(
     else {
         // :267-271: a lost claim result releases the claim.
         let mut delta = release_claimed_task(variables, &task_id);
-        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        let Ok(refreshed) = refresh(reads, variables, delta.get(CLAIMED)).await else {
+            return ObserverResult::Deadline;
+        };
         delta.extend(refreshed);
         return ObserverResult::ClaimObserved { delta, task_id };
     };
@@ -149,12 +174,16 @@ pub(super) async fn observe(
         _ => task_id.clone(),
     };
     delta.extend(add_claimed_task(variables, &task_id, task_ref));
-    let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+    let Ok(refreshed) = refresh(reads, variables, delta.get(CLAIMED)).await else {
+        return ObserverResult::Deadline;
+    };
     delta.extend(refreshed);
     // :282-289: a raised link is logged and the claim stands. The ValueError re-raise is for
     // an invalid action, and "worked_on" is valid.
-    if tool == "claim_task" {
-        let _ = reads.link_task(session_id, &task_id, "worked_on").await;
+    if tool == "claim_task"
+        && reads.link_task(session_id, &task_id, "worked_on").await == ObserverRead::Deadline
+    {
+        return ObserverResult::Deadline;
     }
     ObserverResult::ClaimObserved { delta, task_id }
 }
@@ -169,15 +198,15 @@ async fn close(
     tool_input: &Value,
     tool_output: &Value,
     project_id: Option<&str>,
-) -> Result<Map<String, Value>, Map<String, Value>> {
-    let arguments = arguments_of(tool_input).map_err(|Raised| Map::new())?;
+) -> Result<Map<String, Value>, CloseError> {
+    let arguments = arguments_of(tool_input).map_err(|Raised| CloseError::Failed(Map::new()))?;
     if !successful_close_result(tool_output) {
         return Ok(Map::new());
     }
     let mut delta = arm_found_work_gate(event, variables);
     // `arguments.get("task_id")` (:148) raises on a truthy non-mapping, after the arm.
     let Ok(raw_close_id) = get(arguments, "task_id") else {
-        return Err(delta);
+        return Err(CloseError::Failed(delta));
     };
     let raw_close_id = raw_close_id.filter(|id| truthy(id));
     let Some(raw_close_id) = raw_close_id else {
@@ -186,16 +215,22 @@ async fn close(
     let closed_task_id = match claimed_task_id_for_ref(variables, raw_close_id) {
         Some(task_id) => Some(task_id),
         // :151-163: a ref not found and a store raise are both logged and skipped.
-        None => resolve_ref(reads, project_id, Some(raw_close_id)).await,
+        None => resolve_ref(reads, project_id, Some(raw_close_id))
+            .await
+            .map_err(|ReadDeadline| CloseError::Deadline)?,
     };
     if let Some(task_id) = closed_task_id {
         // `remove_claimed_task` raises (:168) before `variables.update` (:169).
-        let Ok(merge) = remove_claimed_task(reads, variables, &task_id).await else {
-            return Err(delta);
+        let merge = match remove_claimed_task(reads, variables, &task_id).await {
+            Ok(merge) => merge,
+            Err(CheckoutReadError::Unavailable) => return Err(CloseError::Failed(delta)),
+            Err(CheckoutReadError::Deadline) => return Err(CloseError::Deadline),
         };
         delta.extend(merge);
         // :170.
-        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        let refreshed = refresh(reads, variables, delta.get(CLAIMED))
+            .await
+            .map_err(|ReadDeadline| CloseError::Deadline)?;
         delta.extend(refreshed);
     }
     Ok(delta)
@@ -226,11 +261,15 @@ async fn resolve_ref(
     reads: &dyn ObserverReads,
     project_id: Option<&str>,
     raw_ref: Option<&Value>,
-) -> Option<String> {
-    let raw_ref = py_str(raw_ref.filter(|raw| truthy(raw))?);
+) -> Result<Option<String>, ReadDeadline> {
+    let Some(raw_ref) = raw_ref.filter(|raw| truthy(raw)) else {
+        return Ok(None);
+    };
+    let raw_ref = py_str(raw_ref);
     match reads.task_by_ref(project_id, &raw_ref).await {
-        Read::Available(task) => Some(task.id),
-        Read::Missing | Read::Unavailable => None,
+        ObserverRead::Available(task) => Ok(Some(task.id)),
+        ObserverRead::Missing | ObserverRead::Unavailable => Ok(None),
+        ObserverRead::Deadline => Err(ReadDeadline),
     }
 }
 
@@ -341,7 +380,7 @@ async fn remove_claimed_task(
     reads: &dyn ObserverReads,
     variables: &Map<String, Value>,
     task_id: &str,
-) -> Result<Map<String, Value>, Raised> {
+) -> Result<Map<String, Value>, CheckoutReadError> {
     let mut task_files = task_edited_files(variables);
     task_files.shift_remove(task_id);
     let mut task_checkouts = task_edited_file_checkouts(reads, variables).await?;
@@ -388,7 +427,7 @@ pub(in crate::engine) fn task_edited_files(variables: &Map<String, Value>) -> Ma
 async fn task_edited_file_checkouts(
     reads: &dyn ObserverReads,
     variables: &Map<String, Value>,
-) -> Result<Map<String, Value>, Raised> {
+) -> Result<Map<String, Value>, CheckoutReadError> {
     let mut result = Map::new();
     let Some(Value::Object(raw)) = variables.get(EDITED_CHECKOUTS) else {
         return Ok(result);
@@ -401,9 +440,10 @@ async fn task_edited_file_checkouts(
         for (raw_root, raw_files) in raw_checkouts {
             // `normalize_task_checkout_root` (:148-155).
             let root = match reads.checkout_root(raw_root).await {
-                Read::Available(root) => root,
-                Read::Missing => continue,
-                Read::Unavailable => return Err(Raised),
+                ObserverRead::Available(root) => root,
+                ObserverRead::Missing => continue,
+                ObserverRead::Unavailable => return Err(CheckoutReadError::Unavailable),
+                ObserverRead::Deadline => return Err(CheckoutReadError::Deadline),
             };
             let Value::Array(raw_files) = raw_files else {
                 continue;
@@ -430,6 +470,253 @@ pub(in crate::engine) fn normalize_task_edited_path(value: &Value) -> Option<Str
         return None;
     }
     Some(path)
+}
+
+/// A `task_live_edit_starts` value that Python's release raises on
+/// (task_claim_state.py:480-494), which leaves the owner's row as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct MalformedLiveStarts;
+
+/// The keys `release_session_dirty_files` mutates (session_edit_ledger.py:227).
+pub(in crate::engine) const RELEASE_KEYS: [&str; 3] = [DIRTY_FILES, DIRTY_CHECKOUTS, LIVE_STARTS];
+const DIRTY_FILES: &str = "session_dirty_files";
+const DIRTY_CHECKOUTS: &str = "session_dirty_file_checkouts";
+const LIVE_STARTS: &str = "task_live_edit_starts";
+
+/// The mutator of `release_session_dirty_files` (session_edit_ledger.py:163-221) over the
+/// stored `session_dirty_files`, `session_dirty_file_checkouts` and `task_live_edit_starts`.
+/// `root` is already normalized. The answer is the released paths and whether to write; a
+/// live-starts value Python raises on is `MalformedLiveStarts`, and nothing is written.
+pub(in crate::engine) fn release_session_dirty_files(
+    variables: &mut Map<String, Value>,
+    requested: &BTreeSet<String>,
+    root: Option<&str>,
+) -> Result<(Vec<String>, bool), MalformedLiveStarts> {
+    let requested: BTreeSet<String> = requested
+        .iter()
+        .filter_map(|path| normalize_task_edited_path(&Value::from(path.as_str())))
+        .collect();
+    let mut checkouts = session_dirty_file_checkouts(variables);
+    let mut checkouts_changed = false;
+    if let Some(root) = root
+        && let Some(index) = checkouts.iter().position(|(checkout, _)| checkout == root)
+    {
+        let paths = &mut checkouts[index].1;
+        let before = paths.len();
+        paths.retain(|path| !requested.contains(path));
+        checkouts_changed = paths.len() != before;
+        if paths.is_empty() {
+            checkouts.remove(index);
+        }
+    }
+    let elsewhere: BTreeSet<&str> = checkouts
+        .iter()
+        .flat_map(|(_, paths)| paths.iter().map(String::as_str))
+        .collect();
+    let mut released: Vec<String> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    if let Some(Value::Array(values)) = variables.get(DIRTY_FILES) {
+        for path in values.iter().filter_map(normalize_task_edited_path) {
+            let bucket = if requested.contains(&path) && !elsewhere.contains(path.as_str()) {
+                &mut released
+            } else {
+                &mut remaining
+            };
+            if !bucket.contains(&path) {
+                bucket.push(path);
+            }
+        }
+    }
+    if released.is_empty() && !checkouts_changed {
+        return Ok((released, false));
+    }
+    // :216: clean dirt ends each task's live interval.
+    let clean: Vec<String> = match root {
+        Some(_) => requested.into_iter().collect(),
+        None => released.clone(),
+    };
+    release_task_live_edit_starts(variables, &clean, root)?;
+    let checkouts: Map<String, Value> = checkouts
+        .into_iter()
+        .map(|(checkout, paths)| (checkout, Value::from(paths)))
+        .collect();
+    variables.insert(DIRTY_FILES.to_owned(), Value::from(remaining));
+    variables.insert(DIRTY_CHECKOUTS.to_owned(), Value::Object(checkouts));
+    Ok((released, true))
+}
+
+/// `_session_dirty_file_checkouts` (session_edit_ledger.py:17-26): each listed root's truthy
+/// paths as Python text, first occurrence kept.
+fn session_dirty_file_checkouts(variables: &Map<String, Value>) -> Vec<(String, Vec<String>)> {
+    let Some(Value::Object(raw)) = variables.get(DIRTY_CHECKOUTS) else {
+        return Vec::new();
+    };
+    raw.iter()
+        .filter_map(|(root, paths)| {
+            let mut kept: Vec<String> = Vec::new();
+            for path in paths.as_array()?.iter().filter(|path| truthy(path)) {
+                let path = py_str(path);
+                if !kept.contains(&path) {
+                    kept.push(path);
+                }
+            }
+            Some((root.clone(), kept))
+        })
+        .collect()
+}
+
+/// The loop of session_edit_ledger.py:218-219 over `release_task_live_edit_starts`
+/// (task_claim_state.py:480-494): `paths` end under `root`, or under every checkout without
+/// one, and emptied checkouts and tasks are dropped. Each value Python's `list()`, `.get`,
+/// indexing or `.pop` raises on is `MalformedLiveStarts`; a list or string entry is only
+/// read where Python indexes it, and any such index raises or is treated as raising.
+fn release_task_live_edit_starts(
+    variables: &mut Map<String, Value>,
+    paths: &[String],
+    root: Option<&str>,
+) -> Result<(), MalformedLiveStarts> {
+    let starts = match variables.get_mut(LIVE_STARTS) {
+        None => return Ok(()),
+        Some(Value::Object(starts)) => starts,
+        Some(Value::Array(items)) if items.is_empty() => return Ok(()),
+        Some(Value::String(text)) if text.is_empty() => return Ok(()),
+        Some(_) => return Err(MalformedLiveStarts),
+    };
+    let reached = |checkout: Option<&str>| root.is_none_or(|root| checkout == Some(root));
+    let task_ids: Vec<String> = starts.keys().cloned().collect();
+    for task_id in task_ids {
+        let Some(entry) = starts.get_mut(&task_id) else {
+            continue;
+        };
+        let emptied = match entry {
+            Value::Object(checkouts) => {
+                let names: Vec<String> = checkouts.keys().cloned().collect();
+                for name in names.into_iter().filter(|name| reached(Some(name))) {
+                    let Some(Value::Object(starts_by_path)) = checkouts.get_mut(&name) else {
+                        return Err(MalformedLiveStarts);
+                    };
+                    for path in paths {
+                        starts_by_path.remove(path);
+                    }
+                    if starts_by_path.is_empty() {
+                        checkouts.remove(&name);
+                    }
+                }
+                checkouts.is_empty()
+            }
+            Value::Array(items) => {
+                if items.iter().any(|item| reached(item.as_str())) {
+                    return Err(MalformedLiveStarts);
+                }
+                items.is_empty()
+            }
+            Value::String(text) => {
+                let mut buffer = [0; 4];
+                if text
+                    .chars()
+                    .any(|ch| reached(Some(ch.encode_utf8(&mut buffer))))
+                {
+                    return Err(MalformedLiveStarts);
+                }
+                text.is_empty()
+            }
+            _ => return Err(MalformedLiveStarts),
+        };
+        if emptied {
+            starts.remove(&task_id);
+        }
+    }
+    Ok(())
+}
+
+/// `normalize_task_checkout_root` (task_claim_state.py:148-155): the caller's own `~`
+/// expanded, absolute only, then `resolve(strict=False)`, which resolves each link before a
+/// following `..`. Another user's `~name` and an unknown home are refused, as the landed ports
+/// refuse them. It reads the filesystem, so call it off the async thread.
+pub fn normalize_task_checkout_root(value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    let expanded = match value.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            std::env::home_dir()?.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(value),
+    };
+    if !expanded.is_absolute() {
+        return None;
+    }
+    resolve_non_strict(&expanded)
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+/// One entry of `resolve_non_strict`'s stack: a name still to join, or the end of a link's
+/// target, which records what the link resolved to.
+enum Pending {
+    Name(OsString),
+    LinkDone(PathBuf),
+}
+
+/// `os.path.realpath(path, strict=False)` (posixpath.py `realpath`, Python 3.13) of an absolute
+/// path: components left to right, `..` leaving the resolved parent, each link replaced by its
+/// target before the next component, and a missing or unreadable component kept as named.
+/// Links resolved once are remembered in `seen`; a link met again while its own target is
+/// still being resolved is a loop and is kept as named, as Python keeps it.
+fn resolve_non_strict(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::from("/");
+    let mut pending: Vec<Pending> = Vec::new();
+    push_components(&mut pending, path);
+    let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    while let Some(part) = pending.pop() {
+        let name = match part {
+            Pending::LinkDone(link) => {
+                seen.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Pending::Name(name) => name,
+        };
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&name);
+        match seen.get(&next) {
+            Some(Some(target)) => {
+                resolved = target.clone();
+                continue;
+            }
+            Some(None) => {
+                resolved = next;
+                continue;
+            }
+            None => {}
+        }
+        match std::fs::read_link(&next) {
+            Ok(target) => {
+                seen.insert(next.clone(), None);
+                pending.push(Pending::LinkDone(next));
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                push_components(&mut pending, &target);
+            }
+            Err(_) => resolved = next,
+        }
+    }
+    resolved
+}
+
+/// Push `path`'s names onto a stack popped in path order; `.` and the root are dropped.
+fn push_components(pending: &mut Vec<Pending>, path: &Path) {
+    for component in path.components().rev() {
+        match component {
+            Component::Normal(name) => pending.push(Pending::Name(name.to_owned())),
+            Component::ParentDir => pending.push(Pending::Name("..".into())),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
 }
 
 /// `posixpath.normpath`: `.` and empty segments dropped, `..` folded into its parent where one

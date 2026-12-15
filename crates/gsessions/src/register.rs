@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::events::StatusEffects;
+use crate::hook_rows::HookMutationScope;
 use crate::http::truthy;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{
@@ -526,8 +527,22 @@ pub(crate) async fn revive_terminal(
     if session.session_type != TERMINAL || session.status.as_deref() != Some("expired") {
         return Ok(session);
     }
+    Ok(
+        revive_terminal_row(pool, session.id, None, from_activity, terminals, sink)
+            .await?
+            .unwrap_or(session),
+    )
+}
+
+pub(crate) async fn revive_terminal_row(
+    pool: &Pool,
+    id: Uuid,
+    scope: Option<HookMutationScope>,
+    from_activity: bool,
+    terminals: Option<&dyn TerminalBinding>,
+    sink: &StatusSink,
+) -> Result<Option<SessionRow>, TransactionError> {
     let now = Utc::now();
-    let id = session.id;
     let lock = SessionVariableMutation { session_id: id };
     let revived = pool
         .transaction(Some(&lock), async |tx| -> Result<_, TransactionError> {
@@ -536,6 +551,9 @@ pub(crate) async fn revive_terminal(
             let Some(current) = session_row(tx, id).await? else {
                 return Ok(None);
             };
+            if scope.is_some_and(|scope| !scope.matches(&current)) {
+                return Ok(None);
+            }
             if current.session_type != TERMINAL
                 || current.status.as_deref() != Some("expired")
                 || refuses_revival(tx, &current).await?
@@ -566,7 +584,7 @@ pub(crate) async fn revive_terminal(
         })
         .await?;
     let Some((row, changed)) = revived else {
-        return Ok(session);
+        return Ok(None);
     };
     if changed {
         // Expiry released the pane, and a surviving CLI sends no start event to bind it
@@ -588,7 +606,7 @@ pub(crate) async fn revive_terminal(
             transition: Some(status_transition(&row, "active", now)),
         });
     }
-    Ok(row)
+    Ok(Some(row))
 }
 
 async fn live_cli_holder(

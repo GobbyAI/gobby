@@ -18,6 +18,7 @@ use gobby_agents::messaging::admission::{
     Resolution, SENDER_MISMATCH, SeatFacts, SendFacts, SendMessage, Sender, Target, admits_sender,
     durable_seats, withheld_recipients,
 };
+use gobby_agents::messaging::attachments::AttachmentDraft;
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome, acknowledge_in};
 use gobby_core::domain_error::DomainError;
 use gobby_core::hub_identity::system_session_id;
@@ -527,6 +528,107 @@ async fn fanout_withholds_refused_recipients() -> Result<()> {
     Ok(())
 }
 
+async fn attachment_copies(client: &Client) -> Result<Vec<(Uuid, Uuid, String)>> {
+    Ok(client
+        .query(
+            "SELECT m.to_session, a.message_id, a.content
+               FROM inter_session_attachments a
+               JOIN inter_session_messages m ON m.id = a.message_id
+              ORDER BY m.to_session",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
+#[tokio::test]
+async fn direct_attachment_binds_to_the_admitted_message() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-uncapable-sender"));
+    let recipient = seat(Some("synthetic-open-recipient"));
+    let (from, to) = (sender.session_id, recipient.session_id);
+    let seats = vec![sender, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let draft = AttachmentDraft::build("note.md", "text/markdown", "Café ☕").expect("valid draft");
+    let result = service
+        .send_with_attachment(
+            request(session_caller(from), from, Target::Session(to.to_string())),
+            &draft,
+        )
+        .await?;
+    assert_eq!(result.error_code, None);
+    assert_eq!(result.recipient_session_ids, vec![to]);
+    assert_eq!(result.message_ids.len(), 1);
+    assert_eq!(*wake.seen.lock().unwrap(), result.message_ids);
+    assert_eq!(
+        attachment_copies(&fixture.client).await?,
+        vec![(to, result.message_ids[0], draft.content().to_owned())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fanout_attachment_binds_only_to_admitted_messages() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-uncapable-sender"));
+    let first = seat(Some("synthetic-open-recipient"));
+    let withheld = seat(Some("synthetic-restricted-recipient"));
+    let second = operator();
+    let from = sender.session_id;
+    let admitted = vec![first.session_id, second.session_id];
+    let resolution = fanout(
+        "project",
+        vec![admitted[0], withheld.session_id, admitted[1]],
+    );
+    let seats = vec![sender, first, withheld, second];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, resolution, machine);
+    let draft = AttachmentDraft::build("note.txt", "text/plain", "document").expect("valid draft");
+    let result = service
+        .send_with_attachment(request(session_caller(from), from, Target::Project), &draft)
+        .await?;
+    assert_eq!(result.error_code, None);
+    assert_eq!(result.recipient_session_ids, admitted);
+    assert_eq!(result.selector_metadata["withheld_recipients"], json!(1));
+    assert_eq!(result.message_ids.len(), 2);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    let mut expected: Vec<_> = admitted
+        .into_iter()
+        .zip(result.message_ids)
+        .map(|(to, id)| (to, id, draft.content().to_owned()))
+        .collect();
+    expected.sort_by_key(|row| row.0);
+    assert_eq!(attachment_copies(&fixture.client).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_attachment_send_creates_no_message_or_copy() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-uncapable-sender"));
+    let recipient = seat(Some("synthetic-restricted-recipient"));
+    let (from, to) = (sender.session_id, recipient.session_id);
+    let seats = vec![sender, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let draft = AttachmentDraft::build("note.txt", "text/plain", "document").expect("valid draft");
+    let result = service
+        .send_with_attachment(
+            request(session_caller(from), from, Target::Session(to.to_string())),
+            &draft,
+        )
+        .await?;
+    assert_eq!(result.error_code, Some(RECIPIENT_REFUSED));
+    assert!(result.message_ids.is_empty());
+    assert!(rows(&fixture.client).await?.is_empty());
+    assert!(attachment_copies(&fixture.client).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
 /// Fanout identity and operator-comms are system-assigned and `wake_requested` is the
 /// server's; other caller metadata is kept (`sessions/mailbox.py:270-290`).
 #[tokio::test]
@@ -616,7 +718,7 @@ async fn system_sender_requires_daemon_execution() -> Result<()> {
         "a mismatch writes no row"
     );
     let daemon = ToolCaller::DaemonOwned {
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     };
     let sent = service
         .send(request(daemon, system, Target::Session(to.to_string())))

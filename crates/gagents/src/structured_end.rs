@@ -73,7 +73,8 @@ pub async fn end_structured_run(
             captured: None,
         },
     };
-    let (ended, stored) = end_stopped_run(pool, sessions, &termination, &stopped).await?;
+    let (ended, stored) =
+        end_stopped_run(pool, sessions, &termination, &stopped, Some(&result)).await?;
     if ended.status == RunStatus::Queued {
         return Err(StopFailure::NotActive {
             status: ended.status,

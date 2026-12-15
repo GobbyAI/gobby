@@ -6,7 +6,9 @@
 //! the only place a provider argv gets wrapped.
 
 pub use super::verify::{verify_srt_content, verify_srt_installation};
-use super::{PolicyInputs, caches, compile_policy, grok_home, monitor, paths, ps_shim, settings};
+use super::{
+    PolicyInputs, caches, cargo, compile_policy, grok_home, monitor, paths, ps_shim, settings,
+};
 use crate::node_commands::{Sandbox, SandboxBackend};
 use sha2::{Digest, Sha256};
 use std::{
@@ -249,6 +251,15 @@ pub fn prepare_launch_with(
     // Without a shim the variable is the PATH-resolved ps, as in unsandboxed seats.
     env.entry(PS_SHIM_ENV.to_string())
         .or_insert_with(|| "ps".to_string());
+    let cargo_env = cargo::sandbox_cargo_environment(&cargo::CargoLaunch {
+        assets: &assets,
+        node: &installation.node,
+        workspace: &inputs.workspace,
+        target: &layout.cargo_target,
+        env: &env,
+    })
+    .map_err(|error| SandboxError::new(error.to_string()))?;
+    env.extend(cargo_env);
     let run_key = layout
         .root
         .file_name()

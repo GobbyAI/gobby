@@ -9,7 +9,7 @@
 //! capability exists.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
@@ -21,8 +21,8 @@ use tokio_postgres::Client;
 use super::{AutoLinkRequest, AutoLinkResult, CommitError};
 use crate::detail::resolve_mcp_task_reference;
 use crate::git::{
-    CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, lexical_normal,
-    resolve_project_repo_path, resolve_task_repo_path,
+    CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, resolve_project_repo_path,
+    resolve_task_repo_path,
 };
 
 /// `TaskToolErrorCode.SESSION_REQUIRED`.
@@ -608,25 +608,67 @@ fn normalize_checkout_root(value: &str) -> Option<String> {
     if !expanded.is_absolute() {
         return None;
     }
-    let normal = lexical_normal(&expanded);
-    let mut existing = normal.as_path();
-    let mut rest = Vec::new();
-    let resolved = loop {
-        if let Ok(canonical) = std::fs::canonicalize(existing) {
-            break rest
-                .iter()
-                .rev()
-                .fold(canonical, |path: PathBuf, part| path.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                existing = parent;
-            }
-            _ => break normal.clone(),
-        }
+    resolve_in_order(&expanded).to_str().map(str::to_owned)
+}
+
+/// One step of [`resolve_in_order`]: a path component, or the end of a link's expansion.
+enum Pending {
+    Part(PathBuf),
+    LinkDone(PathBuf),
+}
+
+/// `posixpath.realpath(strict=False)`: components resolve in order. An existing prefix is
+/// replaced by its canonical target before the next `..` applies, a dangling symlink is
+/// replaced by its target text (cached once its expansion ends), and a missing tail or a
+/// link met again inside its own expansion (a loop) keeps its spelling. Each link expands at
+/// most once, so the walk is bounded.
+fn resolve_in_order(path: &Path) -> PathBuf {
+    let parts = |path: &Path| -> Vec<Pending> {
+        path.components()
+            .rev()
+            .map(|part| Pending::Part(PathBuf::from(part.as_os_str())))
+            .collect()
     };
-    resolved.to_str().map(str::to_owned)
+    let mut pending = parts(path);
+    // `None` while the link's expansion is in progress, then its resolution.
+    let mut links: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+    let mut resolved = PathBuf::new();
+    while let Some(step) = pending.pop() {
+        let part = match step {
+            Pending::LinkDone(link) => {
+                links.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Pending::Part(part) => part,
+        };
+        match part.components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(_) => {
+                resolved.push(&part);
+                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                    resolved = canonical;
+                    continue;
+                }
+                match links.get(&resolved) {
+                    Some(Some(cached)) => resolved = cached.clone(),
+                    // Met again inside its own expansion: a loop keeps the link's spelling.
+                    Some(None) => {}
+                    None => {
+                        if let Ok(target) = std::fs::read_link(&resolved) {
+                            links.insert(resolved.clone(), None);
+                            pending.push(Pending::LinkDone(resolved.clone()));
+                            resolved.pop();
+                            pending.extend(parts(&target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolved
 }
 
 /// `task_edit_path_covers`.
@@ -902,8 +944,7 @@ async fn auto_link(
     super::service::auto_link_authorized(pool, &admitted, request.since, git).await
 }
 
-#[cfg(test)]
-mod task_commit;
+pub(super) mod task_commit;
 
 #[cfg(test)]
 #[path = "authority/tests.rs"]

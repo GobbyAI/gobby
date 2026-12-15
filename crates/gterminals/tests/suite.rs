@@ -25,6 +25,7 @@ mod protocol_contract;
 
 #[path = "reconcile.rs"]
 mod reconcile;
+mod verified_submit;
 
 #[path = "write_coordinator.rs"]
 mod write_coordinator;

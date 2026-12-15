@@ -14,9 +14,7 @@ use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::late_marker::write_restart_marker;
-use super::{
-    Drain, EXIT_WAIT, Leg, OPEN_WAIT, case, listener, node_dir, start, test_hub, wait_until,
-};
+use super::{Drain, EXIT_WAIT, OPEN_WAIT, case, listener, node_dir, start, test_hub, wait_until};
 
 /// What a test's failures equal when it has none.
 const NONE: Vec<String> = Vec::new();
@@ -92,7 +90,7 @@ fn entry_failure(written: Instant, entered: Instant, bound: Duration) -> Option<
 /// A started Rust-leg drain parked in its BACK notice, or the start's failure.
 fn parked(name: &str, drain: Value) -> (Drain, Vec<String>) {
     let spec = case(name, listener(), &["sessions", "session_inbox"], drain);
-    let drain = start(&spec, Leg::Rust).expect("start");
+    let drain = start(&spec).expect("start");
     let mut failures = Vec::new();
     if let Err(failure) = drain.wait_parked("the BACK notice") {
         failures.push(failure);
@@ -193,7 +191,7 @@ fn stalled_frame_past_one_second_still_sends_hold_and_session_end() {
                 "SESSION_END is fired before the worker exits: {events:?}"
             ));
         }
-        match drain.snapshot(Leg::Rust) {
+        match drain.snapshot() {
             Ok(snapshot) => {
                 let holds = snapshot["tables"]["session_inbox"]
                     .as_array()
@@ -242,9 +240,9 @@ fn lease_lost_during_stop_still_exits_inside_budget() {
         &["sessions", "session_inbox"],
         json!({}),
     );
-    let mut drain = start(&spec, Leg::Rust).expect("start");
+    let mut drain = start(&spec).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     } else if let Err(failure) = lose_lease(&mut drain, &mut failures) {
         failures.push(failure);
@@ -286,9 +284,9 @@ fn drained_host(name: &str, path: &str, restart: bool) -> Vec<String> {
     let Some(_url) = test_hub() else { return NONE };
     let node = node_dir().map(|dir| dir.display().to_string());
     let spec = case(name, listener(), &["sessions"], json!({"path": node}));
-    let mut drain = start(&spec, Leg::Rust).expect("start");
+    let mut drain = start(&spec).expect("start");
     let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     } else if let Err(failure) = drain_host(&mut drain, path, restart, &mut failures) {
         failures.push(failure);
@@ -312,7 +310,7 @@ fn drain_host(
         if !wait_until(OPEN_WAIT, || drain.boots() == 2) {
             return Err(format!("the restart replaces the worker{}", drain.notes()));
         }
-        drain.wait_served(Leg::Rust)?;
+        drain.wait_served()?;
     } else {
         drain.wait_daemon_exit()?;
     }

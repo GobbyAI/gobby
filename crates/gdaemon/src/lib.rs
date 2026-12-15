@@ -3,15 +3,25 @@
 #![recursion_limit = "256"]
 
 pub mod admin_lifecycle;
+pub mod agent_effects;
+mod agent_tools;
+pub mod agent_workspaces;
 pub mod auth_family;
 mod casefold;
+pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hook_definition_reads;
 pub mod hook_fact_reads;
+pub mod hook_preparation;
+pub mod hook_preparation_composition;
+pub mod hook_preparation_reads;
+pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
+pub mod hook_startup_registration;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
@@ -25,6 +35,7 @@ mod retention;
 pub mod serve;
 pub mod sessions_jobs;
 pub mod sessions_ports;
+pub mod sessions_windows;
 pub mod startup;
 #[cfg(unix)]
 pub mod state;
@@ -32,5 +43,7 @@ pub mod state;
 mod state_services;
 #[cfg(unix)]
 mod terminal_tools;
+pub mod tree_adoption;
 pub mod ui_serving;
 pub mod websocket;
+mod workspace_effects;

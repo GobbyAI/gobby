@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::ObserverResult;
 use super::plan_markers::detect_plan_mode_from_context;
-use super::reads::{ObserverReads, Read, SessionRow};
+use super::reads::{ObserverRead, ObserverReads, ReadDeadline, SessionRow};
 use super::values::{Scratch, json_object, py_eq_int};
 use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::normalize::pyre::py_isspace;
@@ -144,8 +144,9 @@ async fn resolve_plan_mode(
     session_id: Uuid,
 ) -> ObserverResult {
     let session = match reads.session(session_id).await {
-        Read::Available(session) => Some(session),
-        Read::Missing | Read::Unavailable => None,
+        ObserverRead::Available(session) => Some(session),
+        ObserverRead::Missing | ObserverRead::Unavailable => None,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
     };
     let metadata = &event.metadata;
     let data = &event.data;
@@ -178,11 +179,15 @@ async fn resolve_plan_mode(
         return scratch.finish();
     }
 
-    if event.source == SessionSource::Codex
-        && let Some(mode) = latest_codex_collaboration_mode(reads, session.as_ref()).await
-    {
-        apply_resolved_mode(&mut scratch, mode, false);
-        return scratch.finish();
+    if event.source == SessionSource::Codex {
+        match latest_codex_collaboration_mode(reads, session_id, session.as_ref()).await {
+            Ok(Some(mode)) => {
+                apply_resolved_mode(&mut scratch, mode, false);
+                return scratch.finish();
+            }
+            Ok(None) => {}
+            Err(ReadDeadline) => return ObserverResult::Deadline,
+        }
     }
 
     if let Some(mode) = provider_native_mode(data) {
@@ -207,18 +212,23 @@ async fn resolve_plan_mode(
 /// non-empty stored path (:277), whole and as stored. A missing or unreadable file is no mode.
 async fn latest_codex_collaboration_mode(
     reads: &dyn ObserverReads,
+    session_id: Uuid,
     session: Option<&SessionRow>,
-) -> Option<Mode> {
-    let path = session?
-        .transcript_path
-        .as_deref()
-        .filter(|path| !path.is_empty())?;
-    let text = match reads.transcript(path, None).await {
-        Read::Available(text) => text,
-        Read::Missing | Read::Unavailable => return None,
+) -> Result<Option<Mode>, ReadDeadline> {
+    let Some(path) = session
+        .and_then(|row| row.transcript_path.as_deref())
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let text = match reads.transcript(session_id, path, None).await {
+        ObserverRead::Available(text) => text,
+        ObserverRead::Missing | ObserverRead::Unavailable => return Ok(None),
+        ObserverRead::Deadline => return Err(ReadDeadline),
     };
     // `_reverse_jsonl_lines` (:300-317): `\n`-separated, newest first, blank lines skipped.
-    text.split('\n')
+    Ok(text
+        .split('\n')
         .rev()
         .filter(|line| {
             !line
@@ -235,5 +245,5 @@ async fn latest_codex_collaboration_mode(
                 .as_object()?
                 .get("mode");
             normalize_mode(mode)
-        })
+        }))
 }

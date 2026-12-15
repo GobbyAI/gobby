@@ -470,7 +470,7 @@ async fn issuer_comes_only_from_the_verified_credential() {
     });
     let daemon_owned = Caller::DaemonOwned {
         pipeline_execution_id: None,
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     };
     for (label, caller) in [
         (

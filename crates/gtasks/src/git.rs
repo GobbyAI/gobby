@@ -178,7 +178,8 @@ async fn validated_explicit_path(
 }
 
 /// A `require_root` refusal.
-enum RootError {
+#[derive(Debug)]
+pub enum RootError {
     /// `CheckoutSentinelRejectedError`.
     Sentinel(String),
     /// `CheckoutNotFoundError`; the message is rebuilt where it is reported.
@@ -186,7 +187,7 @@ enum RootError {
 }
 
 /// `require_root`: the primary checkout of `project` on `machine`.
-async fn require_root(
+pub async fn require_root(
     client: &Client,
     project: &str,
     machine: &str,
@@ -220,7 +221,7 @@ impl RootError {
 
 /// `_registered_operation_overlay`: a worktree or clone of this machine and project
 /// registered under the canonical or the raw spelling of `overlay_path`.
-async fn registered_overlay(
+pub async fn registered_overlay(
     client: &Client,
     machine: &str,
     project: &str,
@@ -308,7 +309,7 @@ async fn task_allowed_roots(
 }
 
 /// `os.path.normpath`: drop `.` and fold `..` lexically.
-pub(crate) fn lexical_normal(path: &Path) -> PathBuf {
+pub fn lexical_normal(path: &Path) -> PathBuf {
     let mut parts: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {

@@ -510,6 +510,7 @@ impl NativeStep for CronStep {
                 ok: result.is_ok(),
                 error: result.err().map(|error| error.to_string()),
                 next_delay,
+                count: None,
             }
         })
     }

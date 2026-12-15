@@ -10,7 +10,7 @@ use super::handoff_epoch::{
     Gate, HANDOFF_RESULT_VARIABLE, HANDOFF_UNAVAILABLE_VARIABLE, handoff_gate,
     record_handoff_result, reset_epoch_state,
 };
-use super::reads::{ContextConfig, ObserverReads, Read, SessionRow};
+use super::reads::{ContextConfig, ObserverRead, ObserverReads, ReadDeadline, SessionRow};
 use super::values::{Scratch, int_or_none, py_eq_int};
 use crate::event::{HookEvent, HookEventType};
 use crate::normalize::segments::truthy;
@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 // observer_context_usage.py:21-30.
 const DEFAULT_WARN_TOKENS: i64 = 200_000;
-const DEFAULT_BLOCK_TOKENS: i64 = 256_000;
+const DEFAULT_BLOCK_TOKENS: i64 = 225_000;
 const DEFAULT_SMALL_WINDOW_TOKENS: i64 = 256_000;
 const DEFAULT_SMALL_WINDOW_WARN_RATIO: f64 = 0.50;
 const DEFAULT_SMALL_WINDOW_BLOCK_RATIO: f64 = 0.75;
@@ -80,7 +80,10 @@ struct Thresholds {
 
 /// A failed session read: the caller keeps the session's prior pressure state
 /// (observer_context_usage.py:357-377).
-struct SessionReadFailed;
+enum SessionReadFailed {
+    Unavailable,
+    Deadline,
+}
 
 pub(super) async fn observe(
     reads: &dyn ObserverReads,
@@ -91,7 +94,7 @@ pub(super) async fn observe(
     let hold_open = matches!(event.metadata.get(HOLD_OPEN_FLAG), Some(Value::Bool(true)));
     let config = reads.context_config();
     let mut scratch = Scratch::new(variables);
-    match event.event_type {
+    let guided = match event.event_type {
         HookEventType::BeforeAgent => {
             turn_start(reads, session_id, &mut scratch, config.as_ref(), hold_open).await
         }
@@ -107,8 +110,11 @@ pub(super) async fn observe(
             .await
         }
         _ => return ObserverResult::Unchanged,
+    };
+    match guided {
+        Ok(()) => scratch.finish(),
+        Err(ReadDeadline) => ObserverResult::Deadline,
     }
-    scratch.finish()
 }
 
 /// `_load_session` (:357-373), by the verified driver session id.
@@ -117,9 +123,10 @@ async fn load_session(
     session_id: Uuid,
 ) -> Result<Option<SessionRow>, SessionReadFailed> {
     match reads.session(session_id).await {
-        Read::Available(session) => Ok(Some(session)),
-        Read::Missing => Ok(None),
-        Read::Unavailable => Err(SessionReadFailed),
+        ObserverRead::Available(session) => Ok(Some(session)),
+        ObserverRead::Missing => Ok(None),
+        ObserverRead::Unavailable => Err(SessionReadFailed::Unavailable),
+        ObserverRead::Deadline => Err(SessionReadFailed::Deadline),
     }
 }
 
@@ -130,7 +137,7 @@ async fn turn_start(
     scratch: &mut Scratch<'_>,
     config: Option<&ContextConfig>,
     hold_open: bool,
-) {
+) -> Result<(), ReadDeadline> {
     let gate = handoff_gate(scratch);
     let turns_since_compact = turns_since_compact(scratch);
     let pending_reset = hold_open
@@ -143,7 +150,7 @@ async fn turn_start(
             reset_epoch_state(scratch);
         }
         write_band(scratch, Band::None, None);
-        return;
+        return Ok(());
     }
     let skip_session_lookup = gate.is_some() || pending_reset || is_plan_mode(scratch);
     // A failed read leaves the previous guidance and turn counters intact (:108-112); nothing
@@ -153,7 +160,8 @@ async fn turn_start(
     } else {
         match load_session(reads, session_id).await {
             Ok(session) => session,
-            Err(SessionReadFailed) => return,
+            Err(SessionReadFailed::Unavailable) => return Ok(()),
+            Err(SessionReadFailed::Deadline) => return Err(ReadDeadline),
         }
     };
     scratch.set(GUIDANCE_KIND_VARIABLE, "");
@@ -161,7 +169,7 @@ async fn turn_start(
 
     if gate == Some(Gate::Pending) || pending_reset {
         reset_epoch_state(scratch);
-        return;
+        return Ok(());
     }
     if gate == Some(Gate::Failed) {
         let result = scratch
@@ -180,15 +188,15 @@ async fn turn_start(
             .as_ref()
             .is_some_and(|result| matches!(result.get("delivery_failed"), Some(Value::Bool(true))))
         {
-            return;
+            return Ok(());
         }
         scratch.set(HANDOFF_RESULT_VARIABLE, Value::Null);
-        return;
+        return Ok(());
     }
 
     if is_plan_mode(scratch) {
         write_band(scratch, Band::None, None);
-        return;
+        return Ok(());
     }
 
     record_turn_seq(scratch);
@@ -206,7 +214,7 @@ async fn turn_start(
             scratch.set(GUIDANCE_MESSAGE_VARIABLE, UNKNOWN_USAGE_MESSAGE);
             scratch.set(UNKNOWN_ANNOUNCED_VARIABLE, true);
         }
-        return;
+        return Ok(());
     };
 
     let window = session.as_ref().and_then(|session| session.context_window);
@@ -217,13 +225,14 @@ async fn turn_start(
     }
     write_band(scratch, band, Some((used, thresholds)));
     if band == Band::None {
-        return;
+        return Ok(());
     }
     scratch.set(GUIDANCE_KIND_VARIABLE, band.as_str());
     scratch.set(
         GUIDANCE_MESSAGE_VARIABLE,
         guidance_message(band, used, thresholds),
     );
+    Ok(())
 }
 
 /// `detect_mid_turn_context_compact_guidance` (:164-241). Python assigns the blank guidance and
@@ -236,14 +245,14 @@ async fn mid_turn(
     scratch: &mut Scratch<'_>,
     config: Option<&ContextConfig>,
     hold_open: bool,
-) {
+) -> Result<(), ReadDeadline> {
     scratch.set(GUIDANCE_KIND_VARIABLE, "");
     scratch.set(GUIDANCE_MESSAGE_VARIABLE, "");
     record_handoff_result(event, session_id, scratch);
 
     if scratch.is_false("native_terminal_hosted") {
         write_band(scratch, Band::None, None);
-        return;
+        return Ok(());
     }
     let gate = handoff_gate(scratch);
     let stored_turns = int_or_none(scratch.get("turns_since_compact")).unwrap_or(0);
@@ -253,19 +262,20 @@ async fn mid_turn(
     if pending_reset || is_plan_mode(scratch) || gate == Some(Gate::Pending) {
         write_band(scratch, Band::None, None);
         scratch.set(TOOL_CALLS_SINCE_NUDGE_VARIABLE, 0);
-        return;
+        return Ok(());
     }
 
     let session = match load_session(reads, session_id).await {
         Ok(session) => session,
-        Err(SessionReadFailed) => return,
+        Err(SessionReadFailed::Unavailable) => return Ok(()),
+        Err(SessionReadFailed::Deadline) => return Err(ReadDeadline),
     };
     if is_stale_pending_reset(scratch, stored_turns) {
         scratch.set("pending_context_reset", false);
     }
     let Some(used) = used_tokens(session.as_ref()) else {
         write_band(scratch, Band::None, None);
-        return;
+        return Ok(());
     };
 
     let window = session.as_ref().and_then(|session| session.context_window);
@@ -308,7 +318,7 @@ async fn mid_turn(
     write_band(scratch, band, Some((used, thresholds)));
     if band == Band::None {
         scratch.set(TOOL_CALLS_SINCE_NUDGE_VARIABLE, 0);
-        return;
+        return Ok(());
     }
     let counter = int_or_none(scratch.get(TOOL_CALLS_SINCE_NUDGE_VARIABLE))
         .unwrap_or(0)
@@ -321,12 +331,13 @@ async fn mid_turn(
     let announce =
         band_rose || counter >= thresholds.every || band == Band::Block || message.is_some();
     if !announce {
-        return;
+        return Ok(());
     }
     scratch.set(TOOL_CALLS_SINCE_NUDGE_VARIABLE, 0);
     scratch.set(GUIDANCE_KIND_VARIABLE, band.as_str());
     let message = message.unwrap_or_else(|| guidance_message(band, used, thresholds));
     scratch.set(GUIDANCE_MESSAGE_VARIABLE, message);
+    Ok(())
 }
 
 /// `_used_tokens_from_session` (:380-386).
