@@ -100,12 +100,7 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
     seed_rules(&hub)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        unconfigured(),
-        seams(&hub),
-    );
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let context = context(&hub, &frames, &worker, passes.hook)?;
     let port = adapter_execution(context.clone());
 
@@ -287,12 +282,7 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
             "reason": BLOCK_REASON,
         }]}),
     )?;
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        unconfigured(),
-        seams(&hub),
-    );
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let gateway = Arc::clone(&passes.gateway);
     let driver = Arc::clone(&passes.hook.driver);
     let worker = Arc::new(Mutex::new(Vec::new()));
@@ -380,8 +370,8 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
     Ok(())
 }
 
-/// The rule pass reads the rule config from the published config epoch on each event: a
-/// publish that turns enforcement off lets the next blocked call through, and the next
+/// The rule pass reads the rule config from the observer host's config epoch on each event:
+/// a publish that turns enforcement off lets the next blocked call through, and the next
 /// publish restores the block.
 #[test]
 fn rule_pass_reads_the_active_rule_config() -> Result<()> {
@@ -398,7 +388,11 @@ fn rule_pass_reads_the_active_rule_config() -> Result<()> {
         }]}),
     )?;
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, config, seams(&hub));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        seams_with_config(&hub, config),
+    );
     let gateway = Arc::clone(&passes.gateway);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -467,7 +461,6 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
     let passes = rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
-        unconfigured(),
         PolicySeams {
             proxies: Arc::clone(&gate) as Arc<dyn ProxyHooks>,
             ..seams(&hub)
@@ -605,12 +598,7 @@ fn rule_pass_reads_the_hub_active_step() -> Result<()> {
     }
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        unconfigured(),
-        seams(&hub),
-    );
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
     let after_tool = json!({
@@ -718,12 +706,7 @@ fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
     seed_rule(&hub, "fixture-policy-seat-ran", 10, ran)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        unconfigured(),
-        seams(&hub),
-    );
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
     let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
 
@@ -809,12 +792,7 @@ fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
     )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        unconfigured(),
-        seams(&hub),
-    );
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
     let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
 
@@ -890,7 +868,7 @@ fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
     };
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams);
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams);
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
     let bash = |command: &str| -> Result<Value> {
         let delivery = Delivery::claude(
