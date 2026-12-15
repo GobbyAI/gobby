@@ -739,12 +739,43 @@ fn database_contract() -> anyhow::Result<()> {
         },
         ..range_request.clone()
     };
-    // An omitted binding uses freshly indexed working-tree bytes.
+    // An omitted binding reads working-tree bytes, and evidence never reindexes them:
+    // an unindexed edit fails typed and leaves the index alone.
     let mut unbound_request = serde_json::to_value(&stale_request)?;
     unbound_request
         .as_object_mut()
         .expect("request object")
         .remove("binding");
+    let unindexed = run_raw_evidence(
+        &project,
+        &home,
+        &connections,
+        &unbound_request.to_string(),
+        false,
+    )?;
+    let payload = assert_error(&unindexed, "stale_range");
+    assert!(
+        payload["recovery"]
+            .as_str()
+            .is_some_and(|recovery| recovery.contains("`gcode index`")),
+        "{payload}"
+    );
+    assert_eq!(fact_count(&mut conn)?, facts_before);
+    assert_eq!(indexed_hash(&mut conn)?, indexed_hash_before);
+    // Once the owning checkout indexes the edit, the same read cites it.
+    let mut reindex = Command::new(env!("CARGO_BIN_EXE_gcode"));
+    reindex
+        .current_dir(&project)
+        .args(["--quiet", "--project"])
+        .arg(&project)
+        .arg("index");
+    attach_managed_grant(&mut reindex, &home, PROJECT_ID, &connections)?;
+    let reindexed = reindex.output()?;
+    assert!(
+        reindexed.status.success(),
+        "reindex fixture: {}",
+        String::from_utf8_lossy(&reindexed.stderr)
+    );
     let output = run_raw_evidence(
         &project,
         &home,
