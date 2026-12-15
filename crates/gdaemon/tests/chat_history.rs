@@ -1771,4 +1771,113 @@ mod attachment_hygiene {
         assert!(!root.join(locator(&unchanged)).try_exists()?);
         Ok(())
     }
+
+    #[test]
+    fn sweep_loses_expired_claim_at_renewal() -> Result<()> {
+        let holder_runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+        };
+        let former_runtime = holder_runtime()?;
+        let next_runtime = holder_runtime()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let Some(db) = Fixture::open().await? else {
+                    return Ok(());
+                };
+                seed_sweep_world(&db).await?;
+                let home = tempfile::tempdir()?;
+                let files_root = home.path().join("files");
+                DirBuilder::new().mode(0o700).create(&files_root)?;
+                let id = Uuid::new_v4();
+                let project = Uuid::parse_str(PROJECT)?;
+                let id_text = id.to_string();
+                let relative = format!(
+                    "attachments/{PROJECT}/{}/{id}/fixture.png",
+                    &id_text[..2]
+                );
+                let path = files_root.join(&relative);
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path.parent().context("attachment fixture parent")?)?;
+                fs::write(&path, BYTES)?;
+                let size = i32::try_from(BYTES.len())?;
+                db.client
+                    .execute(
+                        "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                           size_bytes, local_path, published, created_at)
+                         VALUES ($1, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2,
+                           'fixture.png', 'image/png', $3, $4, TRUE, $5::text::timestamptz)",
+                        &[&id, &project, &size, &relative, &OLD],
+                    )
+                    .await?;
+                let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+
+                // Occupy the holder's only blocking thread so claim can finish, but opening
+                // the files and renewing cannot proceed until this fixture releases it.
+                let start_holder = |runtime: &tokio::runtime::Runtime| {
+                    let (release, parked) = std::sync::mpsc::channel::<()>();
+                    runtime.spawn_blocking(move || {
+                        let _ = parked.recv();
+                    });
+                    let pool = Arc::clone(&db.pool);
+                    let root = files_root.clone();
+                    let cleanup = runtime.spawn(async move {
+                        let owner = AttachmentOwner {
+                            pool: &pool,
+                            files_home: Some(&root),
+                            namespace: AttachmentNamespace::Canonical,
+                        };
+                        remove_owned_attachment(&owner, id, project, CleanupScope::StaleUpload { cutoff })
+                            .await
+                    });
+                    (release, cleanup)
+                };
+                let wait_for_claim = async |previous: Option<String>| {
+                    timeout(TIMEOUT, async {
+                        loop {
+                            if let Some((Some(token), age)) = claim_state(&db, &id_text).await?
+                                && Some(&token) != previous.as_ref()
+                            {
+                                return Ok::<_, anyhow::Error>((Some(token), age));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .context("cleanup holder did not claim the fixture row")?
+                };
+
+                let (release_former, former) = start_holder(&former_runtime);
+                let (former_token, _) = wait_for_claim(None).await?;
+                assert_eq!(
+                    db.client
+                        .execute(
+                            "UPDATE chat_attachments SET claimed_at = $2::text::timestamptz WHERE id = $1",
+                            &[&id, &OLD],
+                        )
+                        .await?,
+                    1
+                );
+                let (release_next, next) = start_holder(&next_runtime);
+                let next_claim = wait_for_claim(former_token).await?;
+
+                drop(release_former);
+                assert_eq!(timeout(TIMEOUT, former).await???, CleanupOutcome::Refused);
+                assert_eq!(claim_state(&db, &id_text).await?, Some(next_claim));
+                assert_eq!(fs::read(&path)?, BYTES);
+
+                drop(release_next);
+                assert_eq!(timeout(TIMEOUT, next).await???, CleanupOutcome::Removed);
+                assert_eq!(claim_state(&db, &id_text).await?, None);
+                assert!(!path.try_exists()?);
+                Ok(())
+            })
+    }
 }
