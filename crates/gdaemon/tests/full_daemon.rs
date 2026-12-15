@@ -666,6 +666,124 @@ async fn terminal_ws_frame(
 }
 
 #[test]
+fn default_terminal_ws_creates_and_kills_a_web_shell() {
+    let url = test_hub().expect("terminal lifecycle proof requires the isolated test hub");
+    let daemon = start_daemon().expect("the full daemon starts");
+    assert!(wait_for(|| admission_open(&daemon)), "admission opens");
+    let worker_pid = daemon.current_worker_pid().expect("the worker is running");
+    assert!(pid_alive(worker_pid), "the worker is alive before create");
+    let host_pid = daemon
+        .terminal_host_pid()
+        .expect("the detached host started");
+    assert!(
+        pid_alive(host_pid),
+        "the detached host is alive before create"
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the websocket runtime starts");
+    let shell_pid = runtime.block_on(async {
+        let address = daemon.front_door().replace("http://", "");
+        let mut request = format!("ws://{address}/ws")
+            .into_client_request()
+            .expect("a websocket request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", daemon.operator_key())
+                .parse()
+                .expect("the operator key is a header value"),
+        );
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), async {
+            let stream = TcpStream::connect(&address).await?;
+            tokio_tungstenite::client_async(request, stream).await
+        })
+        .await
+        .expect("the terminal websocket answers")
+        .expect("the websocket upgrades");
+        terminal_ws_frame(&mut socket, "connection_established", None).await;
+
+        let create = json!({
+            "type": "terminal_create",
+            "request_id": "create",
+            "project_id": PROJECT_ID,
+            "rows": 24,
+            "cols": 80,
+            "command": ["/bin/sh"],
+        });
+        socket.send(Message::Text(create.to_string().into())).await.expect("request a web shell");
+        let created = terminal_ws_frame(&mut socket, "terminal_create_result", Some("create")).await;
+        if created["success"] != true {
+            // Only report fixed markers from the test daemon logs. Raw log lines may contain
+            // credentials or request data.
+            let logs = daemon.run_root().join("home/logs");
+            let markers = ["worker readiness deadline elapsed", "worker start aborted by the generation fence"];
+            let mut seen = Vec::new();
+            for name in ["errors.log", "daemon_error.log"] {
+                if let Ok(log) = fs::read_to_string(logs.join(name)) {
+                    seen.extend(markers.iter().copied().filter(|marker| {
+                        log.lines().rev().take(40).any(|line| line.contains(marker))
+                    }).map(|marker| (name, marker)));
+                }
+            }
+            panic!(
+                "terminal creation: {created}; admission_open={}, worker_before={worker_pid}, worker_after={:?}, host_alive={}, worker_log_markers={seen:?}",
+                admission_open(&daemon), daemon.current_worker_pid(), pid_alive(host_pid),
+            );
+        }
+        assert_eq!(created["backend"], "native");
+        let terminal = created["terminal_id"].as_str().expect("the terminal has an ID");
+        uuid::Uuid::parse_str(terminal).expect("the terminal has a UUID");
+
+        let locate = json!({
+            "type": "terminal_attach",
+            "request_id": "locate",
+            "terminal_id": terminal,
+            "frame_delivery": "direct",
+            "encoding": "semantic_frame",
+        });
+        socket.send(Message::Text(locate.to_string().into())).await.expect("locate the web shell");
+        let located = terminal_ws_frame(&mut socket, "terminal_attach_result", Some("locate")).await;
+        assert_eq!(located["success"], true, "host lookup: {located}");
+        assert_eq!(located["terminal_id"], terminal);
+        assert_eq!(located["frame_delivery"], "direct");
+        assert!(located["direct"]["host_terminal_id"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let mut config: postgres::Config = url.parse().expect("the isolated hub DSN parses");
+        config.dbname(daemon.database_name().expect("the daemon has a test database"));
+        let terminal_id = terminal.to_owned();
+        let shell_pid = tokio::task::spawn_blocking(move || {
+            let row = config
+                .connect(postgres::NoTls)
+                .expect("connect to the daemon's isolated database")
+                .query_one(
+                    "SELECT (process->>'pgid')::bigint FROM terminals \
+                     WHERE id = $1::text::uuid AND state = 'live' AND ownership = 'gobby'",
+                    &[&terminal_id],
+                )
+                .expect("the terminal has an owned live row");
+            u32::try_from(row.get::<_, i64>(0)).expect("the shell has a process group")
+        })
+        .await
+        .expect("the shell lookup finishes");
+        assert!(shell_pid > 0 && pid_alive(shell_pid), "the shell is alive");
+
+        let kill = json!({"type": "terminal_kill", "request_id": "kill", "terminal_id": terminal});
+        socket.send(Message::Text(kill.to_string().into())).await.expect("kill the web shell");
+        let killed = terminal_ws_frame(&mut socket, "terminal_kill_result", Some("kill")).await;
+        assert_eq!(killed["success"], true, "terminal kill: {killed}");
+        assert_eq!(killed["terminal_id"], terminal);
+        socket.close(None).await.expect("close the websocket");
+        shell_pid
+    });
+    assert!(wait_for(|| !pid_alive(shell_pid)), "the web shell exited");
+    assert!(pid_alive(host_pid), "the detached host survived the kill");
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+#[test]
 fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
     let Some(_url) = test_hub() else { return };
     let daemon = start_daemon().expect("the full daemon starts");
