@@ -1,12 +1,14 @@
 //! Response assembly (`_assemble_response`, evaluation.py:857-1000): overrides take precedence
 //! over the pass's block gates, and the gates render one reason.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use crate::definitions::Delivery;
 use crate::event::{HookDecision, HookResponse};
 
 use super::super::pass::{BlockGate, GATE_HEADER, Outcome};
 use super::recovery::Override;
+use super::state::State;
 
 /// `HANDOFF_TURN_END_PENDING_VARIABLE` (reserved_variables.py:17).
 const HANDOFF_TURN_END_PENDING: &str = "_handoff_turn_end_pending";
@@ -17,7 +19,7 @@ pub(super) struct Assembly<'a> {
     pub(super) decision: Override,
     pub(super) gates: &'a [BlockGate],
     pub(super) turn_end_event: bool,
-    pub(super) variables: &'a Map<String, Value>,
+    pub(super) state: &'a mut State,
     pub(super) tool_name: &'a str,
     pub(super) mcp_calls: Vec<Value>,
 }
@@ -32,7 +34,7 @@ pub(super) fn assemble(
     let mut decision = assembly.decision;
     // evaluation.py:864-871: a pending handoff delivery allows the turn end.
     if assembly.turn_end_event
-        && assembly.variables.get(HANDOFF_TURN_END_PENDING) == Some(&Value::Bool(true))
+        && assembly.state.get(HANDOFF_TURN_END_PENDING) == Some(&Value::Bool(true))
     {
         decision = Override::Allow;
     }
@@ -48,6 +50,17 @@ pub(super) fn assemble(
             response.reason = None;
         }
         (Override::None, Some(reason)) => {
+            for gate in assembly.gates {
+                if let Some(name) = &gate.acknowledge_variable {
+                    assembly.state.set(name, Value::Bool(true));
+                    if gate.delivery == Delivery::OnReceipt {
+                        assembly
+                            .state
+                            .receipt_variables
+                            .insert(name.clone(), Value::Bool(true));
+                    }
+                }
+            }
             response.decision = HookDecision::Block;
             response.reason = Some(reason);
         }

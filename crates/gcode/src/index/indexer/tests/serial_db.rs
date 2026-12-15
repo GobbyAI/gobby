@@ -1804,6 +1804,7 @@ fn whole_apply_keeps_state_for_a_present_file_reported_unhashed() {
         false,
         &files,
         Some(&batch),
+        None,
     )
     .expect("whole apply with an unhashed marker");
     assert_eq!(

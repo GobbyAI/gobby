@@ -29,12 +29,16 @@ pub trait IndexProgressSink {
 #[derive(Default)]
 pub struct IndexOptions<'a> {
     pub progress: Option<&'a mut dyn IndexProgressSink>,
+    /// When set, the run stops starting new overlay files and new local-import
+    /// lookups once this passes, leaving the rest stale or pending for a later run.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl<'a> IndexOptions<'a> {
     pub fn with_progress(progress: &'a mut dyn IndexProgressSink) -> Self {
         Self {
             progress: Some(progress),
+            deadline: None,
         }
     }
 }

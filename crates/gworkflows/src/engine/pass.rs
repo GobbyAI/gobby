@@ -25,6 +25,7 @@ use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::RenderError;
 
 use super::PassError;
+use super::agent_tools::is_reserved;
 use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
@@ -248,8 +249,10 @@ pub struct PassOutcome {
     pub response: HookResponse,
     /// Rules that applied an effect or blocked, in evaluation order.
     pub matched: Vec<Uuid>,
-    /// Variables `set_variable` wrote, for the caller to persist.
+    /// Final pass-local values, including writes held for receipt delivery.
     pub eager_changes: Map<String, Json>,
+    /// Values explicitly staged by `set_variable` for acknowledgement of this receipt.
+    pub receipt_variables: Map<String, Json>,
     pub audit_order: Vec<Uuid>,
     /// Proxy hooks deferred until the original input's denials pass, in rule order.
     pub proxy_hooks: Vec<DeferredProxyHook>,
@@ -350,6 +353,7 @@ impl PassDriver {
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
+            receipt_variables: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
             proxy_hooks: Vec::new(),
@@ -383,6 +387,7 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
+    pub(super) receipt_variables: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
@@ -493,6 +498,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
+            receipt_variables: self.receipt_variables,
             proxy_hooks: self.proxy_hooks,
             gates,
             tool_scope,
@@ -521,9 +527,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             rule_name: rule.name.clone(),
             reason,
             condition: combined_condition(rule.body.when.as_deref(), metadata.when.as_deref()),
-            acknowledge_variable: delivery
-                .then(|| metadata.acknowledge_variable.clone())
-                .flatten(),
+            acknowledge_variable: metadata
+                .acknowledge_variable
+                .as_ref()
+                .filter(|name| !name.is_empty())
+                .filter(|name| delivery && (!is_reserved(name) || rule.is_internal()))
+                .cloned(),
             delivery: if delivery {
                 metadata.delivery
             } else {
