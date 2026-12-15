@@ -112,6 +112,53 @@ DERIVING_PIPELINE: dict[str, Any] = {
 }
 
 
+_REQUESTED = "[r.strip() for r in inputs.requested.split(',')]"
+
+
+def _launch(name: str) -> dict[str, Any]:
+    """A step that starts `name` only when the caller requested it."""
+    return {
+        "id": name,
+        "condition": "${{ '" + name + "' in " + _REQUESTED + " }}",
+        "mcp": {"server": "synthetic-beta", "tool": "start_thing", "arguments": {"label": name}},
+    }
+
+
+# Mixed text is rendered by Jinja, which reads an earlier step's output and branches on whether
+# a requested step ran; a whole-value argument builds a string from a step's number.
+TEXT_PIPELINE: dict[str, Any] = {
+    "name": "synthetic-text-flow",
+    "type": "pipeline",
+    "inputs": {
+        "requested": {"type": "string", "required": True},
+        "tag": {"type": "string", "required": True},
+    },
+    "steps": [
+        _launch("otter"),
+        _launch("lynx"),
+        {
+            "id": "announce",
+            "condition": "${{ 'otter' in " + _REQUESTED + " }}",
+            "mcp": {
+                "server": "synthetic-beta",
+                "tool": "send_thing",
+                "arguments": {
+                    "to": "${{ steps.otter.output.child }}",
+                    "board": "${{ 'Board - #' + str(steps.otter.output.seq) }}",
+                    "text": (
+                        "Tag ${{ inputs.tag | replace('#', '') }}: "
+                        "${{ ('otter is ' ~ steps['otter'].output.child) "
+                        "if steps['otter'].output else 'otter absent' }}, "
+                        "${{ ('lynx is ' ~ steps['lynx'].output.child) "
+                        "if steps['lynx'].output else 'lynx absent' }}."
+                    ),
+                },
+            },
+        },
+    ],
+}
+
+
 class _RecordingProxy:
     """Answers every MCP call with a stub and records the rendered arguments."""
 
@@ -200,4 +247,29 @@ async def test_pipeline_derives_starts_and_placement_from_one_listing(
         ("synthetic-beta", "start_thing", {"label": "heron", "where": {"open": "heron"}}),
         ("synthetic-beta", "start_thing", {"label": "wren", "where": {"join": "existing"}}),
         ("synthetic-beta", "tidy_things", {}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mixed_text_reads_this_runs_outputs_and_requested_steps(
+    temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    proxy = _RecordingProxy({"start_thing": {"child": "sess-otter", "seq": 7}})
+    result = await _run(
+        temp_db, sample_project, TEXT_PIPELINE, {"requested": " otter", "tag": "#42"}, proxy
+    )
+
+    assert result.status == ExecutionStatus.COMPLETED, (result.status, result.outputs_json)
+    # lynx was not requested, so it skips and the text takes its absent branch.
+    assert proxy.calls == [
+        ("synthetic-beta", "start_thing", {"label": "otter"}),
+        (
+            "synthetic-beta",
+            "send_thing",
+            {
+                "to": "sess-otter",
+                "board": "Board - #7",
+                "text": "Tag 42: otter is sess-otter, lynx absent.",
+            },
+        ),
     ]
