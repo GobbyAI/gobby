@@ -1,5 +1,6 @@
 //! Native attention storage and event ordering. Dormant until activation.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,13 @@ pub struct AttentionSnapshot {
     pub epoch: Uuid,
     pub seq: u64,
     pub states: Vec<AttentionState>,
+    pub metadata: BTreeMap<String, AttentionMetadata>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AttentionMetadata {
+    pub text: String,
+    pub expires_at: String,
 }
 
 const SWEEP_LIMIT: i64 = 256;
@@ -168,6 +176,26 @@ impl AttentionStore {
             .map_err(DomainError::internal)?
     }
 
+    pub async fn set_metadata(
+        &self,
+        _entry_id: &str,
+        _text: &Value,
+        _ttl_ms: &Value,
+    ) -> Result<AttentionMetadata, DomainError> {
+        Ok(AttentionMetadata {
+            text: String::new(),
+            expires_at: String::new(),
+        })
+    }
+
+    pub async fn get_metadata(&self, _entry_id: &str) -> Option<AttentionMetadata> {
+        None
+    }
+
+    pub async fn clear_metadata(&self, _entry_id: &str) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+
     pub async fn snapshot(&self) -> Result<AttentionSnapshot, DomainError> {
         let mut cursor = self.inner.cursor.lock().await;
         let (now, instant) = (self.inner.clock)();
@@ -197,6 +225,7 @@ impl AttentionStore {
             epoch: cursor.epoch,
             seq: cursor.seq,
             states,
+            metadata: BTreeMap::new(),
         })
     }
 }

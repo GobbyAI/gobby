@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_agents::attention::{AttentionState, AttentionStore, AttentionTransition};
+use gobby_agents::attention::{
+    AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -683,5 +685,281 @@ async fn caller_cancellation_keeps_committed_publication_order() -> Result<()> {
             .iter()
             .all(|item| item.event["epoch"] == json!(snapshot.epoch))
     );
+    Ok(())
+}
+
+fn metadata_case(document: &str, id: &str) -> Result<Value> {
+    let corpus: Value = serde_json::from_str(document)?;
+    corpus["cases"]
+        .as_array()
+        .context("recorded cases")?
+        .iter()
+        .find(|case| case["id"] == id)
+        .cloned()
+        .with_context(|| format!("recorded case {id}"))
+}
+
+fn format_metadata(chip: &AttentionMetadata) -> Value {
+    json!({"text": chip.text, "expires_at": chip.expires_at})
+}
+
+#[tokio::test]
+async fn metadata_vectors_match_python() -> Result<()> {
+    let case = metadata_case(
+        include_str!("../../../tests/contracts/turn_attention/cases/event.json"),
+        "event_metadata_set_expire_and_clear",
+    )?;
+    let fixture = Fixture::open().await?;
+    let entry = entry_id("session");
+    let epoch = fixture.store.snapshot().await?.epoch;
+    let steps = case["steps"].as_array().context("recorded operations")?;
+    let expected_steps = case["expect"]["steps"]
+        .as_array()
+        .context("recorded outcomes")?;
+    assert_eq!(steps.len(), expected_steps.len());
+    for (step, expected) in steps.iter().zip(expected_steps) {
+        match step["op"].as_str().context("recorded operation")? {
+            "set_metadata" => {
+                let result = fixture
+                    .store
+                    .set_metadata(&entry, &step["text"], &step["ttl_ms"])
+                    .await?;
+                assert_eq!(
+                    format_metadata(&result),
+                    expected["result"],
+                    "recorded metadata set result"
+                );
+                assert_eq!(
+                    fixture
+                        .store
+                        .get_metadata(&entry)
+                        .await
+                        .as_ref()
+                        .map(format_metadata),
+                    Some(expected["result"].clone())
+                );
+            }
+            "clear_metadata" => {
+                assert_eq!(
+                    json!(fixture.store.clear_metadata(&entry).await?),
+                    expected["result"],
+                );
+                assert!(fixture.store.get_metadata(&entry).await.is_none());
+            }
+            "snapshot" => {
+                let snapshot = fixture.store.snapshot().await?;
+                assert_eq!(snapshot.epoch, epoch);
+                assert_eq!(snapshot.seq, expected["result"]["seq"].as_u64().unwrap());
+                let expected_chip = &expected["result"]["metadata"]["session:@id-00@"];
+                assert_eq!(
+                    snapshot
+                        .metadata
+                        .get(&entry)
+                        .map_or(Value::Null, format_metadata),
+                    *expected_chip
+                );
+                assert_eq!(
+                    fixture
+                        .store
+                        .get_metadata(&entry)
+                        .await
+                        .as_ref()
+                        .map_or(Value::Null, format_metadata),
+                    *expected_chip
+                );
+                assert!(snapshot.states.is_empty());
+            }
+            "advance_clock" => fixture.advance(step["seconds"].as_u64().unwrap()),
+            op => panic!("unexpected recorded operation {op}"),
+        }
+
+        let events = fixture.drain_events();
+        let calls = expected["calls"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(events.len(), calls.len(), "metadata publication count");
+        for (published, call) in events.iter().zip(calls) {
+            let mut expected_event = call["args"][0].clone();
+            expected_event["entry_id"] = json!(entry);
+            expected_event["epoch"] = json!(epoch);
+            assert_eq!(published.event, expected_event);
+            assert!(published.committed.is_none(), "metadata stays in memory");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_snapshot_matches_roster_expiry() -> Result<()> {
+    let case = metadata_case(
+        include_str!("../../../tests/contracts/turn_attention/cases/roster.json"),
+        "roster_metadata_chips",
+    )?;
+    let fixture = Fixture::open().await?;
+    let steps = case["steps"].as_array().context("recorded operations")?;
+    let expected_steps = case["expect"]["steps"]
+        .as_array()
+        .context("recorded outcomes")?;
+    assert_eq!(steps.len(), expected_steps.len());
+    let mut entry_ids = HashMap::new();
+    for (step, expected) in steps.iter().zip(expected_steps) {
+        match step["op"].as_str().context("recorded operation")? {
+            "seed_seat" | "seed_terminal" | "seed_run" => {}
+            "seed_metadata" => {
+                let entry = step["entry"].as_str().context("metadata entry")?;
+                let (kind, _) = entry.split_once(':').context("roster entry kind")?;
+                entry_ids.insert(kind, entry);
+                fixture
+                    .store
+                    .set_metadata(entry, &step["text"], &step["ttl_ms"])
+                    .await?;
+            }
+            "read_roster" => {
+                let snapshot = fixture.store.snapshot().await?;
+                let entries = expected["result"]["entries"]
+                    .as_array()
+                    .context("recorded roster entries")?;
+                let expected_metadata: HashMap<_, _> = entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let (kind, _) = entry["entry_id"].as_str()?.split_once(':')?;
+                        entry
+                            .get("metadata")
+                            .filter(|chip| !chip.is_null())
+                            .map(|chip| (entry_ids[kind], chip.clone()))
+                    })
+                    .collect();
+                let metadata: HashMap<_, _> = snapshot
+                    .metadata
+                    .iter()
+                    .map(|(entry, chip)| (entry.as_str(), format_metadata(chip)))
+                    .collect();
+                assert_eq!(metadata, expected_metadata, "recorded roster metadata");
+                assert_eq!(snapshot.seq, expected["result"]["seq"].as_u64().unwrap());
+            }
+            "advance_clock" => fixture.advance(step["seconds"].as_u64().unwrap()),
+            op => panic!("unexpected recorded operation {op}"),
+        }
+    }
+    assert_eq!(fixture.drain_events().len(), 2, "expiry must not publish");
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_validation_is_strict_and_does_not_publish() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "synthetic-chip";
+    let text = json!("synthetic status");
+    let ttl = json!(1000);
+    let invalid = [
+        ("", text.clone(), ttl.clone(), "entry_id is required"),
+        (
+            entry,
+            json!(false),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!(""),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!("é".repeat(121)),
+            ttl.clone(),
+            "text must contain 1-120 characters",
+        ),
+        (
+            entry,
+            json!("status\u{0085}"),
+            ttl,
+            "text must not contain control characters",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(true),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(1.0),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text.clone(),
+            json!(0),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+        (
+            entry,
+            text,
+            json!(600_001),
+            "ttl_ms must be an integer from 1 to 600000",
+        ),
+    ];
+    for (entry, text, ttl, message) in &invalid {
+        let error = fixture.store.set_metadata(entry, text, ttl).await.err();
+        assert_eq!(
+            error.as_ref().map(|error| error.message()),
+            Some(*message),
+            "metadata validation"
+        );
+    }
+    assert!(fixture.store.clear_metadata("").await.is_err());
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+
+    let boundary_text = "é".repeat(120);
+    let chip = fixture
+        .store
+        .set_metadata(entry, &json!(boundary_text), &json!(1))
+        .await?;
+    assert_eq!(chip.text, boundary_text);
+    assert_eq!(fixture.drain_events().len(), 1);
+    fixture.advance(1);
+    assert!(fixture.store.get_metadata(entry).await.is_none());
+    assert!(!fixture.store.clear_metadata(entry).await?);
+    assert_eq!(fixture.store.snapshot().await?.seq, 1);
+    assert!(
+        fixture.drain_events().is_empty(),
+        "get expiry must not publish"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_changes_take_cursor_seq() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "synthetic-shared-cursor";
+    assert!(fixture.store.transition(blocked(entry)).await?.applied);
+    fixture
+        .store
+        .set_metadata(entry, &json!("synthetic status"), &json!(5000))
+        .await?;
+    let snapshot = fixture.store.snapshot().await?;
+    assert_eq!(
+        snapshot.seq, 2,
+        "durable attention and metadata share one cursor"
+    );
+    assert_eq!(snapshot.states.len(), 1);
+    assert_eq!(snapshot.metadata.len(), 1);
+    assert!(fixture.store.clear_metadata(entry).await?);
+    assert!(!fixture.store.clear_metadata(entry).await?);
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].event["state"], "blocked");
+    assert_eq!(events[1].event["metadata"]["text"], "synthetic status");
+    assert!(events[2].event["metadata"].is_null());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.event["epoch"], json!(snapshot.epoch));
+        assert_eq!(event.event["seq"], index + 1);
+    }
+    let final_snapshot = fixture.store.snapshot().await?;
+    assert_eq!(final_snapshot.seq, 3);
+    assert_eq!(final_snapshot.states, snapshot.states);
+    assert!(final_snapshot.metadata.is_empty());
     Ok(())
 }
