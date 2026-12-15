@@ -94,6 +94,17 @@ impl Fixture {
         epoch: ConfigEpoch,
         pool: Option<Arc<Pool>>,
     ) -> ProjectsFamily {
+        self.start_with_publisher(owner, epoch, pool, Arc::new(NoFrames))
+            .await
+    }
+
+    pub(super) async fn start_with_publisher(
+        &self,
+        owner: Option<SocketAddr>,
+        epoch: ConfigEpoch,
+        pool: Option<Arc<Pool>>,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> ProjectsFamily {
         let path = serde_json::to_string(self.files.to_str().unwrap()).unwrap();
         // A remote bootstrap with a files_home is refused.
         let bootstrap = match owner {
@@ -109,7 +120,7 @@ impl Fixture {
         }
         let (config_publisher, config) = config_channel(epoch);
         let context = FamilyContext::new(ContextParts {
-            publisher: Arc::new(NoFrames),
+            publisher,
             backend: None,
             lease: None,
             budget: None,
