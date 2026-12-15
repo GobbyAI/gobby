@@ -6,14 +6,15 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::super::tests::{
-    CALLER, CheckoutRepo, Fixture, MACHINE, OWNER, claim, operator_kinds, refusal, session_caller,
-    with_fixture,
+    CALLER, CheckoutRepo, ENDED, Fixture, MACHINE, OWNER, claim, linked, operator_kinds, refusal,
+    session_caller, with_fixture,
 };
 use super::super::{
-    CALLER_REQUIRED, COMMIT_PATHS, ClaimActor, INVALID_TASK, REPO_PATH, SCOPE_MISMATCH,
-    SESSION_REQUIRED, TASK_CLAIM_CONFLICT,
+    Actor, CALLER_REQUIRED, COMMIT_PATHS, ClaimActor, INVALID_TASK, REPO_PATH, SCOPE_MISMATCH,
+    SESSION_REQUIRED, TASK_CLAIM_CONFLICT, auto_link, auto_link_commit_available,
 };
 use super::*;
+use crate::commits::AutoLinkRequest;
 use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT};
 
 fn request<'a>(
@@ -402,6 +403,126 @@ fn link_refuses_a_merge_whose_first_parent_carries_paths_another_held_task_is_ed
             (code, message.as_str()),
             (COMMIT_PATHS, refused_for("src/shared.rs").as_str())
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn auto_link_skips_a_merge_whose_later_parent_carries_paths_another_held_task_is_editing()
+-> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, .. } = commits(&fx)?;
+        std::fs::write(fx.checkout.join("src/trunk.rs"), "trunk\n")?;
+        repo.git(&["add", "-A"], None)?;
+        repo.commit("trunk", FEATURE_DATE)?;
+        // The feature merges the integration branch in, so the feature is the first parent.
+        repo.git(&["checkout", "-q", "feature"], None)?;
+        repo.git(
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "[seed-primary-#1] merge trunk",
+                "trunk",
+            ],
+            Some(FEATURE_DATE),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        let checkout = fx.checkout.clone();
+        let discovered = || {
+            let pool = &fx.pool;
+            let checkout = checkout.clone();
+            let merge = merge.clone();
+            async move {
+                pool.transaction(None, async move |tx| {
+                    auto_link_commit_available(tx, ROOT, &merge, &checkout).await
+                })
+                .await
+            }
+        };
+        // The discovery check reads this repository: an edit begun after the merge admits it.
+        owner_holds_child(&fx, json!({"src/shared.rs": FEATURE_EPOCH + 1.0})).await?;
+        discovered().await?;
+        owner_holds_child(&fx, json!({"src/shared.rs": 100.0})).await?;
+        let request = AutoLinkRequest {
+            session_id: ENDED,
+            project_id: PROJECT,
+            machine_id: MACHINE,
+            task_id: None,
+            since: Some("2026-01-02T00:00:00Z"),
+            cwd: None,
+        };
+        let result = auto_link(&fx.pool, Actor::HookSessionEnd, &request, &repo.backend()).await?;
+        // Delivered onto the integration branch, the merge carries the feature's edit.
+        assert_eq!(
+            linked(&fx.client, ROOT).await?,
+            json!([]),
+            "a discovered merge that can deliver a held path is never linked"
+        );
+        assert_eq!((result.total_linked, result.skipped), (0, 1));
+        let (code, message) = refusal(discovered().await);
+        assert_eq!(
+            (code, message.as_str()),
+            (COMMIT_PATHS, refused_for("src/shared.rs").as_str())
+        );
+        // The same scan links the merge once the child's edit postdates it.
+        owner_holds_child(&fx, json!({"src/shared.rs": FEATURE_EPOCH + 1.0})).await?;
+        auto_link(&fx.pool, Actor::HookSessionEnd, &request, &repo.backend()).await?;
+        assert_eq!(linked(&fx.client, ROOT).await?, json!([&merge]));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_a_merge_whose_first_parent_paths_cannot_be_read() -> Result<()> {
+    with_fixture(async |fx| {
+        let repo = CheckoutRepo::init(&fx.checkout)?;
+        let blob =
+            |text: &str| repo.git_input(&["hash-object", "-w", "--stdin"], None, text.as_bytes());
+        let tree = |entries: String| repo.git_input(&["mktree"], None, entries.as_bytes());
+        let commit = |tree: &str, parents: &[&str]| {
+            let mut args = vec!["commit-tree", tree];
+            for parent in parents {
+                args.extend(["-p", *parent]);
+            }
+            repo.git_input(&args, Some(FEATURE_DATE), b"fixture\n")
+        };
+        let (one, two, trunk) = (blob("one\n")?, blob("two\n")?, blob("trunk\n")?);
+        // A tree entry named `..`: Git lists `../escaped.rs`, which is no repository path.
+        let escaped = tree(format!("100644 blob {}\tescaped.rs\n", blob("escaped\n")?))?;
+        let base = commit(&tree(format!("100644 blob {one}\tshared.rs\n"))?, &[])?;
+        let feature = commit(
+            &tree(format!(
+                "040000 tree {escaped}\t..\n100644 blob {two}\tshared.rs\n"
+            ))?,
+            &[base.as_str()],
+        )?;
+        let landing = commit(
+            &tree(format!(
+                "100644 blob {one}\tshared.rs\n100644 blob {trunk}\ttrunk.rs\n"
+            ))?,
+            &[base.as_str()],
+        )?;
+        let merge = commit(
+            &tree(format!(
+                "040000 tree {escaped}\t..\n100644 blob {two}\tshared.rs\n\
+                 100644 blob {trunk}\ttrunk.rs\n"
+            ))?,
+            &[landing.as_str(), feature.as_str()],
+        )?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        owner_holds_child(&fx, json!({"shared.rs": 100.0})).await?;
+        // The merge's first-parent paths cannot be parsed, and its remerge diff is empty: the
+        // paths it carries are unproven, so the link is refused instead of admitted unchecked.
+        let result = link(&fx, &repo, &merge, false).await;
+        assert!(
+            result.is_err(),
+            "a merge whose first-parent paths cannot be read is refused"
+        );
+        let (code, message) = refusal(result);
+        assert_eq!((code, message.as_str()), (COMMIT_PATHS, NET_DIFF));
         Ok(())
     })
 }
