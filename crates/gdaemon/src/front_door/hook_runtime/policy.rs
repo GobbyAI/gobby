@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
+use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use crate::mcp::dispatch::PreDispatch;
@@ -117,6 +118,8 @@ pub trait PendingToolContexts: Send + Sync {
 pub struct RulePasses {
     pub hook: RulePass,
     pub gateway: Arc<dyn PreDispatch>,
+    /// The writer of both passes' allow audit lines. Its owner drains it at shutdown.
+    pub allow_audit: AllowAudit,
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
@@ -141,6 +144,9 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         runs,
     );
     let config = observer_host.config.clone();
+    let allow_audit = AllowAudit::configured(AllowAuditSettings::from_values(
+        &config.borrow().active_values,
+    ));
     let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
     let lifecycle = NativeLifecycle::new(
         Arc::new(NativeObservers::new(Arc::new(observer_reads))),
@@ -158,9 +164,13 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
     // defaults apply.
     .with_rule_config(move || RuleConfig::from_values(&config.borrow().active_values));
-    let driver: Arc<dyn RuleDriver> = Arc::new(driver);
+    let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
+        driver,
+        audit: allow_audit.clone(),
+    });
     let tool_classes = ToolClassPolicy::default();
     RulePasses {
+        allow_audit,
         gateway: Arc::new(GatewayPolicy {
             driver: Arc::clone(&driver),
             tool_classes: tool_classes.clone(),
