@@ -1,10 +1,7 @@
 //! Task claim writes (src/gobby/storage/tasks/_transitions.py:142-297).
 //!
-//! The public HTTP and MCP claim routes stay on Python. Two activation preconditions
-//! hold them there: task 26195 (team claim refusals move into a rule) and the shared
-//! edit-ledger contract (S8) for adopting a session's unclaimed edits
-//! (src/gobby/workflows/task_claim_state.py:802-848). Until both land, the native claim
-//! refuses a team-lineage claimant and a claimant with unadopted edits, writing nothing.
+//! Claims with unadopted edits are refused until the shared edit-ledger contract (S8)
+//! can adopt them (src/gobby/workflows/task_claim_state.py:802-848).
 
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
 use gobby_core::session_variables::{SessionVariableTransfer, mutate_in};
@@ -90,7 +87,6 @@ pub async fn claim_lineage_task(
         if sessions.len() != session_lock.session_ids().len() {
             return Ok(false);
         }
-        refuse_team_claim(tx, &session_id).await?;
         refuse_unadopted_edits(tx, claimant, &session_id).await?;
 
         let updated = tx
@@ -176,35 +172,6 @@ const SELECT_KEYS: &[&str] = &[
 /// `release_task_claim`'s declared keys (state_manager.py:602-614).
 const RELEASE_KEYS: &[&str] = &["claimed_tasks", "task_claimed", "task_has_commits"];
 
-/// Any session above the seat, through its parent chain or the parents of its agent run and
-/// the runs that run resumed, that is a pipeline session within the agent depth limit
-/// (src/gobby/agents/team_lifecycle.py:501-556). The resume chain is followed through
-/// distinct runs until it ends or repeats, as `_seat_parents`' seen set does. A fail-closed
-/// superset of `seat_team`: it does not consult the team admission binding.
-const TEAM_LINEAGE: &str = "WITH RECURSIVE runs(id, parent_session_id, previous, seen) AS (
-         SELECT r.id, r.parent_session_id, r.resume_metadata_json ->> 'resume_previous_run_id',
-                ARRAY[r.id]
-         FROM sessions s JOIN agent_runs r ON r.id = s.agent_run_id
-         WHERE s.id = $1::text::uuid
-       UNION ALL
-         SELECT r.id, r.parent_session_id, r.resume_metadata_json ->> 'resume_previous_run_id',
-                runs.seen || r.id
-         FROM runs JOIN agent_runs r ON r.id::text = runs.previous
-         WHERE r.id <> ALL(runs.seen)
-     ), parents(id) AS (
-         SELECT parent_session_id FROM runs
-       UNION
-         SELECT parent_session_id FROM sessions
-         WHERE id = $1::text::uuid AND parent_session_id IS NOT NULL
-     ), lineage(source, parent, depth) AS (
-         SELECT s.source, s.parent_session_id, 1 FROM parents p JOIN sessions s ON s.id = p.id
-       UNION ALL
-         SELECT s.source, s.parent_session_id, lineage.depth + 1
-         FROM lineage JOIN sessions s ON s.id = lineage.parent
-         WHERE lineage.depth < 5 AND lineage.source IS DISTINCT FROM 'pipeline'
-     )
-     SELECT EXISTS (SELECT 1 FROM lineage WHERE source = 'pipeline')";
-
 /// Claim `claim.task_id` for `claim.session_id` and select it in the claimant's session
 /// projection, in one fenced transaction. Returns the committed task row.
 pub async fn claim_task(pool: &Pool, claim: &Claim<'_>) -> Result<Value, WriteError> {
@@ -240,7 +207,6 @@ async fn claim_task_in_scope(
         ClaimPath::Http => None,
     };
     pool.transaction(lock, async |tx| {
-        refuse_team_claim(tx, claim.session_id).await?;
         // _transitions.py:158-159 reads closure unlocked; under the row lock here.
         let row = tx
             .query_opt(
@@ -328,15 +294,6 @@ pub(super) async fn claim_locked(
 
     record_successful_claim(tx, claim.task_id, claimant, prior, claim.handed).await?;
     task_json(tx, claim.task_id).await
-}
-
-async fn refuse_team_claim(tx: &Transaction<'_>, session_id: &str) -> Result<(), WriteError> {
-    if column::<bool>(&tx.query_one(TEAM_LINEAGE, &[&session_id]).await?, 0)? {
-        return Err(WriteError::TeamScopeUnported {
-            session_id: session_id.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 async fn record_successful_claim(
