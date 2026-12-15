@@ -341,7 +341,7 @@ fn a_child_that_appears_during_capture_stops_only_a_run_selected_without_one() {
                 session_for(run_id)
             ),
         );
-        let (outcome, _) = retry(&fixture, &terminal, candidate, [3, 4], false);
+        let (outcome, _) = retry(&fixture, &terminal, candidate, [0, 0], false);
         actual.push((run_id, outcome, terminal.effects()));
     }
     fixture.teardown();
