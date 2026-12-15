@@ -1,10 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_agents::init_timeout::{InitExit, UninitializedRun, uninitialized_runs};
+use gobby_agents::init_timeout::{
+    InitExit, UninitializedRun, fail_uninitialized_run, uninitialized_runs,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
+use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
@@ -444,5 +448,388 @@ fn recovery_state_keeps_a_run_however_old() {
         }
 
         assert_eq!(ids(&selected(pool).await), vec![run_id(5), run_id(6)]);
+    });
+}
+
+fn ignore_transitions() -> StatusSink {
+    Arc::new(|_| {})
+}
+
+async fn selection_of(pool: &Pool, run: Uuid) -> UninitializedRun {
+    selected(pool)
+        .await
+        .into_iter()
+        .find(|selected| selected.id == run)
+        .expect("the run is selected")
+}
+
+async fn fail(pool: &Pool, run: &UninitializedRun) -> bool {
+    fail_uninitialized_run(pool, ignore_transitions(), MACHINE, INIT_TIMEOUT, run, &[])
+        .await
+        .expect("initialization timeout fail")
+}
+
+/// Status, error, pid, whether completed, and the stored counters.
+type Stored = (String, Option<String>, Option<i32>, bool, [i32; 2]);
+
+async fn stored(pool: &Pool, run: Uuid) -> Stored {
+    let client = pool.get().await.expect("read connection");
+    let row = client
+        .query_one(
+            "SELECT status, error, pid, completed_at IS NOT NULL, tool_calls_count, turns_used
+             FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await
+        .expect("stored run");
+    (
+        row.get(0),
+        row.get(1),
+        row.get(2),
+        row.get(3),
+        [row.get(4), row.get(5)],
+    )
+}
+
+async fn status(pool: &Pool, run: Uuid) -> String {
+    stored(pool, run).await.0
+}
+
+async fn read_text(pool: &Pool, sql: &str, id: Uuid) -> String {
+    let client = pool.get().await.expect("read connection");
+    client
+        .query_one(sql, &[&id])
+        .await
+        .expect("read row")
+        .get(0)
+}
+
+async fn child_status(pool: &Pool, run: Uuid) -> String {
+    let child = Uuid::from_u128(run.as_u128() + 2_000);
+    read_text(pool, "SELECT status FROM sessions WHERE id = $1", child).await
+}
+
+async fn terminal_state(pool: &Pool, terminal: Uuid) -> String {
+    read_text(pool, "SELECT state FROM terminals WHERE id = $1", terminal).await
+}
+
+/// Holds `run`'s row lock until the fail waits for it, then applies `change` and commits.
+/// Returns the fail's answer and whether it waited.
+async fn race_the_fail(pool: &Pool, run: &UninitializedRun, change: String) -> (bool, bool) {
+    let blocker = pool.get().await.expect("blocker connection");
+    blocker.batch_execute("BEGIN").await.expect("begin");
+    blocker
+        .execute(
+            "SELECT 1 FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&run.id],
+        )
+        .await
+        .expect("hold the run's lock");
+    let settle = async {
+        let mut waited = false;
+        for _ in 0..500 {
+            waited = blocker
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                       WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .expect("lock waiters")
+                .get(0);
+            if waited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        blocker
+            .batch_execute(&format!("{change}; COMMIT"))
+            .await
+            .expect("change the run");
+        waited
+    };
+    tokio::join!(fail(pool, run), settle)
+}
+
+const ERROR: &str =
+    "Provider connection timed out: agent never initialized after 151s (provider=fixture)";
+
+#[test]
+fn a_pid_of_zero_is_no_process() {
+    fixture(async |pool| {
+        seed(
+            pool,
+            run_id(1),
+            Seed {
+                pid: Some(0),
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(1), AGE, "").await;
+
+        assert_eq!(
+            selected(pool).await,
+            vec![timed_out(run_id(1), InitExit::Neither)]
+        );
+    });
+}
+
+#[test]
+fn a_run_whose_process_left_an_exited_terminal_fails_and_its_child_session_expires() {
+    fixture(async |pool| {
+        seed(
+            pool,
+            run_id(1),
+            Seed {
+                pid: Some(4_001),
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(1), AGE, "").await;
+        let terminal = seed_terminal(pool, run_id(1), "exited").await;
+        let run = selection_of(pool, run_id(1)).await;
+
+        assert!(fail(pool, &run).await, "the run was not failed");
+        assert_eq!(
+            stored(pool, run_id(1)).await,
+            ("error".into(), Some(ERROR.into()), None, true, [0, 0])
+        );
+        assert_eq!(child_status(pool, run_id(1)).await, "expired");
+        assert_eq!(terminal_state(pool, terminal).await, "exited");
+    });
+}
+
+#[test]
+fn a_run_with_neither_fails_with_the_counters_its_child_shows() {
+    fixture(async |pool| {
+        seed(
+            pool,
+            run_id(1),
+            Seed {
+                counters: [3, 3],
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(1), AGE, "").await;
+        let run = selection_of(pool, run_id(1)).await;
+
+        assert!(fail(pool, &run).await, "the run was not failed");
+        assert_eq!(
+            stored(pool, run_id(1)).await,
+            ("error".into(), Some(ERROR.into()), None, true, [0, 0])
+        );
+        assert_eq!(child_status(pool, run_id(1)).await, "expired");
+    });
+}
+
+#[test]
+fn each_exit_fails_only_from_the_statuses_python_fails_it_from() {
+    fixture(async |pool| {
+        let seeds = [
+            ("running", None),
+            ("queued", None),
+            ("pending", Some(4_003)),
+            ("pending", None),
+        ];
+        for (n, (status, pid)) in (1..).zip(seeds) {
+            seed(
+                pool,
+                run_id(n),
+                Seed {
+                    status,
+                    pid,
+                    ..running(AGE)
+                },
+            )
+            .await;
+            seed_child(pool, run_id(n), AGE, "").await;
+        }
+        seed_terminal(pool, run_id(3), "exited").await;
+        let mut failed = Vec::new();
+        for n in 1..=4 {
+            failed.push(fail(pool, &selection_of(pool, run_id(n)).await).await);
+        }
+
+        assert_eq!(failed, vec![true, false, false, true]);
+        assert_eq!(status(pool, run_id(2)).await, "queued");
+        assert_eq!(status(pool, run_id(3)).await, "pending");
+    });
+}
+
+#[test]
+fn a_process_without_an_exited_terminal_a_live_terminal_or_run_counters_is_not_failed() {
+    fixture(async |pool| {
+        let seeds = [
+            (None, [0, 0]),
+            (Some(4_002), [0, 0]),
+            (None, [0, 0]),
+            (Some(4_004), [1, 0]),
+        ];
+        for (n, (pid, counters)) in (1..).zip(seeds) {
+            seed(
+                pool,
+                run_id(n),
+                Seed {
+                    pid,
+                    counters,
+                    ..running(AGE)
+                },
+            )
+            .await;
+            seed_child(pool, run_id(n), AGE, "").await;
+        }
+        seed_terminal(pool, run_id(3), "live").await;
+        seed_terminal(pool, run_id(4), "exited").await;
+        let mut failed = Vec::new();
+        for n in 1..=4 {
+            failed.push(fail(pool, &selection_of(pool, run_id(n)).await).await);
+        }
+
+        assert_eq!(failed, vec![true, false, false, false]);
+        for n in 2..=4 {
+            assert_eq!(status(pool, run_id(n)).await, "running");
+        }
+    });
+}
+
+#[test]
+fn a_selection_gone_stale_before_the_fail_is_refused() {
+    fixture(async |pool| {
+        seed_uninitialized(pool, run_id(1)).await;
+        seed(
+            pool,
+            run_id(2),
+            Seed {
+                pid: Some(4_002),
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(2), AGE, "").await;
+        seed_terminal(pool, run_id(2), "exited").await;
+        let (control, stale) = (
+            selection_of(pool, run_id(1)).await,
+            selection_of(pool, run_id(2)).await,
+        );
+        let client = pool.get().await.expect("change connection");
+        client
+            .execute(
+                "UPDATE agent_runs SET pid = 4999 WHERE id = $1",
+                &[&run_id(2)],
+            )
+            .await
+            .expect("new process");
+        drop(client);
+
+        assert_eq!(
+            (fail(pool, &control).await, fail(pool, &stale).await),
+            (true, false)
+        );
+        assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}
+
+/// Seeds a control run with neither exit and a raced run whose process left an exited
+/// terminal, and returns both selections.
+async fn seed_race(pool: &Pool) -> (UninitializedRun, UninitializedRun) {
+    seed_uninitialized(pool, run_id(1)).await;
+    seed(
+        pool,
+        run_id(2),
+        Seed {
+            pid: Some(4_002),
+            ..running(AGE)
+        },
+    )
+    .await;
+    seed_child(pool, run_id(2), AGE, "").await;
+    seed_terminal(pool, run_id(2), "exited").await;
+    (
+        selection_of(pool, run_id(1)).await,
+        selection_of(pool, run_id(2)).await,
+    )
+}
+
+#[test]
+fn a_child_initialized_while_the_fail_waits_keeps_the_run() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let child = Uuid::from_u128(run_id(2).as_u128() + 2_000);
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!("UPDATE sessions SET context_injected = TRUE WHERE id = '{child}'"),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}
+
+#[test]
+fn a_terminal_gone_live_while_the_fail_waits_keeps_the_run_and_its_terminal() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let terminal = Uuid::from_u128(run_id(2).as_u128() + 1_000);
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!("UPDATE terminals SET state = 'live' WHERE id = '{terminal}'"),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(status(pool, run_id(2)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
+    });
+}
+
+#[test]
+fn a_new_process_while_the_fail_waits_keeps_the_run() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!(
+                "UPDATE agent_runs SET pid = 4999 WHERE id = '{}'",
+                run_id(2)
+            ),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(stored(pool, run_id(2)).await.2, Some(4_999));
+    });
+}
+
+#[test]
+fn a_run_settled_while_the_fail_waits_keeps_its_status() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!(
+                "UPDATE agent_runs SET status = 'completed' WHERE id = '{}'",
+                run_id(2)
+            ),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(status(pool, run_id(2)).await, "completed");
     });
 }

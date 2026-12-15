@@ -7,7 +7,10 @@
 use std::time::Duration;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
+
+use crate::runs::RunReadError;
 
 /// How the caller can stop a run that never initialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,4 +98,17 @@ pub async fn uninitialized_runs(
             .collect())
     })
     .await
+}
+
+/// Fails `run`, selected by [`uninitialized_runs`], when its exit is a process with an
+/// exited terminal or neither, and returns whether it did.
+pub async fn fail_uninitialized_run(
+    _pool: &Pool,
+    _sessions: StatusSink,
+    _machine_id: Uuid,
+    _init_timeout: Duration,
+    _run: &UninitializedRun,
+    _held_terminals: &[Uuid],
+) -> Result<bool, RunReadError> {
+    Ok(false)
 }
