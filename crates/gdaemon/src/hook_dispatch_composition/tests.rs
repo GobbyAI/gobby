@@ -996,12 +996,28 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 },
             )?);
             seed(&pool).await?;
+            let message = Uuid::new_v4();
+            pool.transaction(None, async |tx| {
+                tx.execute(
+                    "INSERT INTO inter_session_messages
+                         (id, from_session, to_session, content, priority, sent_at, message_type)
+                     VALUES ($1, $2, $3, 'fixture message', 'normal', now(), 'message')",
+                    &[&message, &FOREIGN_SESSION, &LOCAL_SESSION],
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
             let exact = seed_receipt(
                 &pool,
                 inbox.path(),
                 LOCAL_SESSION,
                 2,
-                json!({"session_variables": {(RECEIPT_VARIABLE): "committed"}}),
+                json!({
+                    "session_variables": {(RECEIPT_VARIABLE): "committed"},
+                    "pending_message_ids": [message],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
             )
             .await?;
             let exact_carrier = inbox.path().join(format!("{exact}.json"));
@@ -1100,7 +1116,10 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
             let response = deliver_event(&composition, &mut manager, &mut tool).await?;
             assert_eq!(response.decision, HookDecision::Allow);
             let committed = receipt_state(&pool, exact).await?;
-            assert_eq!(committed.0, "acknowledged");
+            assert_eq!(
+                committed.0, "acknowledged",
+                "the admitted receipt must settle its message and sibling variable"
+            );
             assert!(
                 fixture
                     .seen
@@ -1112,6 +1131,17 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 assert_eq!(receipt_state(&pool, receipt).await?.0, "prepared");
             }
             let client = pool.get().await?;
+            let delivered: bool = client
+                .query_one(
+                    "SELECT delivered_at IS NOT NULL FROM inter_session_messages WHERE id = $1",
+                    &[&message],
+                )
+                .await?
+                .try_get(0)?;
+            assert!(
+                delivered,
+                "the represented message should settle with its receipt"
+            );
             let no_refused_effects: bool = client
                 .query_one(
                     "SELECT NOT EXISTS (
