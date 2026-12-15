@@ -116,6 +116,18 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
         gate: None,
     },
     NativeRoute {
+        method: Method::PUT,
+        path: config_documents::TEMPLATE_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: config_documents::IMPORT_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
         method: Method::GET,
         path: CONFIG_PATH,
         callers: &[CallerClass::ApiKey, CallerClass::Agent],
@@ -293,6 +305,8 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => on(filter, config_patch::patch),
         (&Method::GET, config_documents::TEMPLATE_PATH)
         | (&Method::POST, config_documents::EXPORT_PATH) => on(filter, config_documents::export),
+        (&Method::PUT, config_documents::TEMPLATE_PATH)
+        | (&Method::POST, config_documents::IMPORT_PATH) => on(filter, config_documents::replace),
         (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
         (&Method::GET, "/api/config/tool-approvals/global") => {
             on(filter, active_reads::global_approvals)
@@ -376,17 +390,29 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         status: StatusCode,
         response: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
-        if parts.method == Method::POST
-            && parts.uri.path() == config_documents::EXPORT_PATH
-            && admission::of(parts)
-                .class()
-                .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
+        if admission::of(parts)
+            .class()
+            .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
         {
-            return Box::pin(config_documents::check_export(
-                &self.state,
-                status,
-                response,
-            ));
+            match (&parts.method, parts.uri.path()) {
+                (&Method::POST, config_documents::EXPORT_PATH) => {
+                    return Box::pin(config_documents::check_export(
+                        &self.state,
+                        status,
+                        response,
+                    ));
+                }
+                (&Method::PUT, config_documents::TEMPLATE_PATH)
+                | (&Method::POST, config_documents::IMPORT_PATH) => {
+                    return Box::pin(config_documents::check_replacement(
+                        &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
+                _ => {}
+            }
         }
         Box::pin(verify::check(&self.state, parts, request, status, response))
     }

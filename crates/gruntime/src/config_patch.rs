@@ -163,7 +163,12 @@ pub(crate) async fn patch(
     };
     let store = SecretStore::new(Arc::clone(pool), state.home.clone());
     match config_write::commit(pool, &store, &write).await {
-        Ok(committed) => committed_response(&state, context, committed).await,
+        Ok(committed) => {
+            committed_response(&state, context, committed, |key| {
+                public_policy(key).is_some()
+            })
+            .await
+        }
         Err(error) => write_failure(error),
     }
 }
@@ -198,10 +203,11 @@ fn flatten_values(
     Ok(())
 }
 
-async fn committed_response(
+pub(crate) async fn committed_response(
     state: &RuntimeState,
     context: Option<&FamilyContext>,
     committed: Committed,
+    includes_key: fn(&str) -> bool,
 ) -> Response<Body> {
     let mut failed = BTreeMap::new();
     let mut pending = Vec::new();
@@ -224,13 +230,13 @@ async fn committed_response(
                     .document
                     .pending_restart_keys
                     .into_iter()
-                    .filter(|key| public_policy(key).is_some())
+                    .filter(|key| includes_key(key))
                     .collect();
                 *failed_keys = active
                     .document
                     .failed_live_keys
                     .into_iter()
-                    .filter(|(key, _)| public_policy(key).is_some())
+                    .filter(|(key, _)| includes_key(key))
                     .map(|(key, failure)| {
                         (
                             key,
