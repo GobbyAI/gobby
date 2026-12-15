@@ -341,6 +341,7 @@ async fn evaluate_rules(
             deadline,
             admission,
             ownership: None,
+            session_queries: None,
         })
         .await
         .map_err(DispatchError::Rule)?;

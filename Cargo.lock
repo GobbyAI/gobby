@@ -2619,6 +2619,7 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "tokio-postgres",
@@ -2642,6 +2643,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "time",
  "tokio",
  "tower-service",
@@ -2680,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.152"
+version = "0.1.153"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2711,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.129"
+version = "1.9.130"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2865,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.181"
+version = "0.4.182"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2936,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.92"
+version = "0.9.93"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2980,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "clap",
@@ -3056,6 +3058,7 @@ dependencies = [
  "fernet",
  "futures-util",
  "gobby-core",
+ "gobby-cron",
  "http-body-util",
  "icu_casemap",
  "icu_locale_core",
@@ -3203,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3238,16 +3241,21 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
+ "fancy-regex",
+ "futures-util",
  "gobby-core",
  "gobby-test-support",
  "libc",
+ "regex",
  "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "unicode-properties",
  "uuid",
 ]
 

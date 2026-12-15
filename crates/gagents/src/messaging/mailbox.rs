@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::attachments::{self, AttachmentDraft};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: Uuid,
@@ -21,6 +23,40 @@ pub struct Message {
     pub message_type: String,
     pub metadata: Option<Value>,
     pub delivered_at: Option<DateTime<Utc>>,
+}
+
+/// Direction of read-only mailbox history for an authorized session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Inbox,
+    Sent,
+    All,
+}
+
+impl HistoryDirection {
+    pub fn parse(direction: &str) -> Result<Self, DomainError> {
+        match direction.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "inbox" | "received" => Ok(Self::Inbox),
+            "sent" => Ok(Self::Sent),
+            _ => Err(DomainError::new(
+                DomainErrorClass::Validation,
+                format!(
+                    "Invalid direction '{direction}'. Expected one of: all, inbox, received, sent"
+                ),
+            )),
+        }
+    }
+}
+
+/// Page and filters for the storage-layer history query.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryQuery<'a> {
+    pub direction: HistoryDirection,
+    pub undelivered_only: bool,
+    pub message_type: Option<&'a str>,
+    pub limit: u64,
+    pub offset: u64,
 }
 
 /// Trusted recovery facts from a daemon-held run, never a tool caller.
@@ -68,6 +104,45 @@ impl Mailbox {
     pub async fn get(&self, id: Uuid) -> Result<Option<Message>, DomainError> {
         self.pool
             .transaction(None, async |tx| get_in(tx, id).await)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    /// Read history for a daemon-validated session. Never acknowledges delivery.
+    /// The caller must establish authorization to read this session's mailbox.
+    pub async fn history(
+        &self,
+        session_id: Uuid,
+        query: HistoryQuery<'_>,
+    ) -> Result<Vec<Message>, DomainError> {
+        let limit = i64::try_from(query.limit).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history limit exceeds i64")
+        })?;
+        let offset = i64::try_from(query.offset).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history offset exceeds i64")
+        })?;
+        let inbox = query.direction != HistoryDirection::Sent;
+        let sent = query.direction != HistoryDirection::Inbox;
+        self.pool
+            .transaction(None, async |tx| {
+                tx.query_as::<Message>(
+                    "SELECT * FROM inter_session_messages
+                     WHERE (($2 AND to_session = $1) OR ($3 AND from_session = $1))
+                       AND (NOT $4 OR delivered_at IS NULL)
+                       AND ($5::text IS NULL OR message_type = $5)
+                     ORDER BY sent_at DESC LIMIT $6 OFFSET $7",
+                    &[
+                        &session_id,
+                        &inbox,
+                        &sent,
+                        &query.undelivered_only,
+                        &query.message_type,
+                        &limit,
+                        &offset,
+                    ],
+                )
+                .await
+            })
             .await
             .map_err(DomainError::internal)
     }
@@ -305,10 +380,23 @@ impl Mailbox {
         &self,
         messages: &[Message],
     ) -> Result<Vec<WakeOutcome>, DomainError> {
+        self.persist_and_dispatch_with_attachment(messages, None)
+            .await
+    }
+
+    /// Persist already admitted messages and their optional document before wake dispatch.
+    pub(crate) async fn persist_and_dispatch_with_attachment(
+        &self,
+        messages: &[Message],
+        attachment: Option<&AttachmentDraft<'_>>,
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
         self.pool
             .transaction(None, async |tx| {
                 for message in messages {
                     insert_in(tx, message).await?;
+                    if let Some(draft) = attachment {
+                        attachments::insert_in(tx, message.id, draft).await?;
+                    }
                 }
                 Ok::<_, TransactionError>(())
             })
@@ -551,5 +639,39 @@ pub(crate) async fn expire_zombies_in(
     .await
 }
 
+/// Read deliveries selected from the daemon caller's authorized communication rows.
+/// This transaction-local helper is not a route or an authorization check.
+pub async fn deliveries_in(
+    tx: &Transaction<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<Message>, TransactionError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tx.query_as::<Message>(
+        "SELECT id, from_session, to_session, content, priority, sent_at,
+                message_type, metadata_json, delivered_at
+         FROM inter_session_messages WHERE id = ANY($1)",
+        &[&ids],
+    )
+    .await
+}
+
+/// Close a delivery selected from the daemon caller's authorized communication rows.
+/// The caller owns authorization and the surrounding transaction.
+pub async fn close_delivery_in(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
+    let changed = tx
+        .execute(
+            "UPDATE inter_session_messages SET delivered_at = now()
+             WHERE id = $1 AND delivered_at IS NULL",
+            &[&id],
+        )
+        .await?;
+    Ok(changed == 1)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attachment_send_tests;

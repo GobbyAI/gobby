@@ -230,6 +230,8 @@ pub struct RuleConfig {
     pub aggregate_blocks: bool,
     pub survey: SurveyScope,
     pub release_bounds: ReleaseBounds,
+    /// How many worktree roots the driver keeps (`workflow.checkout_root_cache_max_entries`).
+    pub checkout_root_cache_max_entries: usize,
 }
 
 impl Default for RuleConfig {
@@ -239,23 +241,24 @@ impl Default for RuleConfig {
             aggregate_blocks: true,
             survey: SurveyScope::default(),
             release_bounds: ReleaseBounds::default(),
+            checkout_root_cache_max_entries: 1024,
         }
     }
 }
 
 impl RuleConfig {
     /// Read the switches from the active config values. Only a literal `false` turns one off.
-    /// A release bound that is not a positive integer keeps its default.
+    /// A release bound or the root cache bound that is not a positive integer keeps its default.
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let on = |key: &str| values.get(key) != Some(&Value::Bool(false));
-        let millis = |key: &str, default: u64| {
+        let positive = |key: &str| {
             values
                 .get(key)
                 .and_then(Value::as_u64)
-                .filter(|ms| *ms > 0)
-                .unwrap_or(default)
+                .filter(|value| *value > 0)
         };
-        let defaults = ReleaseBounds::default();
+        let defaults = Self::default();
+        let bounds = defaults.release_bounds;
         Self {
             enforcement_enabled: on("rules.enforcement_enabled"),
             aggregate_blocks: on("rules.aggregate_blocks"),
@@ -263,15 +266,15 @@ impl RuleConfig {
                 .get("session_feedback.survey")
                 .map_or_else(SurveyScope::default, SurveyScope::from_value),
             release_bounds: ReleaseBounds {
-                lock_ms: millis(
-                    "workflow.ownership_release_lock_timeout_ms",
-                    defaults.lock_ms,
-                ),
-                statement_ms: millis(
-                    "workflow.ownership_release_statement_timeout_ms",
-                    defaults.statement_ms,
-                ),
+                lock_ms: positive("workflow.ownership_release_lock_timeout_ms")
+                    .unwrap_or(bounds.lock_ms),
+                statement_ms: positive("workflow.ownership_release_statement_timeout_ms")
+                    .unwrap_or(bounds.statement_ms),
             },
+            checkout_root_cache_max_entries: positive("workflow.checkout_root_cache_max_entries")
+                .map_or(defaults.checkout_root_cache_max_entries, |entries| {
+                    usize::try_from(entries).unwrap_or(usize::MAX)
+                }),
         }
     }
 }

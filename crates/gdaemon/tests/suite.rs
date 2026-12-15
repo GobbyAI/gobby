@@ -71,6 +71,8 @@ mod ag4_checkouts_delete;
 #[path = "suite/ag4_tree_adoption.rs"]
 mod ag4_tree_adoption;
 
+#[path = "ai_decisions.rs"]
+mod ai_decisions;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
@@ -431,6 +433,8 @@ mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;
+
+mod workspace_family;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;
