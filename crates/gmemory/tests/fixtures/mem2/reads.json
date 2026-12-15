@@ -1,0 +1,274 @@
+{
+  "http": [
+    {
+      "name": "scoped_slice",
+      "request": {
+        "path": "/api/memories/graph",
+        "query": {
+          "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+          "memory_limit": "2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "memories": [
+            {
+              "id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+              "memory_type": "fact",
+              "content": "Read graph source",
+              "created_at": "2026-01-04T00:00:00+00:00",
+              "updated_at": "2026-01-04T00:00:00+00:00",
+              "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            },
+            {
+              "id": "17087e63-b011-43fa-8e91-b2f210afbe41",
+              "memory_type": "fact",
+              "content": "Read graph retained target",
+              "created_at": "2026-01-03T00:00:00+00:00",
+              "updated_at": "2026-01-03T00:00:00+00:00",
+              "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            }
+          ],
+          "crossrefs": [
+            {
+              "source_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+              "target_id": "17087e63-b011-43fa-8e91-b2f210afbe41",
+              "similarity": 0.875,
+              "created_at": "2026-01-04T00:00:00+00:00"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unscoped_graph",
+      "request": {
+        "path": "/api/memories/graph",
+        "query": {}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "memories": [
+            {
+              "id": "96973d11-830e-415e-b802-f3c985f25a46",
+              "memory_type": "fact",
+              "content": "Read graph second project",
+              "created_at": "2026-01-05T00:00:00+00:00",
+              "updated_at": "2026-01-05T00:00:00+00:00",
+              "project_id": "17d6bf5e-6aad-4227-8a4a-cc62ff826bdf",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            },
+            {
+              "id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+              "memory_type": "fact",
+              "content": "Read graph source",
+              "created_at": "2026-01-04T00:00:00+00:00",
+              "updated_at": "2026-01-04T00:00:00+00:00",
+              "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            },
+            {
+              "id": "17087e63-b011-43fa-8e91-b2f210afbe41",
+              "memory_type": "fact",
+              "content": "Read graph retained target",
+              "created_at": "2026-01-03T00:00:00+00:00",
+              "updated_at": "2026-01-03T00:00:00+00:00",
+              "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            },
+            {
+              "id": "96a0617a-bee5-4495-a413-5a3b1a6bb773",
+              "memory_type": "fact",
+              "content": "Read graph older target",
+              "created_at": "2026-01-02T00:00:00+00:00",
+              "updated_at": "2026-01-02T00:00:00+00:00",
+              "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+              "is_global": false,
+              "source_type": "user",
+              "source_session_id": null,
+              "rationale": null,
+              "source_task_id": null,
+              "created_by_agent": null,
+              "access_count": 0,
+              "last_accessed_at": null,
+              "surfaced_count": 0,
+              "last_surfaced_at": null,
+              "graph_processed": true,
+              "graph_attempts": 0,
+              "graph_status": "completed",
+              "vector_needs_reindex": false,
+              "tags": [],
+              "deleted_at": null,
+              "dream_action": null,
+              "last_dreamed_at": null,
+              "dream_due_version": 0
+            }
+          ],
+          "crossrefs": [
+            {
+              "source_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+              "target_id": "17087e63-b011-43fa-8e91-b2f210afbe41",
+              "similarity": 0.875,
+              "created_at": "2026-01-04T00:00:00+00:00"
+            },
+            {
+              "source_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+              "target_id": "96a0617a-bee5-4495-a413-5a3b1a6bb773",
+              "similarity": 0.25,
+              "created_at": "2026-01-04T00:00:00+00:00"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unreachable_entities",
+      "request": {
+        "path": "/api/memories/graph/entities",
+        "query": {}
+      },
+      "response": {
+        "status": 502,
+        "body": {
+          "detail": "FalkorDB unreachable"
+        }
+      }
+    },
+    {
+      "name": "unreachable_neighbors",
+      "request": {
+        "path": "/api/memories/graph/entities/absent/neighbors",
+        "query": {}
+      },
+      "response": {
+        "status": 502,
+        "body": {
+          "detail": "FalkorDB unreachable"
+        }
+      }
+    }
+  ],
+  "mcp": [
+    {
+      "name": "short_id_filtered",
+      "project_id": "c4e3a0fe-679e-5d3c-86e9-647ac37390a6",
+      "invocation": {
+        "tool": "get_related_memories",
+        "arguments": {
+          "memory_id": "4fd029ab",
+          "limit": 5,
+          "min_similarity": 0.5
+        }
+      },
+      "response": {
+        "success": true,
+        "memory_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+        "related": [
+          {
+            "id": "17087e63-b011-43fa-8e91-b2f210afbe41",
+            "content": "Read graph retained target",
+            "type": "fact",
+            "created_at": "2026-01-03T00:00:00+00:00",
+            "tags": [],
+            "similarity": 0.875
+          }
+        ],
+        "count": 1
+      }
+    }
+  ]
+}

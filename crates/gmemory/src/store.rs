@@ -29,6 +29,8 @@ pub(crate) enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("memory query returned an invalid timestamp")]
     Timestamp(#[from] chrono::ParseError),
+    #[error("{0}")]
+    TimestampOutOfRange(&'static str),
     #[error("memory embedding failed")]
     Embedding,
     #[error("memory transaction failed: {0}")]
@@ -156,6 +158,22 @@ impl MemoryStore {
 
     pub(crate) fn settings(&self) -> SearchSettings {
         SearchSettings::from_epoch(self.context.config_epoch())
+    }
+
+    pub(crate) fn graph_limits(&self) -> (i64, i64) {
+        let epoch = self.context.config_epoch();
+        let ceiling = |key, default| {
+            epoch
+                .active_values
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|value| *value > 0)
+                .unwrap_or(default)
+        };
+        (
+            ceiling("ui.knowledge_graph_limit", 500),
+            ceiling("ui.knowledge_graph_relationship_limit", 2000),
+        )
     }
 
     pub(crate) fn set_compare(&self, compare: bool) {
