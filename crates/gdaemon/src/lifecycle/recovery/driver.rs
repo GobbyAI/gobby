@@ -3,7 +3,7 @@
 //! The order itself lives in `order`, with the barrier's two slots and the cron slot below it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
@@ -53,8 +53,8 @@ pub struct RecoveryDriver {
     round: Mutex<Round>,
     /// The slots whose once-per-process step succeeded in this lease lifetime.
     once_done: Mutex<HashSet<RecoverySlot>>,
-    /// Whether recovery completion ran in this lease lifetime.
-    completion_sent: AtomicBool,
+    /// Activation entry indices whose recovery completion ran in this lease lifetime.
+    completed_entries: Mutex<HashSet<usize>>,
     /// The resolved horizon of the spawn now running.
     current_horizon: AtomicI64,
     /// The lease lifetimes released in this process.
@@ -150,7 +150,7 @@ impl RecoveryDriver {
                 horizon: HorizonRule::PhaseEnd,
             }),
             once_done: Mutex::new(HashSet::new()),
-            completion_sent: AtomicBool::new(false),
+            completed_entries: Mutex::new(HashSet::new()),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
             held: Mutex::new((0, BTreeMap::new())),
@@ -217,16 +217,22 @@ impl RecoveryDriver {
         self.entries
             .iter()
             .copied()
-            .filter(|entry| {
-                self.owners().is_none_or(|owners| {
-                    owners.startup_proven(
-                        entry.family.name(),
-                        session.generation(),
-                        session.owner_proof(),
-                    )
-                })
-            })
+            .filter(|entry| self.startup_entry_proven(entry, session))
             .collect()
+    }
+
+    fn startup_entry_proven(
+        &self,
+        entry: &ActivationEntry<FrontDoorState>,
+        session: &crate::lifecycle::worker_handshake::WorkerSession,
+    ) -> bool {
+        self.owners().is_none_or(|owners| {
+            owners.startup_proven(
+                entry.family.name(),
+                session.generation(),
+                session.owner_proof(),
+            )
+        })
     }
 
     /// Runs the proven activation hooks after a generation completes recovery cleanly.
@@ -333,7 +339,10 @@ impl RecoveryDriver {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-            self.completion_sent.store(false, Ordering::SeqCst);
+            self.completed_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             self.lifetimes_released.fetch_add(1, Ordering::SeqCst);
         }
     }

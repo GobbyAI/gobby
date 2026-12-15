@@ -15,6 +15,7 @@ mod cron_slot;
 
 pub use barrier::reclassify_fenced_runs;
 
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -549,7 +550,7 @@ impl RecoveryDriver {
                 if marked && failed_steps.is_empty() {
                     row.ready();
                     self.progress.succeed(order.n, slot);
-                    self.complete_recovery(slot).await?;
+                    self.complete_recovery(slot, session).await?;
                 } else {
                     self.progress.publish(order.n, slot);
                 }
@@ -565,17 +566,39 @@ impl RecoveryDriver {
     /// Runs each family's recovery completion on the first order of the lease lifetime that
     /// marked the row ready. A fatal error is returned for the supervisor to act on, and the
     /// completion is then still owed.
-    async fn complete_recovery(&self, slot: RecoverySlot) -> Result<(), WorkerStartError> {
-        if self.completion_sent.load(Ordering::SeqCst) {
-            return Ok(());
+    async fn complete_recovery(
+        &self,
+        slot: RecoverySlot,
+        session: &WorkerSession,
+    ) -> Result<(), WorkerStartError> {
+        let mut entries: Vec<_> = {
+            let completed = self
+                .completed_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.entries
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    !completed.contains(index) && self.startup_entry_proven(entry, session)
+                })
+                .collect()
+        };
+        // Match the lifecycle pass's rank order and preserve registry order for ties.
+        entries.sort_by_key(|(_, entry)| entry.family.start_rank());
+        for (index, entry) in entries {
+            run_recovery_complete(std::slice::from_ref(&entry), &self.ctx)
+                .await
+                .map_err(|failure| WorkerStartError::Recovery {
+                    step: slot.name(),
+                    cause: RecoveryFailure::Fatal(failure),
+                })?;
+            self.completed_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(index);
         }
-        run_recovery_complete(&self.entries, &self.ctx)
-            .await
-            .map_err(|failure| WorkerStartError::Recovery {
-                step: slot.name(),
-                cause: RecoveryFailure::Fatal(failure),
-            })?;
-        self.completion_sent.store(true, Ordering::SeqCst);
         Ok(())
     }
 

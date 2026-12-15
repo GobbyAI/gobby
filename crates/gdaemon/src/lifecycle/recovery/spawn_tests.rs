@@ -1858,8 +1858,6 @@ async fn a_wrong_output_once_per_process_step_runs_again_then_is_remembered() {
     }
 }
 
-/// A first order whose barrier is incomplete sends no recovery completion; its replacement's
-/// complete order sends it once, and a third clean order in the same lease lifetime sends none.
 #[tokio::test]
 async fn restartable_completion_failure_does_not_replay_earlier_hook() {
     #[derive(Default)]
@@ -1925,6 +1923,8 @@ async fn restartable_completion_failure_does_not_replay_earlier_hook() {
     assert_eq!(completions.spawns(), [1]);
 }
 
+/// A first order whose barrier is incomplete sends no recovery completion; its replacement's
+/// complete order sends it once, and a third clean order in the same lease lifetime sends none.
 #[tokio::test]
 async fn an_incomplete_first_order_then_a_complete_one_sends_recovery_complete_once() {
     let lookup_failed = json!({
