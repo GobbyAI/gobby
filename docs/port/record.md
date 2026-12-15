@@ -7975,6 +7975,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### AI-1B
 
 <!-- gport:kept found:AI-1B -->
+- **Dormant shared AI state** (AI-1B #25984, landing 158). Hub and standalone serve expose one shared `Arc<AiState>` through `FamilyContext`. The existing active-config read publishes the normal epoch and a private AI snapshot. Invalid AI configuration clears its snapshot and records the revision once at warning level per invalid period. Generation stays on Proxy and the dormant host returns typed refusals for HTTP, processes and secrets. The tests-first commit `d83bccabc12d057c5fe0f6fff201a9c5c4bd128d` reached the missing-state assertion in order 2667. Fix `1bd635d968718b79114467f6390b2967100eb42c` passed both tests in order 2679. Merge `f04291726dc082c1eadde84c5e95d1177ad6f11c` landed at `2bcead82c48061555c2d95b7265c9282f1f614a6`. Order 2692 passed all 19 focused tests without a hub, formatting and three strict Clippy scopes. The known macOS linker diagnostic recurred. Native activation still requires a separately security-reviewed effect-capable host and dispatcher admission.
 <!-- gport:end found:AI-1B -->
 
 ### AI-1C
