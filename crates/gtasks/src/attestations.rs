@@ -5,6 +5,8 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
+mod admission;
+
 struct AttestationRow<'a> {
     id: Uuid,
     task_id: Uuid,
@@ -149,15 +151,20 @@ fn submitted_content(record: &Map<String, Value>) -> [Value; 7] {
 }
 
 /// Append `submission` to `task_id`'s evidence in the caller's transaction, holding the task
-/// row lock across the history read, the keyed replay decision, sequence assignment and the
-/// insert. Returns the stored record and whether this call created it.
+/// row lock across the history read, the keyed replay decision, admission, sequence
+/// assignment and the insert. `admit` judges only a fresh write, against the locked history;
+/// its refusal text is returned unchanged. Returns the stored record and whether this call
+/// created it.
 async fn append_attestation(
     tx: &Transaction<'_>,
     task_id: Uuid,
     author: &Author<'_>,
     submission: Map<String, Value>,
     recorded_at: DateTime<Utc>,
+    admit: impl FnOnce(&[Value]) -> Result<(), String>,
 ) -> Result<(Value, bool), AppendError> {
+    // Test-only seam until admission lands.
+    let _ = admit;
     tx.query_opt("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", &[&task_id])
         .await?
         .ok_or(AppendError::MissingTask)?;
@@ -433,6 +440,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             let (second, second_created) = append_attestation(
@@ -441,6 +449,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": false}), None)?,
                 at("2026-02-01T12:00:01Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -472,6 +481,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true, "count": 1}), Some("replay-key"))?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -484,6 +494,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"count": 1, "checked": true}), Some("replay-key"))?,
                 at("2026-02-01T13:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -509,6 +520,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true}), Some("refusal-key"))?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -522,6 +534,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": 1}), Some("refusal-key"))?,
                 at("2026-02-01T13:00:00Z")?,
+                |_| Ok(()),
             )
             .await;
             tx.commit().await?;
@@ -549,6 +562,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true}), Some("shared-key"))?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             let (second, created) = append_attestation(
@@ -557,6 +571,7 @@ mod tests {
                 &author(OTHER_SESSION),
                 submission(json!({"checked": false}), Some("shared-key"))?,
                 at("2026-02-01T12:00:01Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -584,6 +599,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await;
             tx.commit().await?;
@@ -621,6 +637,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             let concurrent = tokio::spawn(async move {
@@ -632,6 +649,7 @@ mod tests {
                     &author(OTHER_SESSION),
                     submission(json!({"checked": false}), None)?,
                     at("2026-02-01T12:00:01Z")?,
+                    |_| Ok(()),
                 )
                 .await;
                 // One flat result: the append's refusal and the commit's failure alike.
@@ -690,6 +708,7 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 omitted,
                 at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
@@ -708,11 +727,110 @@ mod tests {
                 &author(AUTHOR_SESSION),
                 submission(json!({}), Some("default-key"))?,
                 at("2026-02-01T13:00:00Z")?,
+                |_| Ok(()),
             )
             .await?;
             tx.commit().await?;
             assert!(!created, "a replay creates nothing");
             assert_eq!(replayed, fresh);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_admits_only_fresh_writes_against_the_locked_history() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let mut admitted = Vec::new();
+            let tx = client.transaction().await?;
+            let (original, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), Some("admitted-key"))?,
+                at("2026-02-01T12:00:00Z")?,
+                |history| {
+                    admitted.push(history.len());
+                    Ok(())
+                },
+            )
+            .await?;
+            let (replayed, replay_created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), Some("admitted-key"))?,
+                at("2026-02-01T12:00:01Z")?,
+                |history| {
+                    admitted.push(history.len());
+                    Ok(())
+                },
+            )
+            .await?;
+            let (_, fresh_created) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": false}), None)?,
+                at("2026-02-01T12:00:02Z")?,
+                |history| {
+                    admitted.push(history.len());
+                    Ok(())
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            assert_eq!(
+                admitted,
+                vec![0, 1],
+                "admission judges each fresh write against the history it follows"
+            );
+            assert_eq!(
+                (replayed, replay_created, fresh_created),
+                (original, false, true),
+                "an equal keyed replay returns the original without admission"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn append_refused_by_admission_writes_nothing() -> Result<()> {
+        with_database(async |mut client| {
+            let task: Uuid = ROOT.parse()?;
+            let tx = client.transaction().await?;
+            let (original, _) = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+                |_| Ok(()),
+            )
+            .await?;
+            tx.commit().await?;
+            let before = task_updated_at(&client, task).await?;
+
+            let tx = client.transaction().await?;
+            let refused = append_attestation(
+                &tx,
+                task,
+                &author(AUTHOR_SESSION),
+                submission(json!({"checked": false}), None)?,
+                at("2026-02-01T13:00:00Z")?,
+                |_| Err("fixture admission refusal".to_owned()),
+            )
+            .await;
+            tx.commit().await?;
+            assert_eq!(
+                refused.map_err(|error| error.to_string()),
+                Err("fixture admission refusal".to_owned())
+            );
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?,
+                vec![original]
+            );
+            assert_eq!(task_updated_at(&client, task).await?, before);
             Ok(())
         })
     }
