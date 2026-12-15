@@ -21,8 +21,10 @@ pub mod engine;
 mod http;
 pub mod stt;
 pub mod text;
+mod vocab;
 
 pub use gobby_core::voice::VoiceError;
+pub use vocab::{bind_vocabulary_config, vocabulary_tools};
 
 /// Active Voice switches exposed by the runtime status snapshot.
 pub struct VoiceStatusSnapshot {

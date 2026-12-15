@@ -4,6 +4,8 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[path = "hooks_policy/gateway_boundary.rs"]
+mod gateway_boundary;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]

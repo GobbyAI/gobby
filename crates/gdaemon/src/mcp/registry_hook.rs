@@ -78,6 +78,7 @@ impl ToolRegistrations for NativeToolsSlot {
 /// Fills the bag's `NativeToolsSlot` from the bag's `NativeTools`, so the slot reaches the
 /// very instance every route reads. Serve calls it on the start context, before admission.
 pub fn fill_native_tools(ctx: &FamilyContext) {
+    gobby_voice::bind_vocabulary_config(ctx);
     if let (Some(slot), Some(tools)) = (
         ctx.extension::<NativeToolsSlot>(),
         ctx.extension::<NativeTools>(),
@@ -133,6 +134,10 @@ fn production_families_with_broker(
     families.push(crate::terminal_tools::family(
         Arc::clone(&deps.pool),
         deps.worker_ops.clone(),
+    ));
+    families.push(gobby_voice::vocabulary_tools(
+        Arc::clone(&deps.pool),
+        deps.services,
     ));
     families.push(gobby_workflows::registry::contribute(
         Arc::clone(&deps.pool),
