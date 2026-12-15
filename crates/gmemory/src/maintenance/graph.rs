@@ -4,7 +4,7 @@ use gobby_core::falkor::GraphClient;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::Maintenance;
+use super::{GraphClearMode, Maintenance};
 use crate::{
     config::GraphRead,
     graph::GraphQueryError,
@@ -85,9 +85,10 @@ impl Maintenance {
         &self,
         project: Option<Uuid>,
         report: &mut Value,
-    ) -> Result<()> {
+        mode: GraphClearMode,
+    ) -> Result<u64> {
         let Some(config) = self.store.settings().graph_store() else {
-            return Ok(());
+            return Ok(0);
         };
         let result = query(config, move |client| {
             let Some(project) = project else {
@@ -108,18 +109,22 @@ impl Maintenance {
                  WITH collect(e) AS nodes, count(e) AS total
                  UNWIND nodes AS e DETACH DELETE e RETURN total", &params)?;
             Ok(json!({"memories_deleted": memories, "entities_deleted": entities}))
-        }).await.unwrap_or_else(|error| {
-            log::warn!("Memory graph clear failed: {error}");
-            json!({"memories_deleted": 0, "entities_deleted": 0})
-        });
+        }).await;
+        let result = match (result, mode) {
+            (Err(error), GraphClearMode::BestEffort) => {
+                log::warn!("Memory graph clear failed: {error}");
+                json!({"memories_deleted": 0, "entities_deleted": 0})
+            }
+            (result, _) => result?,
+        };
         let connection = self.store.pool().get().await?;
-        connection.execute(
+        let pending = connection.execute(
             "UPDATE memories SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
              WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)",
             &[&project],
         ).await?;
         report["graph_cleared"] = result;
-        Ok(())
+        Ok(pending)
     }
 }
 

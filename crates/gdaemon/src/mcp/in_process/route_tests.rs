@@ -5,16 +5,23 @@
 use std::path::PathBuf;
 
 use axum::http::Response;
+use gobby_ai::AiState;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
 use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
 };
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
 use gobby_workflows::definitions::ToolScope;
 use tokio::sync::{Notify, watch};
 
 use super::*;
 use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
-use crate::mcp::in_process::{dispatch_tool_scope, shared_dispatch};
+use crate::mcp::in_process::{DecisionsFamily, dispatch_tool_scope, shared_dispatch};
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use crate::mcp::runtime::{self, NativeRuntime};
@@ -368,11 +375,25 @@ impl Gateway {
     }
 
     async fn with_policy(policy: Arc<dyn PreDispatch>) -> Self {
+        Self::with_decisions(policy, None).await
+    }
+
+    async fn with_decisions(policy: Arc<dyn PreDispatch>, ai: Option<Arc<AiState>>) -> Self {
         let probe = Arc::new(Probe::default());
-        let registry = ToolRegistry::new(vec![Box::new(CarrierFamily(Arc::clone(&probe)))])
-            .expect("the carrier registry");
-        let entries = ["relay", "echo", wait_tool()]
-            .map(|tool| (ToolKey::new(CARRIER, tool), Backend::Native));
+        let mut families: Vec<Box<dyn ToolFamily>> =
+            vec![Box::new(CarrierFamily(Arc::clone(&probe)))];
+        let mut entries = Vec::from(
+            ["relay", "echo", wait_tool()]
+                .map(|tool| (ToolKey::new(CARRIER, tool), Backend::Native)),
+        );
+        if let Some(ai) = ai {
+            families.push(Box::new(DecisionsFamily::new(ai)));
+            entries.push((
+                ToolKey::new(DecisionsFamily::SERVER, DecisionsFamily::EVALUATE),
+                Backend::Native,
+            ));
+        }
+        let registry = ToolRegistry::new(families).expect("the fixture registry");
         let table = BackendTable::new(entries, Some(policy)).expect("the carrier table");
         let tools = NativeTools::new(
             registry,
@@ -411,12 +432,16 @@ impl Gateway {
 
     /// A `tools/call` of `tool` on `/mcp` from the verified API-key caller, answered whole.
     async fn call(runtime: Arc<NativeRuntime>, tool: &str, arguments: Value) -> String {
+        Self::native_reply(&runtime, Self::request(CARRIER, tool, arguments)).await
+    }
+
+    fn request(server: &str, tool: &str, arguments: Value) -> Request<Body> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {"name": "call_tool", "arguments": {
-                "server_name": CARRIER,
+                "server_name": server,
                 "tool_name": tool,
                 "arguments": arguments,
                 "session_id": SESSION,
@@ -439,7 +464,11 @@ impl Gateway {
         let extensions = request.extensions_mut();
         extensions.insert(Admission::Admitted(caller.clone()));
         extensions.insert(credential(&caller).expect("an API-key credential"));
-        let Interception::Native(response) = intercept::intercept(&runtime, request).await else {
+        request
+    }
+
+    async fn native_reply(runtime: &NativeRuntime, request: Request<Body>) -> String {
+        let Interception::Native(response) = intercept::intercept(runtime, request).await else {
             panic!("the verified call is served natively")
         };
         let bytes = to_bytes(response.into_body(), usize::MAX)
@@ -447,6 +476,274 @@ impl Gateway {
             .expect("the answer body");
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+const DECISION_ORIGIN: &str = "http://127.0.0.1:9";
+
+struct DecisionReplay {
+    requests: Mutex<Vec<Value>>,
+    budgets: Mutex<Vec<(Duration, Duration)>>,
+    response: Value,
+    response_delay: Duration,
+}
+
+impl AiHost for DecisionReplay {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            let path = request
+                .url
+                .strip_prefix(DECISION_ORIGIN)
+                .expect("the fixture endpoint");
+            self.requests.lock().expect("recorded requests").push(json!({
+                "method": request.method.as_str(),
+                "path": path,
+                "content_type": request.headers["content-type"].to_str().expect("JSON content type"),
+                "body": serde_json::from_slice::<Value>(&request.body).expect("decision request JSON"),
+            }));
+            self.budgets
+                .lock()
+                .expect("recorded budgets")
+                .push((request.timeouts.connect, request.timeouts.read));
+            if !self.response_delay.is_zero() {
+                tokio::time::sleep(self.response_delay).await;
+            }
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: self.response.to_string().into(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("the decision binding must not run a command")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+impl SecretSource for DecisionReplay {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("the synthetic binding must not open a sealed value")
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("the synthetic binding must not resolve a secret")
+    }
+}
+
+fn decision_capture(source: &str) -> Value {
+    serde_json::from_str(source).expect("recorded decision contract")
+}
+
+fn decision_replay_state(
+    config: Option<Arc<AiConfigSnapshot>>,
+    host: &Arc<DecisionReplay>,
+) -> Arc<AiState> {
+    let (_, config) = watch::channel(config);
+    AiState::new(config, Arc::clone(host) as _, Arc::clone(host) as _)
+}
+
+fn decision_request(recording: &Value) -> Request<Body> {
+    let invocation = &recording["invocation"];
+    Gateway::request(
+        invocation["server"].as_str().expect("recorded server"),
+        invocation["tool"].as_str().expect("recorded tool"),
+        invocation["arguments"].clone(),
+    )
+}
+
+fn decision_mcp_result(reply: &str) -> Value {
+    let data = reply
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("MCP event data");
+    let mut response: Value = serde_json::from_str(data).expect("MCP event JSON");
+    response["result"].take()
+}
+
+async fn configured_decision_replay(
+    response_delay: Duration,
+) -> (Gateway, Arc<DecisionReplay>, Value) {
+    let recording = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/catalog_ai_decisions_noul.json"
+    )));
+    let manifest = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/manifest.json"
+    )));
+    let group =
+        &manifest["groups"]["catalog_ai"][recording["group"].as_str().expect("recorded group")];
+    let mut active_values = group["config"]
+        .as_object()
+        .expect("recorded config")
+        .clone();
+    active_values.retain(|key, _| key.starts_with("ai.decisions."));
+    active_values.insert("ai.decisions.api_base".into(), json!(DECISION_ORIGIN));
+    active_values.insert("ai.decisions.timeout_seconds".into(), json!(2));
+    active_values.insert("ai.decisions.failure_cooldown_seconds".into(), json!(60));
+    let document = serde_json::from_value(json!({
+        "active_values": active_values,
+        "active_bindings": {},
+        "desired_values": {},
+        "desired_bindings": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+    }))
+    .expect("active decision config");
+    let config = Arc::new(
+        AiConfigSnapshot::from_active(
+            ActiveState {
+                revision: 1,
+                document,
+            },
+            "decision-mcp-replay",
+        )
+        .expect("decision snapshot"),
+    );
+    let host = Arc::new(DecisionReplay {
+        requests: Mutex::new(Vec::new()),
+        budgets: Mutex::new(Vec::new()),
+        response: group["loopback_fakes"]["decision"]["replies"][0]["body"].clone(),
+        response_delay,
+    });
+    let ai = decision_replay_state(Some(config), &host);
+    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+    (gateway, host, recording)
+}
+
+#[tokio::test]
+async fn explicitly_bound_decisions_replay_the_recorded_answer() {
+    let (gateway, host, recording) = configured_decision_replay(Duration::ZERO).await;
+
+    let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    let result = decision_mcp_result(&reply);
+    assert_eq!(result["isError"], false, "{reply}");
+    let answer = result["content"][0]["text"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    assert_eq!(
+        answer.as_ref(),
+        Some(&recording["response"]["result"]),
+        "{reply}"
+    );
+    let observed = host.requests.lock().expect("observed decision requests");
+    let expected = &recording["side_effects"][0]["recorded"][0];
+    assert_eq!(
+        *observed,
+        [json!({
+            "method": expected["method"],
+            "path": expected["path"],
+            "content_type": expected["content_type"],
+            "body": expected["body"],
+        })]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn decisions_caller_timeout_caps_the_endpoint_without_opening_cooldown() {
+    let (gateway, host, recording) = configured_decision_replay(Duration::from_millis(1500)).await;
+    let mut invocation = recording.clone();
+    invocation["invocation"]["arguments"]["timeout_seconds"] = json!(1);
+
+    let short = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+    let result = decision_mcp_result(&short);
+    assert_eq!(result["isError"], true, "{short}");
+    assert!(short.contains("no answer within 1s"), "{short}");
+
+    let default = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    assert_eq!(decision_mcp_result(&default)["isError"], false, "{default}");
+
+    invocation["invocation"]["arguments"]["timeout_seconds"] = json!(3);
+    let wider = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+    assert_eq!(decision_mcp_result(&wider)["isError"], false, "{wider}");
+
+    let short = Duration::from_secs(1);
+    let endpoint = Duration::from_secs(2);
+    assert_eq!(
+        *host.budgets.lock().expect("observed decision budgets"),
+        [(short, short), (endpoint, endpoint), (endpoint, endpoint)],
+    );
+}
+
+#[tokio::test]
+async fn decisions_refuse_invalid_caller_timeouts_before_transport() {
+    let (gateway, host, mut invocation) = configured_decision_replay(Duration::ZERO).await;
+    for (timeout, detail) in [
+        (json!(true), "timeout_seconds must be a number"),
+        (json!("1"), "timeout_seconds must be a number"),
+        (json!(0), "timeout_seconds must be finite and above 0"),
+        (json!(-1), "timeout_seconds must be finite and above 0"),
+    ] {
+        invocation["invocation"]["arguments"]["timeout_seconds"] = timeout;
+        let reply = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
+        let result = decision_mcp_result(&reply);
+        assert_eq!(result["isError"], true, "{reply}");
+        assert_eq!(
+            result["content"][0]["text"],
+            format!("Error: invalid_request: {detail}"),
+            "{reply}"
+        );
+    }
+    assert!(host.requests.lock().expect("observed requests").is_empty());
+}
+
+#[tokio::test]
+async fn decisions_replay_unconfigured_without_dialing() {
+    let recording = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/catalog_ai_decisions_unconfigured.json"
+    )));
+    let host = Arc::new(DecisionReplay {
+        requests: Mutex::new(Vec::new()),
+        budgets: Mutex::new(Vec::new()),
+        response: Value::Null,
+        response_delay: Duration::ZERO,
+    });
+    let ai = decision_replay_state(None, &host);
+    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+
+    let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    let result = decision_mcp_result(&reply);
+    let error = recording["response"]["error"]
+        .as_str()
+        .expect("recorded error");
+    assert_eq!(
+        result,
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": format!("Error: {error}")}],
+        })
+    );
+    assert!(
+        host.requests
+            .lock()
+            .expect("observed decision requests")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_installed_native_gateway_relays_decisions_without_the_explicit_binding() {
+    let recording = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/catalog_ai_decisions_unconfigured.json"
+    )));
+    let gateway = Gateway::new().await;
+    let result = intercept::intercept(&gateway.runtime, decision_request(&recording)).await;
+    assert!(matches!(result, Interception::Relay(_)));
 }
 
 fn handled(tool: &'static str) -> Handled {

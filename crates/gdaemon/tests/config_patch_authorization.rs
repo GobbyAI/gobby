@@ -329,6 +329,26 @@ fn public_config_patch_keeps_agent_admission_on_the_exact_native_route() {
     }
 }
 
+#[test]
+fn public_config_patch_operator_alias_stays_on_the_worker() {
+    let daemon = config_harness("native");
+    let initial = stored_config(&daemon);
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/api/config/%76alues",
+        operator,
+        json!({"expected_revision": initial.0, "values": {"logging": {"missing_fixture_key": 1}}}),
+    );
+    assert_eq!(status, 422, "the worker handles the encoded alias: {body}");
+    assert_eq!(
+        body["error"]["path"],
+        json!(["values", "logging", "missing_fixture_key"])
+    );
+    assert_eq!(stored_config(&daemon), initial);
+    daemon.teardown();
+}
+
 fn install_rule(
     daemon: &GatewayHarness,
     name: &str,

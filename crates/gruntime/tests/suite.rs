@@ -80,6 +80,9 @@ mod renewal;
 #[path = "secret_routes.rs"]
 mod secret_routes;
 
+#[path = "secret_save.rs"]
+mod secret_save;
+
 #[path = "secret_write.rs"]
 mod secret_write;
 
@@ -99,6 +102,12 @@ mod vectors_a1;
 
 #[path = "validation.rs"]
 mod validation;
+
+#[path = "validation_preview.rs"]
+mod validation_preview;
+
+#[path = "values_patch.rs"]
+mod values_patch;
 
 #[path = "verify.rs"]
 mod verify;

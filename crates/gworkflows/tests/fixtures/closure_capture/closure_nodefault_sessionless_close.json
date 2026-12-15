@@ -1,0 +1,291 @@
+{
+  "agent": {
+    "api_base": null,
+    "api_token": null,
+    "base_branch": "inherit",
+    "blocked_mcp_tools": [],
+    "blocked_tools": [],
+    "capabilities": [],
+    "checkout_mode": "inherit",
+    "communications_admin": false,
+    "description": null,
+    "direct_integration_commit_paths": [],
+    "enabled": true,
+    "execution_mode": "one_shot",
+    "fallback_agent": null,
+    "fallbacks": [],
+    "idle_ttl_seconds": null,
+    "implementation_domains": [],
+    "message_sender_capabilities": [],
+    "model": null,
+    "monitor_report_recipients": [],
+    "name": "default",
+    "network": "none",
+    "operator_messaging": false,
+    "persistent_workspace": false,
+    "prewarm_pre_commit_store": true,
+    "prompts": {
+      "agent": "Work from the supplied task prompt.",
+      "persona": null
+    },
+    "provider": "claude",
+    "read_all_agent_workspaces": false,
+    "reasoning_effort": null,
+    "reasoning_required": null,
+    "respect_task_protections": false,
+    "resumable_team_agents": [],
+    "reviews": [],
+    "send_message_targets": [
+      "parent"
+    ],
+    "sources": null,
+    "spawnable_agents": [],
+    "spawner_capabilities": [],
+    "step_workflow": null,
+    "supplemental_review": false,
+    "surfaces": [
+      "spawn"
+    ],
+    "task_attestation_kinds": {},
+    "task_attestation_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_attestation_writes": [],
+    "task_categories": [],
+    "task_claim_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_close_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "task_land_scope": {
+      "assigned_only": false,
+      "categories": null,
+      "own_claim_only": false,
+      "task_types": null
+    },
+    "timeout": 0.0,
+    "version": null,
+    "workflows": {
+      "pipeline": null,
+      "rule_selectors": {
+        "exclude": [],
+        "include": [
+          "tag:default"
+        ]
+      },
+      "rules": [],
+      "skill_format": null,
+      "skill_selectors": null,
+      "variable_selectors": null,
+      "variables": {}
+    }
+  },
+  "case_id": "closure_nodefault_sessionless_close",
+  "expected": {
+    "allowed": true,
+    "blockers": [],
+    "policy_revision": "e797e6824d1c55f84b5bc125552852d8991e6d866b5a6c56033646c0bc488180",
+    "snapshot_revision": "9dc4e6788fc6eb2ccbf07edf753c296388304aa016350fe76ff2a95da5dca1fd"
+  },
+  "rules": [
+    {
+      "created_at": "2000-01-01T00:00:01.100822+00:00",
+      "definition_json": {
+        "effects": [
+          {
+            "reason": "synthetic-closure-children",
+            "type": "block"
+          }
+        ],
+        "event": "task_close",
+        "when": "'synthetic-children' in (task.get('labels') or []) and any(not c.get('closed') for c in facts.get('children') or [])"
+      },
+      "deleted_at": null,
+      "description": null,
+      "enabled": true,
+      "enabled_pinned": false,
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "synthetic-closure-children",
+      "priority": 100,
+      "project_id": null,
+      "source": "installed",
+      "sources": null,
+      "tags": [
+        "synthetic"
+      ],
+      "updated_at": "2000-01-01T00:00:01.100822+00:00"
+    }
+  ],
+  "snapshot": {
+    "attestations": [],
+    "caller": {
+      "capabilities": [],
+      "definition": "default",
+      "definition_hash": "c4863319df39ff2c8ad20591a413c9ee0c5772ba75054fc2425f9b96953e1f99",
+      "machine_id": null,
+      "project_id": null,
+      "session_id": null
+    },
+    "event": "task_close",
+    "facts": {
+      "children": [
+        {
+          "closed": false,
+          "id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0063",
+          "title": "Synthetic open child"
+        }
+      ],
+      "children_closed": false,
+      "claimants": [],
+      "closure_intent": "explicit",
+      "descendants": [
+        {
+          "all_attestations": [],
+          "attestations": [],
+          "task": {
+            "additional_skills": null,
+            "assigned_agent": null,
+            "blocked_by_merge": false,
+            "category": "code",
+            "claimed_by_session_id": null,
+            "closed_at": null,
+            "closed_commit_sha": null,
+            "closed_in_session_id": null,
+            "closed_reason": null,
+            "commits": null,
+            "created_at": "2026-01-02T00:00:00+00:00",
+            "created_in_session_id": null,
+            "delegated_at": null,
+            "delegated_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegation_reason": null,
+            "description": null,
+            "due_date": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0063",
+            "implementation_domain": null,
+            "is_escalated": false,
+            "labels": [],
+            "merge_in_progress": false,
+            "parent_task_id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0013",
+            "path_cache": "1.2",
+            "priority": 2,
+            "project_id": "b88a922b-8960-5ce9-bff0-2ccf0f94b6c3",
+            "ref": "#2",
+            "review_epoch": 1,
+            "review_fail_count": 0,
+            "review_feedback": null,
+            "review_status": "pending",
+            "seq_num": 2,
+            "start_date": null,
+            "state": {
+              "additional_skills": null,
+              "assigned_agent": null,
+              "closed_at": null,
+              "closed_commit_sha": null,
+              "closed_in_session_id": null,
+              "closed_reason": null,
+              "escalated_at": null,
+              "escalation_reason": null,
+              "follow_up_at": null,
+              "hold_state": null,
+              "implementation_domain": null,
+              "is_blocked": false,
+              "is_claimed": false,
+              "is_closed": false,
+              "is_escalated": false,
+              "name": "open",
+              "owner_session_id": null
+            },
+            "task_type": "task",
+            "title": "Synthetic open child",
+            "updated_at": "2026-01-02T00:00:00+00:00",
+            "validation_criteria": null,
+            "validation_override_reason": null
+          }
+        }
+      ],
+      "descendants_closed": false,
+      "landing_receipts": [],
+      "project_policy": {},
+      "project_policy_available": true,
+      "subtree_revision": "743fc50c40fb285535528cb3a5fafdd643dc3a003ec9e5576e93dc8e9bde7805"
+    },
+    "reason": "done",
+    "task": {
+      "additional_skills": null,
+      "assigned_agent": null,
+      "blocked_by_merge": false,
+      "category": "code",
+      "claimed_by_session_id": null,
+      "closed_at": null,
+      "closed_commit_sha": null,
+      "closed_in_session_id": null,
+      "closed_reason": null,
+      "commits": null,
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "created_in_session_id": null,
+      "delegated_at": null,
+      "delegated_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegation_reason": null,
+      "description": null,
+      "due_date": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "id": "c1050a01-1d2e-4b6a-8c90-5e1f2a3b0013",
+      "implementation_domain": null,
+      "is_escalated": false,
+      "labels": [
+        "synthetic-children"
+      ],
+      "merge_in_progress": false,
+      "parent_task_id": null,
+      "path_cache": "1",
+      "priority": 2,
+      "project_id": "b88a922b-8960-5ce9-bff0-2ccf0f94b6c3",
+      "ref": "#1",
+      "review_epoch": 1,
+      "review_fail_count": 0,
+      "review_feedback": null,
+      "review_status": "pending",
+      "seq_num": 1,
+      "start_date": null,
+      "state": {
+        "additional_skills": null,
+        "assigned_agent": null,
+        "closed_at": null,
+        "closed_commit_sha": null,
+        "closed_in_session_id": null,
+        "closed_reason": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "follow_up_at": null,
+        "hold_state": null,
+        "implementation_domain": null,
+        "is_blocked": false,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": false,
+        "name": "open",
+        "owner_session_id": null
+      },
+      "task_type": "task",
+      "title": "Synthetic closure vector task",
+      "updated_at": "2026-01-01T00:00:00+00:00",
+      "validation_criteria": null,
+      "validation_override_reason": null
+    }
+  }
+}

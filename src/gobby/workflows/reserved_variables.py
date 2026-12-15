@@ -60,6 +60,7 @@ RESERVED_WORKFLOW_VARIABLES = frozenset(
         "listed_servers",
         "max_consecutive_blocked_tool_attempts",
         "open_tool_errors",
+        "_pending_step_transition_notice",
         "servers_listed",
         "step_workflow_complete",
         "_agent_early_exit_step",
