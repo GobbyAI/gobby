@@ -360,3 +360,104 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
             Ok(())
         })
 }
+
+#[test]
+fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-budget-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let owner =
+                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let scope = EpochScope::Local;
+            let client = pool.get().await?;
+
+            for (thread, boundary) in [
+                ("budget-end", HookEventType::SessionEnd),
+                ("budget-start", HookEventType::SessionStart),
+            ] {
+                let id = Uuid::new_v4();
+                let transcript = directory.path().join(format!("{thread}.jsonl"));
+                std::fs::write(
+                    &transcript,
+                    json!({"type": "session_meta", "payload": {"id": thread, "originator": "fixture"}})
+                        .to_string(),
+                )?;
+                let path = transcript.to_str().expect("UTF-8 fixture path");
+                client
+                    .execute(
+                        "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                         VALUES ($1, $2, $3, 'codex', $4)",
+                        &[&id, &thread, &machine, &project],
+                    )
+                    .await?;
+                let mut event = event();
+                event.session_id = thread.into();
+                event.event_type = HookEventType::BeforeTool;
+                let binding = bind_lookup_row(
+                    &mut event,
+                    scope,
+                    MACHINE,
+                    Some(BindingRow {
+                        id: id.to_string(),
+                        machine_id: Some(MACHINE.into()),
+                        session_type: "terminal".into(),
+                        terminal_context: None,
+                    }),
+                    BindingOrigin::Ordinary,
+                )
+                .expect("fixture owns the session row");
+                let recheck = async |event: &mut HookEvent| {
+                    owner
+                        .effect(
+                            event,
+                            scope,
+                            Some(&binding),
+                            PreparationEffect::RecheckTranscript,
+                        )
+                        .await
+                };
+
+                for _ in 0..8 {
+                    recheck(&mut event).await?;
+                }
+                event.data.insert("transcript_path".into(), json!(path));
+                recheck(&mut event).await?;
+                assert_eq!(
+                    rows.get(id).await?.expect("admitted row").transcript_path,
+                    None,
+                    "the ninth unresolved delivery must not discover the transcript",
+                );
+
+                event.event_type = boundary;
+                recheck(&mut event).await?;
+                assert_eq!(
+                    rows.get(id).await?.expect("admitted row").transcript_path,
+                    None
+                );
+
+                event.event_type = HookEventType::BeforeTool;
+                recheck(&mut event).await?;
+                assert_eq!(
+                    rows.get(id).await?.expect("admitted row").transcript_path.as_deref(),
+                    Some(path),
+                    "an admitted lifecycle event must reopen the discovery budget",
+                );
+            }
+            Ok(())
+        })
+}
