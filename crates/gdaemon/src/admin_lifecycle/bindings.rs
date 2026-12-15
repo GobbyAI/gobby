@@ -359,6 +359,15 @@ impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
 /// DAEMON BACK, sent through the worker's mailbox.
 pub struct WorkerNotices<C = WorkerLink>(WorkerOps<C>);
 
+/// Notice port exercised by the isolated mailbox integration tests.
+pub fn mailbox_notices(
+    _pool: std::sync::Arc<gobby_core::postgres_pool::Pool>,
+    _machine_id: uuid::Uuid,
+    worker: WorkerOps,
+) -> impl NoticePort {
+    WorkerNotices::new(worker)
+}
+
 impl<C: WorkerChannel + Send + 'static> WorkerNotices<C> {
     pub fn new(ops: WorkerOps<C>) -> Self {
         Self(ops)
