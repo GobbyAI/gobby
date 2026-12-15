@@ -7,6 +7,7 @@ use std::{
     path::{Component, Path},
 };
 
+use gobby_agents::messaging::{acknowledge_in, lock_represented_messages_in};
 use gobby_core::{
     postgres_pool::{Pool, Transaction},
     session_variables::{SessionVariableMutation, mutate_in},
@@ -193,13 +194,31 @@ async fn settle_in(
         // Cross-session effects require a transfer lock and separate authority proof.
         return Ok(());
     }
-    if payload
-        .pending_message_ids
-        .as_ref()
-        .is_some_and(|ids| !ids.is_null() && !ids.as_array().is_some_and(Vec::is_empty))
-    {
-        // The message owner must settle the complete receipt, including its variable effects.
-        return Ok(());
+    match payload.pending_message_ids.as_ref() {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) if ids.is_empty() => {}
+        Some(Value::Array(ids)) => {
+            let recipient = payload
+                .pending_message_session_id
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if recipient != Some(session) {
+                return Ok(());
+            }
+            let Some(ids) = ids
+                .iter()
+                .map(|id| Uuid::parse_str(id.as_str()?).ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(());
+            };
+            if !lock_represented_messages_in(tx, session, &ids).await? {
+                return Ok(());
+            }
+            acknowledge_in(tx, session, &ids).await?;
+        }
+        Some(_) => return Ok(()),
     }
 
     tx.execute(
