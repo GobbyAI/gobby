@@ -12,7 +12,10 @@ use gobby_sessions::{
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use crate::{
+    hook_summary::schedule_hook_summary,
+    websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher},
+};
 
 const MARKDOWN: &str = "## Current State\n\nReviewed a synthetic transcript and recorded its outcome.\n\n## Next Steps\n\nContinue from the recorded outcome after compaction.\n";
 const CASES: [(Uuid, HookEventType, &str, &str); 3] = [
@@ -49,6 +52,7 @@ impl SummaryModel for SummaryModelDouble {
 struct SummaryHandlers<'a> {
     fixture: &'a Fixture,
     sessions: SessionServices,
+    admitted_scope: HookMutationScope,
     jobs: Mutex<Vec<JoinHandle<HookSummaryOutcome>>>,
 }
 
@@ -75,7 +79,20 @@ impl HookHandlers for SummaryHandlers<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.fixture.handle_event(event)
+        Box::pin(async move {
+            // Preparation has replaced the incoming hint with the bound session ID.
+            if let Some(session_id) = event
+                .metadata
+                .get("_platform_session_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| Uuid::try_parse(id).ok())
+                && let Some(job) =
+                    schedule_hook_summary(&self.sessions, event, session_id, self.admitted_scope)
+            {
+                self.jobs.lock().unwrap().push(job);
+            }
+            self.fixture.handle_event(event).await
+        })
     }
 }
 
@@ -158,12 +175,13 @@ fn dormant_dispatch_schedules_summary_at_admitted_boundaries() -> Result<()> {
         let model = SummaryModelDouble::default();
         let calls = Arc::clone(&model.0);
         let fixture = Arc::new(Fixture::default());
+        let fixture_scope = HookMutationScope { machine_id: HUB, project_id: PROJECT };
         let handlers = SummaryHandlers {
             fixture: &fixture,
             sessions: summary_services(&pool, &home, model)?,
+            admitted_scope: fixture_scope,
             jobs: Mutex::default(),
         };
-        let fixture_scope = HookMutationScope { machine_id: HUB, project_id: PROJECT };
         assert_eq!(
             handlers.sessions.generate_hook_summary(LOCAL_SESSION, fixture_scope).await,
             HookSummaryOutcome::Stored,
@@ -230,7 +248,7 @@ fn dormant_dispatch_schedules_summary_at_admitted_boundaries() -> Result<()> {
         let client = pool.get().await?;
         for (session, _, _, _) in CASES {
             let row = client.query_one("SELECT summary_markdown, status FROM sessions WHERE id = $1", &[&session]).await?;
-            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(MARKDOWN.trim()));
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(MARKDOWN));
             assert_eq!(row.get::<_, String>(1), "active");
         }
         Ok(())
