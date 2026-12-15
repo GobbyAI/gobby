@@ -1,5 +1,6 @@
 //! Native attention storage and event ordering. Dormant until activation.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,8 +88,31 @@ pub struct AttentionSnapshot {
     pub epoch: Uuid,
     pub seq: u64,
     pub states: Vec<AttentionState>,
+    pub metadata: BTreeMap<String, AttentionMetadata>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct AttentionMetadata {
+    pub text: String,
+    pub expires_at: String,
+}
+
+struct MetadataEntry {
+    text: String,
+    deadline: Instant,
+}
+
+impl MetadataEntry {
+    fn view(&self, now: DateTime<Utc>, instant: Instant) -> AttentionMetadata {
+        AttentionMetadata {
+            text: self.text.clone(),
+            expires_at: timestamp(now + self.deadline.saturating_duration_since(instant)),
+        }
+    }
+}
+
+const MAX_METADATA_TEXT_CHARS: usize = 120;
+const MAX_METADATA_TTL_MS: u64 = 600_000;
 const SWEEP_LIMIT: i64 = 256;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -99,6 +123,7 @@ struct Cursor {
     epoch: Uuid,
     seq: u64,
     next_sweep_at: Option<Instant>,
+    metadata: BTreeMap<String, MetadataEntry>,
 }
 
 pub struct AttentionStore {
@@ -127,6 +152,7 @@ impl AttentionStore {
                     epoch: Uuid::new_v4(),
                     seq: 0,
                     next_sweep_at: None,
+                    metadata: BTreeMap::new(),
                 })),
             }),
         }
@@ -136,12 +162,7 @@ impl AttentionStore {
         &self,
         request: AttentionTransition<'_>,
     ) -> Result<AttentionTransitionResult, DomainError> {
-        if request.entry_id.is_empty() {
-            return Err(DomainError::new(
-                DomainErrorClass::Validation,
-                "entry_id is required",
-            ));
-        }
+        validate_entry_id(request.entry_id)?;
         if request.state == Some("blocked")
             && (request.reason.is_none() || request.kind.is_none() || request.fingerprint.is_none())
         {
@@ -166,6 +187,65 @@ impl AttentionStore {
         tokio::spawn(async move { store.apply(cursor, request, payload).await })
             .await
             .map_err(DomainError::internal)?
+    }
+
+    pub async fn set_metadata(
+        &self,
+        entry_id: &str,
+        text: &Value,
+        ttl_ms: &Value,
+    ) -> Result<AttentionMetadata, DomainError> {
+        validate_entry_id(entry_id)?;
+        let text = metadata_text(text)?;
+        let ttl = metadata_ttl(ttl_ms)?;
+        let mut cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
+        let store = Arc::clone(&self.inner);
+        let entry_id = entry_id.to_owned();
+        let text = text.to_owned();
+        // As with durable transitions, the accepted mutation retains the cursor
+        // through publication if its caller stops waiting.
+        tokio::spawn(async move {
+            let (now, instant) = (store.clock)();
+            let entry = MetadataEntry {
+                text,
+                deadline: instant + ttl,
+            };
+            let metadata = entry.view(now, instant);
+            cursor.metadata.insert(entry_id.clone(), entry);
+            store
+                .publish_metadata(&mut cursor, &entry_id, Some(&metadata))
+                .await;
+            metadata
+        })
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    pub async fn get_metadata(&self, entry_id: &str) -> Option<AttentionMetadata> {
+        let mut cursor = self.inner.cursor.lock().await;
+        let (now, instant) = (self.inner.clock)();
+        let entry = cursor.metadata.get(entry_id)?;
+        if entry.deadline <= instant {
+            cursor.metadata.remove(entry_id);
+            return None;
+        }
+        Some(entry.view(now, instant))
+    }
+
+    pub async fn clear_metadata(&self, entry_id: &str) -> Result<bool, DomainError> {
+        validate_entry_id(entry_id)?;
+        let mut cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
+        let store = Arc::clone(&self.inner);
+        let entry_id = entry_id.to_owned();
+        tokio::spawn(async move {
+            if cursor.metadata.remove(&entry_id).is_none() {
+                return false;
+            }
+            store.publish_metadata(&mut cursor, &entry_id, None).await;
+            true
+        })
+        .await
+        .map_err(DomainError::internal)
     }
 
     pub async fn snapshot(&self) -> Result<AttentionSnapshot, DomainError> {
@@ -193,15 +273,41 @@ impl AttentionStore {
         if sweep_due {
             cursor.next_sweep_at = Some((self.inner.clock)().1 + SWEEP_INTERVAL);
         }
+        let (now, instant) = (self.inner.clock)();
+        cursor.metadata.retain(|_, entry| entry.deadline > instant);
+        let metadata = cursor
+            .metadata
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.view(now, instant)))
+            .collect();
         Ok(AttentionSnapshot {
             epoch: cursor.epoch,
             seq: cursor.seq,
             states,
+            metadata,
         })
     }
 }
 
 impl StoreInner {
+    async fn publish_metadata(
+        &self,
+        cursor: &mut Cursor,
+        entry_id: &str,
+        metadata: Option<&AttentionMetadata>,
+    ) {
+        cursor.seq += 1;
+        let metadata =
+            metadata.map(|chip| json!({"text": chip.text, "expires_at": chip.expires_at}));
+        (self.publish)(json!({
+            "entry_id": entry_id,
+            "epoch": cursor.epoch,
+            "seq": cursor.seq,
+            "metadata": metadata,
+        }))
+        .await;
+    }
+
     async fn apply(
         &self,
         mut cursor: OwnedMutexGuard<Cursor>,
@@ -252,15 +358,6 @@ impl FromRow for AttentionState {
 
 impl AttentionState {
     fn event(&self, epoch: Uuid, seq: u64) -> Value {
-        fn timestamp(time: DateTime<Utc>) -> String {
-            let precision = if time.timestamp_subsec_micros() == 0 {
-                SecondsFormat::Secs
-            } else {
-                SecondsFormat::Micros
-            };
-            time.to_rfc3339_opts(precision, false)
-        }
-
         json!({
             "epoch": epoch,
             "seq": seq,
@@ -277,6 +374,57 @@ impl AttentionState {
             "seen_at": self.seen_at.map(timestamp),
         })
     }
+}
+
+fn timestamp(time: DateTime<Utc>) -> String {
+    let precision = if time.timestamp_subsec_micros() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    time.to_rfc3339_opts(precision, false)
+}
+
+fn validate_entry_id(entry_id: &str) -> Result<(), DomainError> {
+    if entry_id.is_empty() {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "entry_id is required",
+        ));
+    }
+    Ok(())
+}
+
+fn metadata_text(value: &Value) -> Result<&str, DomainError> {
+    let text = value
+        .as_str()
+        .filter(|text| !text.is_empty() && text.chars().count() <= MAX_METADATA_TEXT_CHARS)
+        .ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Validation,
+                format!("text must contain 1-{MAX_METADATA_TEXT_CHARS} characters"),
+            )
+        })?;
+    if text.chars().any(char::is_control) {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "text must not contain control characters",
+        ));
+    }
+    Ok(text)
+}
+
+fn metadata_ttl(value: &Value) -> Result<Duration, DomainError> {
+    value
+        .as_u64()
+        .filter(|ttl| (1..=MAX_METADATA_TTL_MS).contains(ttl))
+        .map(Duration::from_millis)
+        .ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Validation,
+                format!("ttl_ms must be an integer from 1 to {MAX_METADATA_TTL_MS}"),
+            )
+        })
 }
 
 async fn sweep_empty_rows(
