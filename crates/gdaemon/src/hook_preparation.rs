@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::hook_preparation_reads::read_preparation_selection;
+use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
 
 /// Binds the session-row preparation effects to the admitted project's Sessions owner.
@@ -52,6 +53,23 @@ impl<'a> HookPreparationOwner<'a> {
             hub_machine,
             project,
         }
+    }
+
+    pub(crate) async fn settle_receipts(
+        &self,
+        inbox: &Path,
+        scope: EpochScope,
+        session: &BoundSession,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let PassProject::Project(project_id) = self.project else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let admitted = HookMutationScope {
+            machine_id: scope.machine().unwrap_or(self.hub_machine),
+            project_id,
+        };
+        settle_session_receipts(self.pool, inbox, session, admitted).await?;
+        Ok(None)
     }
 
     async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {

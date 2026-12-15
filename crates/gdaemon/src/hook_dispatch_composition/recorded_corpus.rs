@@ -516,6 +516,7 @@ fn with_replay(
                 project: PassProject::Project(PROJECT),
                 worker: &worker,
                 remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
                 terminal: fixture.as_ref(),
                 refs: None,
                 project_reads: fixture.as_ref(),
