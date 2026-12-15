@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -12,6 +14,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
@@ -26,6 +29,16 @@ struct Published {
     committed: Option<Value>,
 }
 
+const FIRST_ENTRY: &str = "synthetic-first-publication";
+const SECOND_ENTRY: &str = "synthetic-second-publication";
+
+#[derive(Default)]
+struct PublicationGate {
+    entered: Notify,
+    release: Notify,
+    clock_reads: AtomicU64,
+}
+
 struct Fixture {
     store: AttentionStore,
     client: Arc<Client>,
@@ -36,6 +49,10 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> Result<Self> {
+        Self::with_publication_gate(None).await
+    }
+
+    async fn with_publication_gate(gate: Option<Arc<PublicationGate>>) -> Result<Self> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         let database = tokio::task::spawn_blocking(move || {
@@ -67,20 +84,29 @@ impl Fixture {
         let events = Arc::new(Mutex::new(Vec::new()));
         let origin = Instant::now();
         let clock_seconds = Arc::clone(&seconds);
+        let clock_gate = gate.clone();
         let observer = Arc::clone(&client);
         let recorded = Arc::clone(&events);
         let store = AttentionStore::new(
             pool,
             move || {
+                if let Some(gate) = &clock_gate {
+                    gate.clock_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 let offset = clock_seconds.load(Ordering::Relaxed);
                 (wall_time(offset), origin + Duration::from_secs(offset))
             },
             move |event| {
                 let observer = Arc::clone(&observer);
                 let recorded = Arc::clone(&recorded);
+                let gate = gate.clone();
                 Box::pin(async move {
                     let id = event["entry_id"].as_str().unwrap();
                     let committed = observer.query_opt(SELECT_ROW, &[&id]).await.unwrap();
+                    if let Some(gate) = gate.filter(|_| id == FIRST_ENTRY) {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     recorded.lock().unwrap().push(Published {
                         event,
                         committed: committed.map(|row| row.get(0)),
@@ -529,5 +555,133 @@ async fn migrated_fixture_round_trips_attention_payload() -> Result<()> {
     assert_eq!(row["payload"], seed["payload"]);
     assert_eq!(row["updated_at"], wall_time(0).to_rfc3339());
     assert!(row["state"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_transition_and_snapshot_share_publication_order() -> Result<()> {
+    let gate = Arc::new(PublicationGate::default());
+    let fixture = Fixture::with_publication_gate(Some(Arc::clone(&gate))).await?;
+    let first = fixture.store.transition(blocked(FIRST_ENTRY));
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("first transition finished before the gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+
+    let snapshot = fixture.store.snapshot();
+    let second = fixture.store.transition(blocked(SECOND_ENTRY));
+    tokio::pin!(snapshot, second);
+    let reads_before_waiters = gate.clock_reads.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        assert!(snapshot.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        gate.clock_reads.load(Ordering::Relaxed),
+        reads_before_waiters,
+        "both waiters must stop at the cursor before starting their transactions"
+    );
+
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&FIRST_ENTRY])
+            .await?
+            .is_some()
+    );
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&SECOND_ENTRY])
+            .await?
+            .is_none()
+    );
+    assert!(
+        fixture.drain_events().is_empty(),
+        "first publication is held"
+    );
+
+    gate.release.notify_one();
+    let (first, snapshot, second) = tokio::try_join!(first, snapshot, second)?;
+    let first_state = first.current.unwrap();
+    let second_state = second.current.unwrap();
+    assert!(first.applied && second.applied);
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.states.as_slice(),
+        std::slice::from_ref(&first_state)
+    );
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    for (index, (published, state)) in events.iter().zip([&first_state, &second_state]).enumerate()
+    {
+        assert_eq!(published.event["epoch"], json!(snapshot.epoch));
+        assert_eq!(published.event["seq"], index + 1);
+        assert_eq!(published.event["entry_id"], state.entry_id);
+        assert_eq!(published.committed.as_ref(), Some(&format_state(state)));
+    }
+    let final_snapshot = fixture.store.snapshot().await?;
+    assert_eq!(final_snapshot.epoch, snapshot.epoch);
+    assert_eq!(final_snapshot.seq, 2);
+    assert_eq!(final_snapshot.states, [first_state, second_state]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_cancellation_keeps_committed_publication_order() -> Result<()> {
+    let gate = Arc::new(PublicationGate::default());
+    let fixture = Fixture::with_publication_gate(Some(Arc::clone(&gate))).await?;
+    let mut cancelled_request = Box::pin(fixture.store.transition(blocked(FIRST_ENTRY)));
+    tokio::select! {
+        result = &mut cancelled_request => panic!("first transition finished before the gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    let committed = fixture
+        .client
+        .query_one(SELECT_ROW, &[&FIRST_ENTRY])
+        .await?;
+    drop(cancelled_request);
+
+    let snapshot = fixture.store.snapshot();
+    let second = fixture.store.transition(blocked(SECOND_ENTRY));
+    tokio::pin!(snapshot, second);
+    let reads_before_waiters = gate.clock_reads.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        assert!(snapshot.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        gate.clock_reads.load(Ordering::Relaxed),
+        reads_before_waiters,
+        "caller cancellation must leave publication holding the cursor"
+    );
+
+    gate.release.notify_one();
+    let (snapshot, second) = tokio::try_join!(snapshot, second)?;
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.states.len(), 1);
+    assert_eq!(
+        format_state(&snapshot.states[0]),
+        committed.get::<_, Value>(0)
+    );
+    assert!(second.applied);
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event["entry_id"], FIRST_ENTRY);
+    assert_eq!(events[0].event["seq"], 1);
+    assert_eq!(events[1].event["entry_id"], SECOND_ENTRY);
+    assert_eq!(events[1].event["seq"], 2);
+    assert!(
+        events
+            .iter()
+            .all(|item| item.event["epoch"] == json!(snapshot.epoch))
+    );
     Ok(())
 }
