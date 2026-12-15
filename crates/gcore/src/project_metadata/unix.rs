@@ -1,11 +1,11 @@
-//! The guard's Unix opens, flock attempt, recovery scan and stale-temp sweep.
+//! The guard's Unix opens, marker writes, flock attempt, recovery scan and stale-temp sweep.
 //!
-//! `.gobby` is opened by path with `O_NOFOLLOW`, and every later open is `openat` on that held
-//! descriptor. Each open object is classified with `fstat` before it is used.
+//! `.gobby` is opened by path with `O_NOFOLLOW`. Opens and marker mutations use the held
+//! directory descriptor. Existing objects are classified with `fstat` before they are used.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Permissions};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -13,7 +13,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::ptr::NonNull;
 
-use super::{MetadataRefusal, classify_entries};
+use super::{Metadata, MetadataRefusal, classify_entries};
 
 /// The admitted `.gobby` directory descriptor.
 pub(super) type Dir = File;
@@ -136,6 +136,123 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
     file.read_to_end(&mut bytes)
         .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
     Ok(Some(bytes))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ExistingMarker {
+    Keep,
+    Replace,
+}
+
+pub(super) fn store_metadata(
+    dir: &Dir,
+    marker: &Metadata,
+    existing: ExistingMarker,
+) -> io::Result<bool> {
+    require_private_writer(dir)?;
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let name = CString::new(format!(".project.json.{}.tmp", uuid::Uuid::new_v4()))
+        .map_err(io::Error::other)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let mut staged = File::from(openat(dir.as_fd(), &name, flags, 0o600)?);
+    let install = (|| {
+        staged.set_permissions(Permissions::from_mode(0o600))?;
+        staged.write_all(&bytes)?;
+        staged.sync_all()?;
+        install_metadata(dir, &name, existing)
+    })();
+
+    // After linking, keep the staging name until the published name is durable. A crash
+    // before cleanup leaves the same two names that `read_metadata` already knows how to sweep.
+    if matches!(install, Ok(true)) {
+        dir.sync_all()?;
+        if matches!(existing, ExistingMarker::Replace) {
+            return Ok(true);
+        }
+    }
+    let cleanup = unlink(dir, &name);
+    let installed = install?;
+    cleanup?;
+    if installed {
+        dir.sync_all()?;
+    }
+    Ok(installed)
+}
+
+fn install_metadata(dir: &Dir, staged: &CStr, existing: ExistingMarker) -> io::Result<bool> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: Both names are NUL-terminated single components on the open directory fd.
+    let result = unsafe {
+        match existing {
+            ExistingMarker::Keep => libc::linkat(fd, staged.as_ptr(), fd, METADATA.as_ptr(), 0),
+            ExistingMarker::Replace => libc::renameat(fd, staged.as_ptr(), fd, METADATA.as_ptr()),
+        }
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if matches!(existing, ExistingMarker::Keep) && error.kind() == io::ErrorKind::AlreadyExists {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+pub(super) fn remove_metadata(dir: &Dir) -> io::Result<()> {
+    require_private_writer(dir)?;
+    unlink(dir, METADATA)?;
+    dir.sync_all()
+}
+
+/// Verify authority over the held directory entries before using pathname operations on them.
+fn require_private_writer(dir: &Dir) -> io::Result<()> {
+    let metadata = dir.metadata()?;
+    if metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "project metadata writes require a directory writable only by its owner",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    require_no_acl(dir.as_fd())?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn require_no_acl(dir: BorrowedFd<'_>) -> io::Result<()> {
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    // SAFETY: the borrowed descriptor stays open for the duration of the call.
+    let acl = unsafe { acl_get_fd(dir.as_raw_fd()) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // Darwin reports ENOENT when the open object has no extended ACL.
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: acl_get_fd returned an owned ACL, which this call releases exactly once.
+    unsafe { acl_free(acl) };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "project metadata writes require a directory without an extended ACL",
+    ))
+}
+
+fn unlink(dir: &Dir, name: &CStr) -> io::Result<()> {
+    // SAFETY: `dir` is open and `name` is a NUL-terminated component relative to it.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Removes `.project.json.*.tmp` links to the open project.json `metadata` from the held
