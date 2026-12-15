@@ -14,19 +14,22 @@ use super::*;
 
 const OUTPUT: &str = "synthetic pane line";
 
-/// A host terminal that records each capture and stop.
-struct Pane {
+/// A host terminal that records each capture and stop, and can let a rival writer change
+/// the database as one of them begins.
+struct Pane<'a> {
     present: AtomicBool,
     stop_fails: bool,
     effects: Mutex<Vec<&'static str>>,
+    meanwhile: Option<(&'static str, &'a Pool, String)>,
 }
 
-impl Pane {
+impl<'a> Pane<'a> {
     fn live() -> Self {
         Self {
             present: AtomicBool::new(true),
             stop_fails: false,
             effects: Mutex::new(Vec::new()),
+            meanwhile: None,
         }
     }
 
@@ -37,22 +40,38 @@ impl Pane {
         }
     }
 
+    /// Runs `statement` on its own connection as the `effect` begins.
+    fn meanwhile(effect: &'static str, pool: &'a Pool, statement: String) -> Self {
+        Self {
+            meanwhile: Some((effect, pool, statement)),
+            ..Self::live()
+        }
+    }
+
+    async fn begin(&self, effect: &'static str) {
+        self.effects.lock().expect("effect recorder").push(effect);
+        let Some((during, pool, statement)) = &self.meanwhile else {
+            return;
+        };
+        if *during == effect {
+            let rival = pool.get().await.expect("rival connection");
+            rival.batch_execute(statement).await.expect("rival write");
+        }
+    }
+
     fn effects(&self) -> Vec<&'static str> {
         self.effects.lock().expect("effect recorder").clone()
     }
 }
 
-impl RunTerminal for Pane {
+impl RunTerminal for Pane<'_> {
     fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
         Box::pin(async move { Ok(self.present.load(Ordering::SeqCst)) })
     }
 
     fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
         Box::pin(async move {
-            self.effects
-                .lock()
-                .expect("effect recorder")
-                .push("capture");
+            self.begin("capture").await;
             Ok(Some(CapturedOutput {
                 text: OUTPUT.to_owned(),
                 truncated: false,
@@ -64,7 +83,7 @@ impl RunTerminal for Pane {
 
     fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
         Box::pin(async move {
-            self.effects.lock().expect("effect recorder").push("stop");
+            self.begin("stop").await;
             if self.stop_fails {
                 return Err(EffectFailure {
                     code: "synthetic_host_failure".to_owned(),
@@ -79,7 +98,7 @@ impl RunTerminal for Pane {
 
 async fn stop(
     pool: &Pool,
-    pane: &Pane,
+    pane: &Pane<'_>,
     run: &UninitializedRun,
 ) -> Result<Option<EndedRun>, StopFailure> {
     stop_uninitialized_run(
@@ -305,7 +324,7 @@ fn a_stop_the_host_refuses_keeps_the_recorded_intent() {
 /// Holds the run's row lock until the stop waits on it, then applies `change` and commits.
 async fn race_the_stop(
     pool: &Pool,
-    pane: &Pane,
+    pane: &Pane<'_>,
     run: &UninitializedRun,
     change: String,
 ) -> (Result<Option<EndedRun>, StopFailure>, bool) {
@@ -411,5 +430,68 @@ fn a_run_restarted_while_the_stop_waits_is_not_stopped() {
         assert!(raced_pane.effects().is_empty());
         assert_eq!(intent(pool, run_id(2)).await, (None, false));
         assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}
+
+#[test]
+fn a_run_whose_child_moved_while_its_terminal_is_captured_is_not_stopped() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let replacement = Uuid::from_u128(run_id(1).as_u128() + 3_000);
+        let pane = Pane::meanwhile(
+            "capture",
+            pool,
+            format!(
+                "INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status,
+                    agent_run_id, created_at, updated_at, last_activity)
+                 VALUES ('{replacement}', '{replacement}', '{MACHINE}', 'codex', '{PROJECT}',
+                    600, 'active', '{run}', now() - interval '150 seconds',
+                    now() - interval '150 seconds', now() - interval '150 seconds');
+                 UPDATE agent_runs SET child_session_id = '{replacement}' WHERE id = '{run}'",
+                run = run_id(1)
+            ),
+        );
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert_eq!(pane.effects(), ["capture"]);
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+#[test]
+fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::meanwhile(
+            "stop",
+            pool,
+            format!(
+                "UPDATE agent_runs SET started_at = started_at + interval '1 second'
+                 WHERE id = '{}'",
+                run_id(1)
+            ),
+        );
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        let superseded = EndedRun {
+            status: RunStatus::Running,
+            ended_here: false,
+            effect: StopEffect::Killed,
+        };
+        assert!(
+            matches!(outcome, Ok(Some(ended)) if ended == superseded),
+            "{outcome:?}"
+        );
+        assert_eq!(pane.effects(), ["capture", "stop"]);
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(child_status(pool, run_id(1)).await, "active");
     });
 }
