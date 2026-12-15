@@ -6,6 +6,8 @@ use gobby_core::family::Extensions;
 use tokio::net::TcpStream;
 
 mod serving_owner {
+    mod switch_routes;
+
     use std::{sync::Arc, time::Duration};
 
     use gobby_core::{
