@@ -10,6 +10,7 @@ use super::admission::DefinitionAdmission;
 fn agent(rules: &[&str], include: &[&str]) -> Value {
     json!({
         "name": "synthetic-author",
+        "prompts": {"agent": "Synthetic admission fixture."},
         "workflows": {"rules": rules, "rule_selectors": {"include": include}},
     })
 }

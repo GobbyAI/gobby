@@ -194,7 +194,7 @@ pub(super) async fn admit_fresh(
     let rules = effective_rules(tx, project_id).await?;
     let (waived, declarations) = policy
         .authorship(&author.body, &rules)
-        .map_err(|PolicyError(text)| AppendError::Refused(text))?;
+        .map_err(|PolicyError(text)| AppendError::Policy(text))?;
     let declarations: Vec<_> = declarations
         .iter()
         .map(|declaration| AuthorshipDeclaration {
