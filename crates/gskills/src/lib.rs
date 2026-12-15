@@ -3,6 +3,7 @@
 pub mod delivery;
 pub mod files;
 pub mod local;
+pub mod materialize;
 pub mod model;
 pub mod parser;
 pub mod registry;
