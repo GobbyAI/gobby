@@ -12,7 +12,8 @@ use gobby_terminals::repository::{State, get_for_update};
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopFailure, end_admitted_run, stop_recorded,
+    EndedRun, NoTerminal, RunTerminal, RunTermination, StopFailure, TerminalIncarnation,
+    end_admitted_run, stop_recorded,
 };
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
@@ -124,8 +125,9 @@ fn pending_action(text: &str) -> Option<TerminalAction> {
 
 /// Ends one candidate, then hands its completion off once if this call ended it. `None` when
 /// the run is no longer the candidate that was selected, which leaves its intent in place.
-/// `terminal` must be the candidate's terminal: the capture and the ending are bound to it,
-/// and the stop is not.
+/// `terminal` must be the candidate's terminal. Every host call is bound to the terminal
+/// attempt read under admission's lock, and a run with no terminal makes none; a host
+/// holding another attempt ends nothing and also returns `None`.
 pub async fn retry_termination(
     pool: &Pool,
     terminal: &dyn RunTerminal,
@@ -174,9 +176,11 @@ pub async fn retry_termination(
         .fenced_transaction(None, async |tx| admit(tx, candidate, &request.intent).await)
         .await
         .map_err(StopFailure::Storage)?;
-    let (state, requested_at) = match admission {
+    let (state, requested_at, incarnation) = match admission {
         None => return Ok(None),
-        Some(Admission::Recorded(state, requested_at)) => (state, requested_at),
+        Some(Admission::Recorded(state, requested_at, incarnation)) => {
+            (state, requested_at, incarnation)
+        }
         Some(Admission::Refused(status)) => return Err(StopFailure::NotActive { status }),
         Some(Admission::NotFound) => return Err(StopFailure::NotFound),
     };
@@ -191,16 +195,23 @@ pub async fn retry_termination(
             .then_some(candidate.child_session_id),
         requested_at: Some(requested_at),
     };
+    // A run with no terminal has no attempt to bind, so no call reaches the host.
+    let terminal: &dyn RunTerminal = if incarnation.is_some() {
+        terminal
+    } else {
+        &NoTerminal
+    };
     let stopped = match stop_recorded(
         pool,
         terminal,
         &request.intent,
         state,
         Some(&admitted),
-        None,
+        incarnation.as_ref(),
     )
     .await
     {
+        Err(StopFailure::OtherAttempt) => return Ok(None),
         Err(StopFailure::CaptureConflict) => {
             return if superseded(pool, run_id, &admitted)
                 .await
@@ -233,8 +244,13 @@ pub async fn retry_termination(
 
 /// What [`admit`] found for a run that is still the candidate, or that is no longer active.
 enum Admission {
-    /// The intent stands, with its capture state and request time.
-    Recorded(CaptureState, Option<SystemTime>),
+    /// The intent stands, with its capture state, request time and the terminal attempt
+    /// locked with it.
+    Recorded(
+        CaptureState,
+        Option<SystemTime>,
+        Option<TerminalIncarnation>,
+    ),
     /// The run is not pending or running, so nothing changed.
     Refused(RunStatus),
     NotFound,
@@ -264,16 +280,18 @@ async fn admit(
         return Ok(Some(Admission::NotFound));
     };
     if !row.get::<_, bool>(0) {
-        return record(tx, intent).await.map(Some);
+        return record(tx, intent, None).await.map(Some);
     }
     let terminal_id: Option<Uuid> = row.get(1);
     let child: Option<Uuid> = row.get(2);
-    let mut terminal_runs = false;
+    let mut locked = None;
     if let Some(terminal_id) = terminal_id {
-        terminal_runs = get_for_update(tx, terminal_id)
-            .await?
-            .is_some_and(|terminal| matches!(terminal.state, State::Pending | State::Live));
+        locked = get_for_update(tx, terminal_id).await?;
     }
+    let terminal_runs = locked
+        .as_ref()
+        .is_some_and(|terminal| matches!(terminal.state, State::Pending | State::Live));
+    let incarnation = locked.as_ref().map(TerminalIncarnation::from);
     let mut child_ended = false;
     if let Some(child) = child {
         child_ended = tx
@@ -325,15 +343,16 @@ async fn admit(
             capture_id: row.get(6),
             capture_revision: row.get(7),
         };
-        return Ok(Some(Admission::Recorded(state, requested_at)));
+        return Ok(Some(Admission::Recorded(state, requested_at, incarnation)));
     }
-    record(tx, intent).await.map(Some)
+    record(tx, intent, incarnation).await.map(Some)
 }
 
 /// Writes the intent, then reads back the request time it stamped.
 async fn record(
     tx: &Transaction<'_>,
     intent: &TerminationIntent<'_>,
+    incarnation: Option<TerminalIncarnation>,
 ) -> Result<Admission, RunReadError> {
     Ok(match store_intent(tx, intent).await? {
         IntentOutcome::Recorded(state) => {
@@ -344,7 +363,7 @@ async fn record(
                 )
                 .await?
                 .get(0);
-            Admission::Recorded(state, requested_at)
+            Admission::Recorded(state, requested_at, incarnation)
         }
         IntentOutcome::NotActive { status } => Admission::Refused(status),
         IntentOutcome::NotFound => Admission::NotFound,

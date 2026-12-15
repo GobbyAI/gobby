@@ -3,14 +3,15 @@
 //!
 //! Dormant. No host binds [`RunTerminal`] yet.
 //! The stop runs outside the write fence. The last fenced write before it is the capture, or
-//! the intent when nothing is captured.
+//! the intent when nothing is captured; an admitted stop with no capture stored then reads
+//! the run once more before the stop.
 
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
-use gobby_terminals::repository::get_for_update;
+use gobby_terminals::repository::{Terminal, get_for_update};
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
@@ -19,7 +20,7 @@ use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, RunEnding, SandboxViolations, TerminalCapture,
     TerminationIntent, record_termination_intent, status_from_stored, store_capture_as,
-    store_ending,
+    store_ending, superseded,
 };
 
 /// A terminal's full text, and how much of it the host dropped.
@@ -41,6 +42,16 @@ pub struct TerminalIncarnation {
     /// host's current epoch stops by host id, and a stale or missing one takes the proven
     /// reap. A host never refuses an effect on it.
     pub host_epoch: Option<String>,
+}
+
+impl From<&Terminal> for TerminalIncarnation {
+    fn from(terminal: &Terminal) -> Self {
+        Self {
+            terminal_id: terminal.id,
+            attempt_generation: terminal.attempt_generation,
+            host_epoch: terminal.host_epoch.clone(),
+        }
+    }
 }
 
 /// What the host found under the terminal's id. Only a bound call can get `OtherAttempt`.
@@ -73,6 +84,32 @@ pub trait RunTerminal: Send + Sync {
     ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>>;
 }
 
+/// The terminal of a run that has none: absent, with no output, and no call reaches a host.
+pub(crate) struct NoTerminal;
+
+impl RunTerminal for NoTerminal {
+    fn present<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        Box::pin(std::future::ready(Ok(Held::Attempt(false))))
+    }
+
+    fn capture<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
+        Box::pin(std::future::ready(Ok(Held::Attempt(None))))
+    }
+
+    fn stop<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        Box::pin(std::future::ready(Ok(Held::Attempt(false))))
+    }
+}
+
 /// How a terminal came to be gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopEffect {
@@ -97,7 +134,8 @@ pub enum StopFailure {
     },
     /// The intent or the capture could not be stored, so nothing was stopped.
     Storage(RunReadError),
-    /// Another capture took the slot, so nothing was stopped.
+    /// Another capture took the slot, or with no capture stored the admitted run changed
+    /// before the stop, so nothing was stopped.
     CaptureConflict,
     /// The host could not say whether the terminal is there.
     Presence(EffectFailure),
@@ -163,7 +201,8 @@ pub async fn capture_then_stop(
 
 /// The rest of [`capture_then_stop`], once the intent is recorded with `state`. With
 /// `admitted`, a capture made after the run became another instance is not stored, so
-/// nothing is stopped and the call fails with [`StopFailure::CaptureConflict`]. With
+/// nothing is stopped and the call fails with [`StopFailure::CaptureConflict`]; so does a
+/// stop with no capture stored once the admitted run has changed. With
 /// `bound`, every host call names that attempt, and the first that finds another one fails
 /// the call with [`StopFailure::OtherAttempt`].
 pub(crate) async fn stop_recorded(
@@ -181,6 +220,7 @@ pub(crate) async fn stop_recorded(
         .is_some_and(|result| !result.trim().is_empty());
     let wanted = intent.action != TerminalAction::Complete || !has_result;
     let mut captured = None;
+    let mut stored = false;
     if wanted && (present || state.capture_id.is_none()) {
         let (output, failed) = match terminal.capture(bound).await {
             Ok(Held::Attempt(Some(output))) => (output, false),
@@ -201,8 +241,19 @@ pub(crate) async fn stop_recorded(
                 .await
                 .map_err(StopFailure::Storage)?
                 .ok_or(StopFailure::CaptureConflict)?;
+            stored = true;
         }
         captured = Some(output.text);
+    }
+    // With no capture stored, the intent was the last fenced write, so the admitted run is
+    // checked once more before its terminal is stopped.
+    if !stored
+        && let Some(admitted) = admitted
+        && superseded(pool, intent.run_id, admitted)
+            .await
+            .map_err(StopFailure::Storage)?
+    {
+        return Err(StopFailure::CaptureConflict);
     }
     let effect = stop_if_present(terminal, bound).await?;
     Ok(StoppedTerminal { effect, captured })
