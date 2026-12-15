@@ -537,6 +537,42 @@ async fn config_document_write_import_replaces_only_daemon_overrides() -> Result
 }
 
 #[tokio::test]
+async fn config_document_write_fences_explicit_and_implicit_endpoint_changes() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let revision = super::common::CONFIG_REVISION;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO config_store (key, value, source, revision) \
+             VALUES ('ai.generation.endpoints.fixture.model', $1, 'seed', $2)",
+                &[&r#""original""#, &revision],
+            )
+            .await?;
+        let before = document_store(&pool).await?;
+        for content in [
+            REPLACEMENT_YAML,
+            "ai:\n  generation:\n    endpoints:\n      fixture:\n        model: changed\n",
+        ] {
+            let request = config_document_write_request(
+                Method::POST,
+                "/api/config/import",
+                revision,
+                content,
+            )?;
+            let response = call(&family, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(json_body(response).await["error"]["code"], "probe_required");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn config_document_write_compare_verifies_without_writing() -> Result<()> {
     super::common::database_case(async |db| {
         let home = tempfile::tempdir()?;
@@ -556,20 +592,86 @@ async fn config_document_write_compare_verifies_without_writing() -> Result<()> 
             let request = config_document_write_request(method, path, revision - 1, REPLACEMENT_YAML)?;
             let (parts, body) = request.into_parts();
             let request_bytes = body.collect().await?.to_bytes();
-            let response = |revision| serde_json::to_vec(&json!({
+            let response = |revision, changed_keys: &[&str]| serde_json::to_vec(&json!({
                 "committed": true,
                 "revision": revision,
-                "changed_keys": ["logging.backup_count", "logging.level"],
+                "changed_keys": changed_keys,
             }));
             let matched = <RuntimeFamily as RouteFamily<()>>::check_proxied(
-                &family, &parts, &request_bytes, StatusCode::OK, &response(revision)?,
+                &family, &parts, &request_bytes, StatusCode::OK, &response(revision, &["logging.level"])?,
             ).await;
             assert_eq!(matched, ProxiedCheck::Verified, "{path}");
+            let mixed = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK,
+                &response(revision, &["logging.backup_count", "logging.level"])?,
+            ).await;
+            assert_eq!(mixed, ProxiedCheck::Skipped, "{path}");
             let moved = <RuntimeFamily as RouteFamily<()>>::check_proxied(
-                &family, &parts, &request_bytes, StatusCode::OK, &response(revision - 1)?,
+                &family, &parts, &request_bytes, StatusCode::OK, &response(revision - 1, &["logging.level"])?,
             ).await;
             assert_eq!(moved, ProxiedCheck::Skipped, "{path}");
+            assert_eq!(document_store(&pool).await?, before);
         }
+        for (expected, content, verdict) in [
+            (revision, "logging:\n  level: error\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision, "logging:\n  level: debug\n  backup_count: 7\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision, "{}\n", ProxiedCheck::Mismatch("/changed_keys".into())),
+            (revision - 1, REPLACEMENT_YAML, ProxiedCheck::Mismatch("/revision".into())),
+            (revision, REPLACEMENT_YAML, ProxiedCheck::Verified),
+            (revision, "logging:\n  level: debug\n  backup_count: 5\n", ProxiedCheck::Verified),
+        ] {
+            let request = config_document_write_request(Method::PUT, "/api/config/template", expected, content)?;
+            let (parts, body) = request.into_parts();
+            let request_bytes = body.collect().await?.to_bytes();
+            let response = serde_json::to_vec(&json!({"committed": true, "revision": revision, "changed_keys": []}))?;
+            let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response,
+            ).await;
+            assert_eq!(checked, verdict, "{content}");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+
+        pool.get().await?.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ('voice.openai_compatible_audio', $1, 'user', $2)",
+            &[&r#"[{"provider":"fixture","url":"https://example.invalid","model":"fixture","api_key":"$secret:fixture"}]"#, &revision],
+        ).await?;
+        let before = document_store(&pool).await?;
+        for (url, verdict) in [
+            ("https://example.invalid", ProxiedCheck::Verified),
+            ("https://wrong.invalid", ProxiedCheck::Mismatch("/changed_keys".into())),
+        ] {
+            let content = format!(
+                "{REPLACEMENT_YAML}voice:\n  openai_compatible_audio:\n    - provider: fixture\n      url: {url}\n      model: fixture\n      api_key: '********'\n",
+            );
+            let request = config_document_write_request(Method::POST, "/api/config/import", revision, &content)?;
+            let (parts, body) = request.into_parts();
+            let request_bytes = body.collect().await?.to_bytes();
+            let response = serde_json::to_vec(&json!({"committed": true, "revision": revision, "changed_keys": []}))?;
+            let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                &family, &parts, &request_bytes, StatusCode::OK, &response,
+            ).await;
+            assert_eq!(checked, verdict);
+            assert_eq!(document_store(&pool).await?, before);
+        }
+
+        let max_revision = (1_i64 << 53) - 1;
+        pool.get().await?.execute("UPDATE config_state SET revision = $1", &[&max_revision]).await?;
+        let before = document_store(&pool).await?;
+        let request = config_document_write_request(
+            Method::POST, "/api/config/import", max_revision, "logging:\n  level: error\n",
+        )?;
+        let (parts, body) = request.into_parts();
+        let request_bytes = body.collect().await?.to_bytes();
+        let response = serde_json::to_vec(&json!({"error": {
+            "code": "revision_exhausted",
+            "message": "Configuration revision cannot be advanced",
+            "path": ["expected_revision"],
+            "retryable": false,
+        }}))?;
+        let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+            &family, &parts, &request_bytes, StatusCode::UNPROCESSABLE_ENTITY, &response,
+        ).await;
+        assert_eq!(checked, ProxiedCheck::Skipped);
         assert_eq!(document_store(&pool).await?, before);
         Ok(())
     }).await
@@ -830,6 +932,7 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             // unconfined browser. Confined browsers and agents are refused.
             "/api/config/template"
             | "/api/config/export"
+            | "/api/config/import"
             | "/api/config/prompts"
             | "/api/config/prompts/{*path}"
             | "/api/config/secrets"
