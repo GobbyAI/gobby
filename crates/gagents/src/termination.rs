@@ -341,7 +341,13 @@ pub enum IntentOutcome {
 }
 
 /// Record a retryable terminal intent, as `record_termination_intent` does in
-/// `src/gobby/storage/agents/_termination.py`. The first request time is kept.
+/// `src/gobby/storage/agents/_termination.py`. Action and reason are overwritten, as there.
+///
+/// Python keeps the first request time; here each intent stamps a request time strictly
+/// later than the one it replaces, read under the row lock, even when the clock ties or runs
+/// behind it. So an overwritten intent never carries its predecessor's time, and a writer
+/// that compares action, reason and time clears only its own. The time orders retries, so
+/// a run whose intent is rewritten moves back in that order.
 ///
 /// Python updates, then reads the run again. Judging under the row lock instead makes the
 /// reported status the one that was judged.
@@ -382,8 +388,10 @@ pub(crate) async fn store_intent(
             "UPDATE agent_runs
              SET pending_terminal_action = $2,
                  pending_terminal_reason = $3,
-                 termination_requested_at =
-                     COALESCE(termination_requested_at, statement_timestamp()),
+                 termination_requested_at = GREATEST(
+                     statement_timestamp(),
+                     termination_requested_at + interval '1 microsecond'
+                 ),
                  result = COALESCE(NULLIF(result, ''), $4, result),
                  updated_at = statement_timestamp()
              WHERE id = $1

@@ -43,6 +43,7 @@ postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
 gobby-ingress = { path = "../gingress" }
+gobby-memory = { path = "../gmemory" }
 gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }

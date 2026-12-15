@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
@@ -20,6 +20,7 @@ use tokio_postgres::Client;
 
 use super::{AutoLinkRequest, AutoLinkResult, CommitError};
 use crate::detail::resolve_mcp_task_reference;
+use crate::diff::net_patch::{CommitPaths, collect_commit_paths};
 use crate::git::{
     CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, resolve_project_repo_path,
     resolve_task_repo_path,
@@ -761,18 +762,6 @@ pub(crate) fn commit_paths_available(
     Ok(())
 }
 
-async fn git_show(git: &DaemonGit, checkout: &Path, args: &[&str]) -> Option<String> {
-    match git
-        .run(GitRequest::new(checkout, args.iter().copied(), GIT_TIMEOUT))
-        .await
-    {
-        GitOutcome::Exited {
-            code: 0, stdout, ..
-        } => String::from_utf8(stdout).ok(),
-        _ => None,
-    }
-}
-
 /// `assert_auto_link_commit_available`: check one discovered commit before it is linked.
 pub(crate) async fn auto_link_commit_available(
     tx: &Transaction<'_>,
@@ -789,28 +778,11 @@ pub(crate) async fn auto_link_commit_available(
     }
     let root = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_owned());
     let git = DaemonGit::new();
-    let Some(listed) = git_show(
-        &git,
-        &root,
-        &[
-            "show",
-            "--first-parent",
-            "--format=",
-            "--name-only",
-            "-z",
-            commit_sha,
-        ],
-    )
-    .await
-    else {
-        return Err(refused(COMMIT_PATHS, UNPROVEN_DISCOVERY));
-    };
-    let paths: BTreeSet<String> = listed
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect();
-    held_paths_available(tx, &owner, task_id, commit_sha, &root, &paths, &git).await
+    // The same strict every-parent collector direct link uses.
+    let commit = collect_commit_paths(&git, &root, commit_sha)
+        .await
+        .map_err(|_| refused(COMMIT_PATHS, UNPROVEN_DISCOVERY))?;
+    held_paths_available(tx, &owner, task_id, &root, &commit).await
 }
 
 /// The task's claim holder under a shared row lock; `None` when unclaimed or absent.
@@ -827,18 +799,17 @@ async fn claim_holder(tx: &Transaction<'_>, task_id: &str) -> Result<Option<Stri
     })
 }
 
-/// `assert_task_commit_paths_available_async`: `commit_sha`'s `paths` may not overlap a path
+/// `assert_task_commit_paths_available_async`: the `commit`'s paths may not overlap a path
 /// the claim holder `owner` is live-editing for another task, unless that edit began a full
 /// second after the commit.
 async fn held_paths_available(
     tx: &Transaction<'_>,
     owner: &str,
     task_id: &str,
-    commit_sha: &str,
     root: &Path,
-    paths: &BTreeSet<String>,
-    git: &DaemonGit,
+    commit: &CommitPaths,
 ) -> Result<(), CommitError> {
+    let paths = &commit.paths;
     let variables = owner_variables(tx, owner).await?;
     let root_text = root.to_string_lossy();
     let Err(conflict) = commit_paths_available(&variables, task_id, paths, Some(&root_text), None)
@@ -846,44 +817,14 @@ async fn held_paths_available(
         return Ok(());
     };
     // `assert_task_commit_paths_available_async`: an edit begun after the commit is free.
-    let unproven = || {
-        refused(
+    let Some(stamp) = commit.committed else {
+        return Err(refused(
             COMMIT_PATHS,
             format!("{conflict} Cannot prove overlapping paths' commit chronology."),
-        )
+        ));
     };
-    let Some(dated) = git_show(
-        git,
-        root,
-        &[
-            "show",
-            "--first-parent",
-            "--no-renames",
-            "--format=%ct",
-            "--name-only",
-            "-z",
-            commit_sha,
-        ],
-    )
-    .await
-    else {
-        return Err(unproven());
-    };
-    let mut fields = dated.split('\0');
-    let Some(stamp) = fields
-        .next()
-        .and_then(|field| field.trim().parse::<f64>().ok())
-    else {
-        return Err(unproven());
-    };
-    let mut times = BTreeMap::new();
-    for field in fields {
-        let path = field.strip_prefix('\n').unwrap_or(field);
-        if paths.contains(path) {
-            let entry = times.entry(path.to_owned()).or_insert(stamp);
-            *entry = entry.max(stamp);
-        }
-    }
+    // The one commit changes every collected path, against one parent or another.
+    let times: BTreeMap<String, f64> = paths.iter().map(|path| (path.clone(), stamp)).collect();
     commit_paths_available(&variables, task_id, paths, Some(&root_text), Some(&times))
 }
 

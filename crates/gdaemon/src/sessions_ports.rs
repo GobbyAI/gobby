@@ -21,19 +21,7 @@ impl MemoryRead for PoolMemoryRead {
                 ProjectScope::Unconfined => None,
                 ProjectScope::Confined(project) => Some(project),
             };
-            self.0
-                .transaction(None, async |tx| {
-                    let row = tx
-                        .query_one(
-                            "SELECT COUNT(*) FROM memories WHERE source_session_id = $1
-                             AND ($2::uuid IS NULL OR project_id = $2)",
-                            &[&session_id, &project],
-                        )
-                        .await?;
-                    row.try_get(0).map_err(TransactionError::from)
-                })
-                .await
-                .map_err(DomainError::internal)
+            gobby_memory::session_reads::memories_created(&self.0, session_id, project).await
         })
     }
 }

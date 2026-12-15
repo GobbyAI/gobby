@@ -20,6 +20,7 @@ mod handoff_records;
 pub mod handoff_stage;
 pub mod handoff_state;
 pub mod hook_rows;
+pub mod hook_summary;
 pub mod http;
 pub mod hub_reads;
 mod injected_context;

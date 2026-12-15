@@ -10,6 +10,7 @@ use gobby_ai::{
     switch::coordinator::{EmbeddingSwitchCoordinator, SwitchRun, SwitchRunInput, SwitchRunner},
 };
 use gobby_core::{
+    admission::{Admission, AgentClaims, Caller},
     family::{
         ConfigEpoch, ContextParts, Extensions, FamilyContext, FramePublisher, PublishRefused,
         config_channel,
@@ -29,6 +30,41 @@ use serde_json::{Value, json};
 use tower_service::Service;
 
 struct NoBroadcast;
+
+#[tokio::test]
+async fn switch_mutations_refuse_agent_admission_before_reading_context() {
+    let context = Arc::new(FamilyContext::unconfigured());
+    let family: &dyn RouteFamily<Arc<FamilyContext>> = &AI_EMBEDDING_SWITCH;
+    assert!(!family.claim_enabled(&context));
+    let mut router: Router = family.router().with_state(context);
+    let agent = Admission::Admitted(Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: "synthetic-session".into(),
+        project_id: "synthetic-project".into(),
+        machine_id: "synthetic-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: 1,
+    }));
+
+    for (caller, expected) in [
+        (agent, StatusCode::FORBIDDEN),
+        (
+            Admission::Admitted(Caller::BreakGlass),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        for operation in ["start", "resume", "abort"] {
+            let request = Request::post(format!("/api/embeddings/switch/{operation}"))
+                .extension(caller.clone())
+                .body(Body::empty())
+                .expect("build switch request");
+            let response = router.call(request).await.expect("dispatch switch request");
+            assert_eq!(response.status(), expected, "{operation}");
+        }
+    }
+}
 
 impl FramePublisher for NoBroadcast {
     fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {

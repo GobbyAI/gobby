@@ -339,6 +339,9 @@ mod project_admission;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+#[cfg(unix)]
+#[path = "projects_routing.rs"]
+mod projects_routing;
 
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;

@@ -1,5 +1,8 @@
 //! Read-side contracts for the daemon's Tasks family.
 
+pub mod admission;
+#[cfg(test)]
+mod attestations;
 pub mod closure;
 pub mod commits;
 pub mod detail;

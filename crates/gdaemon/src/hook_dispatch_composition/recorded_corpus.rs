@@ -1,9 +1,10 @@
 use std::{
+    future::pending,
     io::Cursor,
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -77,11 +78,13 @@ const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
 struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
+    stall_receipt_settlement: AtomicBool,
     steps: Mutex<Vec<ReplayStep>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReplayStep {
+    ReceiptSettlement,
     Pass(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
@@ -296,12 +299,25 @@ impl PreparationOwner for ReplayPorts {
 
     fn effect<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
         _: EpochScope,
         _: Option<&'a BoundSession>,
-        _: PreparationEffect,
+        effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            if event.event_type == HookEventType::BeforeTool
+                && effect == PreparationEffect::SettleReceipts
+            {
+                self.steps
+                    .lock()
+                    .unwrap()
+                    .push(ReplayStep::ReceiptSettlement);
+                if self.stall_receipt_settlement.load(Ordering::Relaxed) {
+                    return pending().await;
+                }
+            }
+            Ok(None)
+        })
     }
 
     fn reconcile<'a>(&'a self, _: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
@@ -345,12 +361,10 @@ impl ResponseObservers for ReplayPorts {
         event: &'a HookEvent,
         _: &'a HookResponse,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
-        if event.event_type != HookEventType::BeforeTool {
-            self.steps
-                .lock()
-                .unwrap()
-                .push(ReplayStep::Broadcast(event.event_type));
-        }
+        self.steps
+            .lock()
+            .unwrap()
+            .push(ReplayStep::Broadcast(event.event_type));
         Box::pin(async { Ok(()) })
     }
 }
@@ -472,6 +486,21 @@ async fn dispatch(
     manager: &mut HookManager,
     event: &mut HookEvent,
 ) -> Result<HookResponse, DispatchError> {
+    dispatch_with_deadline(
+        composition,
+        manager,
+        event,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn dispatch_with_deadline(
+    composition: &HookDispatchComposition<'_>,
+    manager: &mut HookManager,
+    event: &mut HookEvent,
+    deadline: Instant,
+) -> Result<HookResponse, DispatchError> {
     composition
         .dispatch(
             manager,
@@ -483,7 +512,7 @@ async fn dispatch(
                     admitted_project: Some(PROJECT),
                 }),
                 received_at: OffsetDateTime::UNIX_EPOCH,
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline,
                 admission: &mut Release,
             },
         )
@@ -612,6 +641,67 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
         ));
         assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
         assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_before_tool_deadline_covers_session_preparation() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/edge.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-rule-block-short-circuits-handler")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let mut payload = row["payload"].clone();
+        payload["tool_input"]["command"] = json!("pwd");
+        payload["tool_use_id"] = json!("toolu_deadline_healthy");
+        let mut healthy = normalized_event(row, payload.clone(), LOCAL_SESSION, checkout)?;
+        assert_eq!(
+            dispatch(composition, &mut manager, &mut healthy)
+                .await?
+                .decision,
+            HookDecision::Allow
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            std::mem::take(&mut *fixture.steps.lock().unwrap()),
+            [
+                ReplayStep::ReceiptSettlement,
+                ReplayStep::Broadcast(HookEventType::BeforeTool),
+            ]
+        );
+
+        fixture
+            .stall_receipt_settlement
+            .store(true, Ordering::Relaxed);
+        payload["tool_use_id"] = json!("toolu_deadline_stalled");
+        let mut stalled = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            dispatch_with_deadline(
+                composition,
+                &mut manager,
+                &mut stalled,
+                Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await;
+        assert_eq!(
+            fixture.steps.lock().unwrap().as_slice(),
+            &[ReplayStep::ReceiptSettlement]
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(
+                result,
+                Ok(Err(DispatchError::Rule(DriverError::DeadlineExceeded)))
+            ),
+            "delivery deadline must expire during session preparation: {result:?}"
+        );
         Ok(())
     })
 }
