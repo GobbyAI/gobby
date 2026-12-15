@@ -341,6 +341,54 @@ fn update_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A confined browser's summary generation is refused at the door before any lookup or
+/// model call, as `generate_summary.confined_post` records.
+#[test]
+fn generate_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let recorded = &corpus["generate_summary.confined_post"]["response"];
+    let refusal = (
+        u16::try_from(recorded["status"].as_u64().expect("recorded status"))?,
+        recorded["body"].clone(),
+    );
+    let path = format!("/api/sessions/{SESSION}/generate-summary");
+
+    let (refused, admitted) = with_native_door(async |door, pool, publisher, confined| {
+        let before = summary_row(pool).await?;
+        let refused = answer(door, "POST", &path, ("cookie", confined), Body::empty()).await;
+        let unchanged = changed_columns(&before, &summary_row(pool).await?);
+        let silent = publisher.take_events()?;
+        // Control: the same door and path serve an operator's key natively. The door's
+        // context holds no summary model, so the route answers Python's no-model refusal;
+        // a relayed call could not answer it with no Python backend.
+        let admitted = answer(
+            door,
+            "POST",
+            &path,
+            ("authorization", API_KEY),
+            Body::empty(),
+        )
+        .await;
+        let after = changed_columns(&before, &summary_row(pool).await?);
+        Ok(((refused, unchanged, silent), (admitted, after)))
+    })?;
+
+    assert_eq!(
+        refused,
+        (refusal, vec![], vec![]),
+        "a confined browser POST is refused at the door with no write and no notification"
+    );
+    assert_eq!(
+        admitted,
+        (
+            (503, json!({"detail": "LLM service not available"})),
+            Vec::<String>::new()
+        ),
+        "control: the key caller reaches the native route, which has no model to call"
+    );
+    Ok(())
+}
+
 /// The door serves a confined browser the two session reads natively: its own project's
 /// session is answered and another project's session reads as missing.
 #[test]

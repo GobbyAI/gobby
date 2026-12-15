@@ -32,6 +32,8 @@ use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DE
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 
+pub mod summary_model;
+
 pub fn services() -> Option<&'static SessionServices> {
     SESSIONS.services()
 }
