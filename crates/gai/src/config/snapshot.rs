@@ -351,6 +351,7 @@ pub(crate) enum DecisionWire {
 pub(crate) struct DecisionEndpoint<'a> {
     settings: &'a Json,
     pub(crate) wire: DecisionWire,
+    pub(crate) long_context: bool,
     pub(crate) base: &'a str,
     pub(crate) model: &'a str,
     pub(crate) timeout: std::time::Duration,
@@ -381,10 +382,11 @@ impl AiConfigSnapshot {
         let decisions = field(field(&self.tree, "ai"), "decisions");
         let settings = decision_endpoint(decisions, kind)?;
         let wire_api = text(field(settings, "wire_api"))?;
+        let long_context = field(settings, "long_context") == &Json::Bool(true);
         if !decision_wires(kind).contains(&wire_api)
             || *field(settings, "api_key") != Json::Null
             || *field(settings, "identity_contract") != Json::Null
-            || field(settings, "long_context") == &Json::Bool(true)
+            || (long_context && wire_api != "systemone")
         {
             return None;
         }
@@ -397,9 +399,11 @@ impl AiConfigSnapshot {
             ("workers-ai", _) if matches!(model, "clef" | "clef-flash") => DecisionWire::Workers,
             _ => return None,
         };
+        let long_context_tokens = long_context.then_some(262_144);
         Some(DecisionEndpoint {
             settings,
             wire,
+            long_context,
             base: text(field(settings, "api_base"))?,
             model,
             timeout: std::time::Duration::try_from_secs_f64(seconds(field(
@@ -410,18 +414,18 @@ impl AiConfigSnapshot {
             failure_cooldown_seconds: seconds(field(settings, "failure_cooldown_seconds"))?,
             max_input_tokens: unsigned(field(settings, "max_input_tokens"))?,
             max_request_bytes: unsigned(field(settings, "max_request_bytes")),
-            max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")).or(
-                match wire {
+            max_question_tokens: unsigned(field(settings, "backend_max_question_tokens"))
+                .or(long_context_tokens)
+                .or(match wire {
                     DecisionWire::SystemOne | DecisionWire::Workers => None,
                     DecisionWire::OpenRouter => Some(32000),
-                },
-            ),
-            max_state_tokens: unsigned(field(settings, "backend_max_state_tokens")).unwrap_or(
-                match wire {
+                }),
+            max_state_tokens: unsigned(field(settings, "backend_max_state_tokens"))
+                .or(long_context_tokens)
+                .unwrap_or(match wire {
                     DecisionWire::SystemOne | DecisionWire::Workers => 65536,
                     DecisionWire::OpenRouter => 64000,
-                },
-            ),
+                }),
         })
     }
 }

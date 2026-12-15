@@ -44,10 +44,10 @@ pub use run::{
 pub use staged::{LinePredicate, StageCause, StagedInput, run_staged};
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};
 
+#[cfg(windows)]
+pub use crate::windows_security::OwnerOnlySecurity;
 #[cfg(any(unix, windows))]
 pub use platform::watchdog_main;
-#[cfg(windows)]
-pub use windows::OwnerOnlySecurity;
 
 /// The exact environment a child runs with; nothing else is inherited.
 pub type ProviderEnvironment = BTreeMap<OsString, OsString>;

@@ -10,6 +10,7 @@ use super::super::acp::PageContext;
 use super::super::capabilities::{HookCapability, provider_capabilities};
 use super::super::degradation::{AdapterDegradation, ContextError};
 use super::super::normalize_adapter_response_reason;
+use super::{FORCE_CONTINUE_BUDGET, strip_unbudgeted_force_continue};
 use crate::envelope::truthy;
 
 pub(super) const PROVIDER: &str = "agy";
@@ -258,6 +259,10 @@ pub(super) fn render(
                 result.insert("overwrite".into(), Value::Object(input.clone()));
             }
         }
+    }
+    if let Some(budget) = response.metadata.get(FORCE_CONTINUE_BUDGET) {
+        let count = budget.as_u64().and_then(|count| u32::try_from(count).ok());
+        result = strip_unbudgeted_force_continue(result, count);
     }
     Ok(result)
 }

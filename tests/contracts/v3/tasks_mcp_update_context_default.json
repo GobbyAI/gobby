@@ -22,7 +22,9 @@
     {
       "project": {
         "policy": {
-          "foreign_claims": true
+          "foreign_claims": true,
+          "labels": [],
+          "subtree_roots": []
         }
       }
     },

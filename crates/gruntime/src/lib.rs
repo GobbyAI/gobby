@@ -7,6 +7,7 @@ pub mod capabilities;
 mod challenge;
 pub mod classifier;
 pub mod config;
+mod config_patch;
 pub mod config_write;
 mod conninfo;
 pub mod embedding_switch;
@@ -31,12 +32,13 @@ pub mod validation;
 mod verify;
 pub mod yaml;
 
+pub use config_patch::ConfigPatchDecision;
 pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::http::header::AUTHORIZATION;
@@ -44,8 +46,9 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
+use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
 
 /// One natively served route. `path` uses axum 0.8 route syntax; `callers` are the
 /// admitted caller classes the family serves it for.
@@ -66,9 +69,20 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
     NativeRoute {
         method: Method::GET,
-        path: "/api/config/values",
+        path: PUBLIC_CONFIG_VALUES_PATH,
         callers: CONFIG_READ_CALLERS,
         gate: None,
+    },
+    NativeRoute {
+        method: Method::PATCH,
+        path: PUBLIC_CONFIG_VALUES_PATH,
+        callers: &[
+            CallerClass::ApiKey,
+            CallerClass::Browser,
+            CallerClass::BreakGlass,
+            CallerClass::Agent,
+        ],
+        gate: Some(|parts| parts.extensions.get::<NativeConfigPatch>().is_some()),
     },
     NativeRoute {
         method: Method::GET,
@@ -168,6 +182,13 @@ const CONFIG_READ_CALLERS: &[CallerClass] = &[
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const CONFIG_PATH: &str = "/api/runtime/config";
 
+/// The exact raw path of the native public configuration patch.
+pub const PUBLIC_CONFIG_VALUES_PATH: &str = "/api/config/values";
+
+/// Server-owned marker set when the front door selects the exact Native route.
+#[derive(Clone)]
+pub struct NativeConfigPatch;
+
 /// R25's refusal arm: a refused admission on the handshake or on `GET /api/runtime/config` is the
 /// family's, so the door answers the refusal and never proxies it. Only an attached admission is
 /// read; a request the door never admitted is not claimed.
@@ -197,6 +218,7 @@ fn claims_managed_challenge(parts: &Parts) -> bool {
 pub(crate) struct RuntimeState {
     pool: Option<Arc<Pool>>,
     home: PathBuf,
+    context: OnceLock<FamilyContext>,
     /// The daemon's project, resolved from the working directory at construction.
     project: Option<String>,
 }
@@ -225,6 +247,7 @@ impl RuntimeFamily {
             state: Arc::new(RuntimeState {
                 pool: Some(pool),
                 home,
+                context: OnceLock::new(),
                 project,
             }),
         }
@@ -241,6 +264,7 @@ impl RuntimeFamily {
             state: Arc::new(RuntimeState {
                 pool: None,
                 home,
+                context: OnceLock::new(),
                 project,
             }),
         }
@@ -252,7 +276,8 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         .expect("native routes use standard HTTP methods");
     match (&row.method, row.path) {
         (&Method::GET, "/api/config/schema") => on(filter, config::schema),
-        (&Method::GET, "/api/config/values") => on(filter, active_reads::values),
+        (&Method::GET, PUBLIC_CONFIG_VALUES_PATH) => on(filter, active_reads::values),
+        (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => on(filter, config_patch::patch),
         (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
         (&Method::GET, "/api/config/tool-approvals/global") => {
             on(filter, active_reads::global_approvals)
@@ -296,6 +321,11 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 }
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
+    fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        self.state.context.get_or_init(|| context.clone());
+        Box::pin(async { Ok(()) })
+    }
+
     fn name(&self) -> &'static str {
         "runtime"
     }

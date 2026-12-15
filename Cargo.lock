@@ -3311,6 +3311,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "gobby-core",
+ "gobby-runtime",
  "regex",
  "reqwest",
  "serde_json",

@@ -184,6 +184,7 @@ pub struct WorkerSession {
     next_seq: u64,
     last_op: Option<String>,
     cron_install_generation: Option<u64>,
+    owner_proof: Option<super::ownership::OwnerProof>,
 }
 
 impl WorkerSession {
@@ -197,6 +198,7 @@ impl WorkerSession {
             next_seq: 1,
             last_op: None,
             cron_install_generation: None,
+            owner_proof: None,
         })
     }
 
@@ -217,6 +219,30 @@ impl WorkerSession {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn record_owner_skip(&mut self, key: super::ownership::OwnerKey) {
+        self.owner_proof
+            .get_or_insert_with(|| super::ownership::OwnerProof {
+                generation: self.generation,
+                keys: Default::default(),
+            })
+            .keys
+            .insert(key);
+    }
+
+    pub(crate) fn proved_owner_skip(&self, key: super::ownership::OwnerKey) -> bool {
+        self.owner_proof
+            .as_ref()
+            .is_some_and(|proof| proof.proves(self.generation, key))
+    }
+
+    pub(crate) fn owner_proof(&self) -> Option<&super::ownership::OwnerProof> {
+        self.owner_proof.as_ref()
+    }
+
+    pub(crate) fn take_owner_proof(&mut self) -> Option<super::ownership::OwnerProof> {
+        self.owner_proof.take()
     }
 
     /// Returns `<generation>:<seq>` and advances the sequence. The sequence starts at 1.

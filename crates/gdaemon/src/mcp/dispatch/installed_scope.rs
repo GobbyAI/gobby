@@ -1,4 +1,3 @@
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::{AgentDefinitionIdentity, EffectiveAgentDefinition};
 use gobby_workflows::condition::rule_queries::RuleSelection;
 use gobby_workflows::engine::compiled::RevisionVector;
@@ -6,6 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::PolicyError;
+use crate::hook_definition_reads::{NameSource, installed_rule_selection, validate_installed_body};
 
 /// Session and project facts supplied by admission, with its verified spawned relation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ fn project_installed_scope(
     let EffectiveAgentDefinition {
         identity,
         enabled,
-        mut body,
+        body,
     } = definition;
     if !enabled
         || identity
@@ -49,8 +49,7 @@ fn project_installed_scope(
         return Err(PolicyError::Refused);
     }
 
-    body.insert("name".into(), Value::String(identity.name.clone()));
-    let definition = AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+    let definition = validate_installed_body(body, &identity.name, NameSource::Row)
         .map_err(|_| PolicyError::Refused)?;
     let workflows = &definition.normalized()["workflows"];
     let audience = match workflows.pointer("/variables/_audience") {
@@ -58,30 +57,27 @@ fn project_installed_scope(
         Some(_) => return Err(PolicyError::Refused),
         None => None,
     };
-    let selection = RuleSelection {
-        name: identity.name.clone(),
-        rules: strings(&workflows["rules"]),
-        include: strings(&workflows["rule_selectors"]["include"]),
-        exclude: strings(&workflows["rule_selectors"]["exclude"]),
-    };
-
     Ok(InstalledScopeSnapshot {
         session,
         definition: identity,
         revision: before,
-        selection,
+        selection: installed_rule_selection(&definition),
         audience,
     })
 }
 
-fn strings(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect()
+/// Brackets the session-bound installed row read with authoritative revisions.
+async fn resolve_installed_scope(
+    session: AdmittedScopeSession,
+    mut read_revision: impl AsyncFnMut() -> Result<RevisionVector, PolicyError>,
+    read_effective_definition: impl AsyncFnOnce(
+        AdmittedScopeSession,
+    ) -> Result<EffectiveAgentDefinition, PolicyError>,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    let before = read_revision().await?;
+    let definition = read_effective_definition(session).await?;
+    let after = read_revision().await?;
+    project_installed_scope(session, definition, before, after)
 }
 
 fn fixture(
@@ -196,5 +192,35 @@ fn admitted_installed_scope_snapshot_refuses_non_string_audience() {
     assert_eq!(
         project_installed_scope(session, definition, revision, revision),
         Err(PolicyError::Refused)
+    );
+}
+
+#[tokio::test]
+async fn admitted_installed_scope_resolution_brackets_the_effective_definition_read() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let identity = definition.identity.clone();
+    let reads = std::cell::RefCell::new(Vec::new());
+    let definition_reads = &reads;
+    let snapshot = resolve_installed_scope(
+        session,
+        async || {
+            reads.borrow_mut().push("revision");
+            Ok(revision)
+        },
+        async move |admitted_session| {
+            assert_eq!(admitted_session, session);
+            definition_reads.borrow_mut().push("effective definition");
+            Ok(definition)
+        },
+    )
+    .await
+    .expect("a stable admitted scope with an effective installed definition resolves");
+
+    assert_eq!(snapshot.session, session);
+    assert_eq!(snapshot.definition, identity);
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(
+        reads.into_inner(),
+        ["revision", "effective definition", "revision"]
     );
 }

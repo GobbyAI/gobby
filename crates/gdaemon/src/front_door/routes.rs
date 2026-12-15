@@ -204,7 +204,16 @@ impl RouteTable {
         // the decoded path; a forward from either sends the raw target. A confined caller
         // the family's browser scope does not serve on this route is refused like any
         // other refused admission.
+        let config_patch = entry.backend == RouteBackend::Native
+            && entry.family.name() == "runtime"
+            && request.method() == Method::PATCH
+            && request.uri().path() == gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
         let mut request = request_path::for_native(request);
+        if config_patch {
+            request
+                .extensions_mut()
+                .insert(gobby_runtime::NativeConfigPatch);
+        }
         let refusal = match admission::attach(state, &mut request).await {
             None => admission::scope_refusal(
                 entry.family.browser_scope(),
@@ -220,6 +229,7 @@ impl RouteTable {
         match (entry.backend, claimed, refusal) {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
+            (RouteBackend::Native, false, Some(refusal)) if config_patch => refusal.into_response(),
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
             _ => unclaimed(state, request, false).await,
         }
@@ -410,6 +420,17 @@ async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -
 /// The no-worker form first refuses a presented credential admission refuses, as Python's
 /// middleware does before routing, then answers Python's 404, or the forward's 503 if `matched`.
 async fn unclaimed(state: &FrontDoorState, mut request: Request, matched: bool) -> Response<Body> {
+    if request
+        .extensions()
+        .get::<gobby_runtime::NativeConfigPatch>()
+        .is_some()
+    {
+        return gobby_core::admission::Refusal::new(
+            axum::http::StatusCode::FORBIDDEN,
+            Some("route_not_permitted"),
+        )
+        .into_response();
+    }
     if state.client.forwards() {
         proxy::forward(state, request).await
     } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {

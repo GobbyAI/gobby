@@ -255,14 +255,17 @@ async fn send_attachment(
 }
 
 async fn write_parent_result(pool: &Pool, sender: Uuid, content: &str) {
-    let updated = async {
-        let client = pool.get().await.map_err(gobby_core::domain_error::DomainError::internal)?;
-        client.execute(
-            "UPDATE agent_runs SET result = $2, updated_at = statement_timestamp()
-             WHERE id = (SELECT id FROM agent_runs WHERE child_session_id = $1 ORDER BY created_at DESC LIMIT 1)",
-            &[&sender, &content],
-        ).await.map_err(gobby_core::domain_error::DomainError::internal)
-    }.await;
+    let updated = pool
+        .transaction(None, async |txn| {
+            let updated = txn.execute(
+                "UPDATE agent_runs SET result = $2, updated_at = statement_timestamp()
+                 WHERE id = (SELECT id FROM agent_runs WHERE child_session_id = $1 ORDER BY created_at DESC LIMIT 1)",
+                &[&sender, &content],
+            ).await?;
+            Ok::<_, gobby_core::postgres_pool::TransactionError>(updated)
+        })
+        .await
+        .map_err(gobby_core::domain_error::DomainError::internal);
     if let Err(error) = updated {
         tracing::warn!(%sender, %error, "Could not store the agent run result");
     }
