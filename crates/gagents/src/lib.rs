@@ -29,6 +29,7 @@ pub mod run_reads;
 pub mod run_store;
 pub mod runs;
 pub mod session_port;
+pub mod stale;
 pub mod step_instances;
 pub mod step_recovery;
 pub mod structured_end;

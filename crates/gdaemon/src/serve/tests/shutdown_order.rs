@@ -380,13 +380,6 @@ fn in_order() -> (Vec<Step>, Message) {
 }
 
 #[tokio::test]
-async fn a_signal_stop_deactivates_families_before_sockets_disconnect() -> Result<()> {
-    let stopped = stopped_by(Stop::Signal(RunnerMode::Python)).await?;
-    assert_eq!(stopped, in_order());
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_rust_runner_signal_stop_deactivates_families_before_sockets_disconnect() -> Result<()> {
     let stopped = stopped_by(Stop::Signal(RunnerMode::Rust)).await?;
     assert_eq!(stopped, in_order());

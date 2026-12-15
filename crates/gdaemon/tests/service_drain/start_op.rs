@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{Leg, assert_clean, case, frames_while_stopping, start, start_ops, test_hub};
+use super::{assert_clean, case, frames_while_stopping, start, start_ops, test_hub};
 
 /// The parked start op, as the frame log names it.
 const PARKED_OP: &str = "services.start.web_chat_runtime";
@@ -17,7 +17,7 @@ fn sigterm_during_a_start_op_ends_it_and_no_later_start_op_is_sent() {
         &[],
         json!({"park": {"step": "start_op", "mode": "yield", "release": false}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
     if let Err(failure) = drain.wait_parked("a start op") {
         failures.push(failure);

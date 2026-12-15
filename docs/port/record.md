@@ -7292,6 +7292,9 @@ The exception covers the deletions and the rewrites they required, with no other
 ### R-RETIRE
 
 <!-- gport:kept found:R-RETIRE -->
+- Windows daemon startup stops at R-RETIRE landing until S18 (#26175) boots the Python worker under `gdaemon`. Windows remains a 1.0 target under ruling 31.
+- The real-provider composer matrix in `tests/e2e/test_composer_live_proof.py` using the converted `gdaemon` launcher is owed at final validation (coordinator c0498caa).
+- The installed-wheel UI runtime smoke in `tests/packaging/test_installed_wheel_ui_smoke.py`, including the packaged index byte comparison, is owed at final validation; owner R-RETIRE lead gobby#23251. The exact catch-up `18d965c7fabc` wheel built offline, but installation failed before daemon startup because the offline cache could not resolve `psutil>=6.1.0`. A frozen lock-derived constraints resolution-only probe also failed for `psutil==6.1.1`; no fetch or cache preseeding was performed (coordinator 5a6ffca6).
 <!-- gport:end found:R-RETIRE -->
 
 ### PROJ-1
@@ -8157,6 +8160,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 <!-- gport:kept found:AG-3 -->
 - Remote attention respond (#26170, ruled by #23088 from AG-3's last plan review; Python flaw, ruling 32, D84). A local respond captures the pane, fingerprints it and refuses 409 `prompt_changed` with nothing written (src/gobby/servers/routes/attention.py:456-485). The remote branch returns before any capture (attention.py:454-455). `answer_remote` (attention.py:278-303) checks only the stored identity (:292-295) and injects, and the hub's write carries no prompt identity (attention.py:258-266; src/gobby/hub/remote_terminal.py:25-32; src/gobby/hub/node_commands.py:148-152). So an answer to a prompt on another machine is typed even after that prompt changed. The Rust node fixes it: `terminal.write` gains optional `attention_id` and `fingerprint`, and the node captures 15 lines, fingerprints them with the port of `_pane_fingerprint` (src/gobby/agents/prompt_detector.py:332-336) and refuses `prompt_changed` with zero bytes inside the run's write turn. The fields ride contract v5, and Python's hub sender is left as it is.
+- The intermediate AG-3 mailbox car ports transaction-local delivery reads and acknowledgment, read-only history filters and paging, and document draft validation, storage and participant-scoped reads. Every admitted message receives its own attachment copy in the same mailbox transaction as its message. A failed copy rolls back the batch, and an admission refusal creates neither a message nor a document copy.
+- Order 2387 observed both missing-copy assertions before the caller-binding fix. Order 2395 passed all 18 message-admission integration tests on isolated hub 60894 after the fix. Attachment tool ingress and wire parity, the assignment notifier, daemon notices, status replay, live-wake integration, and D72/D73 remain separate from this library landing.
 <!-- gport:end found:AG-3 -->
 
 ### ACP-CLIENTS
@@ -8232,6 +8237,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### MEM-1
 
 <!-- gport:kept found:MEM-1 -->
+- **Memory backup default targets (partial parity).** The dormant MEM-1 helper selects `<daemon-home>/backups/<project-uuid>/memories.jsonl` for a supplied project UUID, or `<daemon-working-directory>/.gobby/memories.jsonl` when no project is supplied. Both roots are explicit. Python sources are `src/gobby/sync/memories.py:184,186–203` and `src/gobby/sync/jsonl_io.py:15–17`. Order 2374 reached both expected path assertion failures on `c299271127a6a36b34d4988bee2c5cc76026bfc6`. Order 2385 passed both export/restore round trips and all 78 records tests on `bc843906534989f679cee0ed20e98a0e780de3c4`. Native binding, missing trusted facts and overrides remain outside this slice.
 <!-- gport:end found:MEM-1 -->
 
 ### MEM-2
