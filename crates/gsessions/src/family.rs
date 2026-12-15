@@ -20,6 +20,7 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
+use crate::owner::{OwnerChannel, OwnerChannelPort};
 use crate::ports::{
     DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
     SummaryModelPort,
@@ -57,6 +58,7 @@ pub struct SessionServices {
     publisher: Arc<dyn FramePublisher>,
     summary_model: Option<Arc<SummaryModelPort>>,
     summary_join: Option<Arc<SummaryJoinPort>>,
+    owner_channel: Option<Arc<OwnerChannelPort>>,
     summary_flights: Arc<SummaryFlights>,
 }
 
@@ -74,6 +76,7 @@ impl SessionServices {
             publisher: ctx.publisher(),
             summary_model: ctx.extension::<SummaryModelPort>(),
             summary_join: ctx.extension::<SummaryJoinPort>(),
+            owner_channel: ctx.extension::<OwnerChannelPort>(),
             summary_flights: Arc::default(),
         })
     }
@@ -98,6 +101,11 @@ impl SessionServices {
     /// The observer of summary single-flight joins, when one is inserted.
     pub(crate) fn summary_join(&self) -> Option<Arc<SummaryJoinPort>> {
         self.summary_join.clone()
+    }
+
+    /// The channel to a session's owning machine, `None` until the daemon inserts one.
+    pub(crate) fn owner_channel(&self) -> Option<Arc<dyn OwnerChannel>> {
+        self.owner_channel.as_ref().map(|port| Arc::clone(&port.0))
     }
 
     /// The summary generations this process is running, one per session.
