@@ -8758,6 +8758,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   - Spawn scope refuses an explicit `worktree_id` that resolves to no tree with `team_tree_mismatch`, including for a treeless team. Python's `check_team_spawn` compared the unresolved `None` with the treeless binding's `None` and passed (`team_lifecycle.py` 178-181).
   - `admit_team` verifies its caller again under the landing lock, before the task reread: an execution that stopped, or an admit row that changed, while admission waited refuses with `team_caller_invalid` and writes nothing. Python checked the caller once, before the lock (`team_lifecycle.py` 98, 106).
   - `admit_team` refuses with `team_caller_invalid` when the caller verified under the lock belongs to another project than the one whose landing lock it holds (coordinator ruling efc2b75c on security read 8d012506). Python had no recheck to compare.
+- R4a (coordinator ruling ad6c377c, under ruling 47): Python's team confinement of claim release and hand-off (`_team_refusal`, codes `team_manager_required` and `team_seat_required`) is removed with no replacement rule, and so is its v3 case `tasks_mcp_hand_off_task_claim_team_refusal`. Declared `manage_task_claims` authority within its task claim scope decides the move, spawned caller or not. Tasks activation precondition: the native `refuse_team_claim` removal in `crates/gtasks` (gobby#23227) lands before native task writes go live, or Native refuses a spawned coordinator's hand-off where Python allows it.
 <!-- gport:end found:AG-5 -->
 
 ### NODEHUB
