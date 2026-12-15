@@ -61,7 +61,7 @@ impl RunScope {
         }
     }
 
-    fn reconciles_project(self) -> bool {
+    pub(super) fn reconciles_project(self) -> bool {
         self == Self::Whole
     }
 }
@@ -122,6 +122,7 @@ pub(crate) fn apply_primary(
     full: bool,
     files: &[ParsedFileFacts],
     batch: Option<&FinalBatch>,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<ApplyOutput> {
     let started = Instant::now();
     let project_id = ctx.project_id.as_str();
@@ -290,15 +291,20 @@ pub(crate) fn apply_primary(
     let post_started = Instant::now();
     outcome.scanned_files = batch.scanned_files;
     outcome.set_unsupported_file_types(batch.unsupported_file_types.clone());
-    resolve_local_import_calls(
-        conn,
-        project_id,
-        machine_id,
-        &outcome.indexed_file_paths,
-        None,
-    )?;
-    if full && scope.reconciles_project() {
-        resolve_project_local_import_calls(conn, project_id, machine_id)?;
+    // A whole-project run also resolves rows an interrupted pass left on files it
+    // now skips as current; a narrower run resolves only what it wrote. Only this
+    // pass honors the deadline: the per-file apply above is shared with the hub and
+    // reconciles orphans over the whole present set, so it always runs to the end.
+    if scope.reconciles_project() {
+        resolve_project_local_import_calls(conn, project_id, machine_id, deadline)?;
+    } else {
+        resolve_local_import_calls(
+            conn,
+            project_id,
+            machine_id,
+            &outcome.indexed_file_paths,
+            deadline,
+        )?;
     }
     let mut trigger_paths = outcome.indexed_file_paths.clone();
     trigger_paths.extend(adopted.iter().cloned());
@@ -369,6 +375,7 @@ pub(crate) fn index_with_connection(
         request.full,
         &facts,
         Some(&final_batch(&scan, &present, &facts, eligible)),
+        options.deadline,
     )?;
     // A file the plan judged adoptable can lose its facts before the apply. Parse those paths
     // and apply every fact so far; each pass moves the reparsed paths into `facts`, so this ends.
@@ -381,6 +388,7 @@ pub(crate) fn index_with_connection(
             request.full,
             &facts,
             Some(&final_batch(&scan, &present, &facts, eligible)),
+            options.deadline,
         )?;
     }
 

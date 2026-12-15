@@ -66,7 +66,9 @@ gcode evidence --request-json '{"schema_version":1,"operation":"graph","graph":{
 
 Unbound source bytes come from the working tree and must match the indexed content
 hash, so indexed uncommitted edits are citable; a mismatch fails as
-`stale_range` or `fact_mismatch`. The binding's `commit_oid` and `tree_oid`
+`stale_range` or `fact_index_mismatch`. Evidence never refreshes the index;
+the error's recovery names `gcode index`, run in the owning checkout. The
+binding's `commit_oid` and `tree_oid`
 record HEAD as provenance only when `binding` is omitted from the request. A
 `binding_dirty` warning names each returned path whose working-tree bytes are
 not the bytes at that commit; cite those excerpts as working-tree bytes.
@@ -89,12 +91,12 @@ design judgment, a missing requirement, scope, proportionality, or style.
 When evidence cannot serve the claim, say why in the claim and fall back:
 
 - Unindexed or non-code source, or a request failing with `stale_range`,
-  `fact_mismatch`, or an outage error: read the file directly and cite
+  `fact_index_mismatch`, or an outage error: read the file directly and cite
   `path:start-end`.
 - Behavior shown by a test or a run: cite the exact command and its output.
 
 Contract: [gcode evidence](../../../../../../../../docs/contracts/gcode-cli.md#deterministic-evidence).
 
-_Version: 1.0.0_
+_Version: 1.0.1_
 
-_Last verified: 2026-10-02_
+_Last verified: 2026-12-15_
