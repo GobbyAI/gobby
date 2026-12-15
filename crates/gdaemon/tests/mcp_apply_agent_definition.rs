@@ -1,4 +1,4 @@
-//! Native definition activation contracts through the production MCP registry.
+//! Native agent tool contracts through the production MCP registry.
 
 use std::fs;
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::family::Extensions;
-use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -21,6 +21,90 @@ const SESSION: &str = "a3200000-0000-4000-8000-000000000001";
 const MISSING_SESSION: &str = "a3200000-0000-4000-8000-000000000002";
 const PROJECT_NAME: &str = "fixture-definition-project";
 const DEFINITION: &str = "fixture-mcp-definition";
+
+#[test]
+fn send_attachment_persists_one_document_through_native_mcp() {
+    const RECIPIENT: &str = "a3200000-0000-4000-8000-000000000003";
+    const DOCUMENT: &str = "Résumé\n";
+
+    fixture(async |pool, registry| {
+        pool.get()
+            .await
+            .expect("seed recipient connection")
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 SELECT $1::text::uuid, 'attachment-recipient', machine_id, source, project_id, 2, 'idle'
+                   FROM sessions WHERE id = $2::text::uuid",
+                &[&RECIPIENT, &SESSION],
+            )
+            .await
+            .expect("seed attachment recipient");
+
+        // Invoke only the native registry so a Python fallback cannot satisfy the test.
+        let response = registry
+            .call(
+                "gobby-agents",
+                "send_attachment",
+                ToolContext {
+                    session_id: Some(SESSION.into()),
+                    project_id: Some(PROJECT.into()),
+                    caller: Some(ToolCaller::Session {
+                        session_id: SESSION.into(),
+                        user_id: None,
+                        project_id: PROJECT.into(),
+                    }),
+                    ..ToolContext::default()
+                },
+                json!({
+                    "target": "session",
+                    "target_id": RECIPIENT,
+                    "content": "Attached notes",
+                    "filename": "notes.md",
+                    "document": DOCUMENT,
+                    "wake": false
+                }),
+            )
+            .await;
+        assert!(
+            matches!(&response, Ok(answer) if answer["success"] == true),
+            "native send_attachment must succeed: {response:?}"
+        );
+        let answer = response.expect("successful attachment response");
+        assert_eq!(answer["target"], "session");
+        assert_eq!(answer["target_id"], RECIPIENT);
+        assert_eq!(answer["recipient_count"], 1);
+        assert_eq!(answer["delivery_status"], "sent");
+        assert_eq!(answer["attachment"]["filename"], "notes.md");
+        assert_eq!(answer["attachment"]["media_type"], "text/markdown");
+        assert_eq!(answer["attachment"]["size_bytes"], DOCUMENT.len());
+        assert!(answer["attachment"].get("content").is_none());
+
+        let ids = answer["message_ids"].as_array().expect("message IDs");
+        assert_eq!(ids.len(), 1);
+        let id = ids[0].as_str().expect("message ID");
+        let rows = pool
+            .get()
+            .await
+            .expect("read committed attachment connection")
+            .query(
+                "SELECT a.message_id::text, m.from_session::text, m.to_session::text,
+                        a.content, m.metadata_json ->> 'wake_requested', a.sha256
+                   FROM inter_session_attachments a
+                   JOIN inter_session_messages m ON m.id = a.message_id",
+                &[],
+            )
+            .await
+            .expect("read committed attachments");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get::<_, String>(0), id);
+        assert_eq!(row.get::<_, String>(1), SESSION);
+        assert_eq!(row.get::<_, String>(2), RECIPIENT);
+        assert_eq!(row.get::<_, String>(3), DOCUMENT);
+        assert_eq!(row.get::<_, String>(4), "false");
+        assert_eq!(answer["attachment"]["sha256"], row.get::<_, String>(5));
+    });
+}
 
 fn registry(pool: Arc<Pool>) -> ToolRegistry {
     production_registry(&mut ServeDeps {
