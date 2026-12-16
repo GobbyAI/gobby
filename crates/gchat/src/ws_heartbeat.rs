@@ -13,6 +13,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
 use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
+use crate::ws_observe::observe_claim;
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -25,6 +26,10 @@ const CLAIMS: &[WsClaim] = &[
     config_claim("set_project"),
     config_claim("set_provider"),
     config_claim("set_worktree"),
+    observe_claim("attach_to_session"),
+    observe_claim("detach_from_session"),
+    observe_claim("continue_in_chat"),
+    observe_claim("send_to_cli_session"),
 ];
 
 /// The stored identity and activity of an open web chat conversation.
