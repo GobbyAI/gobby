@@ -1,6 +1,7 @@
-//! Non-block effect application (`effects.py`). The pass executes no external effect:
-//! `mcp_call` and `proxy_hook` are deferred to the caller and `run_command` is not applied.
+//! Non-block effect application (`effects.py`). `mcp_call` and `proxy_hook` are deferred to
+//! the caller; `run_command` runs through the caller's command runner port.
 
+mod command;
 mod external;
 
 use serde_json::{Map, Value as Json};
@@ -147,8 +148,9 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             }
             EffectType::Observe => self.observe(rule, effect).await,
             EffectType::McpCall => self.defer_mcp_call(effect).await,
-            // Blocks become gates in the pass; a command needs an executor the pass lacks.
-            EffectType::Block | EffectType::RunCommand => Ok(false),
+            EffectType::RunCommand => self.run_command(rule, effect).await,
+            // Blocks become gates in the pass.
+            EffectType::Block => Ok(false),
         }
     }
 
