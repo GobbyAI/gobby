@@ -913,7 +913,6 @@ fn the_admitted_machine_bounds_every_seam() -> Result<()> {
     Ok(())
 }
 
-/// A refusal: nothing changed and nothing reported missing.
 #[test]
 fn every_reconciled_event_attempts_activation_on_the_admitted_machine() -> Result<()> {
     let Some(mut hub) = hub()? else {
@@ -1049,6 +1048,7 @@ fn an_event_the_reconcile_does_not_run_before_is_refused_before_any_seam_or_writ
     Ok(())
 }
 
+/// A refusal: nothing changed and nothing reported missing.
 fn refusal(reason: ReconcileReason) -> ReconcileOutcome {
     ReconcileOutcome {
         changed: false,
