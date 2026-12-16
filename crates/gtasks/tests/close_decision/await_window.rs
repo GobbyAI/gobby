@@ -14,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_tasks::close::{CloseRefusal, Closed, close_task};
 use gobby_tasks::closure::{ClosureEvaluator, ClosureSnapshot};
 use serde_json::Value;
+use tokio::sync::Notify;
 use tokio_postgres::Client;
 
 use super::support::{BLOCKER, CHILD, ROOT};
@@ -147,8 +148,12 @@ impl ClosureEvaluator for Gated<'_> {
     }
 }
 
-/// Never answers, so a bounded close is cancelled during its evaluation.
-struct Pending;
+/// Signals that its evaluation began, then never answers, so the close can be cancelled
+/// inside its evaluation.
+#[derive(Default)]
+struct Pending {
+    entered: Notify,
+}
 
 impl ClosureEvaluator for Pending {
     fn evaluate<'b>(
@@ -157,6 +162,7 @@ impl ClosureEvaluator for Pending {
         _agent: &'b Value,
         _rules: &'b [Value],
     ) -> BoxFut<'b, Outcome> {
+        self.entered.notify_one();
         Box::pin(std::future::pending())
     }
 }
@@ -369,8 +375,14 @@ fn a_competing_close_of_the_same_task_refuses_stale_without_evaluating() -> Resu
 fn a_cancelled_close_releases_the_task_for_the_next_close() -> Result<()> {
     with_close_database(async |client, pool| {
         let close = request(CHILD, Some(CALLER));
-        let cancelled = tokio::time::timeout(RACE_BOUND, close_task(&pool, &close, &Pending)).await;
-        assert!(cancelled.is_err(), "the pending evaluation never answers");
+        let pending = Pending::default();
+        // The close is dropped as soon as its evaluation begins, so it is cancelled inside it.
+        tokio::select! {
+            outcome = close_task(&pool, &close, &pending) => {
+                panic!("the pending evaluation never answers: {outcome:?}")
+            }
+            () = pending.entered.notified() => {}
+        }
         let outcome = close_task(&pool, &close, &Scripted::allowing()).await;
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(closed(&client, CHILD).await?.0);
