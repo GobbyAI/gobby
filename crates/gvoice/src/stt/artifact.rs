@@ -143,6 +143,7 @@ pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
 }
 
 /// The Whisper artifact to resolve.
+#[derive(Clone, Copy)]
 pub enum ArtifactRequest<'a> {
     /// Resolve an exact model name from `voice.whisper_model_size`.
     Model(&'a str),
