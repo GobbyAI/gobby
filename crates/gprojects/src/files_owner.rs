@@ -121,8 +121,7 @@ pub enum AttachmentRoute {
 impl AttachmentRoute {
     /// The route `method` and the decoded `path` name.
     pub fn of(method: &Method, path: &str) -> Option<Self> {
-        let rest: Vec<&str> = path
-            .strip_prefix("/api/chat/attachments")?
+        let rest: Vec<&str> = crate::attachments::attachment_suffix(path)?
             .split('/')
             .collect();
         match (method, rest.as_slice()) {

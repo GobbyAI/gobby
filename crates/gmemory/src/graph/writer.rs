@@ -3,7 +3,9 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::{embedding_generation::EmbeddingServingBinding, falkor::GraphClient};
+use gobby_core::{
+    config::FalkorConfig, embedding_generation::EmbeddingServingBinding, falkor::GraphClient,
+};
 use icu_casemap::CaseMapper;
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -11,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     config::GraphRead,
-    search::{embed, open_graph, run_cypher},
+    search::{embed, run_cypher},
     store::{Result, StoreError},
 };
 
@@ -23,6 +25,11 @@ use super::{
 const GRAPH_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const GLOBAL_PROJECT: Uuid = Uuid::from_u128(2);
 const UNAVAILABLE: StoreError = StoreError::Projection("Knowledge graph storage unavailable");
+const INDEX_ALREADY_PRESENT: (&str, &str) = ("Attribute", "'embedding' is already indexed");
+const INDEX_ABSENT: (&str, &str) = (
+    "Unable",
+    "to drop index on :_Entity(embedding): no such index.",
+);
 
 #[derive(Clone, Copy)]
 pub(super) struct GraphScope {
@@ -139,12 +146,7 @@ pub(super) async fn graph_operation<T: Send + 'static>(
     config: GraphRead,
     operation: impl FnOnce(&mut GraphClient) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        let mut graph = open_graph(&config, GRAPH_TIMEOUT).map_err(|_| UNAVAILABLE)?;
-        operation(&mut graph)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)?
+    switch_graph_operation((config.config, config.name), operation).await
 }
 
 pub(super) fn query(graph: &mut GraphClient, cypher: &str, params: &Value) -> Result<Vec<Value>> {
@@ -394,18 +396,7 @@ pub(super) fn ensure_vector_index(graph: &mut GraphClient, dim: u32) -> Result<(
         GRAPH_TIMEOUT,
     ) {
         Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("already indexed")
-                || error
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("already exists") =>
-        {
-            Ok(())
-        }
+        Err(error) if vector_index_reply(&error.to_string(), INDEX_ALREADY_PRESENT) => Ok(()),
         Err(_) => Err(UNAVAILABLE),
     }
 }
@@ -417,18 +408,161 @@ pub(super) fn drop_vector_index(graph: &mut GraphClient) -> Result<()> {
         GRAPH_TIMEOUT,
     ) {
         Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("not indexed")
-                || error
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("does not exist") =>
-        {
-            Ok(())
-        }
+        Err(error) if vector_index_reply(&error.to_string(), INDEX_ABSENT) => Ok(()),
         Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+fn vector_index_reply(message: &str, expected: (&str, &str)) -> bool {
+    // Falkor sends these RESP errors without ERR. The Redis client uses the first word as
+    // an extension error code and displays it, followed by a colon and the exact detail.
+    message.split_once(": ") == Some(expected)
+}
+
+pub(crate) async fn switch_graph_operation<T: Send + 'static>(
+    (config, name): (FalkorConfig, String),
+    operation: impl FnOnce(&mut GraphClient) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let mut graph =
+            GraphClient::from_config_with_timeouts(&config, &name, GRAPH_TIMEOUT, GRAPH_TIMEOUT)
+                .map_err(|_| UNAVAILABLE)?;
+        operation(&mut graph)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct StageEntity {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    project: Option<Uuid>,
+    is_global: bool,
+}
+
+impl StageEntity {
+    pub(crate) fn owner(&self) -> Option<Uuid> {
+        self.project
+            .filter(|project| !self.is_global && *project != GLOBAL_PROJECT)
+    }
+}
+
+pub(crate) fn entities_to_stage(
+    graph: &mut GraphClient,
+    dimension: u32,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<StageEntity>> {
+    query(graph,
+        "MATCH (n:_Entity) WHERE n.entity_key > $after AND n.name IS NOT NULL
+         AND (n.embedding_next IS NULL OR n.embedding_next_dim IS NULL OR n.embedding_next_dim <> $dim)
+         RETURN n.entity_key AS key, n.name AS name, n.project_id AS project,
+                coalesce(n.is_global, false) AS is_global ORDER BY key LIMIT $limit",
+        &json!({"after": after, "dim": dimension, "limit": limit}),
+    )?.into_iter().map(|row| serde_json::from_value(row).map_err(StoreError::from)).collect()
+}
+
+pub(crate) fn stage_entity_vectors(
+    graph: &mut GraphClient,
+    dimension: u32,
+    entities: &[(StageEntity, Vec<f32>)],
+) -> Result<()> {
+    // The transport serializes parameters as JSON literals. Positional rows also parse as
+    // Cypher literals, whereas JSON object keys are quoted in a form Cypher does not accept.
+    let rows: Vec<_> = entities
+        .iter()
+        .map(|(entity, vector)| {
+            json!([
+                entity.key,
+                entity.name,
+                entity.project,
+                entity.is_global,
+                vector
+            ])
+        })
+        .collect();
+    query(graph,
+        "UNWIND $rows AS row WITH row
+         MATCH (n:_Entity {entity_key: row[0]})
+         WHERE n.name = row[1] AND (n.project_id = row[2] OR (n.project_id IS NULL AND row[2] IS NULL))
+         AND coalesce(n.is_global, false) = row[3]
+         AND (n.embedding_next IS NULL OR n.embedding_next_dim IS NULL OR n.embedding_next_dim <> $dim)
+         SET n.embedding_next = vecf32(row[4]), n.embedding_next_dim = $dim",
+        &json!({"rows": rows, "dim": dimension}),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn promote_entity_vectors(graph: &mut GraphClient, dimension: u32) -> Result<()> {
+    drop_vector_index(graph)?;
+    let params = json!({"dim": dimension});
+    query(
+        graph,
+        "MATCH (n:_Entity) WHERE n.embedding_next_dim = $dim AND n.embedding_next IS NOT NULL
+         SET n.embedding = n.embedding_next, n.embedding_dim = n.embedding_next_dim,
+             n.embedding_next = NULL, n.embedding_next_dim = NULL",
+        &params,
+    )?;
+    query(graph,
+        "MATCH (n:_Entity) WHERE n.embedding IS NOT NULL AND (n.embedding_dim IS NULL OR n.embedding_dim <> $dim)
+         SET n.embedding = NULL, n.embedding_dim = NULL",
+        &params,
+    )?;
+    discard_entity_vectors(graph)?;
+    ensure_vector_index(graph, dimension)
+}
+
+pub(crate) fn discard_entity_vectors(graph: &mut GraphClient) -> Result<()> {
+    query(
+        graph,
+        "MATCH (n:_Entity) WHERE n.embedding_next IS NOT NULL OR n.embedding_next_dim IS NOT NULL
+         SET n.embedding_next = NULL, n.embedding_next_dim = NULL",
+        &json!({}),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INDEX_ABSENT, INDEX_ALREADY_PRESENT, vector_index_reply};
+
+    #[test]
+    fn vector_index_replies_match_observed_server_text() {
+        // Exact RESP frames from isolated order 3373, split at the same boundary as redis 0.32.7.
+        let replies: [(&[u8], (&str, &str)); 2] = [
+            (
+                b"-Unable to drop index on :_Entity(embedding): no such index.\r\n",
+                INDEX_ABSENT,
+            ),
+            (
+                b"-Attribute 'embedding' is already indexed\r\n",
+                INDEX_ALREADY_PRESENT,
+            ),
+        ];
+        for (frame, expected) in replies {
+            let wire = str::from_utf8(frame).expect("Falkor sends UTF-8 error text");
+            let body = wire
+                .strip_prefix('-')
+                .and_then(|body| body.strip_suffix("\r\n"))
+                .expect("RESP simple error frame");
+            let (code, detail) = body
+                .split_once(' ')
+                .expect("Redis extension code and detail");
+            assert!(vector_index_reply(&format!("{code}: {detail}"), expected));
+        }
+        assert!(!vector_index_reply("Graph does not exist", INDEX_ABSENT));
+        assert!(!vector_index_reply(
+            "Unable: to drop index on :_Entity(other_property): no such index.",
+            INDEX_ABSENT,
+        ));
+        assert!(!vector_index_reply(
+            "fixture lost successful graph operation reply",
+            INDEX_ABSENT,
+        ));
+        assert!(!vector_index_reply(
+            "Attribute: 'other_property' is already indexed",
+            INDEX_ALREADY_PRESENT,
+        ));
     }
 }

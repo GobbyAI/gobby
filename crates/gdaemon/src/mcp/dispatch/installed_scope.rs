@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_templates::{
@@ -50,7 +53,7 @@ struct AdmittedScopeDecision {
 async fn evaluate_installed_scope(
     driver: &PassDriver,
     source: &impl CompiledRuleSource,
-    snapshot: InstalledScopeSnapshot,
+    snapshot: &InstalledScopeSnapshot,
     session: AdmittedScopeSession,
     call: CanonicalCall,
 ) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
@@ -85,6 +88,24 @@ async fn evaluate_installed_scope(
         call,
         decision,
     }))
+}
+
+async fn evaluate_with_current_binding(
+    driver: &PassDriver,
+    source: &impl CompiledRuleSource,
+    snapshot: InstalledScopeSnapshot,
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
+    read_current: impl AsyncFnOnce(AdmittedScopeSession) -> Result<InstalledScopeSnapshot, PolicyError>,
+) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
+    let Some(decision) = evaluate_installed_scope(driver, source, &snapshot, session, call).await?
+    else {
+        return Ok(None);
+    };
+    if read_current(session).await? != snapshot {
+        return Err(PolicyError::Unavailable);
+    }
+    Ok(Some(decision))
 }
 
 /// Projects the effective installed row already resolved for the admitted session.
@@ -179,6 +200,25 @@ async fn resolve_installed_scope_from_hub(
     .await
 }
 
+async fn evaluate_installed_scope_from_hub(
+    driver: &PassDriver,
+    pool: Arc<Pool>,
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
+) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
+    let snapshot = resolve_installed_scope_from_hub(Arc::clone(&pool), session).await?;
+    let source = HubRuleSource::new(Arc::clone(&pool));
+    evaluate_with_current_binding(
+        driver,
+        &source,
+        snapshot,
+        session,
+        call,
+        async move |admitted| resolve_installed_scope_from_hub(pool, admitted).await,
+    )
+    .await
+}
+
 #[derive(PartialEq, Eq)]
 struct DefinitionBinding {
     id: String,
@@ -263,10 +303,12 @@ struct FixtureRuleSource {
     project_id: Uuid,
     revision: RevisionVector,
     rule_id: Uuid,
+    revision_reads: AtomicUsize,
 }
 
 impl CompiledRuleSource for FixtureRuleSource {
     async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
+        self.revision_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.revision)
     }
 
@@ -311,6 +353,7 @@ async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call
         project_id: session.project_id,
         revision,
         rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
     };
     let call = CanonicalCall {
         server: "fixture-server".into(),
@@ -318,7 +361,7 @@ async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call
         arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
     };
     assert_eq!(
-        evaluate_installed_scope(&driver, &source, snapshot, session, call.clone()).await,
+        evaluate_installed_scope(&driver, &source, &snapshot, session, call.clone()).await,
         Ok(Some(AdmittedScopeDecision {
             session,
             call,
@@ -349,6 +392,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         project_id: session.project_id,
         revision,
         rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
     };
     let mut call = CanonicalCall {
         server: "fixture-server".into(),
@@ -370,7 +414,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         },
     ] {
         assert_eq!(
-            evaluate_installed_scope(&driver, &source, snapshot(), changed_session, call.clone())
+            evaluate_installed_scope(&driver, &source, &snapshot(), changed_session, call.clone())
                 .await,
             Err(PolicyError::Refused),
             "a different admission context must refuse"
@@ -380,7 +424,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
     let stale_call = call.clone();
     call.tool = "fixture-other-echo".into();
     assert_eq!(
-        evaluate_installed_scope(&driver, &source, snapshot(), session, call).await,
+        evaluate_installed_scope(&driver, &source, &snapshot(), session, call).await,
         Ok(None),
         "the rule for another canonical operation must not produce a decision"
     );
@@ -393,9 +437,85 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         ..source
     };
     assert_eq!(
-        evaluate_installed_scope(&driver, &current_source, snapshot(), session, stale_call).await,
+        evaluate_installed_scope(&driver, &current_source, &snapshot(), session, stale_call).await,
         Err(PolicyError::Unavailable),
         "a stale revision must be unavailable"
+    );
+}
+
+#[tokio::test]
+async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("the initial admitted definition is available");
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let source = FixtureRuleSource {
+        project_id: session.project_id,
+        revision,
+        rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
+    };
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    let rechecked = std::cell::Cell::new(None);
+    let decision = evaluate_with_current_binding(
+        &driver,
+        &source,
+        snapshot,
+        session,
+        call.clone(),
+        async |admitted| {
+            // The cold evaluator reads revisions at load and again after rule selection.
+            assert_eq!(source.revision_reads.load(Ordering::Relaxed), 2);
+            rechecked.set(Some(admitted));
+            let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+            project_installed_scope(admitted, definition, revision, revision)
+        },
+    )
+    .await;
+    assert_eq!(
+        decision,
+        Ok(Some(AdmittedScopeDecision {
+            session,
+            call: call.clone(),
+            decision: ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: source.rule_id,
+                revision,
+            },
+        }))
+    );
+    assert_eq!(
+        rechecked.get(),
+        Some(session),
+        "read the same admitted binding before returning the decision"
+    );
+
+    let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("the initial admitted definition is available");
+    assert_eq!(
+        evaluate_with_current_binding(
+            &driver,
+            &source,
+            snapshot,
+            session,
+            call,
+            async |admitted| {
+                let (_, mut definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+                definition.identity.id = Uuid::from_u128(6).to_string();
+                project_installed_scope(admitted, definition, revision, revision)
+            }
+        )
+        .await,
+        Err(PolicyError::Unavailable),
+        "a different binding must withhold the decision even at the same registry revision"
     );
 }
 
@@ -522,7 +642,9 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
     const UNBOUND: Uuid = Uuid::from_u128(810);
     const STALE_BINDING: Uuid = Uuid::from_u128(811);
     const SHADOWED_BINDING: Uuid = Uuid::from_u128(812);
+    const PROJECT_RULE: Uuid = Uuid::from_u128(813);
     const DEFINITION_NAME: &str = "fixture-run-definition";
+    const RULE_NAME: &str = "fixture-hub-scope-rule";
 
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -600,6 +722,7 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
                 "name": DEFINITION_NAME,
                 "prompts": {"agent": "Fixture prompt"},
                 "workflows": {
+                    "rules": [RULE_NAME],
                     "rule_selectors": {},
                     "variables": {"_audience": audience}
                 }
@@ -619,6 +742,23 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
                 &CHILD, &PARENT, &PROJECT, &PROJECT_DEFINITION, &STALE_BINDING, &OTHER_PROJECT,
                 &GLOBAL_DEFINITION, &SHADOWED_BINDING,
             ],
+        )
+        .await?;
+        let rule = json!({
+            "event": "before_tool",
+            "audience": "fixture-project-audience",
+            "effects": [{
+                "type": "set_tool_scope",
+                "scope": "restrict",
+                "mcp_tools": ["fixture-server:fixture-echo"],
+                "when": "tool_input.get('intent') == 'fixture'"
+            }]
+        });
+        tx.execute(
+            "INSERT INTO rule_definitions
+                 (id, project_id, name, priority, definition_json, enabled, source)
+             VALUES ($1, $2, $3, 10, $4, true, 'project')",
+            &[&PROJECT_RULE, &PROJECT, &RULE_NAME, &rule],
         )
         .await?;
         Ok(())
@@ -663,5 +803,34 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
             "binding for session {session_id} in project {project_id} must fail closed"
         );
     }
+
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let revision = HubRuleSource::new(Arc::clone(&pool)).revisions().await?;
+    let session = AdmittedScopeSession {
+        session_id: CHILD,
+        project_id: PROJECT,
+        is_spawned_agent: true,
+    };
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    assert_eq!(
+        evaluate_installed_scope_from_hub(&driver, pool, session, call.clone()).await,
+        Ok(Some(AdmittedScopeDecision {
+            session,
+            call,
+            decision: ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: PROJECT_RULE,
+                revision,
+            },
+        })),
+        "the admitted project's installed rule must produce the composed decision"
+    );
     Ok(())
 }

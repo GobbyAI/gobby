@@ -149,6 +149,9 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hooks_activation_reconcile.rs"]
+mod hooks_activation_reconcile;
+
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
@@ -391,6 +394,7 @@ mod service_drain;
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 
+mod skills_family;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;

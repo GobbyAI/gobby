@@ -428,6 +428,16 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"pids": JsonObject()},
     ),
     DomainOp(
+        name="workspace_spawns_in_flight",
+        func="gobby.worker.terminal_ops:workspace_spawns_in_flight",
+        params={"pane_ids": StrArray()},
+    ),
+    DomainOp(
+        name="terminal_spawns_in_doubt",
+        func="gobby.worker.terminal_ops:terminal_spawns_in_doubt",
+        params={"terminal_ids": StrArray()},
+    ),
+    DomainOp(
         name="terminal_operator_write",
         func="gobby.worker.terminal_ops:terminal_operator_write",
         params={
@@ -464,6 +474,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recipient_policy",
         func="gobby.worker.terminal_ops:recipient_policy",
         params={"sender_id": Str(), "recipient_ids": StrArray()},
+    ),
+    DomainOp(
+        name="evaluate_closure_policy",
+        func="gobby.worker.closure_ops:evaluate_closure_policy",
+        params={"snapshot": JsonObject(), "agent": JsonObject(), "rules": Anything()},
     ),
     DomainOp(
         name="capture_terminal",

@@ -60,3 +60,7 @@ path = "tests/graph_writes.rs"
 [[test]]
 name = "clustering"
 path = "tests/clustering.rs"
+
+[[test]]
+name = "rebuild_seam"
+path = "tests/rebuild_seam.rs"

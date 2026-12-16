@@ -28,7 +28,7 @@ pub(crate) mod mcp_skills;
 mod plan;
 mod plan_markers;
 mod reads;
-mod task_bindings;
+pub mod task_bindings;
 mod task_claim;
 mod terminal;
 mod turn_prompt;
