@@ -26,5 +26,7 @@ mod registry;
 mod startup;
 #[path = "status.rs"]
 mod status;
+#[path = "tool_runtime.rs"]
+mod tool_runtime;
 #[path = "usage.rs"]
 mod usage;

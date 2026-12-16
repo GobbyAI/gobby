@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
+use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use gobby_agents::activation::{
     ActivationCommit, ActivationError, ActivationOutcome, WorkspaceChange, commit_activation,
 };
@@ -9,8 +11,10 @@ use gobby_agents::definitions::{ActivationPolicy, workspace_unavailable_receipt}
 use gobby_agents::workspaces::definition_binding::{
     DefinitionBindingRequest, WorkspaceRebind, WorkspaceUnavailable,
 };
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::TransactionError;
-use gobby_core::session_variables::SessionVariableError;
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
+use gobby_sessions::mutate::update_status_in;
 use gobby_templates::{AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision};
 use serde_json::{Map, Value, json};
 
@@ -24,6 +28,8 @@ mod db;
 mod definition_binding;
 #[path = "activation/reads.rs"]
 mod reads;
+#[path = "activation/session_start.rs"]
+mod session_start;
 #[path = "activation/step_instances.rs"]
 mod step_instances;
 #[path = "activation/step_recovery.rs"]
@@ -578,6 +584,104 @@ fn competing_activations_apply_once() -> Result<()> {
         assert_eq!(binding.take_calls(), vec![first.rebind(true)]);
         Ok(())
     })
+}
+
+#[test]
+fn activation_waits_for_session_variable_mutation_before_locking_session() -> Result<()> {
+    with_db(async |pool| {
+        let input = Input::new(AGENT);
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room())]);
+        let status_has_lock = tokio::sync::Notify::new();
+        let status = pool.transaction(None, async |tx| {
+            let lock = tx
+                .acquire_lock(&SessionVariableMutation {
+                    session_id: SESSION,
+                })
+                .await;
+            status_has_lock.notify_one();
+            lock.map_err(|error| lock_test_stage("acquire status advisory lock", &error))?;
+            loop {
+                let row = tx
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE locktype = 'advisory' AND NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                         )",
+                        &[],
+                    )
+                    .await
+                    .map_err(|error| lock_test_stage("observe activation advisory wait", &error))?;
+                if row.get::<_, bool>(0) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            // Give the status writer a shorter wait than the deadlock detector.
+            tx.execute("SET LOCAL lock_timeout = '200ms'", &[])
+                .await
+                .map_err(|error| lock_test_stage("set status lock timeout", &error))?;
+            update_status_in(tx, SESSION, "paused", None, Arc::new(|_| {}))
+                .await
+                .context("update session status while activation waits")?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let activation = async {
+            status_has_lock.notified().await;
+            commit_activation(&pool, with_binding(input.commit(None), &binding)).await
+        };
+        let (status, activation) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(status, activation)
+        })
+        .await
+        .context("wait for the status and activation transactions")?;
+        if let Err(error) = &activation
+            && let Some(code @ ("40P01" | "55P03")) = lock_test_sqlstate(error)
+        {
+            panic!("activation must complete after the status writer releases its lock (SQLSTATE {code})");
+        }
+        let activation = activation.map_err(|error| lock_test_stage("commit activation", &error))?;
+        if let Err(error) = &status
+            && error.is::<DomainError>()
+        {
+            panic!("status writer must acquire the session row while activation waits: {error:#}");
+        }
+        status.map_err(|error| lock_test_stage("status transaction", error.as_ref()))?;
+        assert!(matches!(activation, ActivationOutcome::Applied { .. }));
+        let row = pool
+            .get()
+            .await
+            .map_err(|error| lock_test_stage("checkout for persisted status read", &error))?
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+            .await
+            .map_err(|error| lock_test_stage("read persisted status", &error))?;
+        assert_eq!(row.get::<_, String>(0), "paused");
+        let variables = stored_variables(&pool)
+            .await
+            .map_err(|error| lock_test_stage("read persisted activation variables", error.as_ref()))?;
+        assert_eq!(variables["_agent_type"], AGENT);
+        Ok(())
+    })
+    .map_err(|error| lock_test_stage("activation database fixture", error.as_ref()))
+}
+
+fn lock_test_stage(stage: &str, error: &(dyn Error + 'static)) -> anyhow::Error {
+    match lock_test_sqlstate(error) {
+        Some(code) => anyhow!("{stage} failed (SQLSTATE {code})"),
+        None => anyhow!("{stage} failed: {error}"),
+    }
+}
+
+fn lock_test_sqlstate<'a>(mut error: &'a (dyn Error + 'static)) -> Option<&'a str> {
+    loop {
+        if let Some(error) = error.downcast_ref::<tokio_postgres::Error>() {
+            return error.code().map(tokio_postgres::error::SqlState::code);
+        }
+        error = match error.downcast_ref::<ActivationError>() {
+            Some(ActivationError::Variables(error)) => error,
+            _ => error.source()?,
+        };
+    }
 }
 
 #[test]
