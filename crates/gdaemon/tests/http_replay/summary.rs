@@ -324,7 +324,16 @@ async fn a_missing_record_fails_the_summary_though_the_report_passes() {
     let log = gobby_daemon::front_door::compare::log_path(&run.home);
     let text = std::fs::read_to_string(&log).expect("run log");
     let mut lines: Vec<&str> = text.lines().collect();
-    lines.pop();
+    let last_health = lines
+        .iter()
+        .rposition(|line| {
+            serde_json::from_str::<gobby_daemon::front_door::compare::Record>(line)
+                .expect("compare record")
+                .family
+                == "health"
+        })
+        .expect("a health record");
+    lines.remove(last_health);
     std::fs::write(&log, lines.join("\n") + "\n").expect("drop a record");
     let report = compare_report(&run.home, run.since).expect("compare-report");
     assert!(

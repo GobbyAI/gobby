@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::handoff_stage::{HandoffStageHost, HandoffTerminal, WebChatHandoff};
-use crate::model::{SessionRow, TaskRefs};
+use crate::model::{SessionRow, TaskRefs, terminal_context};
+use crate::register::recorded_process_runs;
 use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;
@@ -150,23 +151,38 @@ impl ExpiryTerminal for UnboundTerminals<'_> {
         &'a self,
         context: &'a Map<String, Value>,
     ) -> BoxFut<'a, bool> {
-        let pid = match context.get("parent_pid") {
-            Some(Value::Number(pid)) => pid.as_u64().and_then(|pid| u32::try_from(pid).ok()),
-            Some(Value::String(pid)) => pid.trim().parse().ok(),
-            _ => None,
-        };
-        let killed = pid.is_some_and(|pid| {
-            terminate_matching_process(
-                pid,
-                context.get("parent_create_time"),
-                context.get("parent_name").and_then(Value::as_str),
-            )
-        });
+        let killed = terminate_untracked(context);
         Box::pin(async move { killed })
     }
 
     /// No native activity tracker exists yet.
     fn clear_trackers(&self, _session_id: Uuid) {}
+}
+
+/// Terminate a session's recorded CLI process, only while its birth identity still
+/// matches the terminal context. Returns whether the request was delivered.
+pub fn terminate_untracked(context: &Map<String, Value>) -> bool {
+    let pid = match context.get("parent_pid") {
+        Some(Value::Number(pid)) => pid.as_u64().and_then(|pid| u32::try_from(pid).ok()),
+        Some(Value::String(pid)) => pid.trim().parse().ok(),
+        _ => None,
+    };
+    pid.is_some_and(|pid| {
+        terminate_matching_process(
+            pid,
+            context.get("parent_create_time"),
+            context.get("parent_name").and_then(Value::as_str),
+        )
+    })
+}
+
+/// Whether the CLI process a stored `sessions.terminal_context` records still runs, as
+/// Python's `recorded_process_is_alive`. A context without a pid or start time is not.
+pub fn recorded_cli_runs(stored: Option<&Value>) -> bool {
+    matches!(
+        terminal_context(stored),
+        Some(Value::Object(context)) if recorded_process_runs(&context) == Some(true)
+    )
 }
 
 /// The handoff host until the terminal and web chat owners publish theirs. It reaches no

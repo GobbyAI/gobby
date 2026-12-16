@@ -6,15 +6,16 @@
 use std::collections::BTreeMap;
 
 use gobby_core::json::{CANONICAL, COMPACT, Json, dumps};
-use gobby_core::session_variables::decode_default_value;
+use gobby_core::postgres_pool::Transaction;
+use gobby_core::session_variables::{SessionVariableError, load_defaults};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 use super::AppendError;
 use super::admission::{AuthorshipDeclaration, authorship_refusal, supersession_refusal};
-use crate::admission::{AdmissionPolicy, PolicyError};
+use crate::admission::{AdmissionPolicy, Evidence, PolicyError};
+use crate::write::WriteError;
 
 const AGENT_TYPE: &str = "_agent_type";
 /// Parent body keys the step workflow row replaces.
@@ -24,6 +25,7 @@ const NO_DEFINITION: &str = "attestation author requires an enabled installed de
 
 /// The registered session and enabled definition an appended record is attributed to.
 pub(super) struct Author {
+    pub(super) session: Uuid,
     pub(super) session_id: String,
     pub(super) definition: String,
     pub(super) definition_hash: String,
@@ -121,6 +123,7 @@ pub(super) async fn resolve_author(
         .definition_capabilities(&body)
         .ok_or_else(|| refused(NO_DEFINITION))?;
     Ok(Author {
+        session,
         session_id: session.to_string(),
         definition,
         definition_hash: Sha256::digest(digest.as_bytes())
@@ -145,7 +148,15 @@ async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String
         .transpose()?
         .flatten();
     // `{**defaults, **stored}`: a stored key wins, even when its value is null.
-    let mut layered = defaults(tx, session).await?;
+    let mut layered = load_defaults(tx, session)
+        .await
+        .map_err(|error| match error {
+            SessionVariableError::Transaction(error) => AppendError::Database(error),
+            // The defaults read returns jsonb, and it writes nothing.
+            error @ (SessionVariableError::Decode(_) | SessionVariableError::Undeclared(_)) => {
+                AppendError::Refused(error.to_string())
+            }
+        })?;
     if let Some(text) = stored
         && let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&text)
     {
@@ -157,34 +168,11 @@ async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String
         .filter(|name| !name.is_empty()))
 }
 
-/// gcore's `load_defaults` on this transaction, which that function cannot take: enabled live
-/// defaults of the session's project and the global ones, globals first so a project one wins.
-async fn defaults(
-    tx: &Transaction<'_>,
-    session: Uuid,
-) -> Result<Map<String, Value>, tokio_postgres::Error> {
-    tx.query(
-        "SELECT name, default_value FROM session_variable_defaults \
-         WHERE deleted_at IS NULL AND enabled = TRUE AND (project_id IS NULL \
-         OR project_id = (SELECT project_id FROM sessions WHERE id = $1)) \
-         ORDER BY project_id IS NOT NULL, name",
-        &[&session],
-    )
-    .await?
-    .iter()
-    .map(|row| {
-        let value = row.try_get::<_, Option<Value>>(1)?;
-        Ok((
-            row.try_get(0)?,
-            value.map_or(Value::Null, decode_default_value),
-        ))
-    })
-    .collect()
-}
-
-/// Judge a fresh write against the locked history: authorship, then correction.
+/// Judge a fresh write against the locked history: authorship, then the selected closure
+/// rules' shapes, then correction.
 pub(super) async fn admit_fresh(
     tx: &Transaction<'_>,
+    task_id: Uuid,
     project_id: Uuid,
     author: &Author,
     submission: &Map<String, Value>,
@@ -217,6 +205,25 @@ pub(super) async fn admit_fresh(
         waived,
         &declarations,
     ) {
+        return Err(AppendError::Refused(refusal));
+    }
+    let task = crate::write::task_json(tx, &task_id.to_string())
+        .await
+        .map_err(|error| match error {
+            WriteError::Transaction(error) => AppendError::Database(error),
+            WriteError::NotFound(_) => AppendError::MissingTask,
+            error => AppendError::Refused(error.to_string()),
+        })?;
+    let scheme = submission
+        .get("reference")
+        .and_then(|reference| reference.get("scheme"))
+        .and_then(Value::as_str);
+    let evidence = Evidence {
+        kind,
+        result: text("result").unwrap_or_default(),
+        reference: scheme.zip(reference),
+    };
+    if let Some(refusal) = policy.shape_refusal(&author.body, &rules, &task, &evidence) {
         return Err(AppendError::Refused(refusal));
     }
     if let Some(refusal) =
