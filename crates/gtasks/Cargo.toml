@@ -88,3 +88,7 @@ path = "tests/write_sweep.rs"
 [[test]]
 name = "write_ops"
 path = "tests/write_ops.rs"
+
+[[test]]
+name = "write_dispatch_mutex"
+path = "tests/write_dispatch_mutex.rs"

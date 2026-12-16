@@ -222,12 +222,17 @@ mod tests {
 
     use axum::http::{Method, Request, StatusCode};
     use gobby_ai::host::HostTimeouts;
+    use gobby_ai::{AiFamily, EndpointHealthHttp};
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::{
+        ActivationEntry, StopMode, activate_families, deactivate_families,
+    };
     use gobby_core::family::{ContextParts, FamilyContext, config_channel};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::timeout;
+    use tokio::sync::mpsc;
+    use tokio::time::{Instant, timeout};
 
     use super::*;
     use crate::ai_transport::{AiHttpTransport, Destination, PeerScope, Resolve, TRANSPORT_CLOSED};
@@ -248,19 +253,23 @@ mod tests {
         }
     }
 
+    fn fixture_transport(origin: &str) -> AiHttpTransport {
+        let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
+        AiHttpTransport::new(
+            vec![Destination::new(origin, PeerScope::Loopback).expect("fixture origin")],
+            Arc::new(FixtureResolver),
+            pinned_client_config(cert.cert.pem().as_bytes()).expect("fixture certificate"),
+            64,
+        )
+    }
+
     fn http_fixture(origin: &str) -> (Arc<AiState>, Arc<HttpAiHost>, Arc<dyn ConfigEpochSource>) {
         let home = tempfile::tempdir().expect("temporary daemon home");
         let pool = Arc::new(
             crate::native_pools::build_serve("postgresql://test@127.0.0.1:9/gobby")
                 .expect("unopened serve pool"),
         );
-        let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
-        let host = Arc::new(HttpAiHost::new(AiHttpTransport::new(
-            vec![Destination::new(origin, PeerScope::Loopback).expect("fixture origin")],
-            Arc::new(FixtureResolver),
-            pinned_client_config(cert.cert.pem().as_bytes()).expect("fixture certificate"),
-            64,
-        )));
+        let host = Arc::new(HttpAiHost::new(fixture_transport(origin)));
         let mut extensions = Extensions::new();
         let source = install_with(&mut extensions, &pool, home.path(), host.clone());
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -294,7 +303,10 @@ mod tests {
         }
     }
 
-    async fn receive_http_fixture_request(listener: &TcpListener) -> TcpStream {
+    async fn receive_http_fixture_request(
+        listener: &TcpListener,
+        request_line: &[u8],
+    ) -> TcpStream {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut chunk = [0; 512];
@@ -303,7 +315,7 @@ mod tests {
             assert!(count > 0, "fixture connection closed before the request");
             request.extend_from_slice(&chunk[..count]);
             if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                assert!(request.starts_with(b"GET /models HTTP/1.1\r\n"));
+                assert!(request.starts_with(request_line));
                 return stream;
             }
         }
@@ -319,7 +331,8 @@ mod tests {
         let (result, served) = tokio::join!(
             ai.host().send(http_fixture_request(&origin)),
             timeout(HTTP_FIXTURE_LIMIT, async {
-                let mut stream = receive_http_fixture_request(&listener).await;
+                let mut stream =
+                    receive_http_fixture_request(&listener, b"GET /models HTTP/1.1\r\n").await;
                 stream
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -342,7 +355,7 @@ mod tests {
         let mut send = ai.host().send(http_fixture_request(&origin));
         let mut stream = tokio::select! {
             result = &mut send => panic!("bound host completed before the fixture responded: {result:?}"),
-            stream = timeout(HTTP_FIXTURE_LIMIT, receive_http_fixture_request(&listener)) => {
+            stream = timeout(HTTP_FIXTURE_LIMIT, receive_http_fixture_request(&listener, b"GET /models HTTP/1.1\r\n")) => {
                 stream.expect("fixture received the bound request")
             }
         };
@@ -371,6 +384,86 @@ mod tests {
                 .unwrap_err(),
             closed
         );
+    }
+
+    struct HealthHttpFixture {
+        transport: AiHttpTransport,
+        seen: mpsc::UnboundedSender<Arc<AiConfigSnapshot>>,
+    }
+
+    impl EndpointHealthHttp for HealthHttpFixture {
+        fn send(
+            &self,
+            snapshot: Arc<AiConfigSnapshot>,
+            request: HostRequest,
+        ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            self.seen
+                .send(snapshot)
+                .expect("fixture captures the probe snapshot");
+            self.transport.send(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_health_reaches_granted_loopback_with_exact_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let active = active_state(
+            1,
+            json!({
+                "ai.embeddings.model": "synthetic-embed",
+                "ai.embeddings.dim": 2,
+                "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
+                "ai.generation.endpoints.synthetic.api_base": format!("{origin}/v1"),
+                "ai.generation.endpoints.synthetic.model": "synthetic-model",
+            }),
+        );
+        let snapshot = Arc::new(AiConfigSnapshot::from_active(active, "health-fixture").unwrap());
+        let (_publisher, config) = watch::channel(Some(Arc::clone(&snapshot)));
+        let (seen, mut observations) = mpsc::unbounded_channel();
+        let dormant = Arc::new(DormantAiHost);
+        let state = AiState::with_endpoint_health_http(
+            config,
+            dormant.clone(),
+            dormant,
+            Arc::new(HealthHttpFixture {
+                transport: fixture_transport(&origin),
+                seen,
+            }),
+        );
+        let entries: [ActivationEntry<()>; 1] = [ActivationEntry {
+            family: Box::leak(Box::new(AiFamily::new(state))),
+            backend: RouteBackend::Native,
+        }];
+        activate_families(&entries, &FamilyContext::unconfigured(), HTTP_FIXTURE_LIMIT)
+            .await
+            .expect("endpoint health owner activates");
+        let served = timeout(HTTP_FIXTURE_LIMIT, async {
+            let mut stream =
+                receive_http_fixture_request(&listener, b"GET /v1/models HTTP/1.1\r\n").await;
+            let catalog = br#"{"data":[{"id":"synthetic-model"}]}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                catalog.len()
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(catalog).await
+        })
+        .await;
+        let failures = deactivate_families(
+            &entries,
+            StopMode::Stop,
+            Instant::now() + HTTP_FIXTURE_LIMIT,
+        )
+        .await;
+        assert!(failures.is_empty(), "endpoint health owner stops");
+        served
+            .expect("endpoint health reached the loopback fixture")
+            .unwrap();
+        let observed = observations
+            .try_recv()
+            .expect("sender received the snapshot");
+        assert!(Arc::ptr_eq(&observed, &snapshot), "exact sampled snapshot");
     }
 
     #[tokio::test]

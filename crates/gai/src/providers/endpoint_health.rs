@@ -1,6 +1,7 @@
 //! Dormant coordination and snapshots for configured endpoint health.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
@@ -9,6 +10,11 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use url::Url;
+
+use crate::config::AiConfigSnapshot;
+
+/// The published configuration a bound owner's probes take their authority from.
+pub(crate) type Authority = watch::Receiver<Option<Arc<AiConfigSnapshot>>>;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -116,7 +122,33 @@ impl EndpointHealth {
     /// Seed pending rows and start the explicitly enabled loop. Failed
     /// configuration projection (`None`) keeps the previous configuration.
     /// Call from a Tokio runtime.
-    pub fn start<F>(mut config: watch::Receiver<Option<Vec<HealthTarget>>>, probe: F) -> Self
+    pub fn start<F>(config: watch::Receiver<Option<Vec<HealthTarget>>>, probe: F) -> Self
+    where
+        F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> + Send + Sync + 'static,
+    {
+        Self::launch(config, None, probe)
+    }
+
+    /// [`EndpointHealth::start`] for probes whose authority is the snapshot `authority`
+    /// publishes: a batch during which it publishes anything, a clear or identical
+    /// values included, keeps the cached rows and probes again, and a batch that ends while
+    /// it holds no snapshot keeps them until the next refresh.
+    pub(crate) fn start_bound<F>(
+        config: watch::Receiver<Option<Vec<HealthTarget>>>,
+        authority: Authority,
+        probe: F,
+    ) -> Self
+    where
+        F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> + Send + Sync + 'static,
+    {
+        Self::launch(config, Some(authority), probe)
+    }
+
+    fn launch<F>(
+        mut config: watch::Receiver<Option<Vec<HealthTarget>>>,
+        authority: Option<Authority>,
+        probe: F,
+    ) -> Self
     where
         F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> + Send + Sync + 'static,
     {
@@ -127,7 +159,7 @@ impl EndpointHealth {
             .collect();
         let (snapshot, rows) = watch::channel(pending);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(run(config, targets, snapshot, probe, stopped));
+        let task = tokio::spawn(run(config, authority, targets, snapshot, probe, stopped));
         Self {
             rows,
             task,
@@ -161,6 +193,7 @@ impl Drop for EndpointHealth {
 
 async fn run<F>(
     mut config: watch::Receiver<Option<Vec<HealthTarget>>>,
+    mut authority: Option<Authority>,
     mut targets: Vec<HealthTarget>,
     snapshot: watch::Sender<Vec<HealthRow>>,
     probe: F,
@@ -185,6 +218,10 @@ async fn run<F>(
             () = sleep_until(due) => {}
         }
 
+        // Mark the authority's snapshot seen before any probe of this batch starts.
+        if let Some(authority) = authority.as_mut() {
+            authority.borrow_and_update();
+        }
         let mut jobs = JoinSet::new();
         let mut stale = false;
         let ended = {
@@ -206,7 +243,13 @@ async fn run<F>(
                         // a concurrent writer cannot slip in after the final check.
                         let latest = config.borrow_and_update();
                         stale |= update_targets(latest.as_deref(), &mut targets, &snapshot);
-                        if !stale {
+                        // The authority's guard is held through publication as well, so its
+                        // publisher cannot slip in after this check.
+                        let current = authority.as_ref().map(watch::Receiver::borrow);
+                        stale |= current.as_ref().is_some_and(watch::Ref::has_changed);
+                        // Probes under a cleared authority have none, so their rows replace nothing.
+                        let cleared = current.as_ref().is_some_and(|current| current.is_none());
+                        if !stale && !cleared {
                             snapshot.send_replace(rows);
                         }
                         break false;
