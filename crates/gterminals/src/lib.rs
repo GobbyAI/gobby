@@ -13,6 +13,7 @@
 //! `RouteFamily` is defined in gcore (`gobby_core::route_family`); this crate
 //! exports the family identity as constants for gdaemon's routing table to use.
 
+pub mod composer_ledger;
 pub mod control;
 pub mod family;
 pub mod frames;

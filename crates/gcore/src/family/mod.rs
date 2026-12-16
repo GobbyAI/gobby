@@ -72,7 +72,8 @@ impl Extensions {
         Arc::make_mut(&mut self.values).insert(TypeId::of::<T>(), value);
     }
 
-    fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    /// The stored value of type `T`, if any. A composer reads here what serve inserted.
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let value = Arc::clone(self.values.get(&TypeId::of::<T>())?);
         value.downcast::<T>().ok()
     }

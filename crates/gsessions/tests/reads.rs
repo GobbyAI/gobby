@@ -84,10 +84,6 @@ impl AgentsRead for ListFixture {
         })
     }
 
-    fn session_run_parent(&self, _: Uuid) -> OwnerRead<'_, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn session_worktrees<'a>(
         &'a self,
         ids: &'a [Uuid],

@@ -226,8 +226,6 @@ pub struct Worktree {
 pub trait AgentsRead: Send + Sync {
     fn active_run_sessions<'a>(&'a self, session_ids: &'a [Uuid]) -> Read<'a, Vec<Uuid>>;
 
-    fn session_run_parent(&self, run_id: Uuid) -> Read<'_, Option<Uuid>>;
-
     fn session_worktrees<'a>(
         &'a self,
         session_ids: &'a [Uuid],

@@ -13,6 +13,12 @@ use uuid::Uuid;
 
 use super::{WriteError, column, task_json};
 
+mod escalation;
+
+pub(crate) use escalation::{
+    EscalationOutcome, ParentNotice, TaskEscalation, de_escalate_claimed, escalate_claimed,
+};
+
 /// How the claim treats a current owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimMode<'a> {
@@ -628,7 +634,7 @@ pub(crate) async fn reopen_claimed(
     let task_id = reopen.task_id.to_string();
     let reopened = pool
         .transaction(None, async |tx| {
-            tx.acquire_lock(&ClaimedReopen).await?;
+            tx.acquire_lock(&ClaimedTransition).await?;
             let Some(row) = tx
                 .query_opt(
                     "SELECT claimed_by_session_id, seq_num FROM tasks
@@ -697,23 +703,25 @@ pub(crate) async fn reopen_claimed(
     }
 }
 
-/// Serializes [`reopen_claimed`] transactions, taken before any other lock, so a waiter holds
-/// nothing. A caller with no variables row has its grant held by a table SHARE lock
-/// (`local_claim_role`), and the reopen's release then writes that table; two reopens holding
-/// SHARE at once would deadlock on that upgrade. A link takes the same SHARE lock but never
-/// writes the table, so it never upgrades.
+/// Serializes the claim-authority transitions ([`reopen_claimed`], [`escalate_claimed`] and
+/// [`de_escalate_claimed`]), taken before any other lock, so a waiter holds nothing. A caller
+/// with no variables row has its grant held by a table SHARE lock (`local_claim_role`), and a
+/// reopen's or escalation's release then writes that table; two such transitions holding SHARE
+/// at once would deadlock on that upgrade. A link or a de-escalation takes the same SHARE lock
+/// but never writes the table, so it never upgrades; a de-escalation takes this lock anyway so
+/// the three transitions share one lock order.
 /// The absent row cannot be held by the session's advisory lock instead, because not every first
 /// insert takes it (src/gobby/sessions/handoff.py:429-469 inserts under the sessions row lock).
-struct ClaimedReopen;
+struct ClaimedTransition;
 
-impl LockTarget for ClaimedReopen {
-    /// Below every other target, so it is always the first a reopen takes.
+impl LockTarget for ClaimedTransition {
+    /// Below every other target, so it is always the first a transition takes.
     fn priority(&self) -> i32 {
         100
     }
 
     fn keys(&self) -> Vec<String> {
-        vec!["task_claimed_reopen".to_owned()]
+        vec!["task_claimed_transition".to_owned()]
     }
 }
 

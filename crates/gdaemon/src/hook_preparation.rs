@@ -3,6 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_agents::activation::ActivationOutcome;
+use gobby_agents::session_start_activation::{
+    VerifiedSessionStartActivation, reconcile_session_start_activation,
+};
 use gobby_core::{
     hook_ledger::EpochScope,
     postgres_pool::{Pool, TransactionError},
@@ -38,10 +42,64 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
+
+/// Dormant activation binding for verified local SessionStart definitions.
+pub struct SessionStartDefinitionActivation {
+    pool: Arc<Pool>,
+    workspace: AgentWorkspaceBinding,
+    hub_machine: Uuid,
+}
+
+impl SessionStartDefinitionActivation {
+    pub fn new(pool: Arc<Pool>, workspace: AgentWorkspaceBinding, hub_machine: Uuid) -> Self {
+        Self {
+            pool,
+            workspace,
+            hub_machine,
+        }
+    }
+}
+
+impl SessionActivation for SessionStartDefinitionActivation {
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+        hook_scope: Option<EpochScope>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if (event.event_type, hook_scope)
+                != (HookEventType::SessionStart, Some(EpochScope::Local))
+            {
+                return Ok(());
+            }
+            let input = VerifiedSessionStartActivation {
+                session_id,
+                project_id: project,
+                machine_id: self.hub_machine,
+                source: event.source,
+            };
+            let outcome = reconcile_session_start_activation(&self.pool, &self.workspace, input)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(?error, "SessionStart definition activation failed");
+                    DriverError::SeamUnavailable
+                })?;
+            // The owner has completed any authorized writes. The rule pass has no
+            // definition fallback to apply for a held or unbound session here.
+            if let Some(ActivationOutcome::Held { status, .. }) = outcome {
+                tracing::debug!(status, "SessionStart definition activation held");
+            }
+            Ok(())
+        })
+    }
+}
 
 /// Dormant activation binding for the SessionStart transcript recheck.
 pub struct SessionStartTranscriptActivation {
@@ -179,6 +237,36 @@ impl<'a> HookPreparationOwner<'a> {
             })
             .await
             .map_err(|_| DispatchError::SeamUnavailable)
+    }
+
+    pub(crate) async fn record_machine_ingress(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let machine = scope.machine().unwrap_or(self.hub_machine);
+        let field = |aliases: &[&str]| {
+            aliases.iter().find_map(|key| {
+                event
+                    .data
+                    .get(*key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+        };
+        let metadata = gobby_sessions::register::MachineIngressMetadata {
+            hostname: field(&["hostname", "host_name", "host"]),
+            os: field(&["os", "platform", "operating_system"]),
+            label: field(&["machine_label", "machineLabel"]),
+            tailscale_name: field(&["tailscale_name", "tailscaleName"]),
+        };
+        if let Err(error) =
+            gobby_sessions::register::refresh_machine_ingress(self.pool, machine, metadata).await
+        {
+            tracing::debug!(%machine, %error, "Could not refresh machine from hook ingress");
+        }
+        Ok(None)
     }
 
     pub(crate) async fn settle_receipts(

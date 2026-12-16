@@ -2,19 +2,32 @@
 //! dormancy and placement of the sessions family's native periodic steps.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::registry::{activation_plan, selectable};
+use gobby_daemon::hook_activation_reconcile::{TerminalPickup, TerminalPickupBackfill};
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use gobby_daemon::periodic::{SegmentSpec, steps};
-use gobby_daemon::sessions_ports::{PoolMemoryRead, PoolPipelinesRead, PoolSkillsRead};
-use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope, SkillsRead};
+use gobby_daemon::sessions_ports::{
+    CheckoutCommitCountRead, PoolMemoryRead, PoolPipelinesRead, PoolSessionVariablesRead,
+    PoolSkillsRead, PoolTerminalPickup, PoolVariableDefaultsRead,
+};
+use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::owner::CommitCountRead;
+use gobby_sessions::ports::{
+    MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead, VariableDefaultsRead,
+};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::fixture_database::migrated_database;
@@ -28,6 +41,8 @@ const SECOND: &str = "84000000-0000-4000-8000-000000000002";
 const INACTIVE: &str = "84000000-0000-4000-8000-000000000003";
 const FOREIGN: &str = "84000000-0000-4000-8000-000000000004";
 const EMPTY: &str = "84000000-0000-4000-8000-000000000005";
+const OTHER_MACHINE: &str = "83000000-0000-4000-8000-000000000002";
+const REMOTE: &str = "84000000-0000-4000-8000-000000000006";
 
 #[test]
 fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
@@ -136,6 +151,393 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
             vec![2, 2, 0, 1, 1, 0, 0],
             vec![first, second],
             vec![]
+        )
+    );
+    Ok(())
+}
+
+/// One repository serves every project's primary checkout on `MACHINE` and none elsewhere.
+struct RepositoryCheckouts(PathBuf);
+
+impl CheckoutRead for RepositoryCheckouts {
+    fn isolated_workspace(
+        &self,
+        _: CheckoutSession,
+        _: ProjectScope,
+    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn primary_checkout(
+        &self,
+        _: Uuid,
+        machine_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<PathBuf>, DomainError>> {
+        let local = machine_id.to_string() == MACHINE;
+        Box::pin(async move { Ok(local.then(|| self.0.clone())) })
+    }
+}
+
+/// Git in `repo` dated `date`, without the machine's Git configuration.
+fn git(repo: &Path, args: &[&str], date: &str) -> anyhow::Result<()> {
+    let output = Command::new("git")
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .current_dir(repo)
+        .args([
+            "-c",
+            "user.name=Sessions Ports",
+            "-c",
+            "user.email=ports@example.test",
+        ])
+        .args(["-c", "commit.gpgSign=false"])
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn sessions_ports_read_variables_and_commit_counts() -> anyhow::Result<()> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    {
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.batch_execute(&format!(
+            r#"
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{USER}', 'sessions-ports@example.test', 'Synthetic', 'synthetic');
+            INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{MACHINE}', 'sessions-ports', '{USER}'),
+                   ('{OTHER_MACHINE}', 'sessions-ports-other', '{USER}');
+            INSERT INTO projects (id, name)
+            VALUES ('{HOME}', 'ports-home'), ('{AWAY}', 'ports-away');
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                  created_at, updated_at)
+            SELECT row_id::uuid, row_id, machine_id::uuid, 'claude', project_id::uuid, seq,
+                   '2026-11-01T18:10:00Z', '2026-11-01T18:20:00Z'
+            FROM (VALUES ('{FIRST}', '{MACHINE}', '{HOME}', 1),
+                         ('{SECOND}', '{MACHINE}', '{HOME}', 2),
+                         ('{FOREIGN}', '{MACHINE}', '{AWAY}', 1),
+                         ('{REMOTE}', '{OTHER_MACHINE}', '{HOME}', 3))
+                 AS rows(row_id, machine_id, project_id, seq);
+
+            INSERT INTO session_variable_defaults
+                (id, project_id, name, default_value, enabled, deleted_at)
+            SELECT gen_random_uuid(), project_id::uuid, name, value::jsonb, enabled, deleted_at
+            FROM (VALUES (NULL::text, 'synthetic_shared', '"global"', TRUE, NULL::timestamptz),
+                         ('{HOME}', 'synthetic_shared', '"home"', TRUE, NULL),
+                         (NULL, 'synthetic_global', '1', TRUE, NULL),
+                         (NULL, 'synthetic_listed', '"[1, 2]"', TRUE, NULL),
+                         (NULL, 'synthetic_unset', NULL, TRUE, NULL),
+                         ('{AWAY}', 'synthetic_away', 'true', TRUE, NULL),
+                         (NULL, 'synthetic_disabled', '2', FALSE, NULL),
+                         (NULL, 'synthetic_deleted', '3', TRUE, now()))
+                 AS rows(project_id, name, value, enabled, deleted_at);
+
+            INSERT INTO session_variables (session_id, variables)
+            VALUES ('{FIRST}', '{{"synthetic_shared": "stored", "synthetic_stored": [true]}}'),
+                   ('{SECOND}', '["not", "an", "object"]');
+        "#
+        ))?;
+    }
+
+    // The commits before and after the session's window fall outside it; the two inside count.
+    let repo = tempfile::tempdir()?;
+    git(repo.path(), &["init", "-q"], "2026-11-01T18:00:00Z")?;
+    for minute in ["00", "12", "18", "30"] {
+        let date = format!("2026-11-01T18:{minute}:00Z");
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-qm", minute],
+            &date,
+        )?;
+    }
+
+    let settings = || PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-sessions-ports".into(),
+        acquire_timeout: Duration::from_secs(1),
+    };
+    let pool = Arc::new(Pool::build(database.url(), settings())?);
+    let (hub, _) = url.rsplit_once('/').expect("the hub URL names a database");
+    let absent = Arc::new(Pool::build(
+        &format!("{hub}/gobby_sessions_ports_absent"),
+        settings(),
+    )?);
+    let ids = [FIRST, SECOND, FOREIGN, REMOTE].map(|id| Uuid::parse_str(id).expect("fixture id"));
+    let home = ProjectScope::Confined(Uuid::parse_str(HOME)?);
+    let away = ProjectScope::Confined(Uuid::parse_str(AWAY)?);
+    let commits = CheckoutCommitCountRead {
+        serving_machine: Uuid::parse_str(MACHINE)?,
+        checkouts: Arc::new(RepositoryCheckouts(repo.path().to_path_buf())),
+    };
+
+    let actual = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let rows = pool
+                .transaction(None, async |tx| {
+                    session_rows(tx, SessionSelector::SessionIds(&ids), RowLock::None).await
+                })
+                .await?;
+            let row = |id: Uuid| rows.iter().find(|row| row.id == id).expect("seeded row");
+            let [first, second, foreign, remote] = ids.map(row);
+            let defaults = PoolVariableDefaultsRead(Arc::clone(&pool));
+            let stored = PoolSessionVariablesRead(Arc::clone(&pool));
+            let variables = [
+                defaults.defaults(first).await?,
+                defaults.defaults(foreign).await?,
+                stored.stored_variables(first.id).await?,
+                stored.stored_variables(second.id).await?,
+                stored.stored_variables(foreign.id).await?,
+            ];
+            // Python reads no variables when its hub cannot answer; the detail read
+            // fails only on an Internal class, so an unreachable hub is Unavailable.
+            let unreachable = [
+                PoolVariableDefaultsRead(Arc::clone(&absent))
+                    .defaults(first)
+                    .await
+                    .map_err(|error| error.class()),
+                PoolSessionVariablesRead(absent)
+                    .stored_variables(first.id)
+                    .await
+                    .map_err(|error| error.class()),
+            ];
+            let counts = [
+                commits
+                    .commit_count(first, ProjectScope::Unconfined)
+                    .await?,
+                commits.commit_count(first, home).await?,
+                commits.commit_count(first, away).await?,
+                commits
+                    .commit_count(foreign, ProjectScope::Unconfined)
+                    .await?,
+                commits.commit_count(foreign, home).await?,
+                commits
+                    .commit_count(remote, ProjectScope::Unconfined)
+                    .await?,
+            ];
+            anyhow::Ok((variables, unreachable, counts))
+        });
+    database.teardown()?;
+
+    let (variables, unreachable, counts) = actual?;
+    let variables = variables.map(Value::Object);
+    assert_eq!(
+        (variables, unreachable, counts),
+        (
+            [
+                json!({"synthetic_global": 1, "synthetic_listed": [1, 2],
+                       "synthetic_shared": "home", "synthetic_unset": null}),
+                json!({"synthetic_away": true, "synthetic_global": 1, "synthetic_listed": [1, 2],
+                       "synthetic_shared": "global", "synthetic_unset": null}),
+                json!({"synthetic_shared": "stored", "synthetic_stored": [true]}),
+                json!({}),
+                json!({}),
+            ],
+            [
+                Err(DomainErrorClass::Unavailable),
+                Err(DomainErrorClass::Unavailable)
+            ],
+            [2, 2, 0, 2, 0, 0],
+        )
+    );
+    Ok(())
+}
+
+const BLANK: &str = "85000000-0000-4000-8000-000000000001";
+const EMPTY_TEXT: &str = "85000000-0000-4000-8000-000000000002";
+const PARTIAL: &str = "85000000-0000-4000-8000-000000000003";
+const FULL: &str = "85000000-0000-4000-8000-000000000004";
+const EXPIRED: &str = "85000000-0000-4000-8000-000000000005";
+const DELETED: &str = "85000000-0000-4000-8000-000000000006";
+const SCOPED: &str = "85000000-0000-4000-8000-000000000007";
+const MISSING: &str = "85000000-0000-4000-8000-000000000008";
+const RUN: &str = "86000000-0000-4000-8000-000000000001";
+const OTHER_RUN: &str = "86000000-0000-4000-8000-000000000002";
+
+/// A session's pickup columns, and whether its `updated_at` moved past the seeded time.
+type PickupRow = (Option<String>, Option<Uuid>, Option<String>, bool);
+
+#[test]
+fn sessions_ports_backfill_terminal_pickup() -> anyhow::Result<()> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    {
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.batch_execute(&format!(
+            r#"
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{USER}', 'sessions-pickup@example.test', 'Synthetic', 'synthetic');
+            INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{MACHINE}', 'sessions-pickup', '{USER}'),
+                   ('{OTHER_MACHINE}', 'sessions-pickup-other', '{USER}');
+            INSERT INTO projects (id, name)
+            VALUES ('{HOME}', 'pickup-home'), ('{AWAY}', 'pickup-away');
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                  status, workflow_name, original_prompt,
+                                  created_at, updated_at)
+            SELECT row_id::uuid, row_id, '{MACHINE}', 'claude', '{HOME}', seq,
+                   status, workflow_name, original_prompt,
+                   '2026-11-01T18:10:00Z', '2026-11-01T18:20:00Z'
+            FROM (VALUES ('{BLANK}', 1, 'active', NULL, NULL),
+                         ('{EMPTY_TEXT}', 2, NULL, '', ''),
+                         ('{PARTIAL}', 3, 'paused', 'synthetic-kept', NULL),
+                         ('{FULL}', 4, 'active', 'synthetic-kept', 'synthetic kept prompt'),
+                         ('{EXPIRED}', 5, 'expired', NULL, NULL),
+                         ('{DELETED}', 6, 'deleted', NULL, NULL),
+                         ('{SCOPED}', 7, 'active', NULL, NULL))
+                 AS rows(row_id, seq, status, workflow_name, original_prompt);
+            INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status)
+            VALUES ('{RUN}', '{MACHINE}', '{BLANK}', 'claude', 'synthetic', 'running'),
+                   ('{OTHER_RUN}', '{MACHINE}', '{BLANK}', 'claude', 'synthetic', 'running');
+            UPDATE sessions SET agent_run_id = '{OTHER_RUN}', updated_at = '2026-11-01T18:20:00Z'
+            WHERE id IN ('{PARTIAL}', '{FULL}');
+        "#
+        ))?;
+    }
+
+    let settings = || PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-sessions-pickup".into(),
+        acquire_timeout: Duration::from_secs(1),
+    };
+    let pool = Arc::new(Pool::build(database.url(), settings())?);
+    let (hub, _) = url.rsplit_once('/').expect("the hub URL names a database");
+    let absent = Arc::new(Pool::build(
+        &format!("{hub}/gobby_sessions_pickup_absent"),
+        settings(),
+    )?);
+    let id = |id: &str| Uuid::parse_str(id).expect("fixture id");
+    let (machine, other_machine) = (id(MACHINE), id(OTHER_MACHINE));
+    let (home, away) = (id(HOME), id(AWAY));
+    let pickup = || TerminalPickup {
+        workflow_name: Some("synthetic-picked".into()),
+        agent_run_id: id(RUN),
+        original_prompt: Some("synthetic picked prompt".into()),
+    };
+
+    let actual = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let owner = PoolTerminalPickup(Arc::clone(&pool));
+            let mut controls = Vec::new();
+            for (machine, project, session) in [
+                (machine, home, FULL),
+                (machine, home, EXPIRED),
+                (machine, home, DELETED),
+                (other_machine, home, SCOPED),
+                (machine, away, SCOPED),
+                (machine, home, MISSING),
+            ] {
+                controls.push(
+                    owner
+                        .backfill(machine, project, id(session), pickup())
+                        .await?,
+                );
+            }
+            let mut fills = Vec::new();
+            for session in [BLANK, EMPTY_TEXT, PARTIAL] {
+                fills.push(owner.backfill(machine, home, id(session), pickup()).await?);
+            }
+            let unreachable = PoolTerminalPickup(absent)
+                .backfill(machine, home, id(BLANK), pickup())
+                .await
+                .map_err(|error| error.class());
+            let ids = [BLANK, EMPTY_TEXT, PARTIAL, FULL, EXPIRED, DELETED, SCOPED].map(id);
+            let rows = pool
+                .transaction(None, async |tx| {
+                    let mut rows = BTreeMap::new();
+                    for row in tx
+                        .query(
+                            "SELECT id, workflow_name, agent_run_id, original_prompt,
+                                    updated_at > '2026-11-01T18:20:00Z'
+                             FROM sessions WHERE id = ANY($1)",
+                            &[&ids.as_slice()],
+                        )
+                        .await?
+                    {
+                        let id: Uuid = row.try_get(0)?;
+                        let picked: PickupRow = (
+                            row.try_get(1)?,
+                            row.try_get(2)?,
+                            row.try_get(3)?,
+                            row.try_get(4)?,
+                        );
+                        rows.insert(id, picked);
+                    }
+                    Ok::<_, TransactionError>(rows)
+                })
+                .await?;
+            anyhow::Ok((controls, fills, unreachable, rows))
+        });
+    database.teardown()?;
+
+    let (controls, fills, unreachable, rows) = actual?;
+    let row = |session: &str| rows.get(&id(session)).cloned().expect("seeded row");
+    let text = |value: &str| Some(value.to_owned());
+    let untouched = (None, None, None, false);
+
+    // Controls: an already-full row, a terminal row, a row outside the admitted machine or
+    // project, and an absent row each answer false and keep the row and its updated_at.
+    assert_eq!(
+        (controls, [FULL, EXPIRED, DELETED, SCOPED].map(row)),
+        (
+            vec![false; 6],
+            [
+                (
+                    text("synthetic-kept"),
+                    Some(id(OTHER_RUN)),
+                    text("synthetic kept prompt"),
+                    false
+                ),
+                untouched.clone(),
+                untouched.clone(),
+                untouched,
+            ],
+        )
+    );
+    // Fills: each empty column (NULL or '') takes the run's value, a filled column keeps its
+    // own, and updated_at moves only with the change. An unreachable hub is an error, never
+    // a silent no-change.
+    assert_eq!(
+        (unreachable, fills, [BLANK, EMPTY_TEXT, PARTIAL].map(row)),
+        (
+            Err(DomainErrorClass::Internal),
+            vec![true; 3],
+            [
+                (
+                    text("synthetic-picked"),
+                    Some(id(RUN)),
+                    text("synthetic picked prompt"),
+                    true
+                ),
+                (
+                    text("synthetic-picked"),
+                    Some(id(RUN)),
+                    text("synthetic picked prompt"),
+                    true
+                ),
+                (
+                    text("synthetic-kept"),
+                    Some(id(OTHER_RUN)),
+                    text("synthetic picked prompt"),
+                    true
+                ),
+            ],
         )
     );
     Ok(())

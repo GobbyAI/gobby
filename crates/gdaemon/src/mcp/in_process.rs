@@ -57,13 +57,25 @@ enum Outbound {
 }
 
 /// A carrier's hold on its receipt.
-struct Lease(Weak<Receipt>, Option<ToolScope>);
+/// Carries invocation identity and, for a restriction, the exact canonical call it governs.
+struct Lease(Weak<Receipt>, Option<CanonicalCall>);
 
-#[cfg(test)]
-fn dispatch_tool_scope(authority: &DispatchAuthority) -> Option<ToolScope> {
+/// Reads the restriction for the admitted session, project and final normalized call.
+/// The dispatch must retain its `BoundDispatch` through the authorized use.
+pub fn dispatch_tool_scope(
+    authority: &DispatchAuthority,
+    session_id: &str,
+    project_id: &str,
+    call: &CanonicalCall,
+) -> Option<ToolScope> {
     let lease = authority.receipt::<Lease>()?;
     let receipt = lease.0.upgrade()?;
-    lease.1.filter(|_| !receipt.ended.load(Ordering::Acquire))
+    (lease.1.as_ref() == Some(call)
+        && receipt.session_id.as_deref() == Some(session_id)
+        && receipt.project_id.as_deref() == Some(project_id)
+        && receipt.dispatch_project_id.as_deref() == Some(project_id)
+        && !receipt.ended.load(Ordering::Acquire))
+    .then_some(ToolScope::Restrict)
 }
 
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
@@ -132,9 +144,9 @@ pub(super) async fn bind_native_dispatch(
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }
-        if let Some(tool_scope) = tool_scope {
+        if tool_scope == Some(ToolScope::Restrict) {
             bound.authority =
-                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(tool_scope)));
+                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(call.clone())));
         }
     }
     Ok(Some(bound))
