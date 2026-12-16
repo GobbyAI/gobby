@@ -467,3 +467,41 @@ async fn confined_status_public_post_refused() {
     );
     assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
 }
+
+#[tokio::test]
+async fn transcribe_refuses_stale_revision_before_provider_call() {
+    let (seen, mut calls) = unbounded_channel();
+    let provider = listen(audio_provider_router(seen, StatusCode::OK)).await;
+    let epoch = voice_config(64, provider.address);
+    let mut next_epoch = epoch.clone();
+    next_epoch.revision += 1;
+    let fixture = voice_http_fixture(Some(bound_status()), epoch, |state| state).await;
+    let publisher = Arc::clone(&fixture.config_publisher);
+    let grant = status_grant(AiCapability::Daemon {});
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        assert!(
+            publisher
+                .reload(|| async { Ok::<_, std::convert::Infallible>(next_epoch) })
+                .await
+                .expect("fixture publishes a newer revision during upload")
+        );
+        to_bytes(multipart(Some(b"fixture audio"), &[]), 4096).await
+    }));
+    let reply = fixture
+        .send(
+            Request::post(TRANSCRIBE).header(CONTENT_TYPE, MULTIPART),
+            body,
+            Some(&fixture.key),
+            Some(&grant),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status_json(reply).await["text"], json!(""));
+    assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
+
+    let retried = transcribe(&fixture, &grant, Some(b"fixture audio")).await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    calls
+        .try_recv()
+        .expect("fresh revision reaches the provider");
+}
