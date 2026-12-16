@@ -257,22 +257,22 @@ fn the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() {
 }
 
 #[test]
-fn third_and_fourth_test_hub_ports_are_admitted() {
-    let admitted = [60894, 60895].map(|port| {
+fn new_test_hub_ports_are_admitted() {
+    let admitted = [60894, 60895, 60896, 60897].map(|port| {
         let url = test_hub_url_on(port);
         check_test_hub(Some(&url), &|_| None, None).is_ok()
     });
-    assert_eq!(admitted, [true, true]);
+    assert_eq!(admitted, [true; 4]);
 }
 
 #[test]
 fn adjacent_ports_are_refused_with_the_test_hub_range() {
-    for port in [60891, 60896] {
+    for port in [60891, 60898] {
         let refused = check_test_hub(Some(&test_hub_url_on(port)), &|_| None, None)
             .expect_err("a port outside the test hub range");
         assert_eq!(
             (refused.rule, refused.detail.as_str()),
-            ("R3", "DATABASE_URL must use a port from 60892 to 60895"),
+            ("R3", "DATABASE_URL must use a port from 60892 to 60897"),
             "port {port}"
         );
     }

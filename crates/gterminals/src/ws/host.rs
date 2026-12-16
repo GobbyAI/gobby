@@ -140,13 +140,21 @@ impl HostAttach {
             .await
             .map_err(|_| failed)?;
         let host_terminal_id = locator.host_terminal_id.as_deref().unwrap_or_default();
-        client
-            .send(&ClientMessage::AttachTerminal {
+        let attach = if locator
+            .capabilities
+            .iter()
+            .any(|capability| capability == "proxy_attachment_counts")
+        {
+            ClientMessage::AttachProxyTerminal {
+                host_terminal_id: host_terminal_id.to_owned(),
+            }
+        } else {
+            ClientMessage::AttachTerminal {
                 host_terminal_id: host_terminal_id.to_owned(),
                 reservation_id: None,
-            })
-            .await
-            .map_err(|_| failed)?;
+            }
+        };
+        client.send(&attach).await.map_err(|_| failed)?;
         match client.recv().await.map_err(|_| failed)? {
             ServerMessage::Attached {
                 host_terminal_id: acknowledged,

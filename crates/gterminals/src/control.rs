@@ -47,7 +47,7 @@ pub enum ControlError {
     Closed,
     #[error(transparent)]
     Event(#[from] EventError),
-    /// The request never completed on the wire, so the host never ran it and a retry cannot repeat it.
+    /// The transport accepted zero bytes of the request.
     #[error("control request was not sent: {0}")]
     NotSent(std::io::Error),
     #[error(transparent)]
@@ -795,10 +795,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         if line.len() > MAX_CONTROL_LINE {
             return Err(ControlError::RequestTooLarge);
         }
-        self.stream
-            .write_all(&line)
-            .await
-            .map_err(ControlError::NotSent)?;
+        // write_all_buf advances the slice after each successful write, even if a later write fails.
+        let mut remaining = line.as_slice();
+        if let Err(error) = self.stream.write_all_buf(&mut remaining).await {
+            return Err(if remaining.len() == line.len() {
+                ControlError::NotSent(error)
+            } else {
+                ControlError::Io(error)
+            });
+        }
         self.stream.flush().await?;
         loop {
             let reply = self.read_line().await?;

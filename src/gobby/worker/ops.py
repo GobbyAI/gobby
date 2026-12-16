@@ -466,6 +466,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"sender_id": Str(), "recipient_ids": StrArray()},
     ),
     DomainOp(
+        name="evaluate_closure_policy",
+        func="gobby.worker.closure_ops:evaluate_closure_policy",
+        params={"snapshot": JsonObject(), "agent": JsonObject(), "rules": Anything()},
+    ),
+    DomainOp(
         name="capture_terminal",
         func="gobby.worker.terminal_ops:capture_terminal",
         params={"terminal_id": Str(), "lines": Int()},
