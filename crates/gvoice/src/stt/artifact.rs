@@ -41,6 +41,11 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     Ok(file)
 }
 
+/// Hold an existing private cache directory for confined artifact opens.
+pub fn hold_artifact_cache(_path: &Path) -> io::Result<HeldFolder> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Open a regular artifact entry below a held, trusted cache directory.
 ///
 /// Supply a cache directory whose ownership and permissions are already trusted.
