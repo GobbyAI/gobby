@@ -4,7 +4,9 @@
 //! override it answers the message list from the hub pool; every other row stays with Python
 //! until its route lands.
 
+pub mod adapter;
 pub mod family;
 mod http;
 pub mod model;
+mod query;
 pub mod store;

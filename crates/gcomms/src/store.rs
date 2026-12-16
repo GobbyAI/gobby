@@ -30,20 +30,67 @@ impl Default for MessageQuery {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// The read has no native implementation yet; the route keeps Python's answer.
-    #[error("communications message reads are not bound")]
-    Unbound,
     #[error(transparent)]
     Pool(#[from] PoolError),
     #[error("could not read communications messages")]
     Read(#[from] tokio_postgres::Error),
+    /// A stored direction outside `comms_messages_direction_check`.
+    #[error("a communications message has an unknown direction")]
+    Direction,
 }
+
+/// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
+/// applies only when given, newest first, then the page.
+const LIST_MESSAGES: &str = "\
+SELECT id, channel_id, identity_id, direction, content, content_type, platform_message_id, \
+       platform_thread_id, session_id, status, error, metadata_json, created_at \
+FROM comms_messages \
+WHERE ($1::uuid IS NULL OR channel_id = $1) \
+  AND ($2::uuid IS NULL OR session_id = $2) \
+  AND ($3::text IS NULL OR direction = $3) \
+ORDER BY created_at DESC LIMIT $4 OFFSET $5";
 
 /// The messages `query` selects, newest first (`storage/communications.py:551`).
 pub async fn list_messages(
     pool: &Pool,
     query: &MessageQuery,
 ) -> Result<Vec<CommsMessage>, StoreError> {
-    let _ = (pool, query);
-    Err(StoreError::Unbound)
+    let client = pool.get().await?;
+    let direction = query.direction.map(Direction::as_str);
+    let rows = client
+        .query(
+            LIST_MESSAGES,
+            &[
+                &query.channel_id,
+                &query.session_id,
+                &direction,
+                &query.limit,
+                &query.offset,
+            ],
+        )
+        .await?;
+    rows.iter().map(message).collect()
+}
+
+fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+    let direction = match row.try_get::<_, &str>("direction")? {
+        "inbound" => Direction::Inbound,
+        "outbound" => Direction::Outbound,
+        _ => return Err(StoreError::Direction),
+    };
+    Ok(CommsMessage {
+        id: row.try_get("id")?,
+        channel_id: row.try_get("channel_id")?,
+        direction,
+        content: row.try_get("content")?,
+        created_at: row.try_get("created_at")?,
+        identity_id: row.try_get("identity_id")?,
+        content_type: row.try_get("content_type")?,
+        platform_message_id: row.try_get("platform_message_id")?,
+        platform_thread_id: row.try_get("platform_thread_id")?,
+        session_id: row.try_get("session_id")?,
+        status: row.try_get("status")?,
+        error: row.try_get("error")?,
+        metadata_json: row.try_get("metadata_json")?,
+    })
 }

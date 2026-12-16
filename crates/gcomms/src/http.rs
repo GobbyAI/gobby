@@ -9,9 +9,14 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Response, StatusCode};
 use axum::routing::get;
 use gobby_core::admission::{self, Admission, Caller, Refusal};
+use gobby_core::domain_error::http::python;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use serde_json::{Value, json};
 
 use crate::family::CommsFamily;
+use crate::model::CommsMessage;
+use crate::query::read_query;
+use crate::store::{self, StoreError};
 
 pub(crate) const MESSAGES: &str = "/api/comms/messages";
 
@@ -25,13 +30,35 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(family: CommsFamily) -> R
     )
 }
 
+/// `GET /api/comms/messages` (`src/gobby/servers/routes/communications.py:271-291`): the
+/// messages the filters select, newest first, each in Python's `asdict` shape. FastAPI
+/// validates the query before the handler runs, so a refused parameter answers 422 even
+/// when the hub is out.
 async fn list_messages(family: &CommsFamily, request: Request) -> Response<Body> {
     let (parts, _) = request.into_parts();
     if let Err(refusal) = admit(&parts) {
         return refusal.into_response();
     }
-    let _ = family;
-    unbound()
+    let query = match read_query(parts.uri.query()) {
+        Ok(query) => query,
+        Err(errors) => {
+            return json_response(StatusCode::UNPROCESSABLE_ENTITY, &json!({"detail": errors}));
+        }
+    };
+    let Some(pool) = family.pool() else {
+        return python_error(python::hub_unavailable());
+    };
+    match store::list_messages(pool, &query).await {
+        Ok(messages) => json_response(
+            StatusCode::OK,
+            &Value::Array(messages.iter().map(python_row).collect()),
+        ),
+        Err(StoreError::Pool(_)) => python_error(python::hub_unavailable()),
+        Err(_) => python_error(python::internal_500(&DomainError::new(
+            DomainErrorClass::Internal,
+            "communications.list_messages",
+        ))),
+    }
 }
 
 /// Admits the request's verified caller on the message list, or returns the answer that
@@ -66,12 +93,32 @@ fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
     }
 }
 
-/// The typed answer of a row whose native read is not bound yet.
-fn unbound() -> Response<Body> {
-    json_response(
-        StatusCode::NOT_IMPLEMENTED,
-        &json!({"status": "error", "message": "communications message reads are not bound"}),
-    )
+/// One message as FastAPI encodes Python's `asdict`: ids as strings and `created_at` as
+/// `datetime.isoformat()`, which writes no fraction when the microsecond is 0.
+fn python_row(message: &CommsMessage) -> Value {
+    json!({
+        "id": message.id.to_string(),
+        "channel_id": message.channel_id.to_string(),
+        "direction": message.direction.as_str(),
+        "content": message.content,
+        "created_at": message
+            .created_at
+            .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
+            .to_string()
+            .replacen(".000000+", "+", 1),
+        "identity_id": message.identity_id.map(|id| id.to_string()),
+        "content_type": message.content_type,
+        "platform_message_id": message.platform_message_id,
+        "platform_thread_id": message.platform_thread_id,
+        "session_id": message.session_id.map(|id| id.to_string()),
+        "status": message.status,
+        "error": message.error,
+        "metadata_json": message.metadata_json,
+    })
+}
+
+fn python_error((status, body): (StatusCode, Value)) -> Response<Body> {
+    json_response(status, &body)
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
