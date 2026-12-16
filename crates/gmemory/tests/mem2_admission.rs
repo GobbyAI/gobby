@@ -103,7 +103,7 @@ fn serving_pool(db: &RunDatabase) -> Arc<Pool> {
             db.url(),
             PoolSettings {
                 max_size: 4,
-                application_name: "gobby-memory-admission-test".into(),
+                application_name: "gobby-gdaemon-memory-admission-test".into(),
                 acquire_timeout: Duration::from_secs(2),
             },
         )
@@ -860,7 +860,8 @@ mod internal_errors_are_safe_and_waived {
             "CREATE FUNCTION fixture_memory_select_error() RETURNS boolean LANGUAGE plpgsql AS $$
              BEGIN RAISE EXCEPTION '{sentinel}'; END; $$;
              ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY fixture_memory_select_error ON {table} FOR SELECT
+             CREATE POLICY fixture_memory_select ON {table} FOR SELECT USING (true);
+             CREATE POLICY fixture_memory_select_error ON {table} AS RESTRICTIVE FOR SELECT
                  USING (fixture_memory_select_error());
              CREATE POLICY fixture_memory_update ON {table} FOR UPDATE USING (true);"
         );

@@ -25,7 +25,7 @@ use super::clustering;
 use crate::{
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
-    write::projection::{rebuild_links, reconcile_vector},
+    write::projection::{VectorRepairError, rebuild_links, reconcile_vector, repair_vector},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -104,7 +104,7 @@ impl Maintenance {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
                 Err(error) => {
                     log::warn!("Graph entity vector repair failed: {error}");
-                    report["falkordb"]["error"] = json!("Graph entity vector repair failed");
+                    report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
         }
@@ -183,16 +183,25 @@ impl Maintenance {
             if !missing.contains(id) {
                 continue;
             }
-            match reconcile_vector(&self.store, row).await {
-                Ok(true) => missing_embedded += 1,
-                result => {
-                    if let Err(error) = result {
-                        log::warn!("Memory vector refill failed: {error}");
-                    }
-                    failures
-                        .push(json!({"memory_id": id, "error": "Memory vector backfill failed"}));
+            let reason = match repair_vector(&self.store, row).await {
+                Ok(true) => {
+                    missing_embedded += 1;
+                    continue;
                 }
-            }
+                Ok(false) | Err(VectorRepairError::Backfill) => "Memory vector backfill failed",
+                Err(VectorRepairError::Upsert) => {
+                    "vector upsert failed: vector store operation failed"
+                }
+                Err(VectorRepairError::Load(error)) => {
+                    log::warn!("Memory vector refill failed: {error}");
+                    "memory load failed: database operation failed"
+                }
+                Err(VectorRepairError::Store(error)) => {
+                    log::warn!("Memory vector refill failed: {error}");
+                    "Memory vector backfill failed"
+                }
+            };
+            failures.push(json!({"memory_id": id, "error": reason}));
         }
         qdrant["missing_embedded"] = json!(missing_embedded);
         qdrant["errors"] = json!(errors + failures.len());
@@ -497,7 +506,14 @@ impl Maintenance {
         };
         match result {
             Ok(report) => report,
-            Err(error) => json!({"success": false, "error": error.to_string()}),
+            Err(
+                error @ (clustering::Error::MinClusterSize
+                | clustering::Error::MinSamples
+                | clustering::Error::TooManySamples { .. }
+                | clustering::Error::ProjectPurging(_)
+                | clustering::Error::MissingProject(_)),
+            ) => json!({"success": false, "error": error.to_string()}),
+            Err(_) => json!({"success": false, "error": "Entity reclustering failed"}),
         }
     }
 }
