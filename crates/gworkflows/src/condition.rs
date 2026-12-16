@@ -60,6 +60,9 @@ pub trait Scope: Send {
     fn variable(&self, name: &str) -> Option<Value>;
     fn has_function(&self, name: &str) -> bool;
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a>;
+
+    /// Opt in only when the caller's result contract includes a missing dictionary key.
+    fn missing_subscript_key(&mut self, _key: &Value) {}
 }
 
 /// Why a condition failed. Only `Deadline` and `Cancelled` are not deterministic.
