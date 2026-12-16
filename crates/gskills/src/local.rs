@@ -51,6 +51,17 @@ impl std::fmt::Display for LocalEffectError {
 
 impl std::error::Error for LocalEffectError {}
 
+/// Write a document in the checkout admitted by the node transport.
+pub fn write_node_document(
+    _project_id: Uuid,
+    _checkout: &Path,
+    _relative_path: &Path,
+    _document: &[u8],
+    _cancelled: impl Fn() -> bool,
+) -> Result<(), LocalEffectError> {
+    Err(LocalEffectError::NodeUnavailable)
+}
+
 impl From<io::Error> for LocalEffectError {
     fn from(error: io::Error) -> Self {
         Self::Io(error.kind())
