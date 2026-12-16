@@ -34,7 +34,7 @@ mod terminal;
 mod turn_prompt;
 mod values;
 pub(super) use claimed_tasks::arm_time;
-pub(in crate::engine) use commit::shell_command;
+pub(in crate::engine) use commit::{commit_link_succeeded, shell_command};
 pub(in crate::engine) use task_claim::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_edited_path, release_session_dirty_files,
     target_task_id_for_ref, task_edited_files,
@@ -50,6 +50,7 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub(crate) use extra_skills::skill_state;
 pub use extra_skills::tdd_skill_from_config;
 pub use hub_reads::HubObserverReads;
 pub use reads::{
@@ -120,6 +121,11 @@ pub trait Observers: Send + Sync {
         _pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, ObserverResult> {
         self.observe(ObservationKind::Commit, event, variables, session_id)
+    }
+
+    /// The declared TDD skill name (`ObserverReads::tdd_skill`); None when none is declared.
+    fn tdd_skill(&self) -> Option<String> {
+        None
     }
 }
 
@@ -192,5 +198,9 @@ impl Observers for NativeObservers {
                 ObserverResult::Unchanged
             }
         })
+    }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.reads.tdd_skill()
     }
 }

@@ -1745,6 +1745,7 @@ async fn merge_reconciles_claims_on_session_start_and_turn_end() {
                 vec![ClaimMerge {
                     reconcile,
                     observed_claim_task_id: None,
+                    ..Default::default()
                 }],
             )
         })
@@ -1767,6 +1768,7 @@ async fn merge_carries_the_observed_claim_task_id() {
         vec![ClaimMerge {
             reconcile: false,
             observed_claim_task_id: Some("fixture-claim-task".into()),
+            ..Default::default()
         }]
     );
 }
