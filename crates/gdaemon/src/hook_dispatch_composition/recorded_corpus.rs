@@ -115,7 +115,7 @@ enum ReplayStep {
     ReceiptSettlement,
     Pass(HookEventType),
     RuleError(HookEventType, DriverError),
-    LifecycleObservation(ObservationKind),
+    LifecycleObservation(HookEventType, ObservationKind),
     BlockingWebhook(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
@@ -249,6 +249,7 @@ impl HookHandlers for ReplayPorts {
         matches!(
             kind,
             HookEventType::BeforeTool
+                | HookEventType::BeforeAgent
                 | HookEventType::Stop
                 | HookEventType::StopFailure
                 | HookEventType::SessionEnd
@@ -1045,6 +1046,79 @@ fn dormant_dispatch_applies_captured_discovery_before_handler() -> Result<()> {
 }
 
 #[test]
+fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
+    let corpus = handler_corpus()?;
+    let row = recorded_case(&corpus, "claude-user-prompt-submit")?;
+    with_replay_lifecycle(
+        row,
+        |ports| {
+            Arc::new(NativeLifecycle::new(
+                ports.clone(),
+                ports.clone(),
+                ports.clone(),
+                ports,
+            ))
+        },
+        async |composition, fixture, checkout, pool| {
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO mcp_servers (id, name, project_id, transport)
+                     VALUES ($1, 'gobby-hook-replay', $2, 'stdio')",
+                    &[&Uuid::from_u128(308), &PROJECT],
+                )
+                .await?;
+            let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
+                HubReceiptPreparation::new(Arc::clone(pool), Arc::new(chrono::Utc::now)),
+            ));
+
+            let mut foreign_payload = row["payload"].clone();
+            foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
+            let mut foreign = normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout)?;
+            assert!(matches!(
+                dispatch_delivery(
+                    composition,
+                    &mut manager,
+                    &mut foreign,
+                    Instant::now() + Duration::from_secs(5),
+                    Some("recorded-claude-first-turn-foreign"),
+                )
+                .await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert!(composition.rules.outcome_snapshot().is_empty());
+            assert!(fixture.steps.lock().unwrap().is_empty());
+
+            let mut local = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+            assert_eq!(local.event_type, HookEventType::BeforeAgent);
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut local,
+                Instant::now() + Duration::from_secs(5),
+                Some("recorded-claude-first-turn-local"),
+            )
+            .await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            let steps = std::mem::take(&mut *fixture.steps.lock().unwrap());
+            assert!(steps.contains(&ReplayStep::LifecycleObservation(
+                HookEventType::BeforeAgent,
+                ObservationKind::Interrupt,
+            )));
+            assert!(steps.contains(&ReplayStep::EventHandler(HookEventType::BeforeAgent)));
+            let context = response.context_contributors();
+            assert!(
+                context.iter().any(|(source, text)| {
+                    source == "mcp:_proxy/list_mcp_servers" && text.contains("gobby-hook-replay")
+                }),
+                "the admitted native first-turn descriptor contributes its scoped server inventory"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn dormant_dispatch_replays_the_recorded_blocking_webhook_deny() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1479,12 +1553,11 @@ impl Observers for ReplayPorts {
         session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult> {
         Box::pin(async move {
-            assert_eq!(event.event_type, HookEventType::AfterAgent);
             assert_eq!(session_id, Some(LOCAL_SESSION));
             self.steps
                 .lock()
                 .unwrap()
-                .push(ReplayStep::LifecycleObservation(kind));
+                .push(ReplayStep::LifecycleObservation(event.event_type, kind));
             ObserverResult::Unchanged
         })
     }
@@ -1592,10 +1665,22 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
             assert_eq!(
                 std::mem::take(&mut *fixture.steps.lock().unwrap()),
                 [
-                    ReplayStep::LifecycleObservation(ObservationKind::Interrupt),
-                    ReplayStep::LifecycleObservation(ObservationKind::TaskBindings),
-                    ReplayStep::LifecycleObservation(ObservationKind::Plan),
-                    ReplayStep::LifecycleObservation(ObservationKind::ClaimedTasks),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::Interrupt,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::TaskBindings,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::Plan,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::ClaimedTasks,
+                    ),
                     ReplayStep::EventHandler(HookEventType::AfterAgent),
                     ReplayStep::Broadcast(HookEventType::AfterAgent),
                 ]
