@@ -3193,6 +3193,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-yaml",

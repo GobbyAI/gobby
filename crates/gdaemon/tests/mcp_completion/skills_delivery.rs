@@ -159,6 +159,10 @@ const SECOND: &str = "fixture-bird-count";
 const LONG: &str = "fixture-long-observation";
 const GUIDE: &str = "fixture-field-notes:references/guide.md";
 
+fn long_observation() -> String {
+    "Observation entry.\n".repeat(1_000)
+}
+
 async fn observe_batch(
     hub: &Hub,
     skills: &Arc<SkillsRegistry>,
@@ -182,8 +186,8 @@ async fn observe_batch(
         Arc::clone(&hub.pool),
     )));
     let result = call_on(tools, arguments).await;
-    assert_eq!(
-        result["success"], true,
+    assert!(
+        result.pointer("/result/page").is_some(),
         "the selected route must return a batch page: {result}"
     );
     assert_eq!(worker.script.phases(), ["before", "after"]);
@@ -251,7 +255,7 @@ fn seed_observer(db: &mut postgres::Client) {
         (
             "4e000000-0000-4000-8000-000000000033",
             LONG,
-            "Observation entry.\n".repeat(1_500),
+            long_observation(),
         ),
     ] {
         db.execute(
@@ -297,7 +301,6 @@ fn native_batch_output_credits_the_existing_observer() {
         ("levels".into(), json!({(NAME): "deep"})),
     ]);
     let page = json!({
-        "success": true,
         "result": {
             "view": "brief",
             "instructions": [
@@ -329,35 +332,69 @@ fn native_batch_output_credits_the_existing_observer() {
     );
     assert_eq!(completion_state(&mut db), credited);
 
-    let partial = hub.runtime.block_on(observe_batch(
+    let mut partial = hub.runtime.block_on(observe_batch(
         &hub,
         &skills,
         Map::from_iter([("names".into(), json!([LONG]))]),
     ));
-    assert_eq!(partial.pointer("/result/page/completed"), Some(&json!([])));
-    assert_eq!(
-        partial.pointer("/result/page/complete"),
-        Some(&json!(false))
+    assert_eq!(partial["result"]["page"]["complete"], false);
+    let body = format!(
+        "Active level: quick\n\n{}<!-- end: {LONG} -->\n",
+        long_observation()
     );
-    assert_eq!(completion_state(&mut db), credited);
+    let mut remaining = body.as_str();
+    loop {
+        let chunk = partial["result"]["instructions"][0]["content"]
+            .as_str()
+            .expect("each long-observation page carries content");
+        assert!(!chunk.is_empty(), "each continuation advances the body");
+        remaining = remaining
+            .strip_prefix(chunk)
+            .expect("pages serve the original body in order");
+        let page = &partial["result"]["page"];
+        if remaining.is_empty() {
+            assert_eq!(
+                page,
+                &json!({"completed": [LONG], "complete": true, "next_cursor": null})
+            );
+            break;
+        }
+        assert_eq!(page["complete"], false);
+        assert_eq!(page["completed"], json!([]));
+        assert_eq!(completion_state(&mut db), credited);
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("an unfinished instruction has a continuation");
+        partial = hub.runtime.block_on(observe_batch(
+            &hub,
+            &skills,
+            Map::from_iter([("cursor".into(), json!(cursor))]),
+        ));
+    }
+    assert_eq!(
+        completion_state(&mut db).1["loaded_skills"],
+        json!([NAME, SECOND, LONG])
+    );
 
     db.batch_execute("DELETE FROM session_skills; DELETE FROM session_variables")
         .expect("reset the isolated completion ledgers");
     let refusal = json!({"success": false, "error": "fixture policy refused delivery"});
-    let denied = Worker::new([Step::Result(
-        json!({"decision": "deny", "payload": refusal}),
-    )]);
-    let tools = NativeTools::new(
-        registry(&skills),
-        selected(&denied),
-        Arc::new(FixtureSessions),
-    )
-    .with_post_dispatch(Arc::new(Completion::new(
-        denied.handle(),
-        Arc::clone(&hub.pool),
-    )));
-    assert_eq!(hub.runtime.block_on(call_on(tools, batch.clone())), refusal);
-    assert_eq!(denied.script.phases(), ["before"]);
+    hub.runtime.block_on(async {
+        let denied = Worker::new([Step::Result(
+            json!({"decision": "deny", "payload": refusal}),
+        )]);
+        let tools = NativeTools::new(
+            registry(&skills),
+            selected(&denied),
+            Arc::new(FixtureSessions),
+        )
+        .with_post_dispatch(Arc::new(Completion::new(
+            denied.handle(),
+            Arc::clone(&hub.pool),
+        )));
+        assert_eq!(call_on(tools, batch.clone()).await, refusal);
+        assert_eq!(denied.script.phases(), ["before"]);
+    });
     assert_eq!(completion_state(&mut db), (vec![], json!({})));
 
     db.batch_execute(
@@ -369,10 +406,17 @@ fn native_batch_output_credits_the_existing_observer() {
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
+    // CallEntry detaches the handler. Run it on this thread so its private
+    // event reaches the scoped subscriber without changing global tracing.
+    let diagnostic_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the scoped diagnostic");
     let after_failure = tracing::subscriber::with_default(subscriber, || {
-        hub.runtime.block_on(observe_batch(&hub, &skills, batch))
+        diagnostic_runtime.block_on(observe_batch(&hub, &skills, batch))
     });
     assert_eq!(
         serde_json::to_vec(&after_failure).unwrap(),
@@ -380,5 +424,10 @@ fn native_batch_output_credits_the_existing_observer() {
     );
     assert_eq!(completion_state(&mut db), (vec![], json!({})));
     let output = diagnostics.0.lock().expect("diagnostic buffer");
-    assert!(String::from_utf8_lossy(&output).contains("skill delivery completion tracking failed"));
+    assert_eq!(
+        String::from_utf8_lossy(&output)
+            .matches("Best-effort completed skill tracking failed")
+            .count(),
+        1,
+    );
 }
