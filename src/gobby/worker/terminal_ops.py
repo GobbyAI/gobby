@@ -50,6 +50,19 @@ def _runner() -> Any:
     return current_owner()
 
 
+async def workspace_spawns_in_flight(pane_ids: tuple[str, ...]) -> list[str]:
+    """Return requested panes held by the runner's workspace manager."""
+    manager = _runner().workspace_manager
+    return [pane_id for pane_id in pane_ids if manager.is_spawn_in_flight(pane_id)]
+
+
+async def terminal_spawns_in_doubt(terminal_ids: tuple[str, ...]) -> list[str]:
+    """Return requested terminals held by the active in-doubt registry."""
+    from gobby.terminals.in_doubt import in_doubt_spawns
+
+    return [terminal_id for terminal_id in terminal_ids if in_doubt_spawns.holds(terminal_id)]
+
+
 async def send_keys_target_refusal(
     session_id: str,
     terminal_context: dict[str, object] | None,
