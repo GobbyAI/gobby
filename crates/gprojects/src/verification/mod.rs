@@ -1,8 +1,16 @@
 //! Dormant project verification refresh.
 
-use std::path::Path;
+mod candidates;
+mod evidence;
+mod refresh;
 
+use std::io;
+
+use gobby_core::project_metadata::MetadataRefusal;
 use serde_json::Value;
+
+pub use candidates::VerificationCandidate;
+pub use refresh::VerificationRefresh;
 
 /// Optional synthesis response and the policy for accepting it.
 pub enum Synthesis<'a> {
@@ -19,27 +27,12 @@ pub enum Synthesis<'a> {
 
 #[derive(Debug)]
 pub enum RefreshError {
-    Unavailable,
-}
-
-/// A prepared verification update that can be published separately.
-#[derive(Debug)]
-pub struct VerificationRefresh {
-    verification: Value,
-}
-
-impl VerificationRefresh {
-    /// Collect checkout evidence and select verification commands.
-    pub fn prepare(_root: &Path, _synthesis: Synthesis<'_>) -> Result<Self, RefreshError> {
-        Err(RefreshError::Unavailable)
-    }
-
-    pub fn verification(&self) -> &Value {
-        &self.verification
-    }
-
-    /// Merge the prepared verification section into the current project marker.
-    pub fn publish(&self) -> Result<bool, RefreshError> {
-        Err(RefreshError::Unavailable)
-    }
+    /// Required synthesis did not supply an acceptable evidenced command.
+    NoAcceptedSynthesis,
+    /// The project marker is absent or its ID or directory binding changed.
+    ProjectChanged,
+    /// The shared guard refused the marker or found unresolved recovery evidence.
+    Metadata(MetadataRefusal),
+    /// The checkout or project marker could not be opened, read or written.
+    Io(io::Error),
 }
