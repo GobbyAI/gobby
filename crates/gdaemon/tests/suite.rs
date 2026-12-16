@@ -10,6 +10,9 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(unix)]
+#[path = "agent_workspace_maintenance.rs"]
+mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;

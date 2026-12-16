@@ -6,6 +6,7 @@ pub mod admin_lifecycle;
 pub mod agent_effects;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
+pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
 #[cfg(test)]
