@@ -8,7 +8,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -421,7 +421,7 @@ def _row(response: Response) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _rule_route(
-    rules: list[dict[str, Any]],
+    rules: Sequence[Mapping[str, Any]],
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: Mapping[str, Any] | None = None,
@@ -436,7 +436,7 @@ def _rule_route(
     monkeypatch.setenv("GOBBY_HOME", str(home))
     with _hub_database() as db, _checkout() as project, contextlib.ExitStack() as stack:
         _seed_identity(db)
-        _seed_rules(db, rules)
+        _seed_rules(db, list(rules))
         log = _CallLog({})
         _patched_harness(case, log, stack)
         if case.get("webhook") is not None:
