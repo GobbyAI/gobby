@@ -68,15 +68,14 @@ fn operator() -> Admission {
 }
 
 #[test]
-fn family_claims_only_roster_get_and_defaults_to_proxy() {
+fn family_claims_roster_and_updates_but_defaults_to_proxy() {
     let family = AttentionFamily::new(None);
     let route = route(&family);
     assert_eq!(route.name(), "attention");
     assert_eq!(route.default_backend(), RouteBackend::Proxy);
     assert_eq!(route.prefixes(), &["/api/attention"]);
-    let [claim] = route.route_claims() else {
-        panic!("expected exactly one read claim");
-    };
+    assert_eq!(route.route_claims().len(), 4);
+    let claim = &route.route_claims()[0];
     assert_eq!(claim.path, PathMatch::Exact(ROSTER));
     assert_eq!(claim.method, Some(Method::GET));
     assert_eq!(claim.credential, Credential::AfterAuthenticate);
@@ -86,6 +85,10 @@ fn family_claims_only_roster_get_and_defaults_to_proxy() {
         (Method::POST, ROSTER, false),
         (Method::GET, "/api/attention/roster-extra", false),
         (Method::GET, "/api/attention/session:x/seen", false),
+        (Method::POST, "/api/attention/session:x/metadata", true),
+        (Method::POST, "/api/attention/session:x/seen", true),
+        (Method::POST, "/api/attention/run:x/respond", true),
+        (Method::POST, "/api/attention/session:x/respond/more", false),
     ] {
         let (parts, _) = request(method, path, None).into_parts();
         assert_eq!(route.claims(&parts), claimed, "{path}");

@@ -14,7 +14,8 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false }
 form_urlencoded = "1"
-gobby-core = { path = "../gcore", features = ["route-family", "postgres-pool"] }
+gobby-ai = { path = "../gai" }
+gobby-core = { path = "../gcore", features = ["child-process", "route-family", "postgres-pool"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
 gobby-templates = { path = "../gtpl" }

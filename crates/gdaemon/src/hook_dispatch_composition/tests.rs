@@ -535,6 +535,7 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -708,6 +709,7 @@ fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<
                     fixture.clone(),
                 );
                 let composition = HookDispatchComposition {
+                    mcp_registry: None,
                     pool: &pool,
                     rows: &rows,
                     coordinator: &coordinator,
@@ -812,6 +814,7 @@ fn dormant_initialization_reregisters_only_the_local_live_transcript() -> anyhow
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -886,6 +889,7 @@ fn dormant_dispatch_tears_down_processor_only_on_allowed_session_end() -> anyhow
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -1145,6 +1149,7 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,

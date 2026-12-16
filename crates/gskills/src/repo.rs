@@ -361,7 +361,7 @@ pub(crate) async fn delivery_owner(
 
 /// Python `is_bundled_template_path` (`storage/skills/_bundled.py:25-38`): the
 /// path's components hold the template tree's four components in sequence.
-fn bundled_template_path(source: Option<&str>) -> bool {
+pub(crate) fn bundled_template_path(source: Option<&str>) -> bool {
     const TREE: [&str; 4] = ["gobby", "install", "shared", "skills"];
     let Some(source) = source.filter(|source| !source.is_empty()) else {
         return false;

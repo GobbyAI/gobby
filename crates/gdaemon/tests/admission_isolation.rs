@@ -774,19 +774,32 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
 /// confined caller reaches is one Python does not serve it. Python's webhook list is global,
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 24] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 36] = [
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("obs", "GET", "/api/admin/config"),
+    ("obs", "GET", "/api/admin/stats"),
+    ("obs", "GET", "/api/admin/tokens/timeseries"),
+    ("obs", "GET", "/api/admin/usage"),
+    ("obs", "GET", "/api/metrics/current"),
+    ("obs", "GET", "/api/metrics/snapshots"),
+    ("obs", "GET", "/api/traces"),
+    ("obs", "GET", "/api/traces/{}"),
     ("projects", "GET", "/api/files/user-md"),
+    ("projects", "GET", "/api/hub/user"),
     ("projects", "GET", "/api/chat/attachments/limits"),
+    // The hub namespace serves this Python route at its canonical replacement path.
+    ("projects", "GET", "/api/hub/chat/attachments/limits"),
     ("projects", "GET", "/api/projects"),
     ("projects", "GET", "/api/files/projects"),
     ("projects", "GET", "/api/files/tree"),
     ("projects", "GET", "/api/files/read"),
     ("projects", "GET", "/api/files/image"),
+    ("projects", "GET", "/api/files/git-status"),
+    ("projects", "GET", "/api/files/git-diff"),
     ("rules", "GET", "/api/rules"),
     ("rules", "GET", "/api/variables"),
     ("source_control", "GET", "/api/source-control/status"),

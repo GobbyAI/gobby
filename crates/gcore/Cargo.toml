@@ -103,6 +103,10 @@ urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 unicode_names2 = { version = "=2.0.0", optional = true }
 
+# The checkout path opener: descriptor-relative, no-follow opens below a held directory.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
 # The process table's: toolhelp snapshots, process times, and another process's parameters.
 # The Vite server's: the job object that holds its tree, and the owners of listening ports.
