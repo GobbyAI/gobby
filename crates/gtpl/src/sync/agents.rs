@@ -44,15 +44,19 @@ pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentS
 pub async fn sync_bundled_agents_with_extractor(
     pool: &Pool,
     files: &[AgentFile<'_>],
-    _extract: RegexExtractor,
+    extract: RegexExtractor,
 ) -> AgentSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
-        .scope(sync_agents(pool, files))
+        .scope(sync_agents(pool, files, extract))
         .await
 }
 
-async fn sync_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentSyncReport {
+async fn sync_agents(
+    pool: &Pool,
+    files: &[AgentFile<'_>],
+    extract: RegexExtractor,
+) -> AgentSyncReport {
     let mut report = AgentSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -67,7 +71,7 @@ async fn sync_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentSyncReport {
     candidates.sort_by_key(|file| file.relative_path);
     let mut on_disk = HashSet::new();
     for file in candidates {
-        match sync_file(pool, file, &mut on_disk).await {
+        match sync_file(pool, file, &mut on_disk, extract).await {
             Ok(Some(Publication::Created)) => report.synced += 1,
             Ok(Some(Publication::Updated)) => report.updated += 1,
             Ok(Some(Publication::Skipped)) => report.skipped += 1,
@@ -98,6 +102,7 @@ async fn sync_file(
     pool: &Pool,
     file: &AgentFile<'_>,
     on_disk: &mut HashSet<String>,
+    extract: RegexExtractor,
 ) -> Result<Option<Publication>, String> {
     let contents = file.contents.map_err(str::to_owned)?;
     let mut raw = yaml::decode(contents).map_err(|error| error.to_string())?;
@@ -137,7 +142,7 @@ async fn sync_file(
         parent,
         step_workflow,
     };
-    agent_store::publish(pool, template)
+    agent_store::publish(pool, template, normalized, extract)
         .await
         .map(Some)
         .map_err(|error| error.to_string())
