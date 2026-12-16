@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_row_outbound_sent",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/comms/send",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/send",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-slack",
+      "content": "corpus row capture outbound"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "identity_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "platform_thread_id",
+        "session_id",
+        "status",
+        "error",
+        "metadata_json",
+        "created_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "created_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank"
+  },
+  "mask": []
+}

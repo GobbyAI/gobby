@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_limit_over_max",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "limit": "1001"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "less_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be less than or equal to 1000",
+          "input": "1001",
+          "ctx": {
+            "le": 1000
+          }
+        }
+      ]
+    }
+  },
+  "normalizers": {},
+  "mask": []
+}
