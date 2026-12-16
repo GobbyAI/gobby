@@ -11,6 +11,9 @@ use uuid::Uuid;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
+#[cfg(test)]
+mod placement;
+
 /// Asks one owner set within the per-call bound. Every op error, and every reply that
 /// is not a list of the asked ids, is uncertain.
 async fn ask<C: WorkerChannel + Send + 'static>(
