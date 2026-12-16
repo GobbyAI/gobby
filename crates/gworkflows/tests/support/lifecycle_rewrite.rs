@@ -237,6 +237,7 @@ pub fn gate(name: &str, reason: &str) -> BlockGate {
         acknowledge_variable: None,
         delivery: Delivery::Eager,
         recovery_when: None,
+        retry_limit: false,
     }
 }
 

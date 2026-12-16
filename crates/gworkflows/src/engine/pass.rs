@@ -202,6 +202,9 @@ pub struct BlockGate {
     pub acknowledge_variable: Option<String>,
     pub delivery: Delivery,
     pub recovery_when: Option<String>,
+    /// Whether a `retry_limit` rule made this gate. Its escalation is not an original block,
+    /// so it leaves the recorded recovery state alone (evaluation.py:385).
+    pub retry_limit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -427,6 +430,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                         acknowledge_variable: None,
                         delivery: Delivery::Eager,
                         recovery_when: None,
+                        retry_limit: rule.body.retry_limit,
                     });
                 }
             }
@@ -517,6 +521,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                 Delivery::Eager
             },
             recovery_when: delivery.then(|| metadata.recovery_when.clone()).flatten(),
+            retry_limit: rule.body.retry_limit,
         })
     }
 
