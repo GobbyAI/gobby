@@ -16,6 +16,7 @@ mod recovery;
 mod response;
 mod rewrite;
 mod state;
+mod stop_accounting;
 mod stop_analysis;
 mod triggers;
 
@@ -375,6 +376,9 @@ impl NativeLifecycle {
         };
         if let Some(stop_wait) = &stop_wait {
             stop_wait.write_facts(&mut facts);
+        }
+        if turn_end && let Some(stop_wait) = &stop_wait {
+            stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
         }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
