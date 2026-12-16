@@ -1,23 +1,72 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header::DATE};
+use gobby_core::admission::{AgentClaims, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
+};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::{CompareLog, log_path};
+use gobby_daemon::front_door::cors::CorsPolicy;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::proxy::client_for;
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::startup::StartForm;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use uuid::{Uuid, uuid};
 
 use crate::common;
+use crate::cron_browser::http::{Case, MACHINE, Reply};
+use crate::cron_fixture::TestDb;
+
+const USER: Uuid = uuid!("21000000-0000-4000-8000-000000000001");
+const SESSION: Uuid = uuid!("21000000-0000-4000-8000-000000000003");
+const OWN_SESSION: Uuid = uuid!("0b5e0000-0000-4000-8000-0000000019a1");
+const FOREIGN_SESSION: Uuid = uuid!("0b5e0000-0000-4000-8000-0000000019a2");
+const TOKEN: &str = "obs-admin-session-fixture";
+const NOW: f64 = 1_700_000_000.0;
+const PEER: &str = "127.0.0.1:4000";
+
+/// The admin reads OBS claims natively; every other OBS path stays with Python.
+const CLAIMED_GETS: &[&str] = &[
+    "/api/admin/config",
+    "/api/admin/stats",
+    "/api/admin/tokens/timeseries",
+    "/api/admin/usage",
+];
+
+/// Recorded v3 cases that share one database: their seeds use distinct projects.
+const SHARED_DB_CASES: &[&str] = &[
+    "obs_admin_config_operator",
+    "obs_admin_config_none",
+    "obs_admin_stats_days_out_of_range",
+    "obs_admin_stats_none",
+    "obs_tokens_timeseries_bad_granularity",
+    "obs_tokens_timeseries_none",
+    "obs_usage_fallback_malformed_project",
+    "obs_usage_hours_out_of_range",
+    "obs_usage_none",
+    "obs_tokens_timeseries_hourly",
+    "obs_tokens_timeseries_half_hour",
+    "obs_usage_project",
+];
 
 const OBS_PATHS: &[&str] = &[
     "/api/admin/status",
@@ -42,16 +91,46 @@ async fn answer(door: &FrontDoor, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
 }
 
 #[tokio::test]
+async fn obs_claims_only_the_four_admin_reads_with_project_scope() {
+    let obs = FAMILIES
+        .iter()
+        .find(|family| family.name() == "obs")
+        .expect("OBS family is registered");
+    let scope = obs
+        .browser_scope()
+        .expect("OBS serves its claimed reads to confined browsers");
+    for path in OBS_PATHS.iter().chain(&["/api/admin/tokens/timeseries"]) {
+        let claimed = obs
+            .route_claims()
+            .iter()
+            .any(|claim| claim.matches(&Method::GET, path, false));
+        assert_eq!(claimed, CLAIMED_GETS.contains(path), "GET {path} claim");
+        if claimed {
+            assert_eq!(
+                scope.object_scope(&Method::GET, path),
+                Some(ObjectScope::ProjectSelector),
+                "GET {path} scope"
+            );
+            for method in [Method::POST, Method::PUT, Method::DELETE] {
+                assert!(
+                    !obs.route_claims()
+                        .iter()
+                        .any(|claim| claim.matches(&method, path, false)),
+                    "{method} {path} stays with Python"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
     let mut obs_families = FAMILIES.iter().filter(|family| family.name() == "obs");
     let obs = obs_families.next().expect("OBS family is registered");
     assert!(obs_families.next().is_none(), "OBS registration is unique");
     assert_eq!(obs.default_backend(), RouteBackend::Proxy);
     assert!(obs.prefixes().is_empty());
-    assert!(obs.route_claims().is_empty());
     assert!(!obs.router().has_routes());
-    assert!(obs.browser_scope().is_none());
-
     let health_owners: Vec<_> = FAMILIES
         .iter()
         .filter(|family| {
@@ -103,12 +182,23 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
             state.clone(),
             RouteTable::new(&without_obs, &defaults, &state),
         );
-        for routes in [
-            defaults,
-            BTreeMap::from([("obs".to_owned(), RouteBackend::Compare)]),
+        for (routes, claims_active) in [
+            (defaults, false),
+            (
+                BTreeMap::from([("obs".to_owned(), RouteBackend::Native)]),
+                true,
+            ),
+            (
+                BTreeMap::from([("obs".to_owned(), RouteBackend::Compare)]),
+                true,
+            ),
         ] {
             let door = FrontDoor::new(state.clone(), RouteTable::new(FAMILIES, &routes, &state));
-            for path in OBS_PATHS {
+            // The claimed admin reads leave the Compare leg until ruling S5.
+            for path in OBS_PATHS
+                .iter()
+                .filter(|path| !(claims_active && CLAIMED_GETS.contains(*path)))
+            {
                 let uri = format!("{path}?limit=1&tag=%20");
                 let expected = answer(&baseline, &uri).await;
                 assert_eq!(expected.0, expected_status, "baseline GET {uri}");
@@ -126,4 +216,341 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
         "dormant OBS requests never enter compare dispatch"
     );
     worker.abort();
+}
+
+struct Liveness(AtomicBool);
+
+impl CapabilityLiveness for Liveness {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    }
+}
+
+/// A front door with OBS native over one isolated database. OBS keeps its pool once per
+/// process, so each test function opens exactly one database.
+struct ObsDoor {
+    door: FrontDoor,
+    registry: Arc<BrowserTestingRegistry>,
+}
+
+impl ObsDoor {
+    async fn new(db: &TestDb) -> Result<Self> {
+        let pool = Arc::new(Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-obs-admin-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        // The recording daemon ran with test_mode set.
+        let (config_publisher, config) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([(
+                "test_mode".to_owned(),
+                json!(true),
+            )])),
+        });
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&pool)),
+            config,
+            home: Default::default(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions: Extensions::new(),
+        });
+        RouteFamily::<FrontDoorState>::start(&gobby_obs::OBS, &ctx)
+            .await
+            .map_err(|error| anyhow::anyhow!("OBS start: {error:?}"))?;
+        let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW)));
+        let auth = Arc::new(AuthState::new(
+            "fixture-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let mut state = FrontDoorState::new("127.0.0.1:1".parse()?, BackendState::Down, auth)
+            .with_session_cookies(Arc::new(SessionCookieVerifier::new(pool)))
+            .with_browser_testing(
+                BrowserTestingOwner::Native,
+                Arc::clone(&registry),
+                Arc::new(Liveness(AtomicBool::new(true))),
+            )
+            .with_cors(CorsPolicy::default());
+        state.context = Arc::new(ctx);
+        let table = RouteTable::new(
+            FAMILIES,
+            &BTreeMap::from([("obs".into(), RouteBackend::Native)]),
+            &state,
+        );
+        Ok(Self {
+            door: FrontDoor::new(state, table),
+            registry,
+        })
+    }
+
+    fn confined_cookie(&self, project: Uuid) -> String {
+        let claims = AgentClaims {
+            kind: "agent_run".into(),
+            session_id: SESSION.to_string(),
+            project_id: project.to_string(),
+            machine_id: MACHINE.to_string(),
+            agent_run_id: Some(Uuid::from_u128(9).to_string()),
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 1_700_003_600,
+        };
+        format!(
+            "gobby_session={}",
+            self.registry.mint(&USER.to_string(), &claims)
+        )
+    }
+
+    async fn get(&self, uri: &str, cookie: Option<&str>) -> Result<Reply> {
+        let mut request = Request::get(uri).header("host", "127.0.0.1:60887");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let (parts, body) = self
+            .door
+            .handle(request.body(Body::empty())?, PEER.parse()?, false)
+            .await
+            .into_parts();
+        Ok(Reply {
+            status: parts.status,
+            headers: parts.headers,
+            bytes: to_bytes(body, 1 << 20).await?,
+        })
+    }
+}
+
+async fn open_db() -> Result<TestDb> {
+    TestDb::open()
+        .await?
+        .context("OBS admin projections need DATABASE_URL on the isolated test hub")
+}
+
+/// The corpus identity rows and the operator's class A browser session, which reads every
+/// project as Python serves it. Seeded once per database.
+async fn seed_operator(db: &TestDb) -> Result<()> {
+    db.client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'obs-test@example.invalid', 'OBS fixture', 'fixture')",
+            &[&USER],
+        )
+        .await?;
+    db.client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&MACHINE, &USER],
+        )
+        .await?;
+    db.client
+        .execute(
+            "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+             VALUES (gen_random_uuid(), $1, $2, now() + interval '1 hour')",
+            &[&USER, &token_hash(TOKEN)],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Seeds the case's own project and rows; the identity rows are seeded once per database.
+async fn seed_case(db: &TestDb, case: &Case) -> Result<()> {
+    let Some(seeds) = case.fixture["seed"].as_array() else {
+        return Ok(());
+    };
+    if seeds.iter().any(|seed| seed.get("project").is_some()) {
+        let name = case.fixture["name"].as_str().context("case name")?;
+        db.client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2)",
+                &[&case.project, &name],
+            )
+            .await?;
+    }
+    case.seed_rows(db).await
+}
+
+fn case_uri(case: &Case) -> Result<String> {
+    let request = case.request()?;
+    Ok(request.uri().to_string())
+}
+
+async fn assert_case(door: &ObsDoor, case: &Case) -> Result<()> {
+    let cookie = format!("gobby_session={TOKEN}");
+    let cookie = match case.fixture["credential"].as_str() {
+        Some("operator") => Some(cookie.as_str()),
+        Some("none") => None,
+        other => anyhow::bail!("unexpected credential {other:?}"),
+    };
+    let reply = door.get(&case_uri(case)?, cookie).await?;
+    case.assert_status(&reply);
+    case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_projections_match_python() -> Result<()> {
+    let db = open_db().await?;
+    let mut cases = Vec::new();
+    for name in SHARED_DB_CASES {
+        cases.push(Case::load((*name).to_owned())?);
+    }
+    seed_operator(&db).await?;
+    for case in &cases {
+        seed_case(&db, case).await?;
+    }
+    let door = ObsDoor::new(&db).await?;
+    for case in &cases {
+        assert_case(&door, case).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_stats_project_matches_python() -> Result<()> {
+    // Its memory and metric sections count every project, so it owns its database.
+    let db = open_db().await?;
+    let case = Case::load("obs_admin_stats_project".to_owned())?;
+    seed_operator(&db).await?;
+    seed_case(&db, &case).await?;
+    let door = ObsDoor::new(&db).await?;
+    assert_case(&door, &case).await
+}
+
+async fn seed_project_keyed_rows(db: &TestDb) -> Result<()> {
+    seed_operator(db).await?;
+    for (session, project, seq) in [
+        (OWN_SESSION, db.project, 1_i32),
+        (FOREIGN_SESSION, db.other_project, 1_i32),
+    ] {
+        db.client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                     seq_num, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'claude', $4, 'active', $5, now(), now())",
+                &[&session, &session.to_string(), &MACHINE, &project, &seq],
+            )
+            .await?;
+    }
+    // Own 10, global 5 (no project), foreign 2000.
+    for (session, project, message, input, output, at) in [
+        (
+            OWN_SESSION,
+            Some(db.project),
+            "own",
+            10_i32,
+            0_i32,
+            "2026-08-01T12:00:00Z",
+        ),
+        (OWN_SESSION, None, "global", 0, 5, "2026-08-01T12:30:00Z"),
+        (
+            FOREIGN_SESSION,
+            Some(db.other_project),
+            "foreign",
+            1000,
+            1000,
+            "2026-08-01T12:00:00Z",
+        ),
+    ] {
+        db.client
+            .execute(
+                "INSERT INTO token_events (session_id, project_id, message_id, source, origin,
+                     model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                     api_calls, event_at)
+                 VALUES ($1, $2, $3, 'claude', 'transcript', 'synthetic-model-alpha', $4, $5,
+                     0, 0, 1, $6::text::timestamptz)",
+                &[&session, &project, &message, &input, &output, &at],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn at(body: &Value, path: &[&str]) -> Value {
+    path.iter().fold(body, |value, key| &value[*key]).clone()
+}
+
+#[tokio::test]
+async fn project_keyed_surfaces_filter_before_projection() -> Result<()> {
+    let db = open_db().await?;
+    seed_project_keyed_rows(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    let confined = door.confined_cookie(db.project);
+    let operator = format!("gobby_session={TOKEN}");
+    let fixtures = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/contracts/fixtures/obs/caller_cases.jsonl"),
+    )?;
+    let mut checked = 0;
+    for line in fixtures.lines() {
+        let fixture: Value = serde_json::from_str(line)?;
+        if fixture["classification"] != "d84_confined_filter" {
+            continue;
+        }
+        if !CLAIMED_GETS.contains(&fixture["request"]["path"].as_str().unwrap_or_default()) {
+            continue;
+        }
+        let name = fixture["name"].as_str().context("gap case name")?;
+        let mut uri = fixture["request"]["path"]
+            .as_str()
+            .context("gap case path")?
+            .to_owned();
+        let query = fixture["query"].as_object().context("gap case query")?;
+        for (index, (key, value)) in query.iter().enumerate() {
+            let separator = if index == 0 { '?' } else { '&' };
+            let value = match value.as_str() {
+                Some(value) => value.to_owned(),
+                None => value.to_string(),
+            };
+            uri.push_str(&format!("{separator}{key}={value}"));
+        }
+        let path: Vec<&str> = fixture["response"]["projection"]["path"]
+            .as_array()
+            .context("gap case projection")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let reply = door.get(&uri, Some(&confined)).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{name}: confined status");
+        let body = reply.json()?;
+        assert_eq!(
+            at(&body, &path),
+            fixture["response"]["projection"]["value"],
+            "{name}: confined projection counts only own and global rows"
+        );
+        let control = door.get(&uri, Some(&operator)).await?.json()?;
+        assert_ne!(
+            at(&control, &path),
+            fixture["response"]["projection"]["value"],
+            "{name}: the unconfined operator sees the foreign rows"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 3, "stats, tokens timeseries and usage gap cases");
+
+    let config = door.get("/api/admin/config", Some(&confined)).await?;
+    assert_eq!(config.status, StatusCode::OK, "confined config");
+    assert_eq!(config.json()?["status"], json!("success"));
+
+    for path in CLAIMED_GETS {
+        let foreign = door
+            .get(
+                &format!("{path}?project_id={}", db.other_project),
+                Some(&confined),
+            )
+            .await?;
+        assert_eq!(
+            foreign.status,
+            StatusCode::FORBIDDEN,
+            "GET {path}: a foreign selector is refused"
+        );
+    }
+    Ok(())
 }
