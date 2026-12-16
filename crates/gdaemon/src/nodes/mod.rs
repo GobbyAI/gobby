@@ -8,6 +8,8 @@ pub mod machines_api;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
 pub mod registry;
+#[cfg(unix)]
+pub mod skills;
 
 use channel::ChannelTiming;
 use gobby_core::postgres_pool::Pool;

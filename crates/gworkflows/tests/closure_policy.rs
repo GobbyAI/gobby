@@ -2,8 +2,38 @@
 mod closure_vectors;
 
 use closure_vectors::{Decision, Subject, Vector, manifest, subject, vector};
+use gobby_workflows::condition::value::Value;
+use gobby_workflows::condition::{
+    Args, Condition, ConditionError, HelperError, HelperFuture, Scope,
+};
 use serde_json::json;
 use std::collections::BTreeSet;
+
+#[tokio::test]
+async fn missing_subscript_key_is_redacted_in_default_scope() {
+    struct DefaultScope;
+
+    impl Scope for DefaultScope {
+        fn variable(&self, _: &str) -> Option<Value> {
+            None
+        }
+
+        fn has_function(&self, _: &str) -> bool {
+            false
+        }
+
+        fn call<'a>(&'a mut self, _: &'a str, _: Args) -> HelperFuture<'a> {
+            Box::pin(std::future::ready(Err(HelperError::Exception)))
+        }
+    }
+
+    let condition = Condition::prepare("{}['synthetic-sensitive-key']", &|_: &str| false)
+        .expect("valid subscript");
+    let result = condition.evaluate(&mut DefaultScope).await;
+    assert!(matches!(result, Err(ConditionError::Deterministic(error))
+        if error.reason == "dictionary key is absent"));
+    assert!(!format!("{result:?}").contains("synthetic-sensitive-key"));
+}
 
 fn assert_replay(policy: &impl Subject, case: &Vector) {
     let actual = policy.evaluate(&case.snapshot, &case.agent, &case.rules);

@@ -54,19 +54,25 @@ pub trait Subject {
     fn evaluate(&self, snapshot: &Value, agent: &Value, rules: &[Value]) -> Decision;
 }
 
-struct AllowAllClosure;
+struct NativeClosure;
 
-impl Subject for AllowAllClosure {
-    fn evaluate(&self, _: &Value, _: &Value, _: &[Value]) -> Decision {
+impl Subject for NativeClosure {
+    fn evaluate(&self, snapshot: &Value, agent: &Value, rules: &[Value]) -> Decision {
+        use gobby_tasks::closure::{ClosurePolicy, ClosureSnapshot};
+        use gobby_workflows::engine::closure::NativeClosurePolicy;
+
+        let snapshot: ClosureSnapshot =
+            serde_json::from_value(snapshot.clone()).expect("convert captured closure snapshot");
+        let decision = NativeClosurePolicy.evaluate(&snapshot, agent, rules);
         Decision {
-            allowed: true,
-            blockers: Vec::new(),
-            policy_revision: String::new(),
-            snapshot_revision: String::new(),
+            allowed: decision.allowed,
+            blockers: decision.blockers,
+            policy_revision: decision.policy_revision,
+            snapshot_revision: decision.snapshot_revision,
         }
     }
 }
 
 pub fn subject() -> impl Subject {
-    AllowAllClosure
+    NativeClosure
 }

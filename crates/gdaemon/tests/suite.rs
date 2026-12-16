@@ -388,6 +388,8 @@ mod service_drain;
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 
+mod skills_node_transport;
+
 #[path = "src_admission.rs"]
 mod src_admission;
 

@@ -6,6 +6,8 @@
 
 pub mod agent_tools;
 pub mod allow_audit;
+pub mod closure;
+mod closure_helpers;
 pub mod compiled;
 pub mod definition_binding;
 pub mod denial;
