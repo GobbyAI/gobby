@@ -195,25 +195,25 @@ fn shown(result: Option<Result<Value, HelperError>>) -> Option<Result<String, He
 
 #[test]
 fn optional_parameters_default_to_none_and_bind_by_keyword() {
-    let params = &["caller_ref", "tool_name", "agent", "resume_session_id"];
-    let [_, _, agent, resume] = bind_with(
-        &args(vec![text("c"), text("t")], &[("agent", text("a"))]),
+    let params = &["first", "second", "third", "optional"];
+    let [_, _, third, optional] = bind_with(
+        &args(vec![text("a"), text("b")], &[("third", text("c"))]),
         params,
         3,
     )
     .expect("binds");
-    assert_eq!(agent.to_json(), Json::from("a"));
-    assert_eq!(resume.to_json(), Json::Null);
+    assert_eq!(third.to_json(), Json::from("c"));
+    assert_eq!(optional.to_json(), Json::Null);
     for refused in [
-        args(vec![text("c"), text("t")], &[]),
-        args(vec![text("c"); 5], &[]),
+        args(vec![text("a"), text("b")], &[]),
+        args(vec![text("a"); 5], &[]),
         args(
-            vec![text("c"), text("t"), text("a")],
-            &[("target", text("x"))],
+            vec![text("a"), text("b"), text("c")],
+            &[("unknown", text("x"))],
         ),
         args(
-            vec![text("c"), text("t"), text("a")],
-            &[("agent", text("x"))],
+            vec![text("a"), text("b"), text("c")],
+            &[("third", text("x"))],
         ),
     ] {
         assert!(bind_with(&refused, params, 3).is_err());

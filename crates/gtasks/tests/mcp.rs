@@ -819,7 +819,6 @@ fn tasks_descriptor_fragments_keep_python_order_and_conflict_errors() -> Result<
             synthetic(Slot::HubIdentity, HUB, &["synthetic_identity"]),
             synthetic(Slot::OpsReindex, OPS, &["synthetic_reindex"]),
             synthetic(Slot::OpsExpansion, OPS, &["synthetic_expansion"]),
-            synthetic(Slot::TasksTeamProgress, TASKS, &["synthetic_team"]),
             synthetic(Slot::TasksSession, TASKS, &["synthetic_session"]),
             synthetic(Slot::TasksLifecycle, TASKS, &["synthetic_lifecycle"]),
         ]);
@@ -833,7 +832,6 @@ fn tasks_descriptor_fragments_keep_python_order_and_conflict_errors() -> Result<
                 "get_session_tasks",
                 "get_task_sessions",
                 "synthetic_session",
-                "synthetic_team",
                 "search_tasks",
                 "get_dependency_tree",
                 "check_dependency_cycles",
