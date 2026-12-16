@@ -1,0 +1,360 @@
+use super::{AheadBehind, Checkout, Unavailable};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A source checkout on `main` with one commit and `origin/main`, and a linked worktree on
+/// `feature` made from it.
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    source: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let source = home.join("source");
+        let worktree = home.join("worktree");
+        fs::create_dir(&source)?;
+        git(&source, &["init", "--quiet", "--initial-branch=main"])?;
+        fs::write(source.join("tracked.txt"), "one\n")?;
+        git(&source, &["add", "tracked.txt"])?;
+        commit(&source, "first")?;
+        git(&source, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        let path = worktree.to_str().expect("utf-8 fixture path");
+        git(
+            &source,
+            &["worktree", "add", "--quiet", "-b", "feature", path],
+        )?;
+        Ok(Self {
+            _temp: temp,
+            home,
+            source,
+            worktree,
+        })
+    }
+
+    /// The linked worktree's metadata directory in the source's common directory.
+    fn worktree_metadata(&self) -> PathBuf {
+        self.source.join(".git/worktrees/worktree")
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
+    }
+    let output = git
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "fixture git {args:?} exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(output.stdout)
+}
+
+fn commit(root: &Path, message: &str) -> anyhow::Result<()> {
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Checkout fixture",
+            "-c",
+            "user.email=checkout@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(())
+}
+
+fn append(path: &Path, text: &str) -> anyhow::Result<()> {
+    let mut current = fs::read_to_string(path).unwrap_or_default();
+    current.push_str(text);
+    fs::write(path, current)?;
+    Ok(())
+}
+
+async fn open(root: &Path) -> Checkout {
+    Checkout::open(root)
+        .await
+        .unwrap_or_else(|_| panic!("{} should open as a verified checkout", root.display()))
+}
+
+#[tokio::test]
+async fn a_clean_linked_worktree_reads_as_python_reports_it() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let worktree = open(&fixture.worktree).await;
+    assert_eq!(worktree.current_branch(), "feature");
+    assert_eq!(worktree.has_uncommitted().await, Ok(false));
+    assert_eq!(
+        worktree.ahead_behind("main").await,
+        Ok(AheadBehind {
+            ahead: 0,
+            behind: 0
+        })
+    );
+    assert_eq!(
+        worktree
+            .is_ancestor("refs/heads/feature", "refs/heads/main")
+            .await,
+        Ok(true)
+    );
+
+    let source = open(&fixture.source).await;
+    assert_eq!(source.current_branch(), "main");
+    let mut names = source.short_ref_names().await.expect("ref names");
+    names.sort();
+    assert_eq!(names, ["feature", "main", "origin/main"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_changed_tracked_file_counts_as_uncommitted() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.worktree.join("untracked.txt"), "new\n")?;
+    assert_eq!(
+        open(&fixture.worktree).await.has_uncommitted().await,
+        Ok(false)
+    );
+
+    // A rewrite with the same bytes changes only stat data, which `git status` refreshes away.
+    fs::write(fixture.worktree.join("tracked.txt"), "one\n")?;
+    assert_eq!(
+        open(&fixture.worktree).await.has_uncommitted().await,
+        Ok(false)
+    );
+
+    append(&fixture.worktree.join("tracked.txt"), "two\n")?;
+    assert_eq!(
+        open(&fixture.worktree).await.has_uncommitted().await,
+        Ok(true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ahead_and_behind_count_each_side() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    commit(&fixture.worktree, "feature one")?;
+    commit(&fixture.worktree, "feature two")?;
+    commit(&fixture.source, "main one")?;
+    let worktree = open(&fixture.worktree).await;
+    assert_eq!(
+        worktree.ahead_behind("main").await,
+        Ok(AheadBehind {
+            ahead: 2,
+            behind: 1
+        })
+    );
+    assert_eq!(
+        worktree
+            .is_ancestor("refs/heads/feature", "refs/heads/main")
+            .await,
+        Ok(false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_detached_head_has_an_empty_branch() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(&fixture.worktree, &["checkout", "--quiet", "--detach"])?;
+    assert_eq!(open(&fixture.worktree).await.current_branch(), "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_never_reads_the_checkouts_config_or_its_includes() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    assert_eq!(
+        open(&fixture.worktree).await.has_uncommitted().await,
+        Ok(false)
+    );
+
+    // Git dies on a malformed config file, so any read of the include would fail the command.
+    let broken = fixture.home.join("broken.cfg");
+    fs::write(&broken, "[[[ not config\n")?;
+    let config = fixture.source.join(".git/config");
+    append(
+        &config,
+        &format!("[include]\n\tpath = {}\n", broken.display()),
+    )?;
+    // A configured clean filter is an external helper Git would run while comparing content.
+    let marker = fixture.home.join("filter-ran");
+    let filter = fixture.home.join("filter.sh");
+    fs::write(
+        &filter,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&filter, fs::Permissions::from_mode(0o755))?;
+    }
+    append(
+        &config,
+        &format!("[filter \"probe\"]\n\tclean = {}\n", filter.display()),
+    )?;
+    fs::write(fixture.worktree.join(".gitattributes"), "* filter=probe\n")?;
+    append(&fixture.worktree.join("tracked.txt"), "two\n")?;
+
+    let worktree = open(&fixture.worktree).await;
+    assert_eq!(worktree.has_uncommitted().await, Ok(true));
+    assert_eq!(
+        worktree.ahead_behind("main").await,
+        Ok(AheadBehind {
+            ahead: 0,
+            behind: 0
+        })
+    );
+    assert!(!marker.exists(), "the checkout's filter helper ran");
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_rewritten_after_open_does_not_reach_the_read() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let worktree = open(&fixture.worktree).await;
+    commit(&fixture.source, "main after open")?;
+    fs::write(fixture.source.join(".git/config"), "[[[ not config\n")?;
+    assert_eq!(
+        worktree.ahead_behind("main").await,
+        Ok(AheadBehind {
+            ahead: 0,
+            behind: 0
+        })
+    );
+    assert_eq!(
+        worktree
+            .is_ancestor("refs/heads/feature", "refs/heads/main")
+            .await,
+        Ok(true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_git_marker_after_open_is_unavailable() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let worktree = open(&fixture.worktree).await;
+    assert_eq!(worktree.has_uncommitted().await, Ok(false));
+    let marker = fixture.worktree.join(".git");
+    let contents = fs::read(&marker)?;
+    fs::remove_file(&marker)?;
+    fs::write(&marker, contents)?;
+    assert_eq!(worktree.has_uncommitted().await, Err(Unavailable));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gitdir_without_its_backlink_is_unavailable() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    open(&fixture.worktree).await;
+    let impostor = fixture.home.join("impostor");
+    fs::create_dir(&impostor)?;
+    fs::write(
+        impostor.join(".git"),
+        format!("gitdir: {}\n", fixture.worktree_metadata().display()),
+    )?;
+    assert_eq!(Checkout::open(&impostor).await.err(), Some(Unavailable));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gitlink_in_the_index_makes_only_the_status_unavailable() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    assert_eq!(
+        open(&fixture.worktree).await.has_uncommitted().await,
+        Ok(false)
+    );
+    let head = String::from_utf8(git(&fixture.worktree, &["rev-parse", "HEAD"])?)?;
+    let gitlink = format!("160000,{},vendored", head.trim());
+    git(
+        &fixture.worktree,
+        &["update-index", "--add", "--cacheinfo", &gitlink],
+    )?;
+    let worktree = open(&fixture.worktree).await;
+    assert_eq!(worktree.has_uncommitted().await, Err(Unavailable));
+    assert_eq!(
+        worktree.ahead_behind("main").await,
+        Ok(AheadBehind {
+            ahead: 0,
+            behind: 0
+        })
+    );
+    Ok(())
+}
+
+/// Damages a fixture's metadata.
+type Damage = fn(&Fixture) -> anyhow::Result<()>;
+
+/// Each of these is metadata the snapshot cannot carry faithfully, so the open refuses.
+#[tokio::test]
+async fn unsupported_metadata_is_unavailable() -> anyhow::Result<()> {
+    let cases: [(&str, Damage); 5] = [
+        ("object alternates", |fixture| {
+            let info = fixture.source.join(".git/objects/info");
+            fs::create_dir_all(&info)?;
+            fs::write(info.join("alternates"), "/elsewhere/objects\n")?;
+            Ok(())
+        }),
+        ("a carried key with a bad value", |fixture| {
+            append(
+                &fixture.source.join(".git/config"),
+                "[core]\n\tfilemode = maybe\n",
+            )
+        }),
+        ("an unknown repository extension", |fixture| {
+            git(
+                &fixture.source,
+                &["config", "core.repositoryformatversion", "1"],
+            )?;
+            git(
+                &fixture.source,
+                &["config", "extensions.partialclone", "origin"],
+            )?;
+            Ok(())
+        }),
+        ("a split index", |fixture| {
+            git(&fixture.worktree, &["update-index", "--split-index"])?;
+            Ok(())
+        }),
+        ("a symlinked ref", |fixture| {
+            let refs = fixture.source.join(".git/refs/heads");
+            std::os::unix::fs::symlink(refs.join("main"), refs.join("linked"))?;
+            Ok(())
+        }),
+    ];
+    for (name, damage) in cases {
+        let fixture = Fixture::new()?;
+        assert_eq!(
+            open(&fixture.worktree).await.has_uncommitted().await,
+            Ok(false),
+            "{name}: the undamaged fixture reads"
+        );
+        damage(&fixture)?;
+        let opened = Checkout::open(&fixture.worktree).await;
+        let status = match &opened {
+            Ok(checkout) => checkout.has_uncommitted().await,
+            Err(unavailable) => Err(*unavailable),
+        };
+        assert_eq!(status, Err(Unavailable), "{name}");
+    }
+    Ok(())
+}
