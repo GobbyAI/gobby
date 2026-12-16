@@ -193,24 +193,21 @@ pub(crate) async fn check_proxied(
         Err(_) => return Skipped,
     }
 
-    if requested == root {
-        return Verified;
-    }
-    // A successful init can select a marker above the requested directory.
-    // Resolve aliases only after the response agrees with the stored checkout.
-    let selected = if is_init {
+    if is_init {
         #[cfg(unix)]
         {
-            super::initialize::selected_root(requested).await
+            return super::initialize::check_proxied_marker(requested, root.to_owned(), project)
+                .await;
         }
         #[cfg(not(unix))]
         return Skipped;
-    } else {
-        let context = context(services, parts, machine);
-        validate_checkout_root(pool, &context, machine, &requested, &project.to_string())
-            .await
-            .map_err(CheckoutMutationError::from)
-    };
+    }
+    if requested == root {
+        return Verified;
+    }
+    let context = context(services, parts, machine);
+    let selected =
+        validate_checkout_root(pool, &context, machine, &requested, &project.to_string()).await;
     match selected {
         Ok(path) if path == Path::new(root) => Verified,
         Ok(_) => Mismatch("/checkout/root_path".into()),

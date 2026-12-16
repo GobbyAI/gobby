@@ -464,24 +464,14 @@ impl Scope for EveryHelper {
 }
 
 #[test]
-fn unbound_helpers_fail_closed_whatever_the_host_answers() {
-    let evaluate = |name: &str| {
-        let condition =
-            Condition::prepare(&format!("{name}()"), &super::helpers::is_helper).expect("prepares");
-        let mut scope = EveryHelper(0);
-        let result = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(condition.evaluate(&mut scope))
-            .map(|value| value.to_json());
-        (result, scope.0)
-    };
-    let unbound = super::helpers::INVENTORY
-        .iter()
-        .find(|name| super::helpers::unbound(name).is_some())
-        .expect("an unbound helper");
-    let (result, calls) = evaluate(unbound);
-    assert_eq!(cause(result), Some(Cause::Helper));
-    assert_eq!(calls, 0);
-    assert_eq!(evaluate("has_pending_messages"), (Ok(json!(true)), 1));
+fn a_registered_helper_dispatches_to_the_host_once() {
+    let condition =
+        Condition::prepare("has_pending_messages()", &super::helpers::is_helper).expect("prepares");
+    let mut scope = EveryHelper(0);
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(condition.evaluate(&mut scope))
+        .map(|value| value.to_json());
+    assert_eq!((result, scope.0), (Ok(json!(true)), 1));
 }

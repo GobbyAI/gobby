@@ -14,7 +14,7 @@ use crate::{
     store::{MemoryStore, Result as StoreResult},
 };
 
-type Result<T> = std::result::Result<T, GraphQueryError>;
+type Result<T> = std::result::Result<T, ReadError>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKING: &str = "UNWIND $keys AS entity_key
     MATCH (e:_Entity {entity_key: entity_key})-[:MENTIONED_IN]->(m:Memory)
@@ -27,6 +27,57 @@ const SUBSTRING: &str = "MATCH (n:_Entity) WHERE toLower(n.name) CONTAINS toLowe
            n.project_id AS project_id, labels(n) AS labels, properties(n) AS props
     LIMIT $limit";
 
+/// Why a graph read produced no answer.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// The graph store could not be reached.
+    Unreachable(GraphQueryError),
+    /// A reachable graph store failed the read.
+    Failed(GraphQueryError),
+    /// The database lookup of the entities' active memories failed.
+    Backing,
+    /// The requested entity is absent or outside the caller's scope.
+    NotFound,
+}
+
+impl From<GraphQueryError> for ReadError {
+    fn from(error: GraphQueryError) -> Self {
+        match error {
+            GraphQueryError::Rejected => Self::Failed(error),
+            GraphQueryError::Timeout | GraphQueryError::Unavailable => Self::Unreachable(error),
+        }
+    }
+}
+
+/// Which graph rows a read may show.
+pub(crate) enum Scope {
+    /// The caller's selector: one project's own rows, or global rows when absent.
+    Selector(Option<String>),
+    /// A confined caller: its project's rows and global rows.
+    Confined(String),
+}
+
+impl Scope {
+    fn project(&self) -> Option<&str> {
+        match self {
+            Self::Selector(project) => project.as_deref(),
+            Self::Confined(project) => Some(project),
+        }
+    }
+
+    fn params(&self) -> Value {
+        json!({
+            "project_id": self.project(),
+            "is_global": self.project().is_none(),
+            "include_global": matches!(self, Self::Confined(_)),
+        })
+    }
+}
+
+/// The entity `n` predicate over `$is_global`, `$include_global` and `$project_id`.
+const ENTITY_SCOPE: &str = "((($is_global OR $include_global) AND n.is_global = true)
+               OR (NOT $is_global AND n.project_id = $project_id AND n.is_global = false))";
+
 #[derive(Default)]
 struct EntityGraph {
     entities: Vec<Value>,
@@ -36,20 +87,22 @@ struct EntityGraph {
 pub(crate) async fn entities(
     store: &MemoryStore,
     config: GraphRead,
-    project_id: Option<String>,
+    scope: Scope,
     limit: i64,
     relationship_limit: i64,
 ) -> Result<Value> {
-    visualize(store, config, project_id, move |client, project| {
+    visualize(store, config, scope, move |client, scope| {
+        let mut params = scope.params();
+        params["limit"] = json!(limit);
         let rows = run_cypher(
             client,
-            "MATCH (n:_Entity)
-             WHERE (($is_global AND n.is_global = true)
-               OR (NOT $is_global AND n.project_id = $project_id AND n.is_global = false))
+            &format!(
+                "MATCH (n:_Entity) WHERE {ENTITY_SCOPE}
              RETURN n.entity_key AS entity_key, n.name AS name, n.entity_type AS entity_type,
                     n.project_id AS project_id, properties(n) AS props
-             ORDER BY n.updated_at DESC LIMIT $limit",
-            &json!({"limit": limit, "project_id": project, "is_global": project.is_none()}),
+             ORDER BY n.updated_at DESC LIMIT $limit"
+            ),
+            &params,
             None,
         )?;
         let mut graph = EntityGraph::default();
@@ -98,22 +151,24 @@ pub(crate) async fn entities(
 pub(crate) async fn neighbors(
     store: &MemoryStore,
     config: GraphRead,
-    project_id: Option<String>,
+    scope: Scope,
     key: String,
 ) -> Result<Value> {
-    visualize(store, config, project_id, move |client, project| {
-        let params = json!({"key": key, "project_id": project, "is_global": project.is_none()});
+    visualize(store, config, scope, move |client, scope| {
+        let mut params = scope.params();
+        params["key"] = json!(key);
         let rows = run_cypher(
             client,
-            "MATCH (a:_Entity {entity_key: $key})-[r]-(b:_Entity)
-             WHERE (($is_global AND a.is_global = true)
-               OR (NOT $is_global AND a.project_id = $project_id AND a.is_global = false))
+            &format!(
+                "MATCH (n:_Entity {{entity_key: $key}})-[r]-(b:_Entity)
+             WHERE {ENTITY_SCOPE}
                AND (b.is_global = true OR (b.project_id = $project_id AND b.is_global = false))
-             RETURN a.entity_key AS source_key, b.entity_key AS target_key,
+             RETURN n.entity_key AS source_key, b.entity_key AS target_key,
                     b.name AS target_name, properties(b) AS target_props,
                     type(r) AS rel_type, properties(r) AS rel_props,
-                    startNode(r) = a AS is_outgoing
-             LIMIT 50",
+                    startNode(r) = n AS is_outgoing
+             LIMIT 50"
+            ),
             &params,
             None,
         )?;
@@ -148,21 +203,24 @@ pub(crate) async fn neighbors(
         if !seen.contains(key.as_str()) {
             let center = run_cypher(
                 client,
-                "MATCH (n:_Entity {entity_key: $key})
-                 WHERE (($is_global AND n.is_global = true)
-                   OR (NOT $is_global AND n.project_id = $project_id AND n.is_global = false))
-                 RETURN n.name AS name, properties(n) AS props LIMIT 1",
+                &format!(
+                    "MATCH (n:_Entity {{entity_key: $key}}) WHERE {ENTITY_SCOPE}
+                 RETURN n.name AS name, properties(n) AS props LIMIT 1"
+                ),
                 &params,
                 None,
             )?;
-            if let Some(row) = center.first() {
-                graph.entities.push(entity(
+            match center.first() {
+                Some(row) => graph.entities.push(entity(
                     &key,
                     nonempty(row, "name").unwrap_or(&key),
                     &row["props"],
                     &Value::Null,
                     &Value::Null,
-                ));
+                )),
+                // A confined caller gets one refusal for an absent and a foreign center.
+                None if matches!(scope, Scope::Confined(_)) => return Err(ReadError::NotFound),
+                None => {}
             }
         }
         Ok(graph)
@@ -173,12 +231,15 @@ pub(crate) async fn neighbors(
 async fn visualize(
     store: &MemoryStore,
     config: GraphRead,
-    project_id: Option<String>,
-    read: impl FnOnce(&mut GraphClient, Option<&str>) -> Result<EntityGraph> + Send + 'static,
+    scope: Scope,
+    read: impl FnOnce(&mut GraphClient, &Scope) -> Result<EntityGraph> + Send + 'static,
 ) -> Result<Value> {
+    // A confined caller never sees entities whose active backing could not be checked.
+    let confined = matches!(scope, Scope::Confined(_));
     let (mut graph, backing, project_id) = blocking(move || {
-        let mut client = open_graph(&config, CONNECT_TIMEOUT)?;
-        let graph = read(&mut client, project_id.as_deref())?;
+        let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
+        let graph = read(&mut client, &scope)?;
+        let project_id = scope.project().map(str::to_owned);
         let keys: Vec<_> = graph
             .entities
             .iter()
@@ -197,13 +258,23 @@ async fn visualize(
         Ok((graph, backing, project_id))
     })
     .await?;
-    if let Ok(backing) = backing {
-        if let Err(error) = filter_active(store, project_id.as_deref(), &mut graph, &backing).await
-        {
-            log::warn!("Active backing lookup failed for memory graph: {error}");
+    match backing {
+        Ok(backing) => {
+            if let Err(error) =
+                filter_active(store, project_id.as_deref(), &mut graph, &backing).await
+            {
+                log::warn!("Active backing lookup failed for memory graph: {error}");
+                if confined {
+                    return Err(ReadError::Backing);
+                }
+            }
         }
-    } else {
-        log::warn!("Graph backing lookup failed for memory graph");
+        Err(failure) => {
+            log::warn!("Graph backing lookup failed for memory graph");
+            if confined {
+                return Err(failure.into());
+            }
+        }
     }
     Ok(json!({"entities": graph.entities, "relationships": graph.relationships}))
 }
@@ -325,28 +396,37 @@ fn clean_props(props: &Value) -> Value {
     )
 }
 
-pub(crate) async fn counts(config: GraphRead, project_id: Option<String>) -> Result<Value> {
+pub(crate) async fn counts(config: GraphRead, scope: Scope) -> Result<Value> {
     blocking(move || {
         const NODE: &str = "WHERE n.project_id = $project_id OR n.project = $project_id";
-        let counts = [
-            ("total_nodes", "MATCH (n)", NODE, "n"),
-            ("memory_nodes", "MATCH (n:Memory)", NODE, "n"),
-            ("entity_nodes", "MATCH (n:_Entity)", NODE, "n"),
-            ("code_symbol_nodes", "MATCH (n:CodeSymbol)", "WHERE n.project = $project_id", "n"),
+        // Each count's pattern, its selector filter, the counted variable, and the
+        // endpoints a confined caller must be able to see.
+        let counts: [(&str, &str, &str, &str, &[&str]); 8] = [
+            ("total_nodes", "MATCH (n)", NODE, "n", &["n"]),
+            ("memory_nodes", "MATCH (n:Memory)", NODE, "n", &["n"]),
+            ("entity_nodes", "MATCH (n:_Entity)", NODE, "n", &["n"]),
+            ("code_symbol_nodes", "MATCH (n:CodeSymbol)", "WHERE n.project = $project_id", "n", &["n"]),
             ("relationships", "MATCH (a)-[r]->(b)",
-                "WHERE a.project_id = $project_id OR b.project_id = $project_id OR a.project = $project_id OR b.project = $project_id", "r"),
+                "WHERE a.project_id = $project_id OR b.project_id = $project_id OR a.project = $project_id OR b.project = $project_id", "r", &["a", "b"]),
             ("entity_relationships", "MATCH (a:_Entity)-[r]->(b:_Entity)",
-                "WHERE a.project_id = $project_id AND b.project_id = $project_id", "r"),
+                "WHERE a.project_id = $project_id AND b.project_id = $project_id", "r", &["a", "b"]),
             ("mentioned_in_relationships", "MATCH (e:_Entity)-[r:MENTIONED_IN]->(m:Memory)",
-                "WHERE e.project_id = $project_id AND m.project_id = $project_id", "r"),
+                "WHERE e.project_id = $project_id AND m.project_id = $project_id", "r", &["e", "m"]),
             ("relates_to_code_relationships", "MATCH (e:_Entity)-[r:RELATES_TO_CODE]->(c:CodeSymbol)",
-                "WHERE e.project_id = $project_id OR c.project_id = $project_id OR c.project = $project_id", "r"),
+                "WHERE e.project_id = $project_id OR c.project_id = $project_id OR c.project = $project_id", "r", &["e", "c"]),
         ];
-        let mut client = open_graph(&config, CONNECT_TIMEOUT)?;
+        let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
+        let project_id = scope.project();
         let params = if project_id.is_some() { json!({"project_id": project_id}) } else { json!({}) };
         let mut result = json!({"graph": config.name, "project_id": project_id});
-        for (key, pattern, filter, counted) in counts {
-            let filter = if project_id.is_some() { filter } else { "" };
+        for (key, pattern, selector, counted, endpoints) in counts {
+            let filter = match &scope {
+                Scope::Selector(None) => String::new(),
+                Scope::Selector(Some(_)) => selector.to_owned(),
+                Scope::Confined(_) => format!("WHERE {}", endpoints.iter().map(|node| format!(
+                    "({node}.is_global = true OR {node}.project_id = $project_id OR {node}.project = $project_id)"
+                )).collect::<Vec<_>>().join(" AND ")),
+            };
             let rows = run_cypher(&mut client, &format!("{pattern} {filter} RETURN count({counted}) AS total"), &params, None)?;
             result[key] = json!(rows.first().and_then(|row| row["total"].as_i64()).unwrap_or(0));
         }
@@ -371,7 +451,7 @@ pub(super) async fn search(
     let project_id = project_id.to_owned();
     let query = query.to_owned();
     let result = blocking(move || {
-        let mut client = open_graph(&config, CONNECT_TIMEOUT)?;
+        let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
         let allowed = |row: &Value| {
             row["project_id"].is_null() || row["project_id"].as_str() == Some(&project_id)
         };
@@ -412,12 +492,19 @@ pub(super) async fn search(
         rows.retain(allowed);
         Ok(rows)
     })
-    .await
-    .unwrap_or_else(|error| {
-        log::warn!("Knowledge graph search failed: {error:?}");
-        Vec::new()
-    });
-    json!({"success": true, "results": result})
+    .await;
+    match result {
+        Ok(results) => json!({"success": true, "results": results}),
+        // An unreachable graph store keeps its existing empty answer.
+        Err(error @ ReadError::Unreachable(_)) => {
+            log::warn!("Knowledge graph search failed: {error:?}");
+            json!({"success": true, "results": []})
+        }
+        Err(error) => {
+            log::warn!("Knowledge graph search failed: {error:?}");
+            json!({"success": false, "error": "Knowledge graph search failed"})
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -425,5 +512,5 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|_| GraphQueryError::Unavailable)?
+        .map_err(|_| ReadError::Failed(GraphQueryError::Unavailable))?
 }

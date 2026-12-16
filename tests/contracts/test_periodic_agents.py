@@ -10,7 +10,6 @@ import pytest
 
 from gobby import (
     runner_lifecycle_agents,
-    runner_lifecycle_callbacks,
     runner_lifecycle_reconcile,
 )
 from gobby.worker.periodic import agents
@@ -38,7 +37,6 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, list[str]
     monkeypatch.setattr(
         runner_lifecycle_reconcile, "_rotate_due_managed_credentials", recorder("rotate")
     )
-    monkeypatch.setattr(runner_lifecycle_callbacks, "_tear_down_closed_teams", recorder("teardown"))
     monkeypatch.setattr(
         runner_lifecycle_agents, "_retry_parked_non_task_resumes", recorder("resume")
     )
@@ -91,7 +89,7 @@ async def test_two_iterations_preserve_order_and_cadence(
     assert agents.groups(SimpleNamespace(agent_lifecycle_monitor=None)) == ()
     owner, calls = monitor
     runner = _runner(owner)
-    expected = ["rotate", NATIVE, "teardown", "resume", *CALLS]
+    expected = ["rotate", NATIVE, "resume", *CALLS]
     try:
         for seq in (1, 2):
             assert (await _segment(runner, seq, 0))["ok"] is True
@@ -124,7 +122,7 @@ async def test_the_worker_retries_parked_non_task_runs_without_a_monitor_callbac
         retry.assert_awaited_once_with(owner)
         assert reply["error"] == "resume failed"
         assert reply["skip_rest"] is False
-        assert calls == ["rotate", "teardown", *CALLS]
+        assert calls == ["rotate", *CALLS]
     finally:
         await runner.close()
 
@@ -136,8 +134,8 @@ async def test_rotation_failure_ends_only_the_reconcile_callback(
 ) -> None:
     # The legacy loop catches a reconciliation failure inside its own callback: the rest of
     # that callback is skipped, and the monitor pass runs. This test starts segments 0 and 2
-    # directly, so it shows the worker skipping teardown; the native reclassify between them
-    # still runs in Rust mode (a recorded difference).
+    # directly, so it shows the worker carrying the failed scope without skipping the pass;
+    # the native reclassify between them still runs in Rust mode (a recorded difference).
     owner, calls = monitor
     monkeypatch.setattr(
         runner_lifecycle_reconcile,
@@ -157,7 +155,7 @@ async def test_rotation_failure_ends_only_the_reconcile_callback(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_native_reclassify_skips_teardown_and_the_pass_counter_advances(
+async def test_a_failed_native_reclassify_keeps_the_pass_and_the_counter_advances(
     monitor: tuple[SimpleNamespace, list[str]],
 ) -> None:
     # The driver passes the native's failed scope to the next segment's start.
@@ -178,7 +176,7 @@ async def test_a_failed_native_reclassify_skips_teardown_and_the_pass_counter_ad
 
 
 @pytest.mark.asyncio
-async def test_python_mode_reclassify_failure_skips_teardown_and_runs_the_monitor_pass(
+async def test_python_mode_reclassify_failure_runs_the_monitor_pass(
     monitor: tuple[SimpleNamespace, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

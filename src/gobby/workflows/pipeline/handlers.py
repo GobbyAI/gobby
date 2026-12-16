@@ -9,7 +9,7 @@ from mcp.types import CallToolResult, TextContent
 
 from gobby.config.feature_base import FeatureDefaultConfig
 from gobby.utils import spawn
-from gobby.workflows.pipeline_state import PipelineStepError, PipelineStepRefusal
+from gobby.workflows.pipeline_state import PipelineStepError
 
 if TYPE_CHECKING:
     from gobby.storage.sessions import SessionManager
@@ -137,12 +137,7 @@ async def execute_mcp_step(
         if mcp_config.on_refused == "record" and result.get("code") == "forbidden":
             # A recorded refusal ends this step with its reason, so the run goes on.
             return {"refused": {"code": "forbidden", "error": error_msg}}
-        error_type = (
-            PipelineStepRefusal
-            if result.get("error_code") == "runbook_seat_refused"
-            else PipelineStepError
-        )
-        raise error_type(
+        raise PipelineStepError(
             f"MCP step {rendered_step.id} failed: "
             f"{mcp_config.server}:{mcp_config.tool} returned error: {error_msg}"
         )

@@ -6,6 +6,7 @@ pub mod admin_lifecycle;
 pub mod agent_effects;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
+pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
 #[cfg(test)]
@@ -59,5 +60,6 @@ mod state_services;
 mod terminal_tools;
 pub mod tree_adoption;
 pub mod ui_serving;
+pub mod voice_audio;
 pub mod websocket;
 mod workspace_effects;
