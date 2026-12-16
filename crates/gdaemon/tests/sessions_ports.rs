@@ -1,10 +1,17 @@
-//! Sessions owner reads backed by synthetic rows in an isolated hub database.
+//! Sessions owner reads backed by synthetic rows in an isolated hub database, and the
+//! dormancy and placement of the sessions family's native periodic steps.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::registry::{activation_plan, selectable};
+use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
+use gobby_daemon::periodic::{SegmentSpec, steps};
 use gobby_daemon::sessions_ports::{PoolMemoryRead, PoolPipelinesRead};
 use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -110,4 +117,65 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
         (vec![3, 2, 1, 1, 0], vec![first, second], vec![])
     );
     Ok(())
+}
+
+fn sessions_steps() -> Vec<&'static NativeEntry> {
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.family == Some("sessions"))
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.step == "transcript-processing"),
+        "transcript processing is a sessions native step"
+    );
+    entries
+}
+
+/// With no route override the sessions family stays on Proxy, so none of its native steps
+/// binds and Python keeps every one of them: each sits behind the sessions cut and is still
+/// held by a Python segment of the loop inventory. Which leases bind them when the family
+/// is Native is pinned by the periodic lease tests.
+#[test]
+fn sessions_dormant_python_stays_authoritative() {
+    let families = selectable(None, Path::new("/nonexistent/gobby-home"));
+    let plan = activation_plan(&families, &BTreeMap::new());
+    let mut sessions = plan
+        .iter()
+        .filter(|entry| entry.family.name() == "sessions");
+    let entry = sessions.next().expect("the sessions family is selectable");
+    assert!(sessions.next().is_none(), "one sessions activation entry");
+    assert_eq!(entry.backend, RouteBackend::Proxy);
+
+    let groups = steps::groups();
+    for native in sessions_steps() {
+        let step = native.step;
+        assert_eq!(
+            native.cut.as_ref().map(|cut| cut.id),
+            Some("CP-WAVE2-CUT"),
+            "{step}"
+        );
+        let group = groups
+            .iter()
+            .find(|group| group.group == native.group)
+            .unwrap_or_else(|| panic!("{step}: group {} is in the inventory", native.group));
+        assert!(
+            group.segments.iter().any(|segment| matches!(
+                segment,
+                SegmentSpec::Python { steps } if steps.iter().any(|held| held == step)
+            )),
+            "{step}: a Python segment still holds the step"
+        );
+    }
+}
+
+/// Every sessions native step is hub-only: a node lease never binds one, so on a node the
+/// worker keeps the step under its own hub-only rule, while hub and standalone leases bind
+/// it once the family is Native.
+#[test]
+fn sessions_placement_matches_hub_node_and_standalone() {
+    for native in sessions_steps() {
+        assert!(native.hub_only, "{} must be hub-only", native.step);
+    }
 }
