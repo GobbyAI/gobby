@@ -326,6 +326,9 @@ and it fails only the call that hit it.
   ops (see Start ops below). R6 registers the lifecycle ops of `gobby.worker.lifecycle_ops` (see
   Lifecycle ops below). GW-2 registers `mcp_tool_policy` (`gobby.worker.mcp_policy`), the MCP
   gateway's before and after phases, with one JSON object parameter, `request`.
+  D41 registers `evaluate_closure_policy` (`gobby.worker.closure_ops`), dormant until a close
+  binds it: it takes the closing transaction's `snapshot` and `agent` objects and its `rules`
+  rows, runs no query and reads no owner state, and answers Python's `ClosureDecision`.
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,

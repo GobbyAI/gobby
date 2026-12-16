@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -33,7 +34,7 @@ CASE = "synthetic_qdrant_state"
 FAMILY = "catalog_ai"
 HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
 STATE = {"channel": "qdrant_state", "match": {}}
-FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892, 60893, 60894, 60895}
+FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892, 60893, 60894, 60895, 60896, 60897}
 
 
 def test_case_scope_is_a_noop_for_a_plain_recorder_daemon(tmp_path: Path) -> None:
@@ -333,13 +334,15 @@ def test_switch_graph_requires_the_run_issued_falkor_endpoint() -> None:
 def test_switch_graph_snapshot_records_divergent_state(monkeypatch: pytest.MonkeyPatch) -> None:
     graph = Mock()
     graph.ro_query.side_effect = [
-        Mock(result_set=[["staged", 2, [1.0, 0.0], 2, [0.0, 1.0]]]),
-        Mock(result_set=[[2]]),
+        SimpleNamespace(result_set=[["staged", 2, [1.0, 0.0], 2, [0.0, 1.0]]]),
+        SimpleNamespace(result_set=[[2]]),
     ]
     client = Mock()
     client.select_graph.return_value = graph
-    monkeypatch.setattr(SwitchGraphCapture, "_client", Mock(return_value=client))
-    snapshot = SwitchGraphCapture(run_stores("run_snapshot")).snapshot()
+    monkeypatch.setattr(SwitchGraphCapture, "_client", lambda _: client)
+    stores = run_stores("run_snapshot")
+    snapshot = SwitchGraphCapture(stores).snapshot()
+    client.select_graph.assert_called_once_with(stores.graph_name)
     assert snapshot == {
         "entities": [
             {

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::{error::Error, fmt};
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use gobby_core::session_variables::{SessionVariableError, mutate_in};
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_sessions::variables::{StepInstanceMutation, full_layered_variables};
 use gobby_templates::{
     AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, FencedReadError,
@@ -18,6 +18,7 @@ use crate::definition_changes::{DefinitionChangesError, definition_pin, resolved
 use crate::definitions::{
     ActivationChange, ActivationPolicy, ActivationTransition, activation_transition,
 };
+use crate::step_instances::delete_step_instances;
 use crate::workspaces::definition_binding::{
     DefinitionBindingRequest, DefinitionWorkspaceBinding, WorkspaceUnavailable,
 };
@@ -67,6 +68,9 @@ pub(crate) async fn lock_activation_session(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<ActivationSession>, TransactionError> {
+    // Match the status writer's lock order before taking the session row lock.
+    tx.acquire_lock(&SessionVariableMutation { session_id })
+        .await?;
     let row = tx
         .query_opt(
             "SELECT project_id, seq_num, source, machine_id, agent_run_id, agent_depth
@@ -282,11 +286,7 @@ pub(crate) async fn write_activation<B: DefinitionWorkspaceBinding>(
         }
     };
     if identity_change {
-        tx.execute(
-            "DELETE FROM agent_step_instances WHERE session_id = $1",
-            &[&session_id],
-        )
-        .await?;
+        delete_step_instances(tx, session_id).await?;
     }
     if let Some(workspace) = &commit.workspace {
         let location = session.and_then(ActivationSession::workspace_location);

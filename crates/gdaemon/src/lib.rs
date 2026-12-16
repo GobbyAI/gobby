@@ -13,6 +13,7 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+pub mod closure_evaluator;
 pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod family_start;

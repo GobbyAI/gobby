@@ -19,6 +19,7 @@ use gobby_runtime::secrets::SecretError;
 use tokio::sync::watch;
 
 use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
+use crate::front_door::sessions::summary_model::summary_model_port;
 
 mod generation_host;
 
@@ -64,7 +65,9 @@ fn install_on_host(
     let (snapshots, config) = watch::channel(None);
     let host = host(config.clone());
     let state = AiState::new(config, Arc::new(DormantAiHost), host);
-    extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
+    let service = Arc::new(TextGenerationService::new(Arc::clone(&state)));
+    extensions.insert(summary_model_port(Arc::clone(&service)));
+    extensions.insert_shared(service);
     extensions.insert(state);
     ServeConfigSource {
         active: ActiveConfigSource {
@@ -228,6 +231,7 @@ mod tests {
         ActivationEntry, StopMode, activate_families, deactivate_families,
     };
     use gobby_core::family::{ContextParts, FamilyContext, config_channel};
+    use gobby_sessions::ports::{SummaryModelFailure, SummaryModelPort, SummaryModelRequest};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -535,6 +539,48 @@ mod tests {
             .expect("synthetic generation request")
             .into_parts();
         assert!(!ai.family.claims(&request));
+    }
+
+    #[tokio::test]
+    async fn serve_context_exposes_the_summary_model_over_shared_generation() {
+        let home = tempfile::tempdir().expect("temporary daemon home");
+        let pool = Arc::new(
+            crate::native_pools::build_serve("postgresql://test@127.0.0.1:9/gobby")
+                .expect("unopened serve pool"),
+        );
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let mut extensions = Extensions::new();
+        let _source = install(&mut extensions, &pool, home.path());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+
+        let port = ctx
+            .extension::<SummaryModelPort>()
+            .expect("the serve context exposes the summary model");
+        let generated = port
+            .0
+            .generate(SummaryModelRequest {
+                prompt: "synthetic transcript".into(),
+                system_prompt: "synthetic system".into(),
+                caller: "synthetic",
+                feature: json!({"profile": "synthetic", "candidates": ["synthetic/one"]}),
+            })
+            .await;
+        assert!(
+            matches!(generated, Err(SummaryModelFailure::Unavailable(_))),
+            "unpublished AI config defers the summary without spending an attempt: {generated:?}"
+        );
     }
 
     #[test]
