@@ -719,8 +719,8 @@ impl BackendSupervisor {
             flag,
             self.lease_work.retire.clone(),
         )));
+        let recovery = self.recovery_driver();
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            let recovery = self.recovery_driver();
             let (succeeded, held) = recovery
                 .map(|recovery| (recovery.succeeded(), recovery.held()))
                 .unwrap_or_default();
@@ -738,6 +738,10 @@ impl BackendSupervisor {
             } else {
                 driver.attach(attachment);
             }
+        }
+        // Open only after requests can reach this generation's operation client.
+        if let Some(recovery) = recovery {
+            recovery.worker_serving();
         }
     }
 

@@ -343,7 +343,22 @@ async def startup_reconcile() -> object:
     return await _worker().answer(CRON, {}, default)
 
 
-async def spawn_web_terminal(**params: object) -> object:
+async def spawn_web_terminal(
+    project_id: str,
+    rows: int,
+    cols: int,
+    cwd: object,
+    command: tuple[str, ...],
+    terminal_theme: dict[str, object] | None,
+) -> object:
+    params = {
+        "project_id": project_id,
+        "rows": rows,
+        "cols": cols,
+        "cwd": cwd,
+        "command": command,
+        "terminal_theme": terminal_theme,
+    }
     return await _worker().answer("spawn_web_terminal", params, {"success": True})
 
 
