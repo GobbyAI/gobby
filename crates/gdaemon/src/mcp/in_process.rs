@@ -113,6 +113,24 @@ impl BoundDispatch {
     }
 }
 
+/// Canonical agent identity carried by a verified native invocation.
+pub struct VerifiedScopeCaller<'a> {
+    session_id: &'a str,
+    project_id: &'a str,
+    machine_id: &'a str,
+    run_id: Option<&'a str>,
+}
+
+impl<'a> VerifiedScopeCaller<'a> {
+    pub(super) fn ids(&self) -> (&'a str, &'a str, &'a str) {
+        (self.session_id, self.project_id, self.machine_id)
+    }
+
+    pub(super) fn run_id(&self) -> Option<&'a str> {
+        self.run_id
+    }
+}
+
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
 pub(super) async fn bind_native_dispatch(
     inbound: &Parts,
@@ -137,10 +155,18 @@ pub(super) async fn bind_native_dispatch(
         && scope.project_id() == Some(claims.project_id.as_str())
         && scope.dispatch_project_id() == Some(claims.project_id.as_str())
     {
-        let tool_scope =
-            tokio::time::timeout_at(*deadline, policy.evaluate_tool_scope(context, call))
-                .await
-                .map_err(|_| PolicyError::Unavailable)?;
+        let caller = VerifiedScopeCaller {
+            session_id: &claims.session_id,
+            project_id: &claims.project_id,
+            machine_id: &claims.machine_id,
+            run_id: claims.agent_run_id.as_deref(),
+        };
+        let tool_scope = tokio::time::timeout_at(
+            *deadline,
+            policy.evaluate_tool_scope(context, &caller, call),
+        )
+        .await
+        .map_err(|_| PolicyError::Unavailable)??;
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }

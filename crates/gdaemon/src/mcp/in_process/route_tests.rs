@@ -311,20 +311,25 @@ impl PreDispatch for AgentScopePolicy {
     fn evaluate_tool_scope<'a>(
         &'a self,
         context: &'a CallContext,
+        _caller: &'a crate::mcp::in_process::VerifiedScopeCaller<'_>,
         call: &'a CanonicalCall,
-    ) -> BoxFut<'a, Option<ToolScope>> {
+    ) -> BoxFut<'a, Result<Option<ToolScope>, PolicyError>> {
         Box::pin(async move {
             if self.pending_scope {
                 return std::future::pending().await;
             }
-            let caller = context.effect_authority.as_ref()?.tool_caller();
-            (caller == expected_caller(&agent_bearer())
+            let caller = context
+                .effect_authority
+                .as_ref()
+                .ok_or(PolicyError::Refused)?
+                .tool_caller();
+            Ok((caller == expected_caller(&agent_bearer())
                 && context.session_id == SESSION
                 && context.project_id.as_deref() == Some(PROJECT)
                 && call.server == CARRIER
                 && call.tool == "relay"
                 && call.arguments.is_empty())
-            .then_some(ToolScope::Restrict)
+            .then_some(ToolScope::Restrict))
         })
     }
 }
