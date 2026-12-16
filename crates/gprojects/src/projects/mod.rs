@@ -9,6 +9,8 @@ mod metadata_lock;
 mod read;
 mod repository;
 mod update;
+#[cfg(unix)]
+pub mod update_recovery;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
 
@@ -30,8 +32,8 @@ use uuid::Uuid;
 use crate::attachments::database;
 use crate::checkout_write::read_bounded_fields;
 use crate::services::ProjectServices;
-use crate::user_document::{Refused, admitted, blocking, claim, reply};
-use read::{Times, checkout, payload};
+use crate::user_document::{Refused, admitted, claim, reply};
+use read::{Times, checkout};
 use repository::{CheckoutMachine, ProjectRow, Selection, machine_owner, projects};
 
 /// The inventory route.
@@ -128,7 +130,7 @@ pub async fn serve(
             inventory(pool, &parts, Selection::LiveAndPersonal, machine, Times::Z).await
         }
         Route::Project(id) => match one(services, pool, &parts, id).await {
-            Ok(row) => blocking(move || Ok(payload(&row, Times::Z, true)))
+            Ok(row) => read::materialize(pool, &row, Times::Z, true)
                 .await
                 .map_err(|refused| Box::new(refused.into_response())),
             Err(refused) => Err(refused),
@@ -255,7 +257,7 @@ async fn serve_update(
     } else {
         row
     };
-    let payload = blocking(move || Ok(payload(&row, Times::Offset, true)))
+    let payload = read::materialize(pool, &row, Times::Offset, true)
         .await
         .map_err(Refused::into_response)?;
     Err(Box::new(reply(StatusCode::OK, &payload)))
@@ -275,7 +277,7 @@ fn this_machine(services: &ProjectServices) -> CheckoutMachine {
 /// projects it has a checkout of.
 async fn list(
     services: &ProjectServices,
-    pool: &Pool,
+    pool: &std::sync::Arc<Pool>,
     parts: &Parts,
 ) -> Result<Value, Box<Response<Body>>> {
     let requested = query_pairs(parts.uri.query().unwrap_or_default())
@@ -297,7 +299,7 @@ async fn list(
 /// The selected projects the caller may read. No file is opened for a project the guard dropped,
 /// or for a checkout on another machine, whose path names nothing here.
 async fn inventory(
-    pool: &Pool,
+    pool: &std::sync::Arc<Pool>,
     parts: &Parts,
     selection: Selection,
     machine: CheckoutMachine,
@@ -313,14 +315,15 @@ async fn inventory(
     let rows = scoped_list(parts, |_| ready(Ok::<_, Infallible>(rows.collect())))
         .await
         .map_err(|refusal| refusal.into_response())?;
-    blocking(move || {
-        Ok(rows
-            .iter()
-            .map(|row| payload(row.get(), times, !machine.required))
-            .collect())
-    })
-    .await
-    .map_err(|refused| Box::new(refused.into_response()))
+    let mut payloads = Vec::with_capacity(rows.len());
+    for row in rows {
+        payloads.push(
+            read::materialize(pool, row.get(), times, !machine.required)
+                .await
+                .map_err(Refused::into_response)?,
+        );
+    }
+    Ok(Value::Array(payloads))
 }
 
 /// The project `id` names, with its checkout on this machine. A project the caller may not read

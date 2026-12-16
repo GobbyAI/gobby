@@ -150,10 +150,15 @@ async fn lock_project(tx: &Transaction<'_>, id: Uuid) -> Result<String, Mutation
 
 #[cfg(unix)]
 async fn lock_checkout(
+    pool: &Pool,
     id: Uuid,
     machine: Option<Uuid>,
     root: Option<String>,
-) -> Result<(Uuid, String, Arc<LockedMetadata>), MutationError> {
+    write_marker: bool,
+) -> Result<Option<(Uuid, String, Arc<LockedMetadata>)>, MutationError> {
+    if !write_marker && (machine.is_none() || root.is_none()) {
+        return Ok(None);
+    }
     let conflict = |kind, detail| {
         MutationError(Box::new(
             CheckoutMutationError::Conflict(kind, detail).into_response(),
@@ -178,8 +183,9 @@ async fn lock_checkout(
         )
     })?;
     let path = PathBuf::from(&root);
-    let marker = crate::user_document::blocking(move || LockedMetadata::acquire(path)).await?;
-    Ok((machine, root, Arc::new(marker)))
+    let marker =
+        super::update_recovery::lock_checkout(pool, id, machine, path, write_marker).await?;
+    Ok(marker.map(|marker| (machine, root, Arc::new(marker))))
 }
 
 pub(super) async fn apply(
@@ -225,11 +231,7 @@ async fn apply_ordered(
 ) -> Result<(), MutationError> {
     // Init acquires the same sidecar before it enters a database transaction.
     #[cfg(unix)]
-    let checkout = if changes.updates_metadata() {
-        Some(lock_checkout(id, machine, root).await?)
-    } else {
-        None
-    };
+    let checkout = lock_checkout(pool, id, machine, root, changes.updates_metadata()).await?;
     #[cfg(not(unix))]
     let _ = (machine, root);
     #[cfg(unix)]
@@ -237,7 +239,7 @@ async fn apply_ordered(
     pool.transaction(None, async |tx| {
         lock_project(tx, id).await?;
         #[cfg(unix)]
-        if let Some((machine, root, _)) = &checkout {
+        if let Some((machine, root, marker)) = &checkout {
             // Revalidate the admitted checkout snapshot and pin the binding through commit.
             tx.query_opt(
                 "SELECT 1 FROM project_checkouts
@@ -246,6 +248,8 @@ async fn apply_ordered(
             )
             .await?
             .ok_or_else(unavailable)?;
+            let marker = Arc::clone(marker);
+            crate::user_document::blocking(move || marker.require_current()).await?;
         }
         if let Some(name) = &changes.name {
             tx.execute(
@@ -256,7 +260,7 @@ async fn apply_ordered(
         }
         // A policy refusal exits the closure as an error, rolling back the SQL update.
         #[cfg(unix)]
-        if let Some((_, _, marker)) = &checkout {
+        if let Some((_, _, marker)) = checkout.as_ref().filter(|_| changes.updates_metadata()) {
             let marker = Arc::clone(marker);
             let changes = Arc::clone(&changes);
             crate::user_document::blocking(move || {
