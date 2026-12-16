@@ -68,7 +68,30 @@ pub struct HookDispatchComposition<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
+#[cfg(test)]
+struct DormantHookOwners<'a> {
+    processor: &'a Processor,
+    activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    activation: &'a dyn SessionActivation,
+}
+
 impl HookDispatchComposition<'_> {
+    #[cfg(test)]
+    fn dispatch_with_owners<'a>(
+        &'a self,
+        manager: &'a mut HookManager,
+        delivery: AdmittedDelivery<'a>,
+        owners: DormantHookOwners<'a>,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        let _ = (
+            owners.processor,
+            owners.activity_pulse,
+            owners.native_bindings,
+        );
+        self.dispatch_with_activation(manager, delivery, owners.activation)
+    }
+
     #[cfg(test)]
     fn dispatch_with_activation<'a>(
         &'a self,
