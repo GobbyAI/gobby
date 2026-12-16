@@ -52,6 +52,15 @@ pub enum Admission {
     Conflict(ActiveRun),
 }
 
+/// Run outcomes that seal pending decision evidence.
+#[derive(Debug, Clone, Copy)]
+pub enum RunEnding {
+    Completed,
+    Partial,
+    Failed,
+    Interrupted,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DreamStoreError {
     #[error("memory dream database pool failed")]
@@ -64,6 +73,14 @@ pub enum DreamStoreError {
     Json(#[from] serde_json::Error),
     #[error("memory dream admission did not converge after 3 attempts")]
     AdmissionRace,
+    #[error("offset must be nonnegative and limit must be between 1 and 100")]
+    InvalidDecisionPage,
+    #[error("Unknown Dream run: {0}")]
+    UnknownRun(Uuid),
+    #[error("Unknown Dream decision: {0}")]
+    UnknownDecision(Uuid),
+    #[error("older_than_days must be positive")]
+    InvalidRetention,
 }
 
 /// Access to the existing shared dream tables without activating the family.
@@ -142,6 +159,39 @@ impl DreamStore {
                 row.as_ref().map(DreamRun::decode).transpose()
             })
             .await
+    }
+
+    pub async fn finish_run(
+        &self,
+        _id: Uuid,
+        _ending: RunEnding,
+        _summary: &Value,
+        _error: Option<&str>,
+    ) -> Result<Option<DreamRun>, DreamStoreError> {
+        Ok(None)
+    }
+
+    pub async fn reconcile_interrupted_runs(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        Ok(Vec::new())
+    }
+
+    pub async fn truth_digest(
+        &self,
+        _project_id: Option<Uuid>,
+    ) -> Result<Option<String>, DreamStoreError> {
+        Ok(None)
+    }
+
+    pub async fn set_truth_digest(
+        &self,
+        _project_id: Option<Uuid>,
+        _digest: &str,
+    ) -> Result<(), DreamStoreError> {
+        Ok(())
+    }
+
+    pub async fn prune_runs(&self, _older_than_days: i32) -> Result<u64, DreamStoreError> {
+        Ok(0)
     }
 
     async fn active_run(&self) -> Result<Option<DreamRun>, DreamStoreError> {
