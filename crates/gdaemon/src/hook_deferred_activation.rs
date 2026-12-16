@@ -20,6 +20,7 @@ use gobby_ingress::sessions::activation::DeferredMaterialization;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::{McpSessionBrief, SessionRow, TaskRefs};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{AdmissionRelease, DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -57,6 +58,30 @@ pub trait TranscriptRederive: Send + Sync {
         event: &'a HookEvent,
         session: &'a SessionRow,
     ) -> BoxFut<'a, Result<Option<String>, HandlerError>>;
+}
+
+/// Transcript re-derivation for a materialized hub session.
+pub struct HubTranscriptRederive;
+
+impl HubTranscriptRederive {
+    pub fn new(
+        _pool: Arc<Pool>,
+        _status: StatusSink,
+        _hub_machine: Uuid,
+        _folders: TranscriptFolders,
+    ) -> Self {
+        Self
+    }
+}
+
+impl TranscriptRederive for HubTranscriptRederive {
+    fn rederive<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, HandlerError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// The agent instructions a non-prompt activation adds to the startup response
