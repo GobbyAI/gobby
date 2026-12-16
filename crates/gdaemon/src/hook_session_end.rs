@@ -12,10 +12,13 @@ use gobby_agents::termination::{
 };
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::{
-    handlers::session_end::SessionEndStatus, sessions::managed::AdmittedSessionEndRun,
+use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
+use gobby_sessions::{
+    end_status::{EndDisposition, EndStatusOutcome},
+    mutate::StatusSink,
+    processor::Processor,
+    variables::StepInstanceMutation,
 };
-use gobby_sessions::{mutate::StatusSink, processor::Processor, variables::StepInstanceMutation};
 use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run;
 use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
@@ -87,8 +90,28 @@ pub trait ScopedSessionEndStatus: Send + Sync {
         &self,
         scope: SessionEndScope,
         session_id: Uuid,
-        status: SessionEndStatus,
-    ) -> BoxFut<'_, anyhow::Result<()>>;
+        disposition: EndDisposition,
+    ) -> BoxFut<'_, anyhow::Result<EndStatusOutcome>>;
+}
+
+/// Dormant Daemon binding for the Sessions end-status owner.
+pub struct OwnerScopedSessionEndStatus;
+
+impl OwnerScopedSessionEndStatus {
+    pub fn new(_pool: &Pool, _sink: StatusSink) -> Self {
+        Self
+    }
+}
+
+impl ScopedSessionEndStatus for OwnerScopedSessionEndStatus {
+    fn write(
+        &self,
+        _scope: SessionEndScope,
+        _session_id: Uuid,
+        _disposition: EndDisposition,
+    ) -> BoxFut<'_, anyhow::Result<EndStatusOutcome>> {
+        Box::pin(async { Ok(EndStatusOutcome::NotFoundInScope) })
+    }
 }
 
 /// The admitted, ended run whose Daemon sandbox can be reaped.
