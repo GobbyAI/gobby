@@ -14,6 +14,7 @@
 //! revision. The pair that adds the native wait removes this stand-in.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -746,28 +747,46 @@ async fn run_case(
         Err(anyhow!("{}: the commit listener closed", case.name))
     };
     let calling = call(&family, request(segment, case.request.bytes(filled_base)?)?);
-    tokio::pin!(calling);
-    let response = tokio::select! {
-        response = &mut calling => response,
-        published = publish_after_commit => {
-            published?;
-            calling.await
+    let handling = async {
+        tokio::pin!(calling);
+        tokio::select! {
+            response = &mut calling => Ok(response),
+            published = publish_after_commit => {
+                published?;
+                Ok::<_, anyhow::Error>(calling.await)
+            }
         }
+    };
+    let mut received = Vec::new();
+    let mut senders = BTreeSet::new();
+    let response = {
+        // The pool's backends are read as each notification arrives: a handler that
+        // times out mid-query can retire the connection that sent it before the case ends.
+        let collecting = async {
+            while let Some(notification) = notifications.recv().await {
+                received.push(notification);
+                senders.extend(hub.backends().await?);
+            }
+            Err::<Infallible, _>(anyhow!("{}: the notification listener closed", case.name))
+        };
+        tokio::pin!(collecting);
+        let response = tokio::select! {
+            response = handling => response?,
+            closed = &mut collecting => match closed? {},
+        };
+        let deadline = tokio::time::Instant::now() + NOTIFICATION_WAIT;
+        if let Ok(closed) = tokio::time::timeout_at(deadline, &mut collecting).await {
+            match closed? {}
+        }
+        response
     };
     drop(publisher);
     let status = response.status();
     let body = json_body(response).await;
 
-    let mut received = Vec::new();
-    let deadline = tokio::time::Instant::now() + NOTIFICATION_WAIT;
-    while let Ok(Some(notification)) = tokio::time::timeout_at(deadline, notifications.recv()).await
-    {
-        received.push(notification);
-    }
-    let backends = hub.backends().await?;
     let received: Vec<String> = received
         .iter()
-        .filter(|notification| backends.contains(&notification.process_id()))
+        .filter(|notification| senders.contains(&notification.process_id()))
         .map(|notification| notification.payload().to_owned())
         .collect();
 
