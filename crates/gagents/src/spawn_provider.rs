@@ -23,11 +23,7 @@ pub fn resolve_spawn_provider(
     if let Some(provider) = concrete_provider(input.explicit_provider) {
         return Ok(provider);
     }
-    if let Some(model) = input.model.map(str::trim).filter(|model| {
-        !(model.is_empty()
-            || model.eq_ignore_ascii_case("inherit")
-            || model.starts_with('<') && model.ends_with('>'))
-    }) {
+    if let Some(model) = normalize_optional_model(input.model) {
         return Err(SpawnProviderError::ProviderRequiredForModel { model });
     }
     if let Some(provider) = concrete_provider(input.agent_provider) {
@@ -47,6 +43,14 @@ pub fn resolve_spawn_provider(
             )
         })
         .ok_or(SpawnProviderError::ProviderUnresolved)
+}
+
+pub(crate) fn normalize_optional_model(model: Option<&str>) -> Option<&str> {
+    model.map(str::trim).filter(|model| {
+        !(model.is_empty()
+            || model.eq_ignore_ascii_case("inherit")
+            || model.starts_with('<') && model.ends_with('>'))
+    })
 }
 
 fn concrete_provider(value: Option<&str>) -> Option<String> {

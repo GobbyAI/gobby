@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, TransactionError},
     project_fence::{ProjectFenceError, ProjectWriteFence},
     schema::SchemaRunner,
 };
@@ -208,5 +208,119 @@ async fn wait_for_global_admission(fence: &ProjectWriteFence) -> anyhow::Result<
         }
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_transaction_waits_for_a_global_drain_and_then_runs() -> anyhow::Result<()> {
+    let (database, project_id) = tokio::task::spawn_blocking(fixture)
+        .await??
+        .context("isolated test hub required")?;
+    let purge_pool = pool(&database)?;
+    let writer = ProjectWriteFence::new(pool(&database)?);
+    let other_project = Uuid::new_v4();
+    let registration = ProjectWriteFence::new(Arc::clone(&purge_pool))
+        .exclusive(project_id, CHECKOUT_BUDGET, async {
+            let mut registration = tokio::spawn(async move {
+                writer
+                    .shared_transaction(other_project, CHECKOUT_BUDGET, async |tx| {
+                        let row = tx.query_one("SELECT 1", &[]).await?;
+                        row.try_get::<_, i32>(0).map_err(anyhow::Error::from)
+                    })
+                    .await
+            });
+            let observer = purge_pool.get().await?;
+            tokio::select! {
+                early = &mut registration => anyhow::bail!("shared transaction finished before the global drain released: {early:?}"),
+                observed = tokio::time::timeout(CHECKOUT_BUDGET, async {
+                    loop {
+                        let waiting: bool = observer
+                            .query_one(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                  WHERE locktype = 'advisory' AND NOT granted
+                                    AND database = (SELECT oid FROM pg_database
+                                                    WHERE datname = current_database()))",
+                                &[],
+                            )
+                            .await?
+                            .try_get(0)?;
+                        if waiting {
+                            break Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                }) => observed.context("shared transaction did not reach the held fence")??,
+            }
+            Ok(registration)
+        })
+        .await??;
+
+    assert_eq!(
+        tokio::time::timeout(CHECKOUT_BUDGET, registration).await???,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_transaction_times_out_at_the_project_fence() -> anyhow::Result<()> {
+    let (database, project_id) = tokio::task::spawn_blocking(fixture)
+        .await??
+        .context("isolated test hub required")?;
+    let purge_pool = pool(&database)?;
+    let holder = purge_pool.dedicated_session().await?;
+    let key = format!("gobby:project-write-fence:v1:project:{project_id}");
+    holder
+        .query("SELECT pg_advisory_lock(hashtextextended($1, 0))", &[&key])
+        .await?;
+    let writer = ProjectWriteFence::new(pool(&database)?);
+    let result = writer
+        .shared_transaction(
+            project_id,
+            Duration::from_millis(50),
+            async |_| -> anyhow::Result<()> {
+                panic!("transaction callback ran under a conflicting advisory lock")
+            },
+        )
+        .await;
+    let error = result.expect_err("caller wait bound cancels the blocked acquisition");
+    assert!(matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::Server(error))
+            if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+    ));
+    writer
+        .exclusive(Uuid::new_v4(), CHECKOUT_BUDGET, async {})
+        .await
+        .context("timed-out transaction kept its global shared lock")?;
+    drop(holder);
+    writer
+        .shared_transaction(project_id, CHECKOUT_BUDGET, async |_| {
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn two_shared_transactions_hold_the_same_project_fence_together() -> anyhow::Result<()> {
+    let (database, project_id) = tokio::task::spawn_blocking(fixture)
+        .await??
+        .context("isolated test hub required")?;
+    let first = ProjectWriteFence::new(pool(&database)?);
+    let second = ProjectWriteFence::new(pool(&database)?);
+    let rendezvous = tokio::sync::Barrier::new(2);
+    tokio::time::timeout(CHECKOUT_BUDGET, async {
+        tokio::try_join!(
+            first.shared_transaction(project_id, CHECKOUT_BUDGET, async |_| {
+                rendezvous.wait().await;
+                Ok::<_, anyhow::Error>(())
+            }),
+            second.shared_transaction(project_id, CHECKOUT_BUDGET, async |_| {
+                rendezvous.wait().await;
+                Ok::<_, anyhow::Error>(())
+            }),
+        )
+    })
+    .await
+    .context("same-project sharers did not enter together")??;
     Ok(())
 }

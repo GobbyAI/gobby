@@ -216,6 +216,13 @@ pub async fn call_with_runtime(
                 json!({"success": true, "count": runs.len(), "runs": runs, "next_cursor": page.next_cursor}),
             )
         }
+        "get_cron_run_output" => {
+            let run = optional::<Uuid>(args, "run_id")?
+                .ok_or_else(|| DomainError::new(Class::Validation, "Missing cron field run_id"))?;
+            let spec = ReadSpec::window(optional(args, "offset")?, optional(args, "length")?)?;
+            let chunk = http_output::read_stored(db, project, run, runtime.files, spec).await?;
+            Ok(output_reply(run, chunk))
+        }
         _ => Err(DomainError::new(Class::Missing, "Cron tool not found")),
     }
 }
@@ -276,12 +283,16 @@ pub async fn read_output<'a>(
 ) -> Result<Value, DomainError> {
     let spec = ReadSpec::window(offset, length)?;
     let chunk = http_output::read(db, project, run, files, spec, capture).await?;
-    Ok(json!({
+    Ok(output_reply(run, chunk))
+}
+
+fn output_reply(run: Uuid, chunk: http_output::Chunk) -> Value {
+    json!({
         "run_id": run.to_string(),
         "offset": chunk.span.start,
         "data_base64": STANDARD.encode(&chunk.data),
         "bytes_returned": chunk.data.len(),
         "total_bytes": chunk.total,
         "next_offset": (chunk.span.end < chunk.total).then_some(chunk.span.end),
-    }))
+    })
 }
