@@ -5,13 +5,17 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::author::tests::{
     AUTHOR_SESSION, FixturePolicy, OTHER_SESSION, committed, rolled_back, test_pool, with_authors,
 };
-use super::{AttestationRow, append_attestation, attestation_history, persist_attestation};
-use crate::commits::test_support::{ROOT, with_database_url};
+use super::{
+    AttestationRefusal, AttestationRow, append_attestation, attestation_history,
+    persist_attestation, record_attestation,
+};
+use crate::commits::test_support::{CHILD, ROOT, with_database_url};
 
 const MISSING_TASK: &str = "20000000-0000-4000-8000-0000000000ff";
 
@@ -643,6 +647,114 @@ fn append_refused_by_admission_writes_nothing() -> Result<()> {
             vec![original]
         );
         assert_eq!(task_updated_at(&client, task).await?, before);
+        Ok(())
+    })
+}
+
+/// The author's run on `ROOT`, and a newer run another session owns on `CHILD`.
+const ASSIGNED_RUN: &str = "70000000-0000-4000-8000-000000000001";
+const NEWER_RUN: &str = "70000000-0000-4000-8000-000000000002";
+
+fn run(id: &str, child: &str, task: &str, status: &str, created_at: &str) -> String {
+    format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, task_id,
+                                 provider, prompt, status, created_at)
+         SELECT '{id}', machine_id, '{OTHER_SESSION}', '{child}', '{task}', 'claude',
+                'Fixture prompt', '{status}', {created_at}
+         FROM sessions WHERE id = '{AUTHOR_SESSION}'"
+    )
+}
+
+/// Appends assigned-only evidence by the author, then runs `write` from another connection
+/// before the append commits. The append decided on the author's assignment, so the write must
+/// wait for it.
+fn write_waits_for_an_assigned_append(write: &str) -> Result<()> {
+    with_authors(async |client, pool| {
+        let task: Uuid = ROOT.parse()?;
+        client
+            .batch_execute(&format!(
+                "{}; {}",
+                run(
+                    ASSIGNED_RUN,
+                    AUTHOR_SESSION,
+                    ROOT,
+                    "running",
+                    "now() - interval '1 minute'"
+                ),
+                run(NEWER_RUN, OTHER_SESSION, CHILD, "running", "now()"),
+            ))
+            .await?;
+        let policy = FixturePolicy {
+            scope: json!({"assigned_only": true}),
+            ..FixturePolicy::default()
+        };
+        let attempt = committed(&pool, async |tx| {
+            append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+                &policy,
+            )
+            .await?;
+            client.batch_execute("SET lock_timeout = '300ms'").await?;
+            Ok(client.batch_execute(write).await)
+        })
+        .await?;
+        let code = attempt.as_ref().err().and_then(tokio_postgres::Error::code);
+        assert_eq!(
+            code,
+            Some(&SqlState::LOCK_NOT_AVAILABLE),
+            "the run write must wait for the append: {attempt:?}"
+        );
+        assert_eq!(crate::detail::attestations(&client, ROOT).await?.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn repointing_a_newer_run_to_the_author_waits_for_an_assigned_append() -> Result<()> {
+    write_waits_for_an_assigned_append(&format!(
+        "UPDATE agent_runs SET child_session_id = '{AUTHOR_SESSION}' WHERE id = '{NEWER_RUN}'"
+    ))
+}
+
+#[test]
+fn a_pending_run_for_another_task_waits_for_an_assigned_append() -> Result<()> {
+    write_waits_for_an_assigned_append(&run(
+        "70000000-0000-4000-8000-000000000003",
+        AUTHOR_SESSION,
+        CHILD,
+        "pending",
+        "now()",
+    ))
+}
+
+/// Python's `str.strip` drops the information separators U+001C to U+001F, which are not
+/// Unicode white space.
+#[test]
+fn a_separator_only_summary_is_refused() -> Result<()> {
+    with_authors(async |client, pool| {
+        let mut fields = submission(json!({"checked": true}), None)?;
+        fields.insert("summary".to_owned(), json!("\u{1c}\u{1d}\u{1e}\u{1f}"));
+        let refused = record_attestation(
+            &pool,
+            &FixturePolicy::default(),
+            AUTHOR_SESSION,
+            ROOT,
+            fields,
+        )
+        .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(AttestationRefusal::Refused(text))
+                    if text == "kind, result and summary require non-whitespace content"
+            ),
+            "{refused:?}"
+        );
+        assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
         Ok(())
     })
 }

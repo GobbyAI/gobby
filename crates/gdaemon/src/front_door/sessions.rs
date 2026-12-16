@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use axum::http::request::Parts;
 use gobby_agents::sessions_read::PoolAgentsRead;
+use gobby_chat::resume_read::{ChatResumeReader, ChatResumeSource, CurrentChatPolicy};
+use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
@@ -169,6 +171,25 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
         pool: Arc::clone(pool),
     });
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// Compose the dormant Sessions read owners with the shared web-chat runtime.
+pub fn read_services_with_chat(
+    pool: &Arc<Pool>,
+    machine: Uuid,
+    runtime: Arc<ChatRuntime>,
+    policy_hash: Arc<CurrentChatPolicy>,
+    observe_acp: Arc<ChatResumeSource>,
+) -> ReadServices {
+    read_services(
+        pool,
+        machine,
+        Arc::new(ChatResumeReader::with_runtime(
+            runtime,
+            policy_hash,
+            observe_acp,
+        )),
+    )
 }
 
 /// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:

@@ -169,7 +169,10 @@ impl Fixture {
     /// The first argument of each `npm` call. A server left running has recorded its own.
     fn calls(&self, started: &Started) -> Vec<String> {
         if started.server.is_some() {
-            wait_until(|| self.recorded_calls().iter().any(|verb| verb == "run"));
+            assert!(
+                wait_until(|| self.recorded_calls().iter().any(|verb| verb == "run")),
+                "a server left running never recorded its run"
+            );
         }
         self.recorded_calls()
     }
@@ -531,7 +534,7 @@ fn install_timeout_120s() {
 
     let ((server, took), lines) = capture(|| {
         runtime.block_on(async {
-            tokio::task::spawn_blocking(move || {
+            let ready = tokio::task::spawn_blocking(move || {
                 wait_until(|| {
                     std::fs::read_to_string(&pids).is_ok_and(|pids| pids.lines().count() == 2)
                 })
@@ -540,7 +543,12 @@ fn install_timeout_120s() {
             let server = fixture
                 .start_async(&(), Arc::new(OwnProcesses::default()))
                 .await;
-            (server, clock.elapsed())
+            let took = clock.elapsed();
+            assert!(
+                ready.await.expect("the install waiter"),
+                "the install and its child never both started"
+            );
+            (server, took)
         })
     });
 
@@ -669,9 +677,67 @@ fn early_exit_is_logged_and_leaves_no_pid_file() {
     assert!(!fixture.pid_file().exists());
 }
 
+/// The process table drops a pid while the process is still in its exit path, before a wait
+/// can reap it. A start that sees the pid gone waits for the exit instead of keeping it.
+#[test]
+fn an_exit_the_table_reports_before_the_wait_is_an_early_exit() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.body("run", "sleep 0.2\nexit 3");
+    let exiting = OwnProcesses {
+        exiting: true,
+        ..OwnProcesses::default()
+    };
+    let started = start_once_with(
+        &fixture,
+        |fixture| fixture.recorded_calls() == ["run"],
+        exiting,
+    );
+
+    assert!(started.server.is_none());
+    let log = fixture.log_file();
+    assert_eq!(
+        started.lines.last(),
+        Some(&format!(
+            "ERROR: UI server process exited immediately with code 3. Check logs: {}",
+            log.display()
+        ))
+    );
+    assert!(!fixture.pid_file().exists());
+}
+
+/// A lookup that fails reads as a pid gone too. A child that still runs once the wait for its
+/// exit is over is the server.
+#[test]
+fn a_running_child_the_table_cannot_find_is_kept() {
+    let fixture = Arc::new(Fixture::new());
+    let exiting = OwnProcesses {
+        exiting: true,
+        ..OwnProcesses::default()
+    };
+    let started = start_once_with(
+        &fixture,
+        |fixture| fixture.recorded_calls() == ["run"],
+        exiting,
+    );
+
+    let pid = started.server.as_ref().and_then(|server| server.child.id());
+    assert!(pid.is_some(), "{:?}", started.lines);
+    let record = std::fs::read_to_string(fixture.pid_file()).expect("ui.pid is written");
+    let record: serde_json::Value = serde_json::from_str(&record).expect("ui.pid is JSON");
+    assert_eq!(record["pid"], serde_json::json!(pid));
+}
+
 /// Start on a paused clock. It moves on by itself when nothing is left to run, which a
 /// blocking wait puts off until `ready` holds, so the look after 1.0 s comes after that.
 fn start_once(fixture: &Arc<Fixture>, ready: fn(&Fixture) -> bool) -> Started {
+    start_once_with(fixture, ready, OwnProcesses::default())
+}
+
+fn start_once_with(
+    fixture: &Arc<Fixture>,
+    ready: fn(&Fixture) -> bool,
+    processes: OwnProcesses,
+) -> Started {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -680,10 +746,15 @@ fn start_once(fixture: &Arc<Fixture>, ready: fn(&Fixture) -> bool) -> Started {
     let waiting = Arc::clone(fixture);
     let (server, lines) = capture(|| {
         runtime.block_on(async {
-            tokio::task::spawn_blocking(move || wait_until(|| ready(&waiting)));
-            fixture
-                .start_async(&(), Arc::new(OwnProcesses::default()))
-                .await
+            let readied = tokio::task::spawn_blocking(move || wait_until(|| ready(&waiting)));
+            let server = fixture.start_async(&(), Arc::new(processes)).await;
+            // The paused clock holds still only while this waiter runs, so a waiter that gave
+            // up let the start see npm before it was ready.
+            assert!(
+                readied.await.expect("the readiness waiter"),
+                "npm never reached the state this start waits for"
+            );
+            server
         })
     });
     Started {
@@ -980,7 +1051,10 @@ impl StartGate for EndsAt<'_> {
         }
         // Let a Vite that was started say so before it is ended.
         if self.trees.load(Ordering::SeqCst) == 2 {
-            wait_until(|| self.fixture.recorded_calls().len() == 2);
+            assert!(
+                wait_until(|| self.fixture.recorded_calls().len() == 2),
+                "the started Vite never recorded its call"
+            );
         }
         false
     }

@@ -1660,19 +1660,17 @@ fn default_proxy_table_does_not_answer_admission_natively() {
 fn family_never_skips_admission_proxy_half() {
     let rt = runtime();
     rt.block_on(async {
-        // Only the admission row is claimed. A cookie request on the family's other routes is
-        // proxied unchanged.
+        // The Native Projects family claims GET on its collection root. An unclaimed POST
+        // on the same prefix still reaches the backend with its cookie unchanged.
+        let path = "/api/projects";
         let node_key = api_key_format::generate();
         let keys = Keys::arc(&[(&node_key, NODE)], false);
         let (hub, backend) = proxied_backend().await;
-        hub.script(
-            "/api/projects/init",
-            vec![(StatusCode::OK, json!({"proxied": true}))],
-        );
+        hub.script(path, vec![(StatusCode::OK, json!({"proxied": true}))]);
         let door = native_door(backend, keys, None).await;
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/api/projects/init")
+            .uri(path)
             .header("content-type", "application/json")
             .header("cookie", "gobby_session=class-a-live")
             .body(Body::from("{}"))
