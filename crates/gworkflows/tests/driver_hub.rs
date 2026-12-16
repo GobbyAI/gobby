@@ -20,6 +20,8 @@ mod release_bounds;
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
+#[path = "driver_hub/stop_accounting.rs"]
+mod stop_accounting;
 #[path = "driver_hub/stop_analysis.rs"]
 mod stop_analysis;
 #[path = "driver_hub/stop_wait.rs"]
