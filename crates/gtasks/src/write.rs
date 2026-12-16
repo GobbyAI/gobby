@@ -29,6 +29,7 @@ pub mod ops;
 pub mod sweep;
 pub(crate) mod task_history;
 pub mod transitions;
+pub mod update;
 
 pub(crate) use crate::model::isoformat;
 pub use crate::policy::{ProtectionRefusal, protection_refusal};

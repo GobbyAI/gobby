@@ -152,8 +152,8 @@ const PHASES: [(Gate, Credential); 4] = [
 enum Mount {
     /// Without the gateway.
     Unmounted,
-    /// With the compiled default mount.
-    Default,
+    /// With the explicit Proxy mount.
+    Proxy,
     /// With the native mount.
     Native,
 }
@@ -162,7 +162,7 @@ impl Mount {
     fn families(self) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
         match self {
             Mount::Unmounted => FAMILIES.to_vec(),
-            Mount::Default => GatewayMount::default().families(FAMILIES),
+            Mount::Proxy => GatewayMount::Proxy.families(FAMILIES),
             Mount::Native => GatewayMount::Native.families(FAMILIES),
         }
     }
@@ -892,7 +892,7 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
         (Probe::new(Method::POST, "/mcpx", &[], Payload::Empty), None),
     ];
     let unmounted = table(Mount::Unmounted, &state);
-    let default = table(Mount::Default, &state);
+    let proxy = table(Mount::Proxy, &state);
     let native = table(Mount::Native, &state);
     let mut observed = Vec::new();
     let mut expected = Vec::new();
@@ -904,12 +904,9 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
             probe.upgrade()
         );
         let without = phase_rows(&unmounted, &state, probe);
-        // The compiled default claims exactly what no mount claims.
-        observed.push((
-            format!("default {label}"),
-            phase_rows(&default, &state, probe),
-        ));
-        expected.push((format!("default {label}"), without.clone()));
+        // The explicit Proxy mount claims exactly what no mount claims.
+        observed.push((format!("proxy {label}"), phase_rows(&proxy, &state, probe)));
+        expected.push((format!("proxy {label}"), without.clone()));
         // The listener door's rows are unchanged by the native mount.
         let listener_without = phase_rows(&unmounted, &listener, probe);
         observed.push((
@@ -934,7 +931,7 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
     );
 }
 
-/// The compiled default answers every dormancy row exactly as a front door built without
+/// The Proxy mount answers every dormancy row exactly as a front door built without
 /// the gateway, and Python receives the same bytes. On the native mount the same rows relay
 /// identically, every upgrade included, except that a request with no credential, a bare
 /// `Bearer`, or a bearer that is neither an agent token nor an API key, on a claimed path
@@ -942,7 +939,7 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 /// reaches Python. Where Python's answer to the bearer is recorded, the expected bytes are
 /// that recording. The native preflight is pinned by its own test.
 #[tokio::test]
-async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_mount() {
+async fn the_proxy_mount_answers_every_dormancy_row_byte_identically_to_no_mount() {
     let (backend, seen) = stub_backend().await;
     let signing = signing_home();
     let key = bearer_key();
@@ -1141,13 +1138,13 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             probe,
         )
         .await;
-        let with_default = send(
-            &door(Mount::Default, configure(base_state(backend, &signing))),
+        let with_proxy = send(
+            &door(Mount::Proxy, configure(base_state(backend, &signing))),
             &seen,
             probe,
         )
         .await;
-        dormant.push((label.to_string(), with_default));
+        dormant.push((label.to_string(), with_proxy));
         dormant_expected.push((label.to_string(), without.clone()));
         // The native mount refuses an agent bearer before Python: on `/mcp` that refusal is
         // pinned by its own test, and on the cancel route the agent bearer's answers are
@@ -1179,7 +1176,7 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
     assert_eq!(
         mismatches(&dormant, &dormant_expected, brief),
         Vec::<String>::new(),
-        "the compiled default is the unmounted front door"
+        "the explicit Proxy mount matches the unmounted front door"
     );
     assert_eq!(
         mismatches(&native, &native_expected, brief),
@@ -1603,7 +1600,7 @@ async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
     let signing = signing_home();
     let key = bearer_key();
     let unmounted = door(Mount::Unmounted, base_state(backend, &signing));
-    let default = door(Mount::Default, base_state(backend, &signing));
+    let proxy = door(Mount::Proxy, base_state(backend, &signing));
     let native = door(Mount::Native, base_state(backend, &signing));
     let cases = recorded_preflights();
     let mut observed = Vec::new();
@@ -1630,11 +1627,8 @@ async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
         relayed.push((format!("{name} native"), (Answer::default(), received)));
         relayed_expected.push((format!("{name} native"), (Answer::default(), Vec::new())));
         let without = send(&unmounted, &seen, &probe).await;
-        relayed.push((
-            format!("{name} default"),
-            send(&default, &seen, &probe).await,
-        ));
-        relayed_expected.push((format!("{name} default"), without));
+        relayed.push((format!("{name} proxy"), send(&proxy, &seen, &probe).await));
+        relayed_expected.push((format!("{name} proxy"), without));
     }
     assert_eq!(
         mismatches(&observed, &expected, |answer| format!("{answer:?}")),
@@ -1644,7 +1638,7 @@ async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
     assert_eq!(
         mismatches(&relayed, &relayed_expected, brief),
         Vec::<String>::new(),
-        "nothing reaches Python on the native mount, and the default relays as no mount"
+        "nothing reaches Python on the native mount, and Proxy relays as no mount"
     );
 }
 

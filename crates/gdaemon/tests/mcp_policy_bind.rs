@@ -499,10 +499,8 @@ async fn the_production_policy_serves_the_three_meta_tools_and_relays_other_mcp_
 }
 
 #[tokio::test]
-async fn the_compiled_proxy_mount_relays_without_calling_the_worker() {
-    let mount = GatewayMount::default();
-    assert_eq!(mount, GatewayMount::Proxy);
-    let fixture = Fixture::new(mount, allow()).await;
+async fn the_proxy_mount_relays_without_calling_the_worker() {
+    let fixture = Fixture::new(GatewayMount::Proxy, allow()).await;
     let relayed = fixture.echo().await;
     assert_eq!(relayed["content"][0]["text"], "relayed");
     fixture.assert_effects(0, 0, &[]);
