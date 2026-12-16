@@ -34,7 +34,7 @@ from gobby.sessions.continuation_retry import (
     resubmit_until_before_agent,
     turn_lifecycle_generation,
 )
-from gobby.sessions.handoff import build_handoff_continue_prompt
+from gobby.sessions.handoff import build_handoff_continue_prompt, handoff_compact_text
 from gobby.sessions.handoff_identity import terminal_process_contexts_match
 from gobby.sessions.handoff_records import record_handoff_delivery
 from gobby.storage.inter_session_messages import InterSessionMessageManager
@@ -460,10 +460,9 @@ def consume_and_schedule_handoff_compact_continuation(
             target_session, target_session_id, terminal_manager, terminal_runtime_registry
         )
         if pane is not None:
-            command = (
-                "/compress" if getattr(target_session, "source", None) == "droid" else "/compact"
-            )
-            record_composer_command_consumed(pane.target, command)
+            source = getattr(target_session, "source", None)
+            command = "/compress" if source == "droid" else "/compact"
+            record_composer_command_consumed(pane.target, handoff_compact_text(source, command))
         scheduled = schedule_handoff_compact_continuation(
             target_session,
             prompt,
