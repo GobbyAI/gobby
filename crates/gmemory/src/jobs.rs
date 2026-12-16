@@ -92,6 +92,15 @@ impl Reservation {
     }
 
     pub(super) fn finish(&self, result: Option<Value>) {
+        self.settle(result, "Memory index rebuild failed");
+    }
+
+    /// Fail the job with the given public reason.
+    pub(super) fn fail(&self, reason: &str) {
+        self.settle(None, reason);
+    }
+
+    fn settle(&self, result: Option<Value>, reason: &str) {
         let mut latest = self.jobs.latest();
         let Some(job) = latest.as_mut() else {
             return;
@@ -108,7 +117,7 @@ impl Reservation {
         job["updated_at"] = json!(now);
         job["completed_at"] = json!(now);
         if result.is_none() {
-            job["error"] = json!("Memory index rebuild failed");
+            job["error"] = json!(reason);
             job["errors"] = json!(1);
         }
         job["result"] = json!(result);

@@ -2,7 +2,13 @@
 
 use crate::{
     node_commands as wire,
-    nodes::{HubNodes, agents::removal_lock::RemovalLock},
+    nodes::{
+        HubNodes,
+        agents::{
+            removal_lock::RemovalLock,
+            sandbox::{external_roots::canonical_external_write_roots, operator_bootstrap_path},
+        },
+    },
 };
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, DeliveryStage,
@@ -95,6 +101,38 @@ impl MachineEffects for AgentEffects {
                 .map_err(|_| "checkout inspection worker failed".to_owned())?
         })
     }
+
+    fn local_external_write_roots(
+        &self,
+        requested: Vec<String>,
+    ) -> BoxFut<'_, Result<Vec<String>, String>> {
+        let gobby_home = self.home.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or("External write root validation requires an absolute HOME")?;
+                let ambient = std::env::vars_os()
+                    .filter_map(|(key, value)| {
+                        Some((key.into_string().ok()?, value.into_string().ok()?))
+                    })
+                    .collect();
+                let operator_bootstrap = operator_bootstrap_path()
+                    .map_err(|error| format!("operator account lookup failed: {error}"))?;
+                canonical_external_write_roots(
+                    &requested,
+                    &gobby_home,
+                    &home,
+                    &ambient,
+                    operator_bootstrap.as_deref(),
+                )
+            })
+            .await
+            .map_err(|_| "external write root validation worker failed".to_owned())?
+        })
+    }
+
     fn local_workspace_remove(
         &self,
         request: LocalWorkspaceRemove,

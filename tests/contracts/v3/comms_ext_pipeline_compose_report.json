@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:46480117f4163ffcd76dc50d4f962a233a6c2218"
+    "head:78c15f92594d13e282a9d11dc55ec36bbc41638d"
   ],
   "ledger_key": "HTTP POST /api/pipelines/run",
   "request": {
@@ -122,7 +122,6 @@
               "version": "1.0",
               "priority": 100,
               "webhooks": null,
-              "claim_flow": {},
               "deprecated": false,
               "description": null,
               "strict_inputs": false,

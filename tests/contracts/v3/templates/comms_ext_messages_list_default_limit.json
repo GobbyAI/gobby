@@ -1,0 +1,782 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_default_limit",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 01"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 02"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 03"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 04"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 05"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 06"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 07"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 08"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 09"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 10"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 11"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 12"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 13"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 14"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 15"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 16"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 17"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 18"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 19"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 20"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 21"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 22"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 23"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 24"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 25"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 26"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 27"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 28"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 29"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 30"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 31"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 32"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 33"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 34"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 35"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 36"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 37"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 38"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 39"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 40"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 41"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 42"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 43"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 44"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 45"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 46"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 47"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 48"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 49"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 50"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 51"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 52"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 53"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 54"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus default limit row 55"
+        }
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/1/id": "uuid_ordinal",
+    "/response/body/2/id": "uuid_ordinal",
+    "/response/body/3/id": "uuid_ordinal",
+    "/response/body/4/id": "uuid_ordinal",
+    "/response/body/5/id": "uuid_ordinal",
+    "/response/body/6/id": "uuid_ordinal",
+    "/response/body/7/id": "uuid_ordinal",
+    "/response/body/8/id": "uuid_ordinal",
+    "/response/body/9/id": "uuid_ordinal",
+    "/response/body/10/id": "uuid_ordinal",
+    "/response/body/11/id": "uuid_ordinal",
+    "/response/body/12/id": "uuid_ordinal",
+    "/response/body/13/id": "uuid_ordinal",
+    "/response/body/14/id": "uuid_ordinal",
+    "/response/body/15/id": "uuid_ordinal",
+    "/response/body/16/id": "uuid_ordinal",
+    "/response/body/17/id": "uuid_ordinal",
+    "/response/body/18/id": "uuid_ordinal",
+    "/response/body/19/id": "uuid_ordinal",
+    "/response/body/20/id": "uuid_ordinal",
+    "/response/body/21/id": "uuid_ordinal",
+    "/response/body/22/id": "uuid_ordinal",
+    "/response/body/23/id": "uuid_ordinal",
+    "/response/body/24/id": "uuid_ordinal",
+    "/response/body/25/id": "uuid_ordinal",
+    "/response/body/26/id": "uuid_ordinal",
+    "/response/body/27/id": "uuid_ordinal",
+    "/response/body/28/id": "uuid_ordinal",
+    "/response/body/29/id": "uuid_ordinal",
+    "/response/body/30/id": "uuid_ordinal",
+    "/response/body/31/id": "uuid_ordinal",
+    "/response/body/32/id": "uuid_ordinal",
+    "/response/body/33/id": "uuid_ordinal",
+    "/response/body/34/id": "uuid_ordinal",
+    "/response/body/35/id": "uuid_ordinal",
+    "/response/body/36/id": "uuid_ordinal",
+    "/response/body/37/id": "uuid_ordinal",
+    "/response/body/38/id": "uuid_ordinal",
+    "/response/body/39/id": "uuid_ordinal",
+    "/response/body/40/id": "uuid_ordinal",
+    "/response/body/41/id": "uuid_ordinal",
+    "/response/body/42/id": "uuid_ordinal",
+    "/response/body/43/id": "uuid_ordinal",
+    "/response/body/44/id": "uuid_ordinal",
+    "/response/body/45/id": "uuid_ordinal",
+    "/response/body/46/id": "uuid_ordinal",
+    "/response/body/47/id": "uuid_ordinal",
+    "/response/body/48/id": "uuid_ordinal",
+    "/response/body/49/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/1/created_at",
+    "/response/body/2/created_at",
+    "/response/body/3/created_at",
+    "/response/body/4/created_at",
+    "/response/body/5/created_at",
+    "/response/body/6/created_at",
+    "/response/body/7/created_at",
+    "/response/body/8/created_at",
+    "/response/body/9/created_at",
+    "/response/body/10/created_at",
+    "/response/body/11/created_at",
+    "/response/body/12/created_at",
+    "/response/body/13/created_at",
+    "/response/body/14/created_at",
+    "/response/body/15/created_at",
+    "/response/body/16/created_at",
+    "/response/body/17/created_at",
+    "/response/body/18/created_at",
+    "/response/body/19/created_at",
+    "/response/body/20/created_at",
+    "/response/body/21/created_at",
+    "/response/body/22/created_at",
+    "/response/body/23/created_at",
+    "/response/body/24/created_at",
+    "/response/body/25/created_at",
+    "/response/body/26/created_at",
+    "/response/body/27/created_at",
+    "/response/body/28/created_at",
+    "/response/body/29/created_at",
+    "/response/body/30/created_at",
+    "/response/body/31/created_at",
+    "/response/body/32/created_at",
+    "/response/body/33/created_at",
+    "/response/body/34/created_at",
+    "/response/body/35/created_at",
+    "/response/body/36/created_at",
+    "/response/body/37/created_at",
+    "/response/body/38/created_at",
+    "/response/body/39/created_at",
+    "/response/body/40/created_at",
+    "/response/body/41/created_at",
+    "/response/body/42/created_at",
+    "/response/body/43/created_at",
+    "/response/body/44/created_at",
+    "/response/body/45/created_at",
+    "/response/body/46/created_at",
+    "/response/body/47/created_at",
+    "/response/body/48/created_at",
+    "/response/body/49/created_at"
+  ]
+}

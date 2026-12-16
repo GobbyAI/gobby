@@ -7,8 +7,6 @@ session linking, and session variable management.
 import logging
 from typing import Any
 
-from gobby.agents.team_lifecycle import seat_team
-from gobby.agents.team_scope import epic_team_above
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.tasks._authorization import has_delegated_agent_run
 from gobby.mcp_proxy.tools.tasks._claim_activity import confirm_claiming_session_activity
@@ -21,16 +19,11 @@ from gobby.storage.tasks import (
     TaskClosedError,
     TaskNotFoundError,
 )
-from gobby.storage.team_records import EPIC_MODE
 from gobby.tasks.state_semantics import get_claimed_session_id, is_task_closed
-from gobby.workflows.agent_resolver import session_has_capability_or_operator
 from gobby.workflows.claimed_task_extra_skills import build_claimed_task_extra_skill_state
 from gobby.workflows.task_claim_state import active_task_id_for_edit
 
 logger = logging.getLogger(__name__)
-
-# Declared in a definition's ``capabilities`` list to claim tasks under another epic team.
-CLAIM_TEAM_TASKS = "claim_team_tasks"
 
 
 def record_claimant_state(ctx: RegistryContext, session_id: str, task: Task) -> None:
@@ -125,48 +118,7 @@ def register_claim_task(registry: InternalToolRegistry, ctx: RegistryContext) ->
                 TaskToolErrorCode.TASK_CLOSED,
             )
 
-        # An epic team's own root is not work while leaves stay open: its seats claim those
-        # leaves. Once every descendant is closed, the root is the final epic validation.
-        from gobby.agents.team_lifecycle import task_team
-        from gobby.agents.team_scope import open_descendants
-
-        seat = seat_team(ctx.task_manager.db, resolved_session_id)
-        if (
-            seat is not None
-            and seat.mode == EPIC_MODE
-            and seat.task_id == resolved_id
-            and open_descendants(ctx.task_manager.db, resolved_id)
-        ):
-            return task_error(
-                f"Task {resolved_id} is the epic root of team {seat.team_id}; "
-                "claim one of its open leaves",
-                TaskToolErrorCode.TASK_CLAIM_CONFLICT,
-                team_id=seat.team_id,
-            )
-
-        # A descendant of an active epic team is claimed by that team's seats only. A planning
-        # child is exempt, so a planning workflow's child can claim it, and so is a session
-        # holding CLAIM_TEAM_TASKS (granted by "*") or the operator's own terminal.
-        # The current holder keeps re-claiming its leaf even after its spawn chain left the team.
         current_owner = get_claimed_session_id(task)
-        epic_team = epic_team_above(ctx.task_manager.db, resolved_id)
-        if (
-            epic_team is not None
-            and task.category != "planning"
-            and current_owner != resolved_session_id
-            and not session_has_capability_or_operator(
-                ctx.task_manager.db, resolved_session_id, CLAIM_TEAM_TASKS
-            )
-        ):
-            owning_team = task_team(ctx.task_manager.db, resolved_id)
-            if seat is None or owning_team is None or seat.team_id != owning_team.team_id:
-                return task_error(
-                    f"Task {resolved_id} is under team {owning_team.team_id if owning_team else epic_team.team_id}; "
-                    "only that team's seats may claim it",
-                    TaskToolErrorCode.TASK_CLAIM_CONFLICT,
-                    team_id=epic_team.team_id,
-                )
-
         already_selected = (
             current_owner == resolved_session_id
             and active_task_id_for_edit(ctx.session_var_manager.get_variables(resolved_session_id))

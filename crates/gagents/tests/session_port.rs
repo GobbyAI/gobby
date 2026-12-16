@@ -1,5 +1,5 @@
 use gobby_agents::session_port::{
-    RunRow, RunSelector, SessionLink, containing_worktree_id, move_run_lineage, run_rows,
+    RunRow, RunSelector, SessionLink, containing_worktree_id, run_rows,
 };
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
@@ -27,7 +27,6 @@ const OWNER: Uuid = Uuid::from_u128(5);
 const A: Uuid = Uuid::from_u128(10);
 const B: Uuid = Uuid::from_u128(11);
 const OTHER: Uuid = Uuid::from_u128(12);
-const SUCCESSOR: Uuid = Uuid::from_u128(13);
 const TASK: Uuid = Uuid::from_u128(20);
 const WORKTREE: Uuid = Uuid::from_u128(21);
 const CLONE: Uuid = Uuid::from_u128(22);
@@ -67,7 +66,7 @@ impl Fixture {
             for (project, name) in [(PROJECT,"session-port"),(OTHER_PROJECT,"other-project")] {
                 db.execute("INSERT INTO projects(id,name) VALUES ($1,$2)", &[&project,&name])?;
             }
-            for session in [A, B, OTHER, SUCCESSOR] {
+            for session in [A, B, OTHER] {
                 db.execute("INSERT INTO sessions(id,external_id,machine_id,source,project_id) VALUES ($1,$2,$3,'test',$4)", &[&session,&session.to_string(),&MACHINE,&PROJECT])?;
             }
             db.execute("INSERT INTO tasks(id,project_id,title,validation_criteria) VALUES ($1,$2,'fixture task','session port')", &[&TASK,&PROJECT])?;
@@ -187,88 +186,6 @@ async fn run_rows_match_python_reads() -> TestResult {
             }
             Ok(())
         })
-        .await?;
-    Ok(())
-}
-
-async fn snapshot(tx: &Transaction<'_>) -> Result<Vec<String>, TransactionError> {
-    Ok(tx
-        .query(
-            "SELECT to_jsonb(ar)::text FROM agent_runs ar ORDER BY id",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|row| row.get(0))
-        .collect())
-}
-
-async fn assert_moved(tx: &Transaction<'_>) -> Result<(), TransactionError> {
-    let changed = move_run_lineage(tx, &[A, B], SUCCESSOR).await?;
-    assert_eq!(
-        changed,
-        expected_ids(&[1, 2, 4, 8]),
-        "sorted union of moved run ids"
-    );
-    let rows = tx.query("SELECT id,parent_session_id,child_session_id,claimed_session_id FROM agent_runs ORDER BY id", &[]).await?;
-    let actual: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            (
-                row.get::<_, Uuid>(0),
-                row.get::<_, Uuid>(1),
-                row.get::<_, Option<Uuid>>(2),
-                row.get::<_, Option<Uuid>>(3),
-            )
-        })
-        .collect();
-    assert_eq!(
-        actual,
-        vec![
-            (run(1), SUCCESSOR, Some(SUCCESSOR), Some(OTHER)),
-            (run(2), SUCCESSOR, Some(SUCCESSOR), Some(A)),
-            (run(3), OTHER, Some(A), Some(B)),
-            (run(4), SUCCESSOR, Some(A), Some(OTHER)),
-            (run(5), OTHER, Some(B), Some(A)),
-            (run(6), OTHER, None, None),
-            (run(7), OTHER, Some(OTHER), None),
-            (run(8), OTHER, Some(SUCCESSOR), None),
-        ]
-    );
-    Ok(())
-}
-
-/// Spec-sourced: `.gobby/plans/apply-agent-definition.md:1389-1397` defines the
-/// two agent_runs updates; no Python move_clear_run_lineage function exists yet.
-#[tokio::test]
-async fn move_run_lineage_matches_python() -> TestResult {
-    let fixture = Fixture::open().await?;
-    let before = fixture
-        .pool
-        .transaction::<_, TransactionError, _>(None, async |tx| {
-            seed_runs(tx).await?;
-            snapshot(tx).await
-        })
-        .await?;
-    let aborted = fixture
-        .pool
-        .transaction::<(), TransactionError, _>(None, async |tx| {
-            assert_moved(tx).await?;
-            Err(TransactionError::Aborted)
-        })
-        .await;
-    assert!(matches!(aborted, Err(TransactionError::Aborted)));
-    let after = fixture
-        .pool
-        .transaction::<_, TransactionError, _>(None, async |tx| snapshot(tx).await)
-        .await?;
-    assert_eq!(
-        after, before,
-        "caller rollback restores every agent_runs row"
-    );
-    fixture
-        .pool
-        .transaction::<_, TransactionError, _>(None, async |tx| assert_moved(tx).await)
         .await?;
     Ok(())
 }

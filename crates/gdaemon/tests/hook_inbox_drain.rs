@@ -1350,3 +1350,6 @@ fn remaining_files_are_classified_once() {
     assert_eq!(dispatched, HashSet::from([residue_id("settled")]));
     assert_eq!(pass.fields, fields(1, 1, 1, 1));
 }
+
+#[path = "hook_inbox_drain_barrier.rs"]
+mod barrier;

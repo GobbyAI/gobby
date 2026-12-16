@@ -1,8 +1,7 @@
 """Spawn-time SRT write grants for a seat's own agent workspace folders (#25148).
 
 A sandboxed seat writes ``<definition>/session-<seq>/`` under the project's
-workspace anchor and, on an epic team, the team's ``epics/epic-<seq>/`` folder.
-The grant is computed when the seat is spawned (the SessionStart binding runs
+workspace anchor. The grant is computed when the seat is spawned (the SessionStart binding runs
 later, inside the sandbox) and again on resume, so a snapshot from before the
 grant still relaunches with it. Nothing wider under the
 anchor is ever writable, and the daemon's credential roots stay denied.
@@ -42,7 +41,6 @@ from gobby.hooks.normalization import normalize_tool_fields
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.projects import LocalProjectManager
-from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.worktrees import LocalWorktreeManager, Worktree
 from gobby.workflows.state_manager import SessionVariableManager
 from tests.agents.prepared_spawn import prepared_spawn
@@ -53,9 +51,8 @@ from tests.agents.test_resume_executor import (
     _runner,
 )
 from tests.fixtures.isolated_checkout import insert_isolated_machine
-from tests.fixtures.landing_case import make_landing_case
-from tests.fixtures.team_case import TeamWorld, make_team_world
-from tests.fixtures.team_teardown_case import admitted_team, seated_team
+from tests.fixtures.landing_case import LandingCase, make_landing_case
+from tests.fixtures.seat_case import make_seat_case
 
 pytestmark = pytest.mark.unit
 
@@ -63,30 +60,30 @@ DEVELOPER = "fixture-worker"
 
 
 def _associated_checkout(
-    world: TeamWorld, definition: str
+    world: LandingCase, definition: str
 ) -> tuple[SpawnRequest, PreparedSpawn, Worktree]:
-    db = world.case.db
-    project = workspace_project_name(world.case.db, world.case.project_id)
-    developer = world.case.session("fixture-worker")
+    db = world.db
+    project = workspace_project_name(world.db, world.project_id)
+    developer = world.session("fixture-worker")
     folder = session_workspace_dir(project, "default", _seq(db, developer))
     folder.mkdir(parents=True)
-    task = world.case.task("Shared candidate")
+    task = world.task("Shared candidate")
     worktree = folder / f"task-{task.seq_num}"
-    world.case.git("worktree", "add", "-b", "shared-candidate", str(worktree))
+    world.git("worktree", "add", "-b", "shared-candidate", str(worktree))
     registered = LocalWorktreeManager(db).create(
-        world.case.project_id,
+        world.project_id,
         "shared-candidate",
         str(worktree),
         task_id=task.id,
         agent_session_id=developer,
     )
-    seat = world.case.session(definition)
+    seat = world.session(definition)
     metadata: dict[str, Any] = {}
     request, context = _request(
         world, seat, definition, SandboxConfig(enabled=True, backend="srt"), metadata, worktree
     )
     run = LocalAgentRunManager(db).create(
-        parent_session_id=world.case.creator,
+        parent_session_id=world.creator,
         provider="claude",
         prompt="Validate the shared candidate",
         agent_name=definition,
@@ -100,7 +97,7 @@ def _associated_checkout(
 
 
 async def _workspace_decision(
-    world: TeamWorld, request: SpawnRequest, tool_name: str, tool_input: dict[str, str]
+    world: LandingCase, request: SpawnRequest, tool_name: str, tool_input: dict[str, str]
 ) -> str:
     from gobby.storage.sessions import SessionManager
     from gobby.workflows.safe_evaluator import build_condition_helpers
@@ -108,9 +105,9 @@ async def _workspace_decision(
     seat = request.session_id
     assert seat is not None
     own = session_workspace_dir(
-        workspace_project_name(world.case.db, world.case.project_id),
+        workspace_project_name(world.db, world.project_id),
         request.agent_name,
-        _seq(world.case.db, seat),
+        _seq(world.db, seat),
     )
     variables = {"_agent_type": request.agent_name, WORKSPACE_DIR_VARIABLE: str(own)}
     data: dict[str, Any] = {"tool_name": tool_name, "cwd": request.cwd, "tool_input": tool_input}
@@ -123,7 +120,7 @@ async def _workspace_decision(
         metadata={"_platform_session_id": seat},
         data=data,
     )
-    helpers = build_condition_helpers(session_manager=SessionManager(world.case.db))
+    helpers = build_condition_helpers(session_manager=SessionManager(world.db))
     violation = any(
         helpers[f"agent_workspace_{operation}_violation"](event.data, tool_input, variables, seat)
         for operation in ("read", "write")
@@ -135,7 +132,7 @@ async def _workspace_decision(
     "definition", ["fixture-definition-e08ba693", "fixture-definition-c02389e4"]
 )
 async def test_associated_seat_can_launch_in_developer_task_worktree(
-    world: TeamWorld, definition: str
+    world: LandingCase, definition: str
 ) -> None:
     request, context, registered = _associated_checkout(world, definition)
     worktree = Path(request.cwd)
@@ -149,9 +146,9 @@ async def test_associated_seat_can_launch_in_developer_task_worktree(
     assert not _covered(filesystem["allowWrite"], worktree.parent)
     seat = context.session_id
     own = session_workspace_dir(
-        workspace_project_name(world.case.db, world.case.project_id),
+        workspace_project_name(world.db, world.project_id),
         definition,
-        _seq(world.case.db, seat),
+        _seq(world.db, seat),
     )
     _assert_only_own_folders(filesystem, paths, {own, worktree})
     assert registered.worktree_path in config.extra_write_paths
@@ -189,7 +186,7 @@ async def test_associated_seat_can_launch_in_developer_task_worktree(
     ],
 )
 async def test_associated_checkout_hook_boundaries(
-    world: TeamWorld, definition: str, tool: str, field: str, relative: str, expected: str
+    world: LandingCase, definition: str, tool: str, field: str, relative: str, expected: str
 ) -> None:
     request, _, _ = _associated_checkout(world, definition)
     value = (
@@ -205,9 +202,11 @@ async def test_associated_checkout_hook_boundaries(
     "invalid",
     ["unassigned", "no-current-run", "other-child", "task", "project", "machine", "inactive"],
 )
-async def test_unrelated_assignment_does_not_grant_checkout(world: TeamWorld, invalid: str) -> None:
+async def test_unrelated_assignment_does_not_grant_checkout(
+    world: LandingCase, invalid: str
+) -> None:
     request, context, registered = _associated_checkout(world, "fixture-definition-e08ba693")
-    db = world.case.db
+    db = world.db
     if invalid == "unassigned":
         db.execute(
             "UPDATE agent_runs SET worktree_id = NULL WHERE id = %s", (context.agent_run_id,)
@@ -217,10 +216,10 @@ async def test_unrelated_assignment_does_not_grant_checkout(world: TeamWorld, in
     elif invalid == "other-child":
         db.execute(
             "UPDATE agent_runs SET child_session_id = %s WHERE id = %s",
-            (world.case.creator, context.agent_run_id),
+            (world.creator, context.agent_run_id),
         )
     elif invalid == "task":
-        other_task = world.case.task("Unrelated task")
+        other_task = world.task("Unrelated task")
         db.execute(
             "UPDATE agent_runs SET task_id = %s WHERE id = %s",
             (other_task.id, context.agent_run_id),
@@ -247,7 +246,7 @@ async def test_unrelated_assignment_does_not_grant_checkout(world: TeamWorld, in
 
 
 @pytest.mark.parametrize("path_kind", ["alias", "bare-seat", "nested"])
-def test_assignment_requires_exact_canonical_checkout(world: TeamWorld, path_kind: str) -> None:
+def test_assignment_requires_exact_canonical_checkout(world: LandingCase, path_kind: str) -> None:
     request, context, registered = _associated_checkout(world, "fixture-definition-e08ba693")
     worktree = Path(request.cwd)
     if path_kind == "alias":
@@ -258,17 +257,15 @@ def test_assignment_requires_exact_canonical_checkout(world: TeamWorld, path_kin
     else:
         invalid_path = worktree / "nested"
         invalid_path.mkdir()
-    world.case.db.execute(
+    world.db.execute(
         "UPDATE worktrees SET worktree_path = %s WHERE id = %s", (str(invalid_path), registered.id)
     )
-    assert assigned_task_worktree(world.case.db, context.session_id) is None
+    assert assigned_task_worktree(world.db, context.session_id) is None
 
 
-async def test_explicit_worktree_assignment_does_not_require_run_task(world: TeamWorld) -> None:
+async def test_explicit_worktree_assignment_does_not_require_run_task(world: LandingCase) -> None:
     request, context, _ = _associated_checkout(world, "fixture-definition-e08ba693")
-    world.case.db.execute(
-        "UPDATE agent_runs SET task_id = NULL WHERE id = %s", (context.agent_run_id,)
-    )
+    world.db.execute("UPDATE agent_runs SET task_id = NULL WHERE id = %s", (context.agent_run_id,))
     _, filesystem, _ = await _spawn(request, context)
     assert _covered(filesystem["allowWrite"], Path(request.cwd))
 
@@ -279,9 +276,9 @@ def world(
     sample_project: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> TeamWorld:
+) -> LandingCase:
     """A project with real session rows; Gobby home sits under the test's HOME."""
-    world = make_team_world(
+    world = make_seat_case(
         make_landing_case(temp_db, sample_project, tmp_path), tmp_path, monkeypatch
     )
     home = (tmp_path / "home").resolve()
@@ -306,7 +303,7 @@ def _bind(db: HubDatabase, session_id: str, folder: Path) -> Path:
 
 
 def _request(
-    world: TeamWorld,
+    world: LandingCase,
     session_id: str,
     definition: str | None,
     config: SandboxConfig,
@@ -315,12 +312,12 @@ def _request(
 ) -> tuple[SpawnRequest, PreparedSpawn]:
     """The spawn request the executor prepares for ``session_id``, as the daemon builds it."""
     manager = MagicMock()
-    manager._storage.db = world.case.db
+    manager._storage.db = world.db
     context = prepared_spawn(
         session_id=session_id,
-        parent_session_id=world.case.creator,
-        project_id=world.case.project_id,
-        seq_num=_seq(world.case.db, session_id),
+        parent_session_id=world.creator,
+        project_id=world.project_id,
+        seq_num=_seq(world.db, session_id),
         env_vars={"GOBBY_SESSION_ID": session_id, "PATH": ""},
     )
     request = SpawnRequest(
@@ -329,9 +326,9 @@ def _request(
         provider="claude",
         session_id=session_id,
         run_id=context.agent_run_id,
-        parent_session_id=world.case.creator,
-        project_id=world.case.project_id,
-        project_path=str(world.case.repo),
+        parent_session_id=world.creator,
+        project_id=world.project_id,
+        project_path=str(world.repo),
         agent_name=definition,
         session_manager=manager,
         sandbox_config=config,
@@ -404,43 +401,23 @@ def _assert_only_own_folders(
         assert not _covered(writes, root), root
 
 
-def _epic(world: TeamWorld, title: str) -> Task:
-    """An unclaimed epic with one open code leaf."""
-    tasks = LocalTaskManager(world.case.db)
-    epic = tasks.create_task(
-        world.case.project_id,
-        title,
-        task_type="epic",
-        created_in_session_id=world.case.creator,
-    )
-    tasks.create_task(
-        world.case.project_id,
-        f"{title} leaf",
-        parent_task_id=epic.id,
-        category="code",
-        created_in_session_id=world.case.creator,
-        validation_criteria=f"{title} leaf lands with an approved implementation record.",
-    )
-    return tasks.get_task(epic.id)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("definition", [DEVELOPER, None])
 async def test_spawn_and_resume_grant_exactly_the_seats_own_folder(
-    world: TeamWorld, tmp_path: Path, definition: str | None
+    world: LandingCase, tmp_path: Path, definition: str | None
 ) -> None:
-    db = world.case.db
-    project = workspace_project_name(world.case.db, world.case.project_id)
+    db = world.db
+    project = workspace_project_name(world.db, world.project_id)
     # A predecessor of the same definition holds the previous number and keeps its folder.
-    predecessor = world.case.session(definition or "plain")
+    predecessor = world.session(definition or "plain")
     _bind(db, predecessor, session_workspace_dir(project, definition, _seq(db, predecessor)))
-    seat = world.case.session(definition or "plain")
+    seat = world.session(definition or "plain")
     seq = _seq(db, seat)
     own = session_workspace_dir(project, definition, seq)
     foreign = [
         own.parent,
         session_workspace_dir(project, definition, seq - 1),
-        _bind(db, world.case.session("reviewer"), session_workspace_dir(project, "reviewer", seq)),
+        _bind(db, world.session("reviewer"), session_workspace_dir(project, "reviewer", seq)),
         epic_workspace_dir(project, 1),
     ]
     for folder in foreign:
@@ -473,53 +450,15 @@ async def test_spawn_and_resume_grant_exactly_the_seats_own_folder(
 
 
 @pytest.mark.asyncio
-async def test_epic_team_seat_also_gets_its_epic_folder(world: TeamWorld, tmp_path: Path) -> None:
-    db = world.case.db
-    project = workspace_project_name(world.case.db, world.case.project_id)
-    epic = _epic(world, "Shared epic notes")
-    team = await seated_team(world, epic, world.child(epic))
-    developer = team.seats[2]
-    assert epic.seq_num is not None
-    epic_dir = epic_workspace_dir(project, epic.seq_num)
-    own = session_workspace_dir(project, DEVELOPER, _seq(db, developer))
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-
-    request, context = _request(
-        world, developer, DEVELOPER, SandboxConfig(enabled=True, backend="srt"), {}, workspace
-    )
-    _config, filesystem, paths = await _spawn(request, context)
-
-    _assert_only_own_folders(filesystem, paths, {own, epic_dir})
-    assert not _covered(filesystem["allowWrite"], epic_dir.parent)
-
-    # A seat of a single-task team shares no epic folder.
-    single = await admitted_team(world, "Single task")
-    seat = single.seats[2]
-    request, context = _request(
-        world, seat, DEVELOPER, SandboxConfig(enabled=True, backend="srt"), {}, workspace
-    )
-    _config, filesystem, paths = await _spawn(request, context)
-    _assert_only_own_folders(
-        filesystem, paths, {session_workspace_dir(project, DEVELOPER, _seq(db, seat))}
-    )
-    assert not _covered(filesystem["allowWrite"], epic_dir)
-
-
-@pytest.mark.asyncio
-async def test_resume_grants_an_old_snapshot_its_own_and_live_epic_folders(
-    world: TeamWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_resume_grants_an_old_snapshot_its_own_folder(
+    world: LandingCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A relaunched seat whose snapshot predates the grants still writes its own folders."""
-    db = world.case.db
-    project = workspace_project_name(world.case.db, world.case.project_id)
-    epic = _epic(world, "Resumed epic notes")
-    team = await seated_team(world, epic, world.child(epic))
-    seat = team.seats[2]
-    assert epic.seq_num is not None
+    """A relaunched seat whose snapshot predates the grants still writes its own folder."""
+    db = world.db
+    project = workspace_project_name(world.db, world.project_id)
+    seat = world.session(DEVELOPER)
     seq = _seq(db, seat)
     own = session_workspace_dir(project, DEVELOPER, seq)
-    epic_dir = epic_workspace_dir(project, epic.seq_num)
     predecessor = session_workspace_dir(project, DEVELOPER, seq - 1)
     predecessor.mkdir(parents=True, exist_ok=True)
     workspace = tmp_path / "workspace"
@@ -552,10 +491,9 @@ async def test_resume_grants_an_old_snapshot_its_own_and_live_epic_folders(
     assert prepare.await_args is not None
     config = SandboxConfig.model_validate(prepare.await_args.kwargs["config"])
     assert config.extra_write_paths.count(str(own)) == 1
-    assert config.extra_write_paths.count(str(epic_dir)) == 1
     paths = await compute_sandbox_paths(
         config, str(workspace), provider="codex", env=spawn_context.env_vars
     )
     filesystem = render_srt_settings(paths)["filesystem"]
-    _assert_only_own_folders(filesystem, paths, {own, epic_dir})
+    _assert_only_own_folders(filesystem, paths, {own})
     assert not _covered(filesystem["allowWrite"], predecessor)

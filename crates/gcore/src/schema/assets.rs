@@ -596,6 +596,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
             "../../assets/schema/migrations/508_session_agent_definition_bindings.sql"
         ),
     },
+    EmbeddedMigration {
+        version: 509,
+        filename: "509_merge_resolution_git_operation.sql",
+        checksum: "3d03d8d356309af7f503cfe382df31632955209cbc3b197425219ecfcb7bfa77",
+        sql: include_str!("../../assets/schema/migrations/509_merge_resolution_git_operation.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

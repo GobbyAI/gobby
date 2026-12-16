@@ -1,3 +1,4 @@
+pub(crate) mod admission;
 mod graph_reads;
 mod writes;
 

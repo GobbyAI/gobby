@@ -2,18 +2,23 @@
 //! `llm/local_provider_adapters.py` and the vLLM served-model resolution of
 //! `agents/local_model.py:409-482`. Local-context refresh (local.py:102-134) is not here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use bytes::Bytes;
+use gobby_core::ai::generation::ChatMessage;
+use gobby_core::ai_types::AiError;
 use gobby_runtime::pystr::{isspace, lower, strip};
 use serde_json::{Map, Value, json};
 
 use super::candidates::{Attempt, py_str};
+use super::chat::{ChatBinding, ChatCompletion, ManagedChatRun};
+use super::endpoint_chat::run_endpoint_tool_loop;
 use super::generation::{
     CapabilityUnavailable, GenerationError, GenerationFailure, GenerationFormat,
-    JsonExhaustionKind, TextGenerationRequest, TextResult,
+    JsonExhaustionKind, TextGenerationRequest, TextResult, cancellation_requested,
 };
 use super::images::{PreparedImage, prepare_image_inputs};
 use crate::AiState;
@@ -90,6 +95,124 @@ fn unavailable(name: &str) -> GenerationError {
         provider: Some(format!("endpoint:{name}")),
         model: None,
         reason: Some("Generation endpoint has no active transport grant".into()),
+    })
+}
+
+/// Resolve an authorized OpenAI-compatible exchange for one managed chat run.
+pub(super) async fn chat(
+    state: Arc<AiState>,
+    config: Arc<AiConfigSnapshot>,
+    run: &ManagedChatRun,
+    selected: ChatBinding,
+) -> Result<ChatCompletion, GenerationError> {
+    let failed = || GenerationError::Failed("OpenAI tool chat exchange failed".into());
+    check_authority(&state, &config, &selected.binding)?;
+    let name = endpoint_name(&selected.binding)
+        .ok_or_else(failed)?
+        .to_owned();
+    let endpoint = config
+        .generation_endpoints()
+        .remove(&name)
+        .ok_or_else(failed)?;
+    let key = config
+        .generation_endpoint_key(&name, state.secrets())
+        .await
+        .map_err(|_| failed())?;
+    let auth = bearer(key.as_deref()).map_err(|_| failed())?;
+    let has_key = key.is_some();
+    drop(key);
+    let requested = resolve_model(Some(&selected.model), &endpoint.model);
+    let (base, model) = if endpoint.protocol == "vllm" {
+        let exchange = EndpointExchange {
+            host: state.host(),
+            config: &config,
+            name: &name,
+            has_key,
+        };
+        let model = served_model(&exchange, &endpoint.api_base, auth.as_ref(), &requested)
+            .await
+            .map_err(|_| failed())?;
+        (format!("{}/v1", vllm_origin(&endpoint.api_base)), model)
+    } else {
+        (endpoint.api_base, requested)
+    };
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let headers = json_headers(auth.as_ref());
+    let deadline = run.deadline;
+    let cancelled = run.cancelled.clone();
+    let effort = selected.reasoning_effort.clone();
+    let send = move |mut payload: Value| {
+        let state = state.clone();
+        let config = config.clone();
+        let name = name.clone();
+        let url = url.clone();
+        let headers = headers.clone();
+        let cancelled = cancelled.clone();
+        if let Some(effort) = &effort {
+            payload["reasoning_effort"] = json!(effort);
+        }
+        async move {
+            let transport_error = || AiError::TransportFailure {
+                status: None,
+                body: None,
+                source: "OpenAI tool chat exchange failed".into(),
+                timeout: false,
+            };
+            let exchange = EndpointExchange {
+                host: state.host(),
+                config: &config,
+                name: &name,
+                has_key,
+            };
+            let body = json_body(&payload).map_err(|_| transport_error())?;
+            let response = tokio::select! {
+                biased;
+                () = cancellation_requested(cancelled) => return Err(transport_error()),
+                result = tokio::time::timeout_at(
+                    deadline.into(), exchange.send(Method::POST, url, headers, body, OPENAI_TIMEOUTS),
+                ) => result.map_err(|_| transport_error())?.and_then(success)
+                    .map_err(|_| transport_error())?,
+            };
+            serde_json::from_slice(&response.body).map_err(|_| transport_error())
+        }
+    };
+    let messages = vec![
+        ChatMessage::system(
+            run.request
+                .system_prompt
+                .as_deref()
+                .unwrap_or(DEFAULT_SYSTEM_PROMPT),
+        ),
+        ChatMessage::user(run.request.prompt.as_str()),
+    ];
+    let outcome = run_endpoint_tool_loop(
+        send,
+        model.clone(),
+        run.executor.clone(),
+        messages,
+        run.limits,
+        Some(usize::try_from(DEFAULT_MAX_TOKENS).map_err(|_| failed())?),
+    )
+    .await
+    .map_err(|_| failed())?;
+    let usage = if let Some(usage) = outcome.total_usage {
+        serde_json::to_value(usage)
+            .map_err(|_| failed())?
+            .as_object()
+            .cloned()
+    } else {
+        None
+    };
+    Ok(ChatCompletion {
+        text: outcome.content.unwrap_or_default(),
+        model: outcome.observability.model.unwrap_or(model),
+        tool_use_count: outcome.observability.tool_call_count,
+        turns: outcome.observability.turns,
+        tools: Default::default(),
+        adapter_style: selected.binding.adapter_style.value().into(),
+        stop_reason: Some(outcome.stop_reason.as_str().into()),
+        usage,
+        applied_reasoning_effort: selected.reasoning_effort,
     })
 }
 

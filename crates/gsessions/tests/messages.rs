@@ -270,8 +270,8 @@ impl CheckoutRead for NoCheckouts {
         &self,
         _: CheckoutSession,
         _: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn primary_checkout(
         &self,
