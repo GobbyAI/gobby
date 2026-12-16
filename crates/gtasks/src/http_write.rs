@@ -5,8 +5,7 @@
 //!
 //! Python's routes call storage directly, with no session protection policy. A
 //! committed create or delete publishes its `task_created` or `task_deleted` frame.
-//! The vacated parent a delete reports goes to closure only once B0-CLOSE binds the
-//! walk, so the family stays proxied until it lands.
+//! A delete closes the parent it vacated through the family's bound closure evaluator.
 
 use std::time::SystemTime;
 
@@ -33,7 +32,7 @@ use crate::write::comments::{
     CommentDeletion, NewComment, create_comment as insert_comment, delete_comment as remove_comment,
 };
 use crate::write::create::{NewTask, create_task};
-use crate::write::crud::{DeleteMode, delete_task};
+use crate::write::crud::{DeleteMode, WriteWithCloseError, delete_task_with_close};
 use crate::write::dependencies::{DependencyType, add_dependency, remove_dependency};
 
 /// The `detail` of a route's own `except Exception` (`tasks.py:330-332,415-417`).
@@ -133,8 +132,12 @@ pub(super) async fn create(
     }
 }
 
-/// `DELETE /api/tasks/{id}` (`tasks.py:394-417`). The deletion is committed before its
-/// `task_deleted` frame is published.
+/// `DELETE /api/tasks/{id}` (`tasks.py:395-419`). The deletion is committed before its
+/// `task_deleted` frame is published, and the parent it vacated then goes through the
+/// bound closure evaluator. A denied or unevaluated parent stays open and the delete
+/// answers as usual. A failure after the commit keeps the delete, answers the route's
+/// 500 and publishes nothing. With no bound evaluator the route refuses before any read
+/// or write.
 pub(super) async fn delete(
     State(handles): State<Handles>,
     Path(reference): Path<String>,
@@ -142,6 +145,7 @@ pub(super) async fn delete(
 ) -> Response<Body> {
     let pool = &handles.pool;
     let write = async {
+        let evaluator = handles.closure.as_deref().ok_or(Failure::Unavailable)?;
         let cascade = cascade(&parts)?;
         let client = connect(pool).await?;
         let task = admitted_task(&client, &parts, &reference, StatusCode::NOT_FOUND).await?;
@@ -151,15 +155,15 @@ pub(super) async fn delete(
             cascade,
             unlink: false,
         };
-        let deleted = delete_task(store, id(&task), mode)
+        let deleted = delete_task_with_close(store, id(&task), mode, evaluator)
             .await
             .map_err(|error| match error {
-                WriteError::HasChildren(message) | WriteError::HasDependents(message) => {
-                    Failure::value_error(StatusCode::CONFLICT, message)
-                }
-                WriteError::NotFound(_) | WriteError::Invalid(_) => {
-                    Failure::value_error(StatusCode::NOT_FOUND, error.to_string())
-                }
+                WriteWithCloseError::Write(
+                    WriteError::HasChildren(message) | WriteError::HasDependents(message),
+                ) => Failure::value_error(StatusCode::CONFLICT, message),
+                WriteWithCloseError::Write(
+                    error @ (WriteError::NotFound(_) | WriteError::Invalid(_)),
+                ) => Failure::value_error(StatusCode::NOT_FOUND, error.to_string()),
                 other => route_internal(other),
             })?;
         if !deleted.found {
