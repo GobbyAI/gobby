@@ -191,6 +191,31 @@ async fn conflicting_installed_writers_reject_policy() {
 }
 
 #[tokio::test]
+async fn python_equivalent_installed_writers_agree() {
+    let (_database, pool) = database().await.expect("isolated hub required");
+    rule(
+        &pool,
+        None,
+        "fixture-first-policy",
+        "installed",
+        true,
+        writer(json!({"default_model_denylist": ["Fixture"], "unrelated_policy": [1, true]})),
+    )
+    .await;
+    rule(
+        &pool,
+        None,
+        "fixture-second-policy",
+        "installed",
+        true,
+        writer(json!({"default_model_denylist": ["Fixture"], "unrelated_policy": [1.0, 1]})),
+    )
+    .await;
+    let policy = read_model_policy(&pool, fixture_project()).await.unwrap();
+    assert_eq!(policy.denylist, ["fixture"]);
+}
+
+#[tokio::test]
 async fn malformed_installed_value_rejects_policy() {
     let (_database, pool) = database().await.expect("isolated hub required");
     rule(

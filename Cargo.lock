@@ -3100,6 +3100,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-test-support",
+ "gobby-workflows",
  "hyper-util",
  "log",
  "md-5",
