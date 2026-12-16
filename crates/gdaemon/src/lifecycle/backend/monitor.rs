@@ -65,13 +65,13 @@ impl BackendSupervisor {
     /// [`HEARTBEAT_LOCK_LIMIT`]. Every error, a lease lock wait that fails at its bound
     /// included, publishes Lost before it is returned, so a `LeaseLost` exit never leaves
     /// the watch reading Active.
-    pub(super) async fn heartbeat(&self) -> Result<()> {
+    async fn heartbeat(&self, transition: watch::Receiver<bool>) -> Result<()> {
         let Some(lease) = &self.lease else {
             return Ok(());
         };
         let limit = HEARTBEAT_LOCK_LIMIT.min(self.config.lease_lock_limit);
         let beaten = match self.lock_lease(lease, limit).await {
-            Ok(mut guard) => guard.heartbeat().await,
+            Ok(mut guard) => guard.supervised_heartbeat(transition).await,
             Err(error) => Err(error),
         };
         if beaten.is_err()
@@ -117,6 +117,7 @@ pub(super) struct Pulse<'a> {
     /// None for a zero interval, which `supervise` refuses before any heartbeat.
     ticks: Option<Interval>,
     beat: Option<Beat<'a>>,
+    transition: watch::Sender<bool>,
 }
 
 impl<'a> Pulse<'a> {
@@ -131,6 +132,7 @@ impl<'a> Pulse<'a> {
             supervisor,
             ticks,
             beat: None,
+            transition: watch::channel(false).0,
         }
     }
 
@@ -145,7 +147,9 @@ impl<'a> Pulse<'a> {
                 }
                 None => std::future::pending::<()>().await,
             }
-            self.beat = Some(Box::pin(self.supervisor.heartbeat()));
+            self.beat = Some(Box::pin(
+                self.supervisor.heartbeat(self.transition.subscribe()),
+            ));
         }
         self.settle().await
     }
@@ -153,18 +157,29 @@ impl<'a> Pulse<'a> {
     /// The result of the heartbeat in flight, or of one started at once. Cancel-safe.
     pub(super) async fn now(&mut self) -> Result<()> {
         if self.beat.is_none() {
-            self.beat = Some(Box::pin(self.supervisor.heartbeat()));
+            self.beat = Some(Box::pin(
+                self.supervisor.heartbeat(self.transition.subscribe()),
+            ));
+        }
+        self.settle_for_transition().await
+    }
+
+    /// Use the original heartbeat answer window while a transition waits for this beat.
+    pub(super) async fn settle_for_transition(&mut self) -> Result<()> {
+        if self.beat.is_some() {
+            self.transition.send_replace(true);
         }
         self.settle().await
     }
 
     /// Awaits the heartbeat in flight to its end; Ok when there is none. Cancel-safe.
-    pub(super) async fn settle(&mut self) -> Result<()> {
+    async fn settle(&mut self) -> Result<()> {
         let Some(beat) = self.beat.as_mut() else {
             return Ok(());
         };
         let beaten = beat.await;
         self.beat = None;
+        self.transition.send_replace(false);
         beaten
     }
 

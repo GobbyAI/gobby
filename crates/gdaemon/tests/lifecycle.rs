@@ -2067,7 +2067,7 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
         daemon_port: 0,
         websocket_port: 0,
         ui_port: 0,
-        lease_heartbeat_timeout: Duration::from_secs(5),
+        lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         front_door: Default::default(),
     }
 }

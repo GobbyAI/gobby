@@ -226,7 +226,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         daemon_port: 0,
         websocket_port: 0,
         ui_port: 0,
-        lease_heartbeat_timeout: std::time::Duration::from_secs(5),
+        lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         front_door: FrontDoorBootstrap {
             routes: routes.clone(),
             ..FrontDoorBootstrap::default()

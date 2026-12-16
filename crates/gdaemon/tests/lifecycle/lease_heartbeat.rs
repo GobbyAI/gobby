@@ -4,7 +4,7 @@ use gobby_core::bootstrap::parse_hub_database_bootstrap;
 use gobby_daemon::lease::LeaseState;
 
 struct RunningLease {
-    _home: TempDir,
+    home: TempDir,
     _abort: AbortOnDrop,
     task: tokio::task::JoinHandle<Result<SupervisorExit>>,
     shutdown: watch::Sender<bool>,
@@ -15,7 +15,11 @@ struct RunningLease {
     hold: ReplyHold,
 }
 
-async fn running_lease(db: &TestDb, answer_timeout: Duration) -> Result<RunningLease> {
+async fn running_lease(
+    db: &TestDb,
+    answer_timeout: Duration,
+    marker: Option<serde_json::Value>,
+) -> Result<RunningLease> {
     let hub = hub_addr(&db.url)?;
     let hold = reply_hold(hub.clone()).await?;
     let url = db.url.replacen(&hub, &hold.addr.to_string(), 1);
@@ -31,13 +35,23 @@ async fn running_lease(db: &TestDb, answer_timeout: Duration) -> Result<RunningL
     let state = lease.subscribe();
     let lease = Arc::new(NamedLock::new(lease));
     let home = TempDir::new()?;
+    let (script, fixture) = match marker {
+        Some(marker) => (
+            MARKED_INTENT_EXIT,
+            json!({"exit_on_spawn_marker": true, "shutdown_marker": marker}),
+        ),
+        None => (
+            MARKED_SHUTDOWN_SEQUENCE,
+            json!({"exit_on_spawn_marker": true, "shutdown_sequence": []}),
+        ),
+    };
     fs::write(
         home.path().join("fixture.json"),
-        r#"{"exit_on_spawn_marker":true,"shutdown_sequence":[]}"#,
+        serde_json::to_vec(&fixture)?,
     )?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .context("fixture PID claim")?;
-    let argv = backend_argv(MARKED_SHUTDOWN_SEQUENCE)?;
+    let argv = backend_argv(script)?;
     let mut config = backend_config(home.path(), &argv)?;
     config
         .environment
@@ -57,7 +71,7 @@ async fn running_lease(db: &TestDb, answer_timeout: Duration) -> Result<RunningL
     .await
     .context("waiting for the marked worker to attach")?;
     Ok(RunningLease {
-        _home: home,
+        home,
         _abort: abort,
         task,
         shutdown,
@@ -72,7 +86,7 @@ async fn running_lease(db: &TestDb, answer_timeout: Duration) -> Result<RunningL
 #[tokio::test]
 async fn a_late_heartbeat_keeps_the_lease_and_worker_generation() -> Result<()> {
     database_case(async |db| {
-        let mut run = running_lease(db, Duration::from_secs(30)).await?;
+        let mut run = running_lease(db, Duration::from_secs(30), None).await?;
         let held = run.hold.gate.write().await;
         timeout(Duration::from_secs(2), run.hold.waiting.notified())
             .await
@@ -118,7 +132,7 @@ async fn a_late_heartbeat_keeps_the_lease_and_worker_generation() -> Result<()> 
 async fn an_unanswered_heartbeat_loses_the_lease_at_the_configured_deadline() -> Result<()> {
     database_case(async |db| {
         let answer_timeout = Duration::from_secs(2);
-        let mut run = running_lease(db, answer_timeout).await?;
+        let mut run = running_lease(db, answer_timeout, None).await?;
         let request_window = Instant::now();
         let held = run.hold.gate.write().await;
         timeout(Duration::from_secs(1), run.hold.waiting.notified())
@@ -150,7 +164,7 @@ async fn an_unanswered_heartbeat_loses_the_lease_at_the_configured_deadline() ->
 #[tokio::test]
 async fn committed_stop_does_not_wait_for_a_held_heartbeat_answer() -> Result<()> {
     database_case(async |db| {
-        let run = running_lease(db, Duration::from_secs(30)).await?;
+        let run = running_lease(db, Duration::from_secs(30), None).await?;
         let held = run.hold.gate.write().await;
         timeout(Duration::from_secs(2), run.hold.waiting.notified())
             .await
@@ -165,6 +179,72 @@ async fn committed_stop_does_not_wait_for_a_held_heartbeat_answer() -> Result<()
             SupervisorExit::Stopped
         );
         drop(held);
+        Ok(())
+    })
+    .await
+}
+
+async fn marker_transition_with_a_held_reply(
+    db: &TestDb,
+    marker: serde_json::Value,
+) -> Result<SupervisorExit> {
+    let mut run = running_lease(db, Duration::from_secs(30), Some(marker)).await?;
+    let held = run.hold.gate.write().await;
+    timeout(Duration::from_secs(2), run.hold.waiting.notified())
+        .await
+        .context("the hub answered while the gate held the heartbeat reply")?;
+    let reply_held_since = Instant::now();
+    assert!(
+        timeout(
+            Duration::from_millis(3_500),
+            run.state.wait_for(|state| *state != LeaseState::Active),
+        )
+        .await
+        .is_err(),
+        "the lease must be active before the worker publishes the marker"
+    );
+    fs::write(run.home.path().join("release-marker-exit"), "")?;
+    let exit = timeout(Duration::from_secs(4), run.task)
+        .await
+        .context("the transition uses the original deadline measured from query start")???;
+    assert!(
+        reply_held_since.elapsed() >= Duration::from_secs(4),
+        "the transition gives the in-flight reply its remaining answer window"
+    );
+    assert_eq!(fs::read_to_string(run.home.path().join("starts"))?, "a");
+    drop(held);
+    Ok(exit)
+}
+
+#[tokio::test]
+async fn marker_only_stop_keeps_the_original_heartbeat_deadline() -> Result<()> {
+    database_case(async |db| {
+        let exit = marker_transition_with_a_held_reply(db, json!({"intent": "stop"})).await?;
+        assert_eq!(exit, SupervisorExit::Stopped);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn terminal_restart_keeps_the_original_heartbeat_deadline() -> Result<()> {
+    database_case(async |db| {
+        let exit = marker_transition_with_a_held_reply(
+            db,
+            json!({"intent": "restart", "details": {"drain_terminals": true}}),
+        )
+        .await?;
+        assert_eq!(exit, SupervisorExit::RestartTerminals);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backend_restart_keeps_the_original_heartbeat_deadline() -> Result<()> {
+    database_case(async |db| {
+        let exit = marker_transition_with_a_held_reply(db, json!({"intent": "restart"})).await?;
+        assert_eq!(exit, SupervisorExit::LeaseLost);
         Ok(())
     })
     .await

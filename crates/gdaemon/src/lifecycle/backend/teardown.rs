@@ -29,7 +29,7 @@ impl BackendSupervisor {
             (Some(end), Some(cut_end)) => Some(end.min(cut_end)),
             (end, cut_end) => end.or(cut_end),
         };
-        report_settle(by_end(end, pulse.settle()).await);
+        report_settle(by_end(end, pulse.settle_for_transition()).await);
         self.teardown_phase("jobs_ended");
     }
 
