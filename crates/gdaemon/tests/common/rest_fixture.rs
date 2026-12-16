@@ -902,6 +902,7 @@ impl Fixture {
                     Arc::new(pool),
                     AGENT_MACHINE.parse().expect("fixture machine UUID"),
                     None,
+                    None,
                 ),
             ));
         }

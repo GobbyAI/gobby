@@ -13,7 +13,6 @@
         "dependency-health",
         "configuration",
         "reference-audio",
-        "optional-tts_reference_text",
         "tts-provider",
         "crane",
         "web-chat-usage",

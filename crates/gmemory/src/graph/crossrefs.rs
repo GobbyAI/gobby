@@ -73,7 +73,11 @@ pub(super) async fn related(
         Ok(result) => result,
         Err(error) => {
             log::warn!("Related memory read failed: {error}");
-            json!({"success": false, "error": error.to_string()})
+            let public = match error {
+                StoreError::TimestampOutOfRange(message) => message,
+                _ => "Related memory lookup failed",
+            };
+            json!({"success": false, "error": public})
         }
     }
 }

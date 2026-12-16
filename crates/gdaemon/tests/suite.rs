@@ -10,6 +10,9 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(unix)]
+#[path = "agent_workspace_maintenance.rs"]
+mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
@@ -67,9 +70,6 @@ mod admission_wiring;
 mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
-
-#[path = "suite/ag4_tree_adoption.rs"]
-mod ag4_tree_adoption;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -149,8 +149,14 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hook_inbox_drain.rs"]
+mod hook_inbox_drain;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
+
+#[path = "hooks_agent_run_recovery.rs"]
+mod hooks_agent_run_recovery;
 
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
@@ -182,6 +188,7 @@ mod sessions_jobs;
 #[path = "sessions_message_dispatch.rs"]
 mod sessions_message_dispatch;
 
+mod sessions_isolated_workspace;
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 mod sessions_read_services;

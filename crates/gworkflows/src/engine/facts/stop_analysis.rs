@@ -34,10 +34,11 @@ const ASSISTANT_FIELDS: [&str; 9] = [
 ];
 const NESTED_TEXT_FIELDS: [&str; 5] = ["text", "content", "message", "response", "output"];
 
-const CACHE_KEY: &str = "_found_work_analysis_cache_key";
-const CACHED_FAILURES: &str = "_found_work_terminal_validation_failures";
-const SHIRK: &str = "_found_work_shirk";
-const SHIRK_CONFIRMED: &str = "_found_work_shirk_confirmed";
+pub(in crate::engine) const CACHE_KEY: &str = "_found_work_analysis_cache_key";
+pub(in crate::engine) const CACHED_FAILURES: &str = "_found_work_terminal_validation_failures";
+pub(in crate::engine) const SHIRK: &str = "_found_work_shirk";
+pub(in crate::engine) const SHIRK_CONFIRMED: &str = "_found_work_shirk_confirmed";
+pub(in crate::engine) const TRANSCRIPT_BOUNDARY: &str = "_found_work_transcript_boundary";
 const ACTIVITY_REVISION: &str = "_found_work_activity_revision";
 const FIX_COMMIT: &str = "_found_work_fix_commit_turn";
 const OWNER_HANDOFF: &str = "_found_work_owner_handoff_turn";
@@ -243,12 +244,12 @@ fn analysis_cache_key(
     hex(&Sha256::digest(payload.to_string().as_bytes()))
 }
 
-pub(super) enum StopAnalysisUnavailable {
+pub(in crate::engine) enum StopAnalysisUnavailable {
     MetadataReadRefused,
     InvalidDetectionField(&'static str),
 }
 
-pub(super) enum StopAnalysis {
+pub(in crate::engine) enum StopAnalysis {
     Cached {
         shirk: bool,
         shirk_confirmed: bool,
@@ -269,7 +270,7 @@ pub(super) enum StopAnalysis {
     clippy::too_many_arguments,
     reason = "the stop producer accepts distinct hook inputs"
 )]
-pub(super) async fn analyze_stop(
+pub(in crate::engine) async fn analyze_stop(
     reads: &dyn FactReads,
     session_id: &str,
     event_data: &Value,
@@ -361,7 +362,7 @@ async fn terminal_evidence(
     let window_start = latest_task_close(reads, session_id)
         .await
         .unwrap_or(session.created_at);
-    let saved_boundary = variables.get("_found_work_transcript_boundary").cloned();
+    let saved_boundary = variables.get(TRANSCRIPT_BOUNDARY).cloned();
     let derived = tokio::task::spawn_blocking(move || {
         derive_latest_turn_evidence(
             transcript.as_mut(),

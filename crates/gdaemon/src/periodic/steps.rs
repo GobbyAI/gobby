@@ -80,7 +80,7 @@ static ROWS: &[Row] = &[
         Seg::Native("credential-rotation", true, "reconcile-callback"),
         Seg::Native("reconciliation-pending-reclassify", true, "reconcile-callback"),
         Seg::Python(&[
-            "closed-team-teardown", "parked-non-task-resume", "reconcile-pending-terminations",
+            "parked-non-task-resume", "reconcile-pending-terminations",
             "reap-stale-pending", "trust-prompts", "loop-prompts", "approval-prompts",
             "queued-continuation-prompts", "periodic-enters", "attention-agents",
             "unhealthy-agents", "daemon-stop-orphans", "terminal-run-sessions",
@@ -163,12 +163,6 @@ static RULES: &[(&str, Option<&str>, bool, &str)] = &[
         "prompt-files",
     ),
     ("agent-monitor", None, true, "monitor-pass"),
-    (
-        "agent-monitor",
-        Some("closed-team-teardown"),
-        false,
-        "reconcile-callback",
-    ),
     (
         "agent-monitor",
         Some("parked-non-task-resume"),
