@@ -110,6 +110,17 @@ fn parse(body: &Map<String, Value>) -> Result<ReplayRequest<'_>, &'static str> {
     })
 }
 
+/// Acknowledge or release one delivery receipt for `caller_machine` (`POST /api/nodes/receipts`,
+/// Python `node_hooks.py:33-38,65-108,130-134`), as `(status, JSON body)`.
+pub async fn receipts(
+    _pool: &Pool,
+    _hub_machine: Uuid,
+    _caller_machine: Option<Uuid>,
+    _body: Body,
+) -> (StatusCode, Value) {
+    (StatusCode::NOT_IMPLEMENTED, Value::Null)
+}
+
 fn refusal(status: StatusCode, detail: &str) -> (StatusCode, Value) {
     (status, json!({"detail": detail}))
 }
