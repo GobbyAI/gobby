@@ -16,7 +16,7 @@ use crate::yaml;
 
 use super::BUNDLED_TAG;
 use super::revisions::pool_database_error;
-use super::rule_store::{self, Publication};
+use super::rule_store::{self, Publication, RegexExtractor};
 use super::rule_sweep;
 
 pub use super::revisions::touch_revision_in_pool;
@@ -91,6 +91,15 @@ pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
 
 /// Publish an enumerated set and merge the disposition sweep into its report.
 pub async fn sync_bundled_rules(pool: &Pool, scan: RuleScan<'_>) -> RuleSyncReport {
+    sync_bundled_rules_with_extractor(pool, scan, |_| Vec::new()).await
+}
+
+/// Publish a rule scan with the caller's pattern extractor.
+pub async fn sync_bundled_rules_with_extractor(
+    pool: &Pool,
+    scan: RuleScan<'_>,
+    _extract: RegexExtractor,
+) -> RuleSyncReport {
     sync_scan(pool, scan, RuleSyncReport::default()).await
 }
 
