@@ -460,30 +460,43 @@ pub(crate) async fn superseded(
     run_id: Uuid,
     admitted: &Admitted,
 ) -> Result<bool, RunReadError> {
-    let (child_bound, child, requested_bound, requested) = admitted.bindings();
     pool.fenced_transaction(None, async |tx| {
-        let row = tx
-            .query_opt(
-                "SELECT terminal_id IS DISTINCT FROM $2::uuid
-                        OR started_at IS DISTINCT FROM $3::timestamptz
-                        OR ($4::bool AND child_session_id IS DISTINCT FROM $5::uuid)
-                        OR ($6::bool
-                            AND termination_requested_at IS DISTINCT FROM $7::timestamptz)
-                 FROM agent_runs WHERE id = $1",
-                &[
-                    &run_id,
-                    &admitted.terminal_id,
-                    &admitted.started_at,
-                    &child_bound,
-                    &child,
-                    &requested_bound,
-                    &requested,
-                ],
-            )
-            .await?;
-        Ok::<_, RunReadError>(row.is_none_or(|row| row.get(0)))
+        superseded_in(tx, run_id, admitted, false).await
     })
     .await
+}
+
+/// [`superseded`] inside `tx`. With `lock`, the run row stays held until `tx` ends.
+pub(crate) async fn superseded_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    admitted: &Admitted,
+    lock: bool,
+) -> Result<bool, RunReadError> {
+    let (child_bound, child, requested_bound, requested) = admitted.bindings();
+    let statement = format!(
+        "SELECT terminal_id IS DISTINCT FROM $2::uuid
+                OR started_at IS DISTINCT FROM $3::timestamptz
+                OR ($4::bool AND child_session_id IS DISTINCT FROM $5::uuid)
+                OR ($6::bool AND termination_requested_at IS DISTINCT FROM $7::timestamptz)
+         FROM agent_runs WHERE id = $1{}",
+        if lock { " FOR UPDATE" } else { "" }
+    );
+    let row = tx
+        .query_opt(
+            statement.as_str(),
+            &[
+                &run_id,
+                &admitted.terminal_id,
+                &admitted.started_at,
+                &child_bound,
+                &child,
+                &requested_bound,
+                &requested,
+            ],
+        )
+        .await?;
+    Ok(row.is_none_or(|row| row.get(0)))
 }
 
 /// [`store_capture`], which with `admitted` also stores nothing once the run is another

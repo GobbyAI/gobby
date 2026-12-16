@@ -34,6 +34,7 @@ fn state_with(panes: Vec<CarriedPane>, control: RawFd, frames: RawFd) -> Handove
         next_host_id: 42,
         next_attachment: 1,
         events: CarriedEvents {
+            composer_history: None,
             cursor: 7,
             ring: vec![
                 json!({"event": "terminal_exited", "epoch": "epoch-1", "seq": 6}),

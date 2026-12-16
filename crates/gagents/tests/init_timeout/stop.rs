@@ -3,9 +3,11 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, TerminalIncarnation,
+    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, StopOutcome,
+    TerminalIncarnation,
 };
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
@@ -27,6 +29,8 @@ struct Pane<'a> {
     attempt: Option<i32>,
     /// Every host call, with the attempt it was bound to.
     calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
+    /// The SQLSTATE of each rival write refused because the row was held.
+    refused: Mutex<Vec<String>>,
 }
 
 impl<'a> Pane<'a> {
@@ -38,6 +42,7 @@ impl<'a> Pane<'a> {
             meanwhile: None,
             attempt: None,
             calls: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
         }
     }
 
@@ -83,12 +88,20 @@ impl<'a> Pane<'a> {
         };
         if *during == effect {
             let rival = pool.get().await.expect("rival connection");
-            rival.batch_execute(statement).await.expect("rival write");
+            if let Err(error) = rival.batch_execute(statement).await {
+                let code = error.code().map(|code| code.code().to_owned());
+                assert_eq!(code.as_deref(), Some("55P03"), "rival write: {error}");
+                self.refused.lock().expect("refusal recorder").extend(code);
+            }
         }
     }
 
     fn effects(&self) -> Vec<&'static str> {
         self.effects.lock().expect("effect recorder").clone()
+    }
+
+    fn refused(&self) -> Vec<String> {
+        self.refused.lock().expect("refusal recorder").clone()
     }
 }
 
@@ -127,7 +140,8 @@ impl RunTerminal for Pane<'_> {
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        _: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
         Box::pin(async move {
             let other = self.other_attempt("stop", bound);
             self.begin("stop").await;
@@ -141,7 +155,7 @@ impl RunTerminal for Pane<'_> {
                 });
             }
             self.present.store(false, Ordering::SeqCst);
-            Ok(Held::Attempt(true))
+            Ok(Held::Attempt(StopOutcome::Confirmed))
         })
     }
 }
@@ -188,6 +202,33 @@ fn killed() -> EndedRun {
         ended_here: true,
         effect: StopEffect::Killed,
     }
+}
+
+/// An initialization stop holds the run row through the host stop, as a retry's does.
+#[test]
+fn a_run_write_during_an_admitted_initialization_stop_finds_the_row_held() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::meanwhile(
+            "stop",
+            pool,
+            format!(
+                "UPDATE agent_runs SET updated_at = updated_at
+                 WHERE id IN (SELECT id FROM agent_runs WHERE id = '{}' FOR UPDATE NOWAIT)",
+                run_id(1)
+            ),
+        );
+
+        let ended = stop(pool, &pane, &run).await;
+
+        assert_eq!(pane.refused(), ["55P03"]);
+        assert!(
+            matches!(ended, Ok(Some(ended)) if ended == killed()),
+            "{ended:?}"
+        );
+        assert_eq!(status(pool, run_id(1)).await, "error");
+    });
 }
 
 #[test]
@@ -514,12 +555,13 @@ fn a_run_whose_child_moved_while_its_terminal_is_captured_is_not_stopped() {
 }
 
 #[test]
-fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
+fn a_run_restarted_while_its_terminal_is_captured_is_not_stopped() {
     fixture(async |pool| {
         seed_with_terminal(pool, run_id(1), "live").await;
         let run = selection_of(pool, run_id(1)).await;
+        // The stop holds the run row, so a restart lands no later than the capture.
         let pane = Pane::meanwhile(
-            "stop",
+            "capture",
             pool,
             format!(
                 "UPDATE agent_runs SET started_at = started_at + interval '1 second'
@@ -530,16 +572,8 @@ fn a_run_restarted_while_its_terminal_is_stopped_is_not_ended() {
 
         let outcome = stop(pool, &pane, &run).await;
 
-        let superseded = EndedRun {
-            status: RunStatus::Running,
-            ended_here: false,
-            effect: StopEffect::Killed,
-        };
-        assert!(
-            matches!(outcome, Ok(Some(ended)) if ended == superseded),
-            "{outcome:?}"
-        );
-        assert_eq!(pane.effects(), ["capture", "stop"]);
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert_eq!(pane.effects(), ["capture"]);
         assert_eq!(intent(pool, run_id(1)).await, (None, false));
         assert_eq!(status(pool, run_id(1)).await, "running");
         assert_eq!(child_status(pool, run_id(1)).await, "active");

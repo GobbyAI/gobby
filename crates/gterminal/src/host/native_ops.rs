@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use super::helpers::{err, native_entitlements, s};
+use super::helpers::{err, s};
 #[cfg(not(feature = "vt-engine"))]
 use super::helpers::{push_semantic_frame, push_terminal_ansi};
 #[cfg(feature = "vt-engine")]
@@ -289,9 +289,6 @@ impl HostState {
                 "reserve_key": existing.key,
                 "reserve_generation": existing.generation,
             });
-        }
-        if native_entitlements(&inner) >= self.config.native_entitlement_ceiling() {
-            return err("capacity");
         }
         let reservation_id = format!("rsv-{}", uuid::Uuid::new_v4());
         inner.reservations.insert(

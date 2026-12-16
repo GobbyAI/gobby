@@ -128,6 +128,7 @@ impl HelperSpec {
             generation: 1,
             next_host_id: 100,
             events: CarriedEvents {
+                composer_history: None,
                 cursor: 0,
                 ring: Vec::new(),
             },

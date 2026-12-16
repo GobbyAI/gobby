@@ -95,21 +95,26 @@ impl HostOptions {
             Ok(PathBuf::from(value))
         };
         let mut spawn_args = Vec::new();
-        for (key, flag, default) in [
+        for (key, flag, optional) in [
             (
                 "terminal_host.max_attachments_total",
                 "--max-attachments-total",
-                128,
+                true,
             ),
             (
                 "terminal_host.max_attachments_per_terminal",
                 "--max-attachments-per-terminal",
-                8,
+                false,
             ),
         ] {
-            let value = values
-                .get(key)
-                .map_or(Some(default), serde_json::Value::as_u64)
+            let Some(value) = values.get(key) else {
+                continue;
+            };
+            if optional && value.is_null() {
+                continue;
+            }
+            let value = value
+                .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("{key} must be a nonnegative integer"))?;
             spawn_args.extend([flag.to_owned(), value.to_string()]);
         }

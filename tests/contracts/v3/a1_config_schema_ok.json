@@ -5100,18 +5100,21 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 8,
+          "default": 32,
           "description": "Maximum user frame attachments on one terminal."
         },
         "terminal_host.max_attachments_total": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "namespace": "terminal_host",
           "secrecy": "none",
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 128,
-          "description": "Attachment pool including four reserved lifecycle slots."
+          "default": null,
+          "description": "Optional attachment ceiling including four reserved lifecycle slots."
         },
         "terminal_host.native_scrollback_max_bytes": {
           "type": "integer",

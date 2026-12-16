@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::regexes::over_cap;
 use super::steps::{EXIT, SEEDED_CHILD, STEP_REQUEST, STEPS_TEXT};
 use super::{
-    ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, WIDENED_GONE, Writes,
-    definition, detail, internal, seeded_body, settled, stored_body,
+    ABSENT, Answer, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, WIDENED_GONE,
+    Writes, definition, detail, internal, seeded_body, settled, stored_body,
 };
 use crate::common;
 
@@ -172,7 +172,7 @@ impl Writes {
         (rows, self.revision().await, self.steps_revision().await)
     }
 
-    /// Returns once a connection waits for the mutation lock of definition `id`.
+    /// Returns once a connection in this fixture waits for the advisory key.
     async fn lock_waiter(&self, key: &str) {
         let mut poll = tokio::time::interval(Duration::from_millis(20));
         loop {
@@ -777,25 +777,13 @@ async fn agent_definition_create_waits_for_the_python_name_guard() {
         return;
     };
     let name = "synthetic-tpl-ag-name-guard";
-    let key = format!("agent_definitions:name:{name}");
     let body = json!({"name": name, "prompts": {"agent": "Synthetic agent prompt."}}).to_string();
     let before = writes.revision().await;
-    writes.client.batch_execute("BEGIN").await.unwrap();
-    writes
-        .client
-        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
-        .await
-        .expect("hold the Python definition-name guard");
+    let key = hold_name_guard(&writes, name).await;
 
     let request = writes.send(&Method::POST, DEFINITIONS, Some(&body));
     tokio::pin!(request);
-    let early = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            answer = &mut request => Some(answer),
-            () = writes.lock_waiter(&key) => None,
-        }
-    })
-    .await;
+    let early = answer_before_guard_release(&writes, &key, request.as_mut()).await;
     writes.client.batch_execute("COMMIT").await.unwrap();
 
     let early = early.expect("create answers or waits for the definition-name guard");
@@ -806,5 +794,197 @@ async fn agent_definition_create_waits_for_the_python_name_guard() {
     let answer = request.await;
     assert_eq!(answer.status, 200, "create: {:?}", answer.json());
     assert_eq!(definition(&answer.json().1)["name"], name);
+    assert_eq!(writes.revision().await, before + 1);
+}
+
+async fn hold_name_guard(writes: &Writes, name: &str) -> String {
+    let key = format!("agent_definitions:name:{name}");
+    writes.client.batch_execute("BEGIN").await.unwrap();
+    writes
+        .client
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+        .await
+        .expect("hold the Python definition-name guard");
+    key
+}
+
+async fn answer_before_guard_release(
+    writes: &Writes,
+    key: &str,
+    request: std::pin::Pin<&mut impl std::future::Future<Output = Answer>>,
+) -> Result<Option<Answer>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            answer = request => Some(answer),
+            () = writes.lock_waiter(key) => None,
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn agent_definition_restore_waits_for_the_python_name_guard() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let id = row_id(0);
+    let name = "synthetic-tpl-ag-restore-guard";
+    writes.seed(&id, name, &seeded_body(name), "[]", true).await;
+    let before = writes.revision().await;
+    let key = hold_name_guard(&writes, name).await;
+    let uri = format!("{DEFINITIONS}/{id}/restore");
+    let request = writes.send(&Method::POST, &uri, None);
+    tokio::pin!(request);
+    let early = answer_before_guard_release(&writes, &key, request.as_mut()).await;
+    writes.client.batch_execute("COMMIT").await.unwrap();
+
+    let early = early.expect("restore answers or waits for the name guard");
+    if let Some(answer) = &early {
+        assert_eq!(answer.status, 200, "restore setup: {:?}", answer.json());
+    }
+    assert!(
+        early.is_none(),
+        "restore returned before the name guard was released"
+    );
+    let (status, body) = request.await.json();
+    assert_eq!(status, 200, "restore: {body}");
+    assert_eq!(definition(&body)["id"], id);
+    assert!(!writes.row(&id).await.deleted);
+    assert_eq!(writes.revision().await, before + 1);
+}
+
+const RENAME_OLD: &str = "synthetic-tpl-ag-rename-a";
+const RENAME_NEW: &str = "synthetic-tpl-ag-rename-z";
+
+async fn assert_rename_name_guard(source: &str, target: &str, held: &str, other: &str) {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let id = row_id(0);
+    writes.seed_live(&id, source, &seeded(source)).await;
+    let before = writes.revision().await;
+    let key = hold_name_guard(&writes, held).await;
+    let uri = edit(&id);
+    let body = json!({"name": target}).to_string();
+    let request = writes.send(&Method::PUT, &uri, Some(&body));
+    tokio::pin!(request);
+    let early = answer_before_guard_release(&writes, &key, request.as_mut()).await;
+    let other_key = format!("agent_definitions:name:{other}");
+    let available: bool = writes
+        .client
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtext($1))",
+            &[&other_key],
+        )
+        .await
+        .expect("probe the other rename guard")
+        .get(0);
+    writes.client.batch_execute("COMMIT").await.unwrap();
+
+    let early = early.expect("rename answers or waits for the name guard");
+    if let Some(answer) = &early {
+        assert_eq!(answer.status, 200, "rename setup: {:?}", answer.json());
+    }
+    assert!(
+        early.is_none(),
+        "rename returned before the guard for {held} was released"
+    );
+    assert_eq!(
+        available,
+        held < other,
+        "rename must take the earlier name first"
+    );
+    let (status, body) = request.await.json();
+    assert_eq!(status, 200, "rename: {body}");
+    assert_eq!(definition(&body)["name"], target);
+    assert_eq!(writes.revision().await, before + 1);
+}
+
+#[tokio::test]
+async fn agent_definition_rename_waits_for_the_old_name_first() {
+    assert_rename_name_guard(RENAME_OLD, RENAME_NEW, RENAME_OLD, RENAME_NEW).await;
+}
+
+#[tokio::test]
+async fn agent_definition_rename_holds_the_old_name_when_waiting_for_the_new() {
+    assert_rename_name_guard(RENAME_OLD, RENAME_NEW, RENAME_NEW, RENAME_OLD).await;
+}
+
+#[tokio::test]
+async fn agent_definition_rename_holds_an_earlier_target_when_waiting_for_the_source() {
+    assert_rename_name_guard(RENAME_NEW, RENAME_OLD, RENAME_NEW, RENAME_OLD).await;
+}
+
+#[tokio::test]
+async fn agent_definition_create_waits_for_a_native_rename_to_the_same_name() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let id = row_id(0);
+    writes.seed_live(&id, RENAME_OLD, &seeded(RENAME_OLD)).await;
+    let before = writes.revision().await;
+    writes.client.batch_execute("BEGIN").await.unwrap();
+    writes
+        .client
+        .query_one(
+            "SELECT id FROM agent_definitions WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id],
+        )
+        .await
+        .expect("hold the rename row");
+    let uri = edit(&id);
+    let rename_body = json!({"name": RENAME_NEW}).to_string();
+    let rename = writes.send(&Method::PUT, &uri, Some(&rename_body));
+    tokio::pin!(rename);
+    let blocked = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            // pg_stat_activity may keep the first poll's snapshot in the holding transaction.
+            let waiting: bool = writes
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks AS holder \
+                 JOIN pg_locks AS waiter USING (locktype, transactionid) \
+                 WHERE holder.locktype = 'transactionid' AND holder.granted \
+                   AND holder.pid = pg_backend_pid() AND NOT waiter.granted)",
+                    &[],
+                )
+                .await
+                .expect("observe the rename row waiter")
+                .get(0);
+            if waiting {
+                break;
+            }
+        }
+    });
+    let rename_waits = tokio::select! {
+        result = blocked => result.is_ok(),
+        _ = &mut rename => false,
+    };
+    if !rename_waits {
+        writes.client.batch_execute("COMMIT").await.unwrap();
+        panic!("rename did not wait for the held row");
+    }
+    let create_body =
+        json!({"name": RENAME_NEW, "prompts": {"agent": "Synthetic prompt."}}).to_string();
+    let create = writes.send(&Method::POST, DEFINITIONS, Some(&create_body));
+    tokio::pin!(create);
+    let key = format!("agent_definitions:name:{RENAME_NEW}");
+    let early = answer_before_guard_release(&writes, &key, create.as_mut()).await;
+    writes.client.batch_execute("COMMIT").await.unwrap();
+
+    let early = early.expect("create answers or waits behind rename");
+    if let Some(answer) = &early {
+        assert_eq!(answer.status, 200, "create setup: {:?}", answer.json());
+    }
+    assert!(
+        early.is_none(),
+        "create returned before the blocked rename finished"
+    );
+    let (rename, create) = tokio::join!(rename, create);
+    assert_eq!(rename.status, 200, "rename: {:?}", rename.json());
+    assert_eq!(definition(&rename.json().1)["name"], RENAME_NEW);
+    assert_eq!(create.status, 409, "create: {:?}", create.json());
     assert_eq!(writes.revision().await, before + 1);
 }

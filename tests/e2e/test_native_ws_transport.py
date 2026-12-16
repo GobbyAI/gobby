@@ -29,7 +29,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 from gobby.identity import hash_password
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.users import LocalUserManager
-from gobby.terminals.host_client import HostClient
+from gobby.terminals.composer_ledger import ComposerLedger, load_ledger, write_ledger
+from gobby.terminals.host_client import HostClient, HostConnectionLost
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     control_socket_path,
@@ -619,6 +620,69 @@ def test_gterm_remains_available_without_daemon(
     assert host.poll() is None, "gterm host exited across the daemon restart"
     assert _control_socket_accepts(socket_dir)
     asyncio.run(_wait_admitted(daemon_instance.ws_url, token, daemon=daemon_instance))
+
+
+@pytest.mark.asyncio
+async def test_saved_composers_survive_gterm_handover(
+    gterm_host: tuple[Path, subprocess.Popen[bytes]], tmp_path: Path
+) -> None:
+    """Reconnect a fresh ledger to a real exec, with no input during the gap."""
+    socket_dir, host = gterm_host
+    socket_path = control_socket_path(socket_dir)
+    token = control_token_path(socket_dir).read_text().strip()
+    client = await HostClient.connect(socket_path)
+    attempt = uuid4().hex
+    path = tmp_path / "ledger.json"
+    try:
+        await client.hello(CONTROL_PROTOCOL_VERSION, token)
+        before = await client.ping()
+        ledger = ComposerLedger()
+        for terminal in ("idle", "draft", "held"):
+            ledger.record_spawn(terminal, before.host_epoch)
+        ledger.observe_write("draft", origin="operator", kind="input", payload="mine")
+        ledger.observe_write("held", origin="automatic", kind="paste", payload="pending")
+        write_ledger(ledger, path)
+        stream = await HostClient.open_event_stream(socket_path, token, since=0)
+        try:
+            accepted = await client.host_upgrade(str(_gterm_bin_dir() / "gterm"), attempt)
+            assert accepted["accepted"], accepted
+            with pytest.raises(HostConnectionLost):
+                await asyncio.wait_for(anext(stream), timeout=30)
+        finally:
+            await stream.aclose()
+    finally:
+        await client.close()
+
+    client = await HostClient.connect(socket_path)
+    try:
+        await client.hello(CONTROL_PROTOCOL_VERSION, token)
+        after = await client.ping()
+        assert after.host_pid == before.host_pid == host.pid
+        assert after.host_epoch == before.host_epoch
+        assert after.upgrade and after.upgrade.last_outcome
+        assert after.upgrade.last_outcome.attempt_id == attempt
+        assert after.upgrade.last_outcome.outcome == "succeeded"
+    finally:
+        await client.close()
+
+    restored = load_ledger(path)
+    assert restored.host_cursor == (before.host_epoch, 0)
+    assert restored.read_for_delivery("idle").state == "unknown"
+    resumed = await HostClient.open_event_stream(socket_path, token, since=0)
+    try:
+        restored.resume_host(
+            resumed.epoch,
+            resumed.seq,
+            since=0,
+            gap=resumed.gap,
+            composer_floor=resumed.composer_floor,
+            composer_gap=resumed.composer_gap,
+        )
+        assert restored.read_for_delivery("idle").state == "empty"
+        assert restored.read_for_delivery("draft").state == "draft"
+        assert restored.read_for_delivery("held").state == "held"
+    finally:
+        await resumed.aclose()
 
 
 @pytest.mark.asyncio

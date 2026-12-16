@@ -8,6 +8,7 @@ mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;
 pub mod detail;
+pub mod end_status;
 pub mod events;
 pub mod execution_chain;
 pub mod expiry;

@@ -43,11 +43,22 @@ impl fmt::Debug for HostRequest {
     }
 }
 
-#[derive(Debug)]
 pub struct HostResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+}
+
+/// Prints the status, header names and the body's length only: header values and bodies can
+/// carry credentials.
+impl fmt::Debug for HostResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
