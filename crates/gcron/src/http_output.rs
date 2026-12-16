@@ -147,7 +147,7 @@ pub async fn serve_stored_output(
     render_output(partial, result)
 }
 
-async fn read_stored(
+pub(crate) async fn read_stored(
     db: &Client,
     project: Uuid,
     run: Uuid,

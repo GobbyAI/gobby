@@ -168,6 +168,19 @@ def test_each_b0_read_has_isolated_dual_replay() -> None:
     }
 
 
+def test_b0_read_activation_profile_names_the_owned_rows() -> None:
+    path = FIXTURES / "activation.json"
+    assert path.exists(), "the dormant B0 read activation profile is missing"
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    assert (profile["family"], profile["backend"]) == ("tasks", "proxy")
+    http, mcp = set(profile["http"]), set(profile["mcp"])
+    assert len(http) == len(profile["http"]) and len(mcp) == len(profile["mcp"])
+    assert all(key.startswith("HTTP GET ") for key in http)
+    assert all(key.startswith("MCP ") for key in mcp)
+    assert http | mcp == _owned_keys()
+    assert http == {key for key in _matrix() if key.startswith("HTTP ")}
+
+
 @pytest.mark.parametrize("name", sorted({DETAIL_CASE, *_matrix().values()}))
 def test_b0_read_replay_preserves_database_and_proxy_authority(
     name: str, tmp_path: Path, replay_suite: Path

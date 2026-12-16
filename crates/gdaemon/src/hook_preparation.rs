@@ -239,6 +239,36 @@ impl<'a> HookPreparationOwner<'a> {
             .map_err(|_| DispatchError::SeamUnavailable)
     }
 
+    pub(crate) async fn record_machine_ingress(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let machine = scope.machine().unwrap_or(self.hub_machine);
+        let field = |aliases: &[&str]| {
+            aliases.iter().find_map(|key| {
+                event
+                    .data
+                    .get(*key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+        };
+        let metadata = gobby_sessions::register::MachineIngressMetadata {
+            hostname: field(&["hostname", "host_name", "host"]),
+            os: field(&["os", "platform", "operating_system"]),
+            label: field(&["machine_label", "machineLabel"]),
+            tailscale_name: field(&["tailscale_name", "tailscaleName"]),
+        };
+        if let Err(error) =
+            gobby_sessions::register::refresh_machine_ingress(self.pool, machine, metadata).await
+        {
+            tracing::debug!(%machine, %error, "Could not refresh machine from hook ingress");
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn settle_receipts(
         &self,
         inbox: &Path,

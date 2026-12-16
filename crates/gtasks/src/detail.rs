@@ -85,6 +85,12 @@ fn is_path_format(reference: &str) -> bool {
     reference.contains('.') && reference.split('.').all(py_isdigit)
 }
 
+/// Whether [`resolve_mcp_task_reference`] resolves `reference` inside a given project. Its
+/// refusals there are Python's `TaskNotFoundError`; every other refusal is a `ValueError`.
+pub(crate) fn is_scoped_reference(reference: &str) -> bool {
+    reference.starts_with('#') || is_path_format(reference) || py_isdigit(reference)
+}
+
 /// `resolve_task_id_for_mcp` (`mcp_proxy/tools/tasks/_resolution.py:12-55`).
 ///
 /// `#N`, bare `N` and dotted paths resolve inside `project`. Any other text is looked up
@@ -95,13 +101,14 @@ pub async fn resolve_mcp_task_reference(
     reference: &str,
     project: Option<&str>,
 ) -> Result<Result<String, String>, Error> {
-    if let Some(project) = project.filter(|project| !project.is_empty()) {
-        if reference.starts_with('#') || is_path_format(reference) {
-            return scoped_reference(client, reference, project).await;
-        }
-        if py_isdigit(reference) {
-            return scoped_reference(client, &format!("#{reference}"), project).await;
-        }
+    if let Some(project) = project.filter(|project| !project.is_empty())
+        && is_scoped_reference(reference)
+    {
+        return if py_isdigit(reference) {
+            scoped_reference(client, &format!("#{reference}"), project).await
+        } else {
+            scoped_reference(client, reference, project).await
+        };
     }
     // Storage `get_task` without a project (storage/tasks/_read.py:19-51). Its
     // ValueError answers before the resolver's own "Task with UUID" text.

@@ -2959,3 +2959,6 @@ fn tasks_default_routing_stays_proxy() {
     });
     run.teardown().expect("drop the run database");
 }
+
+#[path = "tasks_read_activation.rs"]
+mod activation;

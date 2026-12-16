@@ -43,3 +43,44 @@ activation commit owns the live waiver entries, their corpus citations and the
 backend flip.
 [Port decisions](../port/record.md),
 [Isolated waiver fixture](../../tests/contracts/fixtures/b0_read/parity-waivers.json)
+
+## Activation
+
+B0-READ follows the first-activation runbook with its own names.
+[First activation](../guides/configuration.md)
+
+- Dormant carrier. The activation profile names the `tasks` family on `proxy`
+  and lists exactly the four owned HTTP GET keys and the fifteen owned MCP read
+  keys. Only tests and the cut read it. The compiled `tasks` family keeps the
+  trait default, Proxy, and the compiled MCP backend table puts every registered
+  tool on Proxy. A daemon with no selection therefore relays every owned read to
+  Python.
+  [Activation profile](../../tests/contracts/fixtures/b0_read/activation.json)
+- Harness mode selection. `crates/gdaemon/tests/tasks_read_activation.rs`
+  selects Proxy, Compare or Native per owned key, only in the isolated harness: a
+  seeded run database, a fake Python and in-process front doors.
+- Compare smoke and backend kill. While Python is up, Compare on each owned GET
+  serves Python's answer and records the native read leg. Once Python is killed,
+  Compare answers as Proxy does, with the typed backend-down 503, and records the
+  read `skipped` with `backend_unavailable`. MCP Compare writes no skipped record,
+  so with Python down each owned MCP read under Compare answers as the compiled
+  default mount does.
+- The way back to Proxy. Each owned GET, and the suggestion read on the native
+  mount, goes Proxy, then Native, then explicitly back to Proxy. Native reads
+  without reaching Python, and the return answers as the first leg did. For each
+  GET, the database census taken after the first Proxy leg is the baseline: the
+  Native leg and the return leave it unchanged. For the suggestion read, the
+  Native leg changes only its own metrics, as Python's dispatch does. It updates
+  or inserts the project's `tool_metrics` aggregate for the tool and inserts one
+  `metrics_events` row. The census taken after the Native leg is the baseline
+  that the return leaves unchanged.
+- Cut. The port coordinator cuts the family once its dormant code has landed and
+  its proof is green. The cut turns the profile into compiled defaults: the
+  `tasks` family's `default_backend` becomes `native`, and the fifteen MCP reads
+  go Native in the compiled backend table on the native gateway mount. The
+  change reaches the live daemon only through `gobby cutover`. Two must-settle
+  items in the B0-READ status come first. The family also claims the task write
+  routes, so a family-wide `native` default would move them as well. On the
+  native mount, a Proxy entry with Python down answers 200
+  `BACKEND_UNAVAILABLE` where Compare answers 503.
+  [B0-READ status](../port/status/B0-READ.json)
