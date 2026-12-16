@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
+use gobby_ai::llm::tool_chat::dispatch::run_tool_chat_candidates;
 use gobby_ai::llm::tool_chat::droid::{
     DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
 };
@@ -15,6 +16,7 @@ use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
     StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolPolicy, ToolSchema,
 };
+use gobby_core::ai_types::AiError;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -976,4 +978,32 @@ fn grok_policy() -> ToolPolicy {
         tools: vec!["search".into(), "grep".into()],
         allow_mutation: false,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_and_deadline_match_python() {
+    let start = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(10);
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], timeout, |candidate| {
+        attempted.push(candidate);
+        async move {
+            if candidate == 0 {
+                tokio::time::advance(Duration::from_secs(6)).await;
+                Err(AiError::CapabilityUnavailable {
+                    capability: "tool_chat".into(),
+                    message: "fixture adapter unavailable".into(),
+                })
+            } else {
+                std::future::pending::<Result<&str, AiError>>().await
+            }
+        }
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert_eq!(attempted, [0, 1]);
+    assert_eq!(start.elapsed(), timeout);
 }
