@@ -212,7 +212,8 @@ async fn git_never_reads_the_checkouts_config_or_its_includes() -> anyhow::Resul
         &format!("[filter \"probe\"]\n\tclean = {}\n", filter.display()),
     )?;
     fs::write(fixture.worktree.join(".gitattributes"), "* filter=probe\n")?;
-    append(&fixture.worktree.join("tracked.txt"), "two\n")?;
+    // Same size as the committed "one\n", so Git must read the content, through the filter.
+    fs::write(fixture.worktree.join("tracked.txt"), "two\n")?;
 
     let worktree = open(&fixture.worktree).await;
     assert_eq!(worktree.has_uncommitted().await, Ok(true));
@@ -224,6 +225,31 @@ async fn git_never_reads_the_checkouts_config_or_its_includes() -> anyhow::Resul
         })
     );
     assert!(!marker.exists(), "the checkout's filter helper ran");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alternates_added_after_open_are_never_followed() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let other = fixture.home.join("other");
+    fs::create_dir(&other)?;
+    git(&other, &["init", "--quiet", "--initial-branch=main"])?;
+    commit(&other, "elsewhere")?;
+    let elsewhere = String::from_utf8(git(&other, &["rev-parse", "HEAD"])?)?;
+    let elsewhere = elsewhere.trim();
+
+    let source = open(&fixture.source).await;
+    // Git reading this file would find the other store's commit and answer `false`.
+    let info = fixture.source.join(".git/objects/info");
+    fs::create_dir_all(&info)?;
+    fs::write(
+        info.join("alternates"),
+        format!("{}\n", other.join(".git/objects").display()),
+    )?;
+    assert_eq!(
+        source.is_ancestor(elsewhere, "refs/heads/main").await,
+        Err(Unavailable)
+    );
     Ok(())
 }
 
