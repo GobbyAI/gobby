@@ -990,6 +990,113 @@ async fn memory_write_policy_requires_a_live_supported_classification() {
 }
 
 #[tokio::test]
+async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
+    let call = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(801))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    };
+    let (bound, tool_context) = bind_visible_global_fixture(&call).await;
+    let result = memory_write_policy(&tool_context, &call).map(|_| ());
+    assert_eq!(result, Ok(()), "exact visible-global policy is accepted");
+    assert!(matches!(
+        memory_write_policy(&tool_context, &call),
+        Ok(gobby_memory::MemoryWritePolicy::VisibleGlobal)
+    ));
+    assert_eq!(
+        dispatch_tool_scope(bound.authority(), SESSION, PROJECT, &call),
+        None
+    );
+
+    let mut other_arguments = call.clone();
+    other_arguments
+        .arguments
+        .insert("tags".into(), json!(["other"]));
+    assert!(matches!(
+        memory_write_policy(&tool_context, &other_arguments),
+        Err(PolicyError::Refused)
+    ));
+    let gateway = Gateway::new().await;
+    assert_eq!(
+        echo(&gateway.probe.slot, bound.authority()).await,
+        Ok(json!({"echo": true}))
+    );
+    let nested_context = ToolContext {
+        dispatch_authority: Some(gateway.probe.carrier(0)),
+        ..tool_context.clone()
+    };
+    assert!(matches!(
+        memory_write_policy(&nested_context, &call),
+        Err(PolicyError::Refused)
+    ));
+    drop(bound);
+    assert!(matches!(
+        memory_write_policy(&tool_context, &call),
+        Err(PolicyError::Refused)
+    ));
+}
+
+#[tokio::test]
+async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
+    for (server, tool) in [
+        ("gobby-memory", "create_memory"),
+        ("gobby-memory", "restore_memory"),
+        ("gobby-memory", "move_memory"),
+        (CARRIER, "update_memory"),
+    ] {
+        let call = CanonicalCall {
+            server: server.into(),
+            tool: tool.into(),
+            arguments: Map::new(),
+        };
+        let (_bound, context) = bind_visible_global_fixture(&call).await;
+        assert!(
+            matches!(
+                memory_write_policy(&context, &call),
+                Err(PolicyError::Refused)
+            ),
+            "{server}:{tool}"
+        );
+    }
+}
+
+async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, ToolContext) {
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let call_context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    call_context
+        .authorized_scope
+        .set(scope)
+        .expect("set scope once");
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal),
+        classified_call: call.clone(),
+    };
+    call_context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+    let bound = bind_native_dispatch(&inbound, &call_context, call, Some(&policy))
+        .await
+        .expect("evaluate exact call")
+        .expect("bind verified caller");
+    let tool_context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(expected_caller(&caller)),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    (bound, tool_context)
+}
+
+#[tokio::test]
 async fn the_memory_write_adapter_applies_the_bound_call_to_the_memory_family() {
     let hub = Hub::open().await.expect("isolated test hub");
     let project = PROJECT.parse::<Uuid>().expect("fixture project UUID");

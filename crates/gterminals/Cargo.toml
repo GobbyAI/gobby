@@ -35,7 +35,7 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 uuid = { version = "1", features = ["v4", "serde"] }
 gobby-core = { path = "../gcore", features = ["postgres-pool", "route-family"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
