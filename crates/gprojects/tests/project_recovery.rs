@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use axum::http::{Method, StatusCode, header};
 use gobby_core::admission::Caller;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, MetadataRefusal};
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::projects::update_recovery::{RecoveryRequired, recover_checkout};
@@ -150,13 +151,23 @@ impl Checkout {
     }
 
     async fn route(&self, method: Method, body: Option<Value>) -> (StatusCode, Value) {
+        self.route_at(&format!("/api/projects/{PROJECT}"), method, body)
+            .await
+    }
+
+    async fn route_at(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let home = Fixture::new();
         let family = home
             .start(None, configured_limits(), Some(Arc::clone(&self.pool)))
             .await;
         let mut request = request(
             method,
-            &format!("/api/projects/{PROJECT}"),
+            path,
             body.map_or_else(Body::empty, |value| Body::from(value.to_string())),
             Caller::BreakGlass,
         );
@@ -274,6 +285,16 @@ async fn unknown_bytes_preserve_journal() {
     assert_eq!(fs::read(checkout.marker()).unwrap(), other.as_bytes());
     assert_eq!(fs::read(checkout.journal()).unwrap(), journal);
     assert_eq!(checkout.state().await, ("After".into(), 1));
+
+    let extended_candidate = format!("{AFTER}     ");
+    fs::write(checkout.marker(), &extended_candidate).unwrap();
+    assert_eq!(checkout.recover().await, Err(RecoveryRequired));
+    assert_eq!(
+        fs::read(checkout.marker()).unwrap(),
+        extended_candidate.as_bytes()
+    );
+    assert_eq!(fs::read(checkout.journal()).unwrap(), journal);
+    assert_eq!(checkout.state().await, ("After".into(), 1));
 }
 
 #[tokio::test]
@@ -302,6 +323,39 @@ async fn unavailable_witness_preserves_journal() {
 }
 
 #[tokio::test]
+async fn foreign_checkout_and_witness_preserve_journal() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    let journal = checkout.seed_journal(true, Some(AFTER));
+    let project = Uuid::parse_str(PROJECT).unwrap();
+    let foreign = Uuid::new_v4();
+    assert_eq!(
+        recover_checkout(&checkout.pool, project, foreign, &checkout.root).await,
+        Err(RecoveryRequired)
+    );
+    assert!(!checkout.root.join(".gobby/.project.json.lock").exists());
+    assert_eq!(fs::read(checkout.marker()).unwrap(), AFTER.as_bytes());
+    assert_eq!(fs::read(checkout.journal()).unwrap(), journal);
+    checkout
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO project_file_mutations (operation_id, project_id, candidate_sha256)
+         VALUES ($1::text::uuid, $2, decode($3, 'hex'))",
+            &[&OPERATION, &foreign, &AFTER_SHA256],
+        )
+        .await
+        .unwrap();
+    assert_eq!(checkout.recover().await, Err(RecoveryRequired));
+    assert_eq!(fs::read(checkout.marker()).unwrap(), AFTER.as_bytes());
+    assert_eq!(fs::read(checkout.journal()).unwrap(), journal);
+    assert_eq!(checkout.state().await, ("Fixture".into(), 1));
+}
+
+#[tokio::test]
 async fn recovery_precedes_get_materialization() {
     let Some(checkout) = Checkout::new().await else {
         return;
@@ -312,6 +366,83 @@ async fn recovery_precedes_get_materialization() {
     assert_eq!(body["approval_rules"], json!(["before"]));
     assert_eq!(fs::read(checkout.marker()).unwrap(), BEFORE.as_bytes());
     assert!(!checkout.journal().exists());
+}
+
+#[tokio::test]
+async fn inventory_refuses_policy_from_a_rebound_personal_checkout() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    let connection = checkout.pool.get().await.unwrap();
+    connection
+        .execute(
+            "UPDATE projects SET deleted_at = now() WHERE id = $1::text::uuid",
+            &[&PERSONAL_PROJECT_ID],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE project_checkouts SET project_id = $1::text::uuid
+         WHERE project_id = $2::text::uuid AND machine_id = $3::text::uuid",
+                &[&PERSONAL_PROJECT_ID, &PROJECT, &MACHINE],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    drop(connection);
+
+    private_file(
+        &checkout.marker(),
+        br#"{"tool_approvals":{"allow":["stale"]}}"#,
+    );
+    let held = project_metadata::lock(&checkout.root, MAX_LOCK_WAIT).unwrap();
+    let sidecar = checkout.root.join(".gobby/.project.json.lock");
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o640)).unwrap();
+    let new_root = tempfile::tempdir().unwrap();
+    let rebind = async {
+        // Preparation normalizes the permissions before attempting our held flock. That gives
+        // the test an observable point at which the request has selected the old binding.
+        let mut observations = tokio::time::interval(std::time::Duration::from_millis(10));
+        tokio::time::timeout(MAX_LOCK_WAIT, async {
+            while fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777 != 0o600 {
+                observations.tick().await;
+            }
+        })
+        .await
+        .expect("the inventory opened the old sidecar");
+        let root = new_root.path().canonicalize().unwrap();
+        assert_eq!(
+            checkout
+                .pool
+                .get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE project_checkouts SET root_path = $1
+             WHERE project_id = $2::text::uuid AND machine_id = $3::text::uuid",
+                    &[&root.to_str().unwrap(), &PERSONAL_PROJECT_ID, &MACHINE],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        drop(held);
+    };
+    let (outcome, ()) = tokio::join!(
+        checkout.route_at("/api/files/projects", Method::GET, None),
+        rebind
+    );
+    assert_eq!(
+        outcome,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "Project update recovery required"})
+        )
+    );
+    assert!(!new_root.path().join(".gobby").exists());
 }
 
 #[tokio::test]

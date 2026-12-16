@@ -5,10 +5,10 @@ use std::io;
 use std::path::PathBuf;
 
 use axum::http::StatusCode;
-use gobby_core::project_metadata::{self, Metadata, MetadataGuard, MetadataRefusal};
+use gobby_core::project_metadata::{Metadata, MetadataGuard, MetadataRefusal};
 use serde_json::Value;
 
-use super::initialize::{checkout_is_current, open_checkout};
+use super::initialize::checkout_is_current;
 use crate::user_document::Refused;
 
 pub(super) struct LockedMetadata {
@@ -18,14 +18,11 @@ pub(super) struct LockedMetadata {
 }
 
 impl LockedMetadata {
-    pub(super) fn acquire(root: PathBuf) -> Result<Self, Refused> {
-        if !root.is_absolute() {
-            return Err(unavailable());
-        }
-        let directory = open_checkout(&root).map_err(|_| unavailable())?;
-        let guard =
-            project_metadata::lock_or_create_in(&directory, &root, project_metadata::MAX_LOCK_WAIT)
-                .map_err(metadata_refusal)?;
+    pub(super) fn new(
+        root: PathBuf,
+        directory: File,
+        guard: MetadataGuard,
+    ) -> Result<Self, Refused> {
         let locked = Self {
             root,
             directory,
@@ -33,6 +30,14 @@ impl LockedMetadata {
         };
         locked.require_current()?;
         Ok(locked)
+    }
+
+    pub(super) fn read_policy(&self) -> Result<Option<Metadata>, Refused> {
+        self.require_current()?;
+        match self.guard.read() {
+            Err(MetadataRefusal::Malformed | MetadataRefusal::NotObject) => Ok(None),
+            result => result.map_err(metadata_refusal),
+        }
     }
 
     pub(super) fn write(
@@ -54,7 +59,7 @@ impl LockedMetadata {
         store(&self.guard, &mut marker, exists)
     }
 
-    fn require_current(&self) -> Result<(), Refused> {
+    pub(super) fn require_current(&self) -> Result<(), Refused> {
         if checkout_is_current(&self.root, &self.directory).map_err(|_| unavailable())?
             && self
                 .guard

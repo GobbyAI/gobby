@@ -110,6 +110,9 @@ pub enum Selection {
     LiveAndPersonal,
     /// One project that is not deleted, visible or not.
     One(Uuid),
+    /// One project, retaining the deleted personal project in file inventory.
+    #[cfg(unix)]
+    OneIncludingPersonal(Uuid),
 }
 
 /// The machine whose checkouts a read returns.
@@ -153,6 +156,29 @@ pub async fn projects(
     selection: Selection,
     machine: CheckoutMachine,
 ) -> Result<Vec<ProjectRow>, TransactionError> {
+    read_projects(ProjectRead::Pool(pool), selection, machine).await
+}
+
+#[cfg(unix)]
+pub(super) async fn projects_in(
+    tx: &Transaction<'_>,
+    selection: Selection,
+    machine: CheckoutMachine,
+) -> Result<Vec<ProjectRow>, TransactionError> {
+    read_projects(ProjectRead::Transaction(tx), selection, machine).await
+}
+
+enum ProjectRead<'a> {
+    Pool(&'a Pool),
+    #[cfg(unix)]
+    Transaction(&'a Transaction<'a>),
+}
+
+async fn read_projects(
+    source: ProjectRead<'_>,
+    selection: Selection,
+    machine: CheckoutMachine,
+) -> Result<Vec<ProjectRow>, TransactionError> {
     const VISIBLE: &str = "p.name NOT IN ('_orphaned', '_migrated', '_global')";
     let (selected, project) = match selection {
         Selection::Live => (format!("p.deleted_at IS NULL AND {VISIBLE}"), None),
@@ -161,6 +187,11 @@ pub async fn projects(
             None,
         ),
         Selection::One(id) => ("p.deleted_at IS NULL".to_owned(), Some(id)),
+        #[cfg(unix)]
+        Selection::OneIncludingPersonal(id) => (
+            format!("(p.deleted_at IS NULL OR p.id = '{PERSONAL_PROJECT_ID}')"),
+            Some(id),
+        ),
     };
     let statement = format!(
         "SELECT p.id::text, p.name, {}, {}, {}, \
@@ -181,11 +212,19 @@ pub async fn projects(
         time("p.deleted_at"),
         time("s.last_activity"),
     );
-    let rows = pool
-        .get()
-        .await?
-        .query(&statement, &[&machine.id, &machine.required, &project])
-        .await?;
+    let rows = match source {
+        ProjectRead::Pool(pool) => {
+            pool.get()
+                .await?
+                .query(&statement, &[&machine.id, &machine.required, &project])
+                .await?
+        }
+        #[cfg(unix)]
+        ProjectRead::Transaction(tx) => {
+            tx.query(&statement, &[&machine.id, &machine.required, &project])
+                .await?
+        }
+    };
     rows.iter()
         .map(|row| {
             let checkout = match (row.try_get(8)?, row.try_get(9)?) {
