@@ -8,6 +8,7 @@ use crate::condition::rule_queries::QueryFuture;
 use crate::condition::value::Value;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::engine::external_commands::RunCommandScope;
+use crate::engine::mcp_injection_cache::InlineMcp;
 
 /// What a bound helper may read of the event under evaluation. It implements no `Debug`:
 /// variables and event data can hold text that must not reach a log.
@@ -45,6 +46,11 @@ pub trait HelperHost: Send + Sync {
 
     /// The event's `run_command` port; `None` applies no command.
     fn run_commands(&self) -> Option<&RunCommandScope> {
+        None
+    }
+
+    /// The inline `mcp_call` port. Without one every call is deferred to the caller.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
         None
     }
 }

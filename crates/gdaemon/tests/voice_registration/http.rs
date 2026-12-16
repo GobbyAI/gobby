@@ -285,6 +285,7 @@ async fn selection_fallback_and_secret_fail_closed() {
         audio_binding("first", first.address, true),
         audio_binding("second", second.address, true),
     ];
+    bindings[0]["url"] = json!(format!("http://{}/v1///", first.address));
     let fixture = voice_http_fixture(Some(bound_status()), audio_config(32, &bindings), |state| {
         state
     })

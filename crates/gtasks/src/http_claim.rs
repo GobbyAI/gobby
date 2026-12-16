@@ -6,8 +6,8 @@ use std::time::SystemTime;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
-use axum::http::{Method, Response, StatusCode};
-use gobby_core::admission::{Refusal, json_text, py_strip};
+use axum::http::{HeaderMap, Method, Response, StatusCode};
+use gobby_core::admission::{Refusal, py_strip};
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::FramePublisher;
 use gobby_core::route_family::BoxFut;
@@ -15,7 +15,7 @@ use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Failure, Handles, admitted_task, answer, confined, connect, internal};
+use super::{Failure, Handles, admitted_task, answer, body, confined, connect, internal};
 use crate::model::isoformat;
 use crate::write::WriteError;
 use crate::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
@@ -56,7 +56,7 @@ async fn claim_inner(
     bytes: &[u8],
 ) -> Result<Value, Failure> {
     let notifier = handles.assignment.as_ref().ok_or(Failure::Unavailable)?;
-    let (session_ref, mode) = decode(bytes)?;
+    let (session_ref, mode) = decode(&parts.headers, bytes)?;
     // The claim route has no browser scope. Keep this true in an in-process router too.
     if confined(parts)?.is_some() {
         return Err(Failure::Refused(Refusal::new(
@@ -134,55 +134,51 @@ fn publish_claim(
     publisher.publish_frames(&event, vec![event.to_string()])
 }
 
-fn decode(bytes: &[u8]) -> Result<(String, ClaimMode<'static>), Failure> {
-    // FastAPI answers these 422; the native route answers the `Validation` class's 400 with
-    // the same `detail` list (docs/contracts/domain-errors.md:121-124).
-    let invalid = |error| Failure::Detail(StatusCode::BAD_REQUEST, json!([error]));
-    if bytes.is_empty() {
-        return Err(invalid(json!({
-            "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
-        })));
-    }
-    let body: Value = json_text(bytes)
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .ok_or_else(|| {
-            invalid(json!({
-                "type": "json_invalid", "loc": ["body", 0], "msg": "JSON decode error",
-                "input": {}, "ctx": {"error": "Expecting value"},
-            }))
-        })?;
-    if !body.is_object() {
-        return Err(invalid(json!({
-            "type": "model_attributes_type", "loc": ["body"],
-            "msg": "Input should be a valid dictionary or object to extract fields from", "input": body,
-        })));
-    }
+/// `TaskClaimRequest` (`tasks_lifecycle_routes.py:24-28`) read from a required body
+/// (`body::required`), reporting every field error in declaration order.
+fn decode(headers: &HeaderMap, bytes: &[u8]) -> Result<(String, ClaimMode<'static>), Failure> {
+    let body = body::required(headers, bytes)?;
+    let mut errors = Vec::new();
     let session = match body.get("session_id") {
-        Some(Value::String(session)) => session.clone(),
+        Some(Value::String(session)) => Some(session.clone()),
         Some(value) => {
-            return Err(invalid(json!({
+            errors.push(json!({
                 "type": "string_type", "loc": ["body", "session_id"],
                 "msg": "Input should be a valid string", "input": value,
-            })));
+            }));
+            None
         }
         None => {
-            return Err(invalid(json!({
+            errors.push(json!({
                 "type": "missing", "loc": ["body", "session_id"], "msg": "Field required", "input": body,
-            })));
+            }));
+            None
         }
     };
-    let force = body.get("force").map_or(Some(false), force_value).ok_or_else(|| {
-        invalid(json!({
-            "type": "bool_parsing", "loc": ["body", "force"],
-            "msg": "Input should be a valid boolean, unable to interpret input", "input": body["force"],
-        }))
-    })?;
-    let mode = if force {
-        ClaimMode::Force
-    } else {
-        ClaimMode::Guarded
+    let force = match body.get("force") {
+        None => Some(false),
+        Some(value) => {
+            let force = force_value(value);
+            if force.is_none() {
+                errors.push(json!({
+                    "type": "bool_parsing", "loc": ["body", "force"],
+                    "msg": "Input should be a valid boolean, unable to interpret input", "input": value,
+                }));
+            }
+            force
+        }
     };
-    Ok((session, mode))
+    match (session, force) {
+        (Some(session), Some(force)) if errors.is_empty() => {
+            let mode = if force {
+                ClaimMode::Force
+            } else {
+                ClaimMode::Guarded
+            };
+            Ok((session, mode))
+        }
+        _ => Err(body::invalid(errors)),
+    }
 }
 
 fn force_value(value: &Value) -> Option<bool> {

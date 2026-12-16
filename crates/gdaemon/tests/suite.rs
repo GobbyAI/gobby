@@ -70,11 +70,12 @@ mod admission_wiring;
 mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
+mod ag4_checkouts_cleanup;
 
-#[path = "ag4_checkouts_read.rs"]
-mod ag4_checkouts_read;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
+#[path = "ag4_checkouts_read.rs"]
+mod ag4_checkouts_read;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -352,6 +353,9 @@ mod node_command_parity;
 
 #[path = "node_hooks.rs"]
 mod node_hooks;
+
+#[path = "node_hub_ingress.rs"]
+mod node_hub_ingress;
 
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
