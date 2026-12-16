@@ -157,19 +157,28 @@ async fn settle_in(
     admitted: HookMutationScope,
     receipt: &PreparedReceipt,
 ) -> anyhow::Result<()> {
+    // The caller holds SessionVariableMutation. Lock the owning session before
+    // its receipt, matching the receipt acknowledgment and retirement paths.
+    if tx
+        .query_opt(
+            "SELECT 1 FROM sessions
+             WHERE id = $1 AND machine_id = $2 AND project_id = $3 FOR UPDATE",
+            &[&session, &admitted.machine_id, &admitted.project_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
     let Some(row) = tx
         .query_opt(
-            "SELECT r.staged_payload::text
-             FROM hook_receipt_effects r JOIN sessions s ON s.id = r.session_id
-             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
-               AND r.receipt_id = $4 AND r.current_envelope_id = $5
-               AND r.delivery_generation = $6 AND r.original_envelope_id = $7
-               AND r.state = 'prepared'
-             FOR UPDATE OF r, s",
+            "SELECT staged_payload::text FROM hook_receipt_effects
+             WHERE session_id = $1 AND receipt_id = $2 AND current_envelope_id = $3
+               AND delivery_generation = $4 AND original_envelope_id = $5
+               AND state = 'prepared'
+             FOR UPDATE",
             &[
                 &session,
-                &admitted.machine_id,
-                &admitted.project_id,
                 &receipt.id,
                 &receipt.carrier,
                 &receipt.generation,
