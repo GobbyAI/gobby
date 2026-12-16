@@ -1,5 +1,6 @@
 //! Workspace placement at the shared spawn occupancy boundary.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -140,6 +141,8 @@ async fn kill_after_guard(
         };
         if !matches!(current.state, State::Live | State::Orphaned)
             || current.state != captured.state
+            || current.backend != captured.backend
+            || current.ownership != captured.ownership
             || current.machine_id != captured.machine_id
             || current.project_id != captured.project_id
             || current.attempt_generation != captured.attempt_generation
@@ -148,6 +151,17 @@ async fn kill_after_guard(
             || current.host_epoch != captured.host_epoch
             || current.locator != captured.locator
             || current.locator_key != captured.locator_key
+        {
+            return Ok(KillOutcome::Retained);
+        }
+        // A terminal can be adopted again after the close commits and publishes.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM workspace_panes WHERE terminal_id=$1",
+                &[&current.id],
+            )
+            .await?
+            .is_some()
         {
             return Ok(KillOutcome::Retained);
         }
@@ -248,27 +262,46 @@ enum SpawnPlacement {
     Refused,
 }
 
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "RED close targets await implementation")
-)]
 struct CloseTarget<'a> {
     terminal: &'a Terminal,
     owns_terminal: bool,
 }
 
 impl PlacementLifecycle<'_> {
+    /// `commit_layout` must perform the guarded close and return its committed delta.
     async fn close(
         &self,
-        _targets: &[CloseTarget<'_>],
-        _commit_layout: impl AsyncFnOnce() -> anyhow::Result<storage::PlacementRemoval>,
-        _publish: impl AsyncFnOnce(&storage::PlacementRemoval) -> anyhow::Result<()>,
-        _kill: impl AsyncFnMut(&Terminal) -> Result<(), Uncertain>,
+        targets: &[CloseTarget<'_>],
+        commit_layout: impl AsyncFnOnce() -> anyhow::Result<storage::PlacementRemoval>,
+        publish: impl AsyncFnOnce(&storage::PlacementRemoval) -> anyhow::Result<()>,
+        mut kill: impl AsyncFnMut(&Terminal) -> Result<(), Uncertain>,
     ) -> anyhow::Result<storage::PlacementRemoval> {
-        Ok(storage::PlacementRemoval {
-            workspace_id: Uuid::nil(),
-            change: serde_json::Value::Null,
-        })
+        let owned = targets.iter().filter(|target| target.owns_terminal);
+        anyhow::ensure!(
+            owned.clone().all(|target| self.contains(target.terminal)),
+            "close target is outside the admitted workspace scope"
+        );
+        let change = commit_layout().await?;
+        publish(&change).await?;
+        let removed_owned: HashSet<_> = change.change["removed_panes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|pane| pane["owns_terminal"].as_bool() == Some(true))
+            .filter_map(|pane| Uuid::parse_str(pane["terminal_id"].as_str()?).ok())
+            .collect();
+        for target in owned.filter(|target| removed_owned.contains(&target.terminal.id)) {
+            kill_after_guard(
+                self.pool,
+                self.locks,
+                self.owner,
+                target.terminal,
+                true,
+                async |terminal| kill(terminal).await,
+            )
+            .await?;
+        }
+        Ok(change)
     }
 
     fn contains(&self, terminal: &Terminal) -> bool {

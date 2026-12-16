@@ -154,32 +154,70 @@ async fn close_commits_layout_then_publishes_the_delta_before_kill() -> Result<(
         json!(ATTEMPT.pane_id)
     );
     assert_eq!(read_attempt(&reader).await?.state, State::Exited);
+
+    let rebound = Fixture::new().await?;
+    let terminal = seed_close(&rebound, true).await?;
+    let replacement_pane = Uuid::from_u128(36);
+    lifecycle(&rebound, &locks, &owner)
+        .close(
+            &[CloseTarget {
+                terminal: &terminal,
+                owns_terminal: true,
+            }],
+            async || close_fixture_tab(&rebound.pool).await,
+            async |_| {
+                let layout = json!({"kind": "pane", "pane_id": replacement_pane}).to_string();
+                rebound
+                    .pool
+                    .transaction(None, async |tx| {
+                        tx.execute(
+                    "INSERT INTO workspace_tabs (id,workspace_id,ref,project_id,position,layout)
+                     VALUES ($1,$2,1,$3,0,$4::text::jsonb)",
+                    &[&TAB, &WORKSPACE, &PROJECT, &layout],
+                ).await?;
+                        tx.execute(
+                            "INSERT INTO workspace_panes (id,tab_id,ref,terminal_id,owns_terminal)
+                     VALUES ($1,$2,1,$3,false)",
+                            &[&replacement_pane, &TAB, &terminal.id],
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                    .await
+            },
+            async |_| panic!("a terminal adopted after the close commit must stay live"),
+        )
+        .await?;
+    assert_eq!(read_attempt(&rebound.pool).await?, terminal);
     Ok(())
 }
 
 #[tokio::test]
 async fn close_releases_an_adopted_terminal_without_killing_it() -> Result<()> {
-    let fixture = Fixture::new().await?;
     let owner = ready_owner()?;
     let (locks, _events) = Registry::new(1);
-    let terminal = seed_close(&fixture, false).await?;
-    let result = lifecycle(&fixture, &locks, &owner)
-        .close(
-            &[CloseTarget {
-                terminal: &terminal,
-                owns_terminal: false,
-            }],
-            async || close_fixture_tab(&fixture.pool).await,
-            async |_| Ok(()),
-            async |_| panic!("a close must not kill an adopted terminal"),
-        )
-        .await?;
-    assert_eq!(
-        result.change["removed_panes"][0]["id"],
-        json!(ATTEMPT.pane_id)
-    );
-    assert_eq!(pane_binding(&fixture.pool).await?, None);
-    assert_eq!(read_attempt(&fixture.pool).await?, terminal);
+    // The committed removal also protects a pane whose preview was stale.
+    for captured_ownership in [false, true] {
+        let fixture = Fixture::new().await?;
+        let terminal = seed_close(&fixture, false).await?;
+        let result = lifecycle(&fixture, &locks, &owner)
+            .close(
+                &[CloseTarget {
+                    terminal: &terminal,
+                    owns_terminal: captured_ownership,
+                }],
+                async || close_fixture_tab(&fixture.pool).await,
+                async |_| Ok(()),
+                async |_| panic!("a close must not kill an adopted terminal"),
+            )
+            .await?;
+        assert_eq!(
+            result.change["removed_panes"][0]["id"],
+            json!(ATTEMPT.pane_id)
+        );
+        assert_eq!(pane_binding(&fixture.pool).await?, None);
+        assert_eq!(read_attempt(&fixture.pool).await?, terminal);
+    }
     Ok(())
 }
 
