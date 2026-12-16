@@ -488,6 +488,44 @@ fn toggle_pins_enabled_and_sync_preserves_the_pin() {
 }
 
 #[test]
+fn explicit_enabled_update_pins_even_when_the_value_matches() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    let id = fixture.seed("manual", None, true, false);
+    let before = fixture.revision();
+    let manual = fixture
+        .runtime
+        .block_on(fixture.store.update(
+            id,
+            DefinitionPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert!(
+        manual.enabled_pinned,
+        "an explicit enabled update must pin the value"
+    );
+    assert!(manual.enabled);
+    assert_eq!(fixture.revision(), before + 1);
+
+    let synced = fixture
+        .runtime
+        .block_on(fixture.store.update_from_sync(
+            id,
+            DefinitionPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(synced, manual);
+    assert_eq!(fixture.revision(), before + 1);
+}
+
+#[test]
 fn delete_is_idempotent_and_restore_rolls_back_on_live_conflict() {
     let Some(mut fixture) = Fixture::new() else {
         return;

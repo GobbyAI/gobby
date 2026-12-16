@@ -6,7 +6,7 @@ pub use mutations::DefinitionPatch;
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_runtime::{json as python_json, pystr};
 use gobby_templates::sync::rules::{PublishError, touch_revision_in_pool, validate_regex_cap};
 use gobby_workflows::condition::regex_specs::cap_patterns;
@@ -143,33 +143,14 @@ impl PipelineStore {
         &self,
         input: CreateDefinition,
     ) -> Result<PipelineDefinitionRow, DomainError> {
-        let mut definition = parse_input_json(input.definition_json)?;
-        if !definition.is_object() {
-            return Err(DomainError::new(
-                DomainErrorClass::Validation,
-                "pipeline definition_json must be an object",
-            ));
-        }
-        let canvas = input
-            .canvas_json
-            .filter(|value| !value.is_null())
-            .map(parse_input_json)
-            .transpose()?;
+        let mut definition = parse_definition(input.definition_json)?;
+        let canvas = parse_canvas(input.canvas_json)?;
         let tags = input.tags.map(Value::from);
         let source = input.source.as_str();
 
         self.pool
             .transaction(None, async |txn| {
-                validate_regex_cap(txn, &input.name, &definition, cap_patterns)
-                    .await
-                    .map_err(|error| {
-                        WriteError(match error {
-                            PublishError::RegexCap(message) => {
-                                DomainError::new(DomainErrorClass::Validation, message)
-                            }
-                            error => DomainError::internal(error),
-                        })
-                    })?;
+                validate_definition_regex(txn, &input.name, &definition).await?;
                 definition["name"] = Value::String(input.name.clone());
                 let row = txn
                     .query_opt(
@@ -270,6 +251,41 @@ impl PipelineStore {
             .map_err(DomainError::internal)?;
         rows.iter().map(PipelineDefinitionRow::from_row).collect()
     }
+}
+
+fn parse_definition(value: Value) -> Result<Value, DomainError> {
+    let definition = parse_input_json(value)?;
+    if !definition.is_object() {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "pipeline definition_json must be an object",
+        ));
+    }
+    Ok(definition)
+}
+
+fn parse_canvas(value: Option<Value>) -> Result<Option<Value>, DomainError> {
+    value
+        .filter(|value| !value.is_null())
+        .map(parse_input_json)
+        .transpose()
+}
+
+async fn validate_definition_regex(
+    txn: &Transaction<'_>,
+    name: &str,
+    definition: &Value,
+) -> Result<(), WriteError> {
+    validate_regex_cap(txn, name, definition, cap_patterns)
+        .await
+        .map_err(|error| {
+            WriteError(match error {
+                PublishError::RegexCap(message) => {
+                    DomainError::new(DomainErrorClass::Validation, message)
+                }
+                error => DomainError::internal(error),
+            })
+        })
 }
 
 fn parse_input_json(value: Value) -> Result<Value, DomainError> {
