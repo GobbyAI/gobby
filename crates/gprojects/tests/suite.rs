@@ -4,6 +4,9 @@
 //! single integration test binary.
 
 #[cfg(unix)]
+#[path = "admission_refusal.rs"]
+mod admission_refusal;
+#[cfg(unix)]
 #[path = "attachment_content_delete.rs"]
 mod attachment_content_delete;
 #[cfg(unix)]

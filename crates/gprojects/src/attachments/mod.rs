@@ -34,10 +34,13 @@ use crate::user_document::{Refused, admitted, claim, owned_root, reply};
 pub const PATH: &str = "/api/chat/attachments";
 /// The limits route.
 pub const LIMITS_PATH: &str = "/api/chat/attachments/limits";
+pub(crate) const HUB_PATH: &str = "/api/hub/chat/attachments";
+pub(crate) const HUB_LIMITS_PATH: &str = "/api/hub/chat/attachments/limits";
 
 /// What the content and delete paths start with. A claim cannot match an id in a path, so
 /// [`serve`] passes on every other path below it.
 const BELOW: &str = "/api/chat/attachments/";
+const HUB_BELOW: &str = "/api/hub/chat/attachments/";
 
 /// The attachment rows, answered after the refusal gate and the credential check.
 pub const CLAIMS: &[RouteClaim] = &[
@@ -45,6 +48,10 @@ pub const CLAIMS: &[RouteClaim] = &[
     claim(Method::POST, PathMatch::Exact(PATH)),
     claim(Method::GET, PathMatch::RawPrefix(BELOW)),
     claim(Method::DELETE, PathMatch::RawPrefix(BELOW)),
+    claim(Method::GET, PathMatch::Exact(HUB_LIMITS_PATH)),
+    claim(Method::POST, PathMatch::Exact(HUB_PATH)),
+    claim(Method::GET, PathMatch::RawPrefix(HUB_BELOW)),
+    claim(Method::DELETE, PathMatch::RawPrefix(HUB_BELOW)),
 ];
 
 const MAX_FILE_BYTES_KEY: &str = "chat.attachment_max_file_bytes";
@@ -61,7 +68,8 @@ pub async fn serve(
     request: Request<Body>,
 ) -> Result<Request<Body>, Box<Response<Body>>> {
     let route = AttachmentRoute::of(request.method(), request.uri().path());
-    let is_limits = request.method() == Method::GET && request.uri().path() == LIMITS_PATH;
+    let is_limits = request.method() == Method::GET
+        && matches!(request.uri().path(), LIMITS_PATH | HUB_LIMITS_PATH);
     if route.is_none() && !is_limits {
         return Ok(request);
     }
@@ -114,14 +122,52 @@ fn serve_pool(services: &ProjectServices) -> Result<Arc<Pool>, Refused> {
 
 /// The id a content or delete path names.
 fn addressed(path: &str) -> Result<Uuid, Refused> {
-    path.strip_prefix(BELOW)
+    attachment_suffix(path)
+        .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.split('/').next())
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| Refused::detail(StatusCode::NOT_FOUND, "Invalid attachment_id"))
 }
 
+pub(crate) fn attachment_suffix(path: &str) -> Option<&str> {
+    let suffix = path
+        .strip_prefix(PATH)
+        .or_else(|| path.strip_prefix(HUB_PATH))?;
+    (suffix.is_empty() || suffix.starts_with('/')).then_some(suffix)
+}
+
 fn not_found() -> Refused {
     Refused::detail(StatusCode::NOT_FOUND, "Attachment not found")
+}
+
+pub(crate) async fn check_delete(
+    services: &ProjectServices,
+    path: &str,
+    status: StatusCode,
+    response: &[u8],
+) -> gobby_core::route_family::ProxiedCheck {
+    use gobby_core::route_family::ProxiedCheck;
+
+    if status != StatusCode::OK {
+        return ProxiedCheck::Skipped;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(response) else {
+        return ProxiedCheck::Mismatch("/ok".into());
+    };
+    if body == json!({ "ok": false }) {
+        return ProxiedCheck::Skipped;
+    }
+    if body != json!({ "ok": true }) {
+        return ProxiedCheck::Mismatch("/ok".into());
+    }
+    let (Ok(id), Ok(pool)) = (addressed(path), serve_pool(services)) else {
+        return ProxiedCheck::Skipped;
+    };
+    match repository::exists(&pool, id).await {
+        Ok(true) => ProxiedCheck::Mismatch("attachment row remains".into()),
+        // Once the row is gone, its owner and locator cannot be verified from this request.
+        Ok(false) | Err(_) => ProxiedCheck::Skipped,
+    }
 }
 
 fn hold(root: Option<&Path>) -> Result<FilesHome, FilesHomeError> {

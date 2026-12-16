@@ -32,7 +32,7 @@
     {"row":"MCP gobby-tasks:release_task_claim","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c and a36368305c0acc526ad9036d6787fc9505be0b9b; public binding pending."},
     {"row":"MCP gobby-tasks:remove_dependency","status":"done","evidence":"red 317063904550ad08a8153e7ca7cc3edf7ad599de green ccc48c0ed528982049dad61cb7f1d11834032ceb test cargo nextest run -p gobby-tasks --lib --test write_core --test mcp (43/43, run bcdabd9f)."},
     {"row":"MCP gobby-tasks:remove_label","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
-    {"row":"MCP gobby-tasks:reopen_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks:reopen_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; native MCP binding (Pair B1, tests e261add1851e7b860328601a674f089c792dfbbf) in the dormant claim candidate fragment, which no production listing composes until Tasks activation. Documented difference (coordinator ruling 8164aad9): Python releases the prior owner's claimed_tasks and writes the 'reopened' links best-effort after the reopen commits; native does both inside the reopen transaction, so a failure there refuses the whole reopen."},
     {"row":"MCP gobby-tasks:update_observed_files","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
     {"row":"MCP gobby-tasks:update_task","status":"partial","evidence":"Native update storage seam e80f04d5d0b967170a3a3dd126ec5fff8594c5cd; public binding pending; ancestor walk waits B0-CLOSE."}
   ],
