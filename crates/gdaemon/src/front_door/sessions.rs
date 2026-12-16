@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::http::request::Parts;
+use gobby_agents::sessions_read::PoolAgentsRead;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
@@ -12,10 +13,11 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::http::ReadServices;
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
-use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead};
+use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
 use gobby_templates::{DefinitionUnread, enabled_definition};
@@ -31,6 +33,10 @@ use super::{FrontDoorState, ws};
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
+use crate::sessions_ports::{
+    CheckoutCommitCountRead, PoolContextOverridesRead, PoolMemoryRead, PoolPipelinesRead,
+    PoolSessionVariablesRead, PoolSkillsRead, PoolVariableDefaultsRead,
+};
 
 pub mod summary_model;
 
@@ -159,6 +165,39 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
         pool: Arc::clone(pool),
     });
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:
+/// nothing mounts the routes yet. One value serves every request, so the overrides
+/// reader keeps its last good read across them.
+pub fn read_services(
+    pool: &Arc<Pool>,
+    machine: Uuid,
+    web_chat: Arc<dyn WebChatRead>,
+) -> ReadServices {
+    let checkouts: Arc<dyn CheckoutRead> = Arc::new(PoolCheckoutRead {
+        pool: Arc::clone(pool),
+    });
+    ReadServices {
+        pool: Arc::clone(pool),
+        serving_machine: machine,
+        agents: Arc::new(PoolAgentsRead::new(Arc::clone(pool), machine)),
+        tasks: Arc::new(PoolTaskRead {
+            pool: Arc::clone(pool),
+        }),
+        pipelines: Arc::new(PoolPipelinesRead(Arc::clone(pool))),
+        web_chat,
+        memory: Arc::new(PoolMemoryRead(Arc::clone(pool))),
+        skills: Arc::new(PoolSkillsRead(Arc::clone(pool))),
+        variable_defaults: Arc::new(PoolVariableDefaultsRead(Arc::clone(pool))),
+        variables: Arc::new(PoolSessionVariablesRead(Arc::clone(pool))),
+        commits: Arc::new(CheckoutCommitCountRead {
+            serving_machine: machine,
+            checkouts: Arc::clone(&checkouts),
+        }),
+        checkouts,
+        overrides: Arc::new(PoolContextOverridesRead::new(Arc::clone(pool))),
+    }
 }
 
 /// The Sessions tool of the hub server over the serve pool.
