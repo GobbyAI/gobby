@@ -26,6 +26,7 @@ pub mod messaging;
 pub mod parked;
 pub mod personas;
 pub mod recovery;
+pub mod release;
 pub mod retry;
 pub mod run_outcome;
 pub mod run_reads;
