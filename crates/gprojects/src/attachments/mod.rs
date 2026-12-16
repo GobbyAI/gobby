@@ -12,6 +12,7 @@ mod repository;
 mod upload;
 
 pub(crate) use repository::ChatAttachmentMutation;
+pub(crate) use upload::check_proxied as check_upload;
 
 use std::io;
 use std::path::Path;
