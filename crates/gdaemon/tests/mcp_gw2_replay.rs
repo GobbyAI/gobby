@@ -208,7 +208,7 @@ fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
     groups
 }
 
-fn replay_mount(native_mount: bool) {
+fn replay_mount(native_mount: bool) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = gobby_test_support::full_daemon::checkout_python(&repo);
     let base_database = std::env::var("DATABASE_URL").expect("the isolated test hub URL");
@@ -217,6 +217,7 @@ fn replay_mount(native_mount: bool) {
     assert!(known_bad.is_empty(), "the known-bad ledger is empty");
     let scratch = tempfile::tempdir().expect("a replay scratch directory");
     let mut differences = Vec::new();
+    let mut compared = 0;
     for (group, cases) in case_groups(&v3_manifest()) {
         let expected: BTreeSet<_> = cases.iter().map(|(name, _)| name.as_str()).collect();
         let daemon = GatewayHarness::start(HarnessOptions {
@@ -257,6 +258,7 @@ fn replay_mount(native_mount: bool) {
                 "duplicate verdict for {name}"
             );
             if verdict["outcome"] == "Passed" {
+                compared += 1;
                 println!("replayed {name}");
             } else {
                 differences.push(verdict);
@@ -271,16 +273,19 @@ fn replay_mount(native_mount: bool) {
         differences.is_empty(),
         "gateway replay differences: {differences:#?}"
     );
+    compared
 }
 
 #[test]
 fn recorded_gateway_cases_replay_on_the_proxy_mount() {
-    replay_mount(false);
+    let expected = recorded_cases(&v3_manifest()).len();
+    assert_eq!(replay_mount(false), expected);
 }
 
 #[test]
 fn recorded_gateway_cases_replay_on_the_native_mount_with_proxy_tools() {
-    replay_mount(true);
+    let expected = recorded_cases(&v3_manifest()).len();
+    assert_eq!(replay_mount(true), expected);
 }
 
 #[tokio::test]
