@@ -1,12 +1,21 @@
 use std::sync::{Arc, Mutex};
 
+use gobby_chat::ws_config::{
+    AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
+    PersonaDelivery, WorktreeSelector,
+};
 use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_core::admission::Caller;
+use gobby_chat::ws_turn::{
+    TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest,
+    TurnSession, TurnUsage,
+};
+use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const DELETED_SESSION: &str = "22222222-0000-4000-8000-000000000002";
@@ -14,7 +23,7 @@ const SESSION_REF: &str = "fixture-project#1";
 const MESSAGE_ID: &str = "fixture-message";
 
 #[derive(Default)]
-struct Output(Mutex<Vec<Value>>);
+struct Output(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -24,6 +33,7 @@ impl WsSender for Output {
                     .lock()
                     .expect("replies")
                     .push(serde_json::from_str(&text).expect("JSON reply"));
+                self.1.notify_one();
             }
             Ok(())
         })
@@ -69,7 +79,7 @@ async fn dispatch(runtime: &ChatRuntime, connection: &WsConnection, frame: Value
 
 async fn replay(recording: &str) -> (Vec<Value>, Vec<Value>) {
     let recording: Value = serde_json::from_str(recording).expect("recording JSON");
-    let runtime = ChatRuntime::default();
+    let runtime = ChatRuntime::default().with_turn_host(Arc::new(FakeHost::default()));
     let output = Arc::new(Output::default());
     let connection = WsConnection {
         id: WsConnectionId::new(1),
@@ -82,13 +92,16 @@ async fn replay(recording: &str) -> (Vec<Value>, Vec<Value>) {
     {
         dispatch(&runtime, &connection, decode(frame)).await;
     }
-    let expected = recording["response"]
+    let expected: Vec<Value> = recording["response"]
         .as_array()
         .expect("recorded responses")
         .iter()
         .skip(1)
         .map(decode)
         .collect();
+    if expected.iter().any(|frame| frame["done"] == true) {
+        output.wait_for_done().await;
+    }
     let actual = std::mem::take(&mut *output.0.lock().expect("replies"));
     (actual, expected)
 }
@@ -139,4 +152,479 @@ async fn recorded_delete_by_conversation() {
 async fn recorded_delete_with_durable_session() {
     let (actual, expected) = replay(fixture!("delete_chat_session")).await;
     assert_eq!(actual, expected, "recorded delete with durable session");
+}
+
+const PROJECT: &str = "fixture-project";
+
+impl Output {
+    async fn wait_for_done(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if self
+                    .0
+                    .lock()
+                    .expect("replies")
+                    .iter()
+                    .any(|frame| frame["done"] == true)
+                {
+                    return;
+                }
+                self.1.notified().await;
+            }
+        })
+        .await
+        .expect("terminal frame");
+    }
+
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.0.lock().expect("replies"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Prepared(String),
+    Dropped(String),
+    Ended(TurnIdentity, TurnEnd),
+    ConfigurationStored,
+}
+
+#[derive(Default)]
+struct FakeHost {
+    events: Mutex<Vec<Event>>,
+    started: Notify,
+    resume_configuration: Notify,
+}
+
+struct BlockedStream<'a>(&'a FakeHost, &'a str);
+
+impl Drop for BlockedStream<'_> {
+    fn drop(&mut self) {
+        self.0
+            .events
+            .lock()
+            .expect("events")
+            .push(Event::Dropped(self.1.to_owned()));
+    }
+}
+
+fn fixture_provider(request: &TurnRequest) -> &str {
+    request
+        .provider
+        .as_deref()
+        .or_else(|| request.pending.as_ref()?.provider.as_deref())
+        .or_else(|| request.live_config.as_ref()?.provider.as_deref())
+        .unwrap_or("claude")
+}
+
+impl TurnHost for FakeHost {
+    fn resolve(&self, conversation: &str, session_hint: Option<&str>) -> Option<TurnIdentity> {
+        let session_id = match conversation {
+            "chat-ws-idle" => return None,
+            "chat-ws-deleted" if session_hint == Some(DELETED_SESSION) => DELETED_SESSION,
+            "chat-ws-deleted" => return None,
+            _ => SESSION,
+        };
+        Some(TurnIdentity {
+            conversation_id: conversation.into(),
+            project_id: PROJECT.into(),
+            session_id: session_id.into(),
+        })
+    }
+
+    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
+        self.events
+            .lock()
+            .expect("events")
+            .push(Event::Prepared(request.request_id.clone()));
+        let provider = fixture_provider(request);
+        Ok(TurnSession {
+            config: LiveConfig {
+                mode: ChatMode::Plan,
+                provider: Some(provider.into()),
+                agent_name: Some("default".into()),
+                ..LiveConfig::default()
+            },
+            message_id: request
+                .message_id
+                .clone()
+                .unwrap_or_else(|| MESSAGE_ID.into()),
+            session_ref: SESSION_REF.into(),
+            current_branch: Some("main".into()),
+            worktree_path: Some(".".into()),
+            plan_auto_switch: provider == "claude",
+            available_commands: (provider == "grok").then(Vec::new),
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+        Box::pin(async move {
+            if request.content == "block" {
+                let _stream = BlockedStream(self, &request.request_id);
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let provider = fixture_provider(request);
+            output
+                .chunk(TurnChunk {
+                    content: format!("hello from the fake {provider} agent"),
+                    content_blocks: Vec::new(),
+                })
+                .await
+                .map_err(|_| "output closed".to_owned())?;
+            let sdk_session_id = match provider {
+                "codex" => "thread-1",
+                "grok" => "session-1",
+                _ => "chat-ws-claude-session",
+            };
+            Ok(TurnCompletion {
+                sdk_session_id: sdk_session_id.into(),
+                tool_calls_count: 0,
+                usage: (provider == "claude").then_some(TurnUsage {
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    total_input_tokens: 0,
+                }),
+            })
+        })
+    }
+
+    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
+        self.events
+            .lock()
+            .expect("events")
+            .push(Event::Ended(target.clone(), reason));
+        Ok(())
+    }
+}
+
+fn scoped_connection(project: &str, session: Option<&str>) -> (WsConnection, Arc<Output>) {
+    let output = Arc::new(Output::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: project.into(),
+            session_id: session.map(str::to_owned),
+            run_id: None,
+            expires_at: i64::MAX,
+        }),
+        sender: output.clone(),
+    };
+    (connection, output)
+}
+
+fn turn(request: &str, content: &str) -> Value {
+    json!({"type":"chat_message", "conversation_id":"shared", "request_id":request, "content":content})
+}
+
+fn target(conversation: &str, session: &str) -> TurnIdentity {
+    TurnIdentity {
+        conversation_id: conversation.into(),
+        project_id: PROJECT.into(),
+        session_id: session.into(),
+    }
+}
+
+#[tokio::test]
+async fn turn_uses_resolved_scope_and_updates_binding() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    let (wrong, denied) = scoped_connection("wrong-project", Some(SESSION));
+    let mut spoofed = turn("denied", "hello");
+    spoofed["project_id"] = json!("wrong-project");
+    dispatch(&runtime, &wrong, spoofed).await;
+    assert_eq!(denied.take()[0]["type"], "error");
+    assert!(runtime.conversation("shared").is_none());
+    assert!(host.events.lock().expect("events").is_empty());
+
+    let (owner, output) = scoped_connection(PROJECT, Some(SESSION));
+    dispatch(&runtime, &owner, turn("allowed", "hello")).await;
+    output.wait_for_done().await;
+    assert_eq!(
+        runtime.connection_conversation(owner.id),
+        Some(("shared".into(), PROJECT.into()))
+    );
+    assert_eq!(
+        runtime
+            .conversation("shared")
+            .expect("conversation")
+            .session_id,
+        SESSION
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("allowed".into())]
+    );
+}
+
+#[tokio::test]
+async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
+    dispatch(&runtime, &connection, turn("old", "block")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("old stream running");
+    let preceding = output.take();
+    assert_eq!(
+        preceding.last().expect("session frame")["type"],
+        "session_info"
+    );
+    dispatch(
+        &runtime,
+        &connection,
+        json!({"type":"stop_chat", "conversation_id":"shared"}),
+    )
+    .await;
+    assert!(output.take().is_empty());
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("old".into()),
+            Event::Dropped("old".into()),
+            Event::Ended(target("shared", SESSION), TurnEnd::Stop),
+        ]
+    );
+    queued_implicit_stop_leaves_successor_on_another_socket().await;
+}
+
+#[tokio::test]
+async fn successor_starts_after_the_previous_stream_and_lifecycle_end() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
+    dispatch(&runtime, &connection, turn("old", "block")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("old stream running");
+    output.take();
+    dispatch(&runtime, &connection, turn("new", "hello")).await;
+    output.wait_for_done().await;
+    let frames = output.take();
+    assert_eq!(frames.last().expect("terminal frame")["request_id"], "new");
+    assert!(frames.iter().all(|frame| frame["request_id"] != "old"));
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("old".into()),
+            Event::Dropped("old".into()),
+            Event::Ended(target("shared", SESSION), TurnEnd::Superseded),
+            Event::Prepared("new".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cleanup_checks_live_and_historical_identity_before_recording_intent() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone());
+    let (owner, output) = scoped_connection(PROJECT, Some(SESSION));
+    dispatch(&runtime, &owner, turn("old", "block")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("old stream running");
+    output.take();
+    let (foreign, denied) = scoped_connection(PROJECT, Some(DELETED_SESSION));
+    dispatch(
+        &runtime,
+        &foreign,
+        json!({"type":"delete_chat", "conversation_id":"shared", "session_id":DELETED_SESSION}),
+    )
+    .await;
+    assert_eq!(denied.take()[0]["type"], "error");
+    assert!(runtime.conversation("shared").is_some());
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("old".into())]
+    );
+
+    dispatch(
+        &runtime,
+        &owner,
+        json!({"type":"clear_chat", "conversation_id":"shared"}),
+    )
+    .await;
+    assert_eq!(
+        output.take(),
+        [json!({"type":"chat_cleared", "conversation_id":"shared"})]
+    );
+    assert!(runtime.conversation("shared").is_none());
+    assert!(runtime.connection_conversation(owner.id).is_none());
+
+    dispatch(&runtime, &owner, json!({"type":"delete_chat", "conversation_id":"chat-ws-deleted", "session_id":DELETED_SESSION})).await;
+    assert_eq!(output.take()[0]["type"], "error");
+    dispatch(&runtime, &foreign, json!({"type":"delete_chat", "conversation_id":"chat-ws-deleted", "session_id":DELETED_SESSION})).await;
+    assert_eq!(
+        denied.take(),
+        [json!({"type":"chat_deleted", "conversation_id":"chat-ws-deleted"})]
+    );
+    let (mut operator, operator_output) = scoped_connection(PROJECT, None);
+    operator.id = WsConnectionId::new(3);
+    operator.caller = Caller::BreakGlass;
+    dispatch(&runtime, &operator, json!({"type":"set_project", "conversation_id":"chat-ws-deleted", "project_id":"successor-project"})).await;
+    assert_eq!(operator_output.take()[0]["type"], "project_switched");
+    dispatch(&runtime, &foreign, json!({"type":"delete_chat", "conversation_id":"chat-ws-deleted", "session_id":DELETED_SESSION})).await;
+    assert_eq!(denied.take()[0]["type"], "error");
+    assert_eq!(
+        runtime
+            .pending_configuration("chat-ws-deleted")
+            .expect("successor config")
+            .project_id
+            .as_deref(),
+        Some("successor-project")
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("old".into()),
+            Event::Dropped("old".into()),
+            Event::Ended(target("shared", SESSION), TurnEnd::Clear),
+            Event::Ended(target("chat-ws-deleted", DELETED_SESSION), TurnEnd::Delete),
+        ]
+    );
+}
+
+impl ConfigHost for FakeHost {
+    fn attached<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<AttachedConfig>, ConfigError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn worktree<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: WorktreeSelector<'a>,
+    ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
+        panic!("unexpected worktree lookup")
+    }
+
+    fn validate_agent<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        panic!("unexpected agent lookup")
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Caller,
+        effect: ConfigEffect<'a>,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async move {
+            match effect {
+                ConfigEffect::CancelTurn { .. } => {
+                    self.resume_configuration.notified().await;
+                }
+                ConfigEffect::PersistIdle { .. } => {
+                    self.events
+                        .lock()
+                        .expect("events")
+                        .push(Event::ConfigurationStored);
+                }
+                ConfigEffect::StopConversation { .. } => {}
+                other => panic!("unexpected configuration effect {other:?}"),
+            }
+            Ok(())
+        })
+    }
+
+    fn dispatch_persona<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, PersonaDelivery> {
+        panic!("unexpected persona delivery")
+    }
+}
+
+async fn queued_implicit_stop_leaves_successor_on_another_socket() {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone());
+    let (first, _) = scoped_connection(PROJECT, Some(SESSION));
+    let (mut second, output) = scoped_connection(PROJECT, Some(SESSION));
+    second.id = WsConnectionId::new(2);
+    dispatch(&runtime, &first, turn("before-switch", "block")).await;
+    tokio::time::timeout(Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("old stream running");
+
+    let mut switch = pin!(dispatch(
+        &runtime,
+        &first,
+        json!({"type":"set_provider", "conversation_id":"shared", "provider":"codex"})
+    ));
+    let mut successor = pin!(dispatch(&runtime, &second, turn("after-switch", "block")));
+    let mut implicit_stop = pin!(dispatch(&runtime, &first, json!({"type":"stop_chat"})));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "switch holds the lock at cancellation"
+        );
+        assert!(
+            successor.as_mut().poll(cx).is_pending(),
+            "successor queues first"
+        );
+        assert!(
+            implicit_stop.as_mut().poll(cx).is_pending(),
+            "implicit stop queues behind successor"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    host.resume_configuration.notify_one();
+    switch.await;
+    successor.await;
+    implicit_stop.await;
+    assert_eq!(
+        runtime
+            .live_configuration("shared")
+            .expect("successor config")
+            .provider
+            .as_deref(),
+        Some("codex")
+    );
+    tokio::time::timeout(Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("successor stream running");
+    assert_eq!(
+        output.take().last().expect("session frame")["request_id"],
+        "after-switch"
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("before-switch".into()),
+            Event::Dropped("before-switch".into()),
+            Event::ConfigurationStored,
+            Event::Prepared("after-switch".into()),
+        ]
+    );
+    dispatch(&runtime, &second, json!({"type":"stop_chat"})).await;
+    assert!(output.take().is_empty());
+    assert!(host.events.lock().expect("events").ends_with(&[
+        Event::Dropped("after-switch".into()),
+        Event::Ended(target("shared", SESSION), TurnEnd::Stop),
+    ]));
 }

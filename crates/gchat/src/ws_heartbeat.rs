@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
-use crate::ws_turn::turn_claim;
+use crate::ws_turn::{ActiveTurn, TurnHost, turn_claim};
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -57,6 +57,7 @@ pub(crate) struct ChatState {
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
+    pub(crate) active_turns: HashMap<String, ActiveTurn>,
 }
 
 pub(crate) struct ChatBinding {
@@ -70,6 +71,7 @@ pub struct ChatRuntime {
     state: Mutex<ChatState>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
+    pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
     pub(crate) observation: ObserveRuntime,
 }
 
@@ -147,6 +149,8 @@ impl WsClaimPort for ChatRuntime {
                 self.handle_decision(connection, message_type, &frame).await
             {
                 result
+            } else if let Some(result) = self.handle_turn(connection, message_type, &frame).await {
+                result
             } else {
                 self.handle_configuration(connection, message_type, &frame)
                     .await
@@ -183,6 +187,7 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            self.disconnect_turns(connection.id).await;
             self.state().connections.remove(&connection.id);
             self.observation.disconnect(connection.id);
             Ok(())
