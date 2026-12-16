@@ -79,6 +79,12 @@ struct Script {
     project_error: Option<DispatchError>,
     webhook_response: Option<HookResponse>,
     deferred_response: Option<HookResponse>,
+    /// The deferred activation runs (and answers `deferred_response`).
+    activate_deferred: bool,
+    /// What the activation leaves as the startup pass's staged effects.
+    startup_staged: Option<Value>,
+    /// The delivery's own rule pass stages these.
+    rule_staged: StagedEffects,
     inventory: Option<&'static str>,
     replay_fixture: bool,
     routed: Mutex<Vec<HookEventType>>,
@@ -103,6 +109,9 @@ impl Script {
             project_error: None,
             webhook_response: None,
             deferred_response: None,
+            activate_deferred: false,
+            startup_staged: None,
+            rule_staged: StagedEffects::default(),
             inventory: None,
             replay_fixture: false,
             routed: Mutex::new(vec![]),
@@ -263,17 +272,24 @@ impl DeferredMaterialization for Script {
     fn has_deferred_help_activation<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
         Box::pin(async {
             self.call(Action::DeferredCheck);
-            self.deferred_response.is_some()
+            self.deferred_response.is_some() || self.activate_deferred
         })
     }
     fn activate<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
+        event: &'a mut HookEvent,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
             self.call(Action::Activate);
             assert_eq!(deadline, self.deadline);
+            assert!(
+                !event.metadata.contains_key(STARTUP_STAGED),
+                "the activation never sees an inbound startup staged key"
+            );
+            if let Some(staged) = &self.startup_staged {
+                event.metadata.insert(STARTUP_STAGED.into(), staged.clone());
+            }
             Ok(self.deferred_response.clone())
         })
     }
@@ -420,7 +436,7 @@ impl RuleDriver for Script {
             Ok(DriverOutcome {
                 response: self.rule_response.clone(),
                 eager_changes: Default::default(),
-                staged_effects: Default::default(),
+                staged_effects: self.rule_staged.clone(),
                 outcome,
                 audit_records: vec![],
                 observed_claim_task_id: None,
@@ -1520,5 +1536,156 @@ fn admitted_m7_negative_integer_alias_is_preserved() {
             .as_ref(),
         &Json::Int("-42".into())
     );
+    script.finished();
+}
+
+/// The event metadata key the deferred activation leaves its synthetic start pass's staged
+/// effects under.
+const STARTUP_STAGED: &str = "_startup_staged_effects";
+
+/// Dispatch `delivery` with a receipt owner bound, routed to a receipt when `routed`, and
+/// return the result with the staged effects the receipt was prepared with.
+fn startup_delivery(
+    script: &Script,
+    delivery: &mut HookEvent,
+    routed: bool,
+) -> (Result<HookResponse, DispatchError>, Option<StagedEffects>) {
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let mut release = Release;
+    let result = ready(manager.dispatch(
+        &script.ports(),
+        AdmittedDelivery {
+            event: delivery,
+            receipt_delivery_id: routed.then_some("startup-delivery"),
+            scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: script.deadline,
+            admission: &mut release,
+        },
+    ));
+    let staged = receipt.0.lock().unwrap().take();
+    (result, staged)
+}
+
+/// The phases of a deferred activation that answers nothing, up to the delivery's own pass.
+fn activated_prompt_calls() -> Vec<Action> {
+    use Action::*;
+    vec![
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        Activate,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+    ]
+}
+
+#[test]
+fn startup_staged_effects_merge_under_the_delivery_receipt() {
+    use Action::*;
+    let mut calls = activated_prompt_calls();
+    calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.startup_staged = Some(json!({
+        "session_variables": {"started": true, "shared": "startup"},
+        "pending_message_ids": ["startup-message"],
+    }));
+    script.rule_staged = StagedEffects {
+        session_variables: Some(json!({"shared": "delivery"})),
+        ..Default::default()
+    };
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    result.unwrap();
+    script.finished();
+    let staged = staged.expect("the delivery's receipt was prepared");
+    assert_eq!(
+        staged.session_variables,
+        Some(json!({"started": true, "shared": "delivery"})),
+        "startup first, the delivery wins"
+    );
+    assert_eq!(staged.pending_message_ids, Some(json!(["startup-message"])));
+    assert!(!delivery.metadata.contains_key(STARTUP_STAGED));
+}
+
+#[test]
+fn a_blocked_start_keeps_its_staged_effects_in_the_receipt() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        Activate,
+        Flush,
+    ]);
+    script.deferred_response = Some(HookResponse {
+        decision: HookDecision::Block,
+        reason: Some("startup refused".into()),
+        ..Default::default()
+    });
+    script.startup_staged = Some(json!({"session_variables": {"started": true}}));
+    let mut delivery = event(HookEventType::BeforeAgent);
+    delivery.source = SessionSource::Grok;
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    let response = result.unwrap();
+    script.finished();
+    assert_eq!(response.decision, HookDecision::Block);
+    assert_eq!(response.reason.as_deref(), Some("startup refused"));
+    let staged = staged.expect("a blocked start still prepares the delivery's receipt");
+    assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+#[test]
+fn startup_staged_effects_the_activation_did_not_write_never_reach_the_receipt() {
+    use Action::*;
+    let mut calls = activated_prompt_calls();
+    calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    let mut delivery = event(HookEventType::BeforeAgent);
+    delivery.metadata.insert(
+        STARTUP_STAGED.into(),
+        json!({"session_variables": {"forged": true}}),
+    );
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    result.unwrap();
+    script.finished();
+    assert!(staged.expect("the delivery's receipt was prepared") == StagedEffects::default());
+    assert!(
+        !delivery.metadata.contains_key(STARTUP_STAGED),
+        "an inbound key is dropped before the activation runs"
+    );
+}
+
+#[test]
+fn startup_staged_effects_without_a_receipt_route_refuse() {
+    let mut script = Script::new(activated_prompt_calls());
+    script.activate_deferred = true;
+    script.startup_staged = Some(json!({"session_variables": {"started": true}}));
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, staged) = startup_delivery(&script, &mut delivery, false);
+    assert!(
+        matches!(
+            result,
+            Err(DispatchError::Rule(DriverError::SeamUnavailable))
+        ),
+        "{result:?}"
+    );
+    assert!(staged.is_none());
     script.finished();
 }
