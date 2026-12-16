@@ -227,6 +227,50 @@ async fn rollback_owned(
     Ok(None)
 }
 
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "RED lifecycle context awaits implementation")
+)]
+struct PlacementLifecycle<'a> {
+    pool: &'a Pool,
+    locks: &'a Registry,
+    owner: &'a SpawnOccupancy,
+    machine_id: Uuid,
+    project_id: Uuid,
+}
+
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "RED lifecycle outcomes await implementation")
+)]
+enum SpawnPlacement {
+    Bound,
+    RolledBack(storage::PlacementRemoval),
+    Retained,
+    Refused,
+}
+
+impl PlacementLifecycle<'_> {
+    async fn adopt(
+        &self,
+        _pane_id: Uuid,
+        _terminal_id: Uuid,
+        _reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn spawn(
+        &self,
+        _attempt: PlacementAttempt,
+        _terminal: &Terminal,
+        _reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+        _dispatch: impl AsyncFnOnce(&Terminal) -> Result<Terminal, Uncertain>,
+    ) -> anyhow::Result<SpawnPlacement> {
+        Ok(SpawnPlacement::Retained)
+    }
+}
+
 #[cfg(test)]
 #[path = "placement/tests.rs"]
 mod tests;
