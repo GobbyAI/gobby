@@ -84,7 +84,7 @@ pub struct CommitWindow {
 }
 
 impl CommitWindow {
-    pub(crate) fn new(since: DateTime<Utc>, until: DateTime<Utc>) -> Self {
+    pub fn new(since: DateTime<Utc>, until: DateTime<Utc>) -> Self {
         Self {
             since: since.fixed_offset(),
             until: until.fixed_offset(),
