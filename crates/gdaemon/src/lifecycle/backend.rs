@@ -139,6 +139,16 @@ impl BackendConfig {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum BackNotices {
+    Worker,
+    Mailbox {
+        pool: Arc<gobby_core::postgres_pool::Pool>,
+        machine_id: uuid::Uuid,
+    },
+    Unavailable,
+}
+
 pub struct BackendSupervisor {
     lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
     /// Publishes the lease as lost without its lock; taken at each lifetime's standby check.
@@ -184,6 +194,7 @@ pub struct BackendSupervisor {
     marker_publish: Arc<dyn MarkerPublish>,
     /// The admin ports' notices, through which a restart with no worker sends HOLD.
     notices: Option<Arc<dyn crate::admin_lifecycle::ports::NoticePort>>,
+    back_notices: BackNotices,
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
     #[cfg(test)]
     sigterm_error: Option<i32>,
@@ -247,6 +258,7 @@ impl BackendSupervisor {
             stop_requests: tokio::sync::Mutex::new(stop_requests),
             marker_publish: Arc::new(stop::FsMarkerPublish),
             notices: None,
+            back_notices: BackNotices::Worker,
             #[cfg(test)]
             sigterm_error: None,
             #[cfg(test)]
@@ -271,6 +283,11 @@ impl BackendSupervisor {
     /// and before anything is admitted. A lifetime with no lease runs no gate.
     pub fn with_gate(mut self, gate: Arc<dyn StartGate>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn with_back_notices(mut self, notices: BackNotices) -> Self {
+        self.back_notices = notices;
         self
     }
 

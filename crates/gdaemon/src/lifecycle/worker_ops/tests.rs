@@ -298,6 +298,38 @@ async fn deadline_before_dispatch_answers_unwritten_writes_no_frame_and_sends_no
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_written_notice_wake_deadline_keeps_the_same_worker() {
+    for (op, wire_op) in [
+        (NoticeWakeOp::Submit, "submit_notice_wakes"),
+        (NoticeWakeOp::Poll, "poll_live_wakes"),
+    ] {
+        let mut rig = rig([
+            Answer::Held(json!({"late": true})),
+            Answer::Reply(json!({"next": true})),
+        ]);
+        let client = &rig.ops;
+        let reply = client
+            .invoke_notice_wake(op, json!({}), Instant::now() + NEAR)
+            .await;
+        assert_eq!(reply, Err(OpError::Deadline));
+        assert_eq!(rig.worker.ops(), [wire_op], "the notice frame was written");
+        assert!(
+            rig.retires.try_recv().is_err(),
+            "a written BACK wake's caller deadline must keep the worker"
+        );
+
+        rig.worker.release();
+        assert_eq!(
+            client
+                .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+                .await,
+            Ok(json!({"next": true})),
+            "the pinned generation answers the next op"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn deadline_after_write_answers_deadline_and_sends_one_retire_for_the_generation() {
     let mut rig = rig([Answer::Wedged]);
     let reply = rig

@@ -21,7 +21,6 @@ const NONE: Vec<String> = Vec::new();
 
 const WRITTEN: &str = "stop phase marker_written";
 const ENTRY: &str = "worker stop: shutdown entry";
-const BACK_ABORTED: &str = "BACK notice aborted";
 /// Python's frame wait, which bounds the entry after SIGTERM.
 const ENTRY_BOUND: Duration = Duration::from_secs(1);
 /// A worker that waits its whole frame wait enters just past it. This is the allowance
@@ -109,9 +108,51 @@ fn post(drain: &Drain, path: &str) -> Result<(), String> {
     }
 }
 
-/// A `restart_notice` op is held in its send when an HTTP stop commits. The op gives its frame up
-/// on SIGTERM, its caller gets that reply, and the shutdown is entered within one second. A restart
-/// cannot commit here: its start proof waits for the frame the notice holds.
+#[test]
+fn healthy_rust_daemon_delivers_back_through_the_native_mailbox() {
+    let Some(_url) = test_hub() else { return };
+    let spec = case("native-back-notice", listener(), &[], json!({}));
+    let drain = start(&spec).expect("start");
+    let mut failures = Vec::new();
+    match drain.wait_served() {
+        Err(failure) => failures.push(failure),
+        Ok(()) => match connect_readwrite_without_grant(&drain.database_url) {
+            Err(error) => failures.push(format!("connect to the run database: {error:#}")),
+            Ok(mut client) => {
+                let delivered = wait_until(Duration::from_secs(10), || {
+                    let seen = drain.frames().iter().any(|frame| {
+                        frame["op"] == "submit_notice_wakes" || frame["op"] == "restart_notice"
+                    });
+                    seen && client
+                        .query_one(
+                            "SELECT count(*) FROM inter_session_messages
+                         WHERE message_type = 'daemon_notice' AND content LIKE 'DAEMON BACK:%'",
+                            &[],
+                        )
+                        .is_ok_and(|row| row.get::<_, i64>(0) == 1)
+                });
+                if !delivered {
+                    failures.push("exactly one BACK reaches the listener's mailbox".into());
+                }
+                let frames = drain.frames();
+                if !frames
+                    .iter()
+                    .any(|frame| frame["op"] == "submit_notice_wakes")
+                    || frames.iter().any(|frame| frame["op"] == "restart_notice")
+                {
+                    failures
+                        .push("BACK uses native mailbox delivery and the notice wake op".into());
+                }
+            }
+        },
+    }
+    failures.extend(drain.teardown());
+    assert_eq!(failures, NONE);
+}
+
+/// The BACK notice wake op is held when an HTTP stop commits. The op gives its frame up on
+/// SIGTERM and shutdown enters within one second. A restart cannot commit here: its start
+/// proof waits for the frame the notice holds.
 #[test]
 fn r6_op_in_flight_at_sigterm_aborts_and_enters_within_one_second() {
     let Some(_url) = test_hub() else { return };
@@ -131,8 +172,12 @@ fn r6_op_in_flight_at_sigterm_aborts_and_enters_within_one_second() {
         if let Err(failure) = drain.wait_daemon_exit() {
             failures.push(failure);
         }
-        if !logs(&drain.home).contains(BACK_ABORTED) {
-            failures.push(format!("the notice's caller logs \"{BACK_ABORTED}\""));
+        if !drain
+            .drain_events()
+            .iter()
+            .any(|event| event["event"] == "back_wake_aborted")
+        {
+            failures.push("the BACK notice wake aborts on the shutdown request".into());
         }
     }
     failures.extend(drain.teardown());
