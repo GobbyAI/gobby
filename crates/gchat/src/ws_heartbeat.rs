@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
+use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsHandlerError, WsSchedule,
+    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsHandlerError,
+    WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
@@ -41,9 +43,9 @@ impl ChatRuntime {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Store a conversation opened by the chat runtime.
+    /// Store a newly opened conversation without replacing an existing binding.
     pub fn register_conversation(&self, id: String, conversation: LiveConversation) {
-        self.state().conversations.insert(id, conversation);
+        self.state().conversations.entry(id).or_insert(conversation);
     }
 
     pub fn conversation(&self, id: &str) -> Option<LiveConversation> {
@@ -57,6 +59,33 @@ impl ChatRuntime {
         let conversation = state.conversations.get(id)?;
         Some((id.clone(), conversation.project_id.clone()))
     }
+
+    fn refresh_activity(&self, connection: &WsConnection, id: &str) {
+        let mut state = self.state();
+        let Some(conversation) = state.conversations.get_mut(id) else {
+            return;
+        };
+        let permitted = match &connection.caller {
+            Caller::BrowserConfined(scope) => {
+                scope.project_id == conversation.project_id
+                    && scope
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|session_id| session_id == conversation.session_id)
+            }
+            Caller::Agent(scope) => {
+                scope.project_id == conversation.project_id
+                    && scope.session_id == conversation.session_id
+            }
+            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => true,
+            _ => false,
+        };
+        if !permitted {
+            return;
+        }
+        conversation.last_activity = Utc::now();
+        state.connections.insert(connection.id, id.to_owned());
+    }
 }
 
 impl WsClaimPort for ChatRuntime {
@@ -66,10 +95,30 @@ impl WsClaimPort for ChatRuntime {
 
     fn handle<'a>(
         &'a self,
-        _connection: &'a WsConnection,
-        _message_type: &'static str,
-        _frame: Value,
+        connection: &'a WsConnection,
+        message_type: &'static str,
+        frame: Value,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if message_type == HEARTBEAT
+                && let Some(id) = frame.get("conversation_id").and_then(Value::as_str)
+            {
+                self.refresh_activity(connection, id);
+            }
+            Ok(())
+        })
+    }
+}
+
+impl WsLifecyclePort for ChatRuntime {
+    fn disconnected<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        _reason: WsDisconnectReason,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            self.state().connections.remove(&connection.id);
+            Ok(())
+        })
     }
 }
