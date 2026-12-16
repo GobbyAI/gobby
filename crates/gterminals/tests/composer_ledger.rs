@@ -1,7 +1,8 @@
 //! Differential cases from the Python composer ledger, without terminal I/O.
 
 use gobby_terminals::composer_ledger::{
-    BlockReason, ComposerLedger, ComposerRead, Edit, HostEvent, HostResume, InputEffect,
+    BlockReason, ComposerLedger, ComposerRead, Edit, EditSummary, HostEvent, HostResume,
+    InputEffect,
 };
 use gobby_terminals::write::{Kind, Origin, Step};
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ fn host_input(
             effect,
             interrupt: false,
             submit: Some(submit),
-            edits: Some(edits),
+            edits: EditSummary::Known(edits),
         },
         Some(WRITER),
         seq as f64,
@@ -110,7 +111,7 @@ fn host_controls_leave_empty_and_cursor_input_marks_a_draft() {
             effect: InputEffect::Cursor,
             interrupt: false,
             submit: Some(false),
-            edits: None,
+            edits: EditSummary::Absent,
         },
         Some(WRITER),
         2.0,
@@ -224,6 +225,44 @@ fn replay_deduplicates_and_foreign_writes_fail_closed() {
     assert_eq!(
         ledger.read(TERMINAL),
         ComposerRead::Blocked(BlockReason::Untracked)
+    );
+}
+
+#[test]
+fn fresh_foreign_control_write_blocks_only_its_terminal() {
+    let mut ledger = ledger();
+    ledger.record_spawn("terminal-b", EPOCH);
+    control_write(&mut ledger, EPOCH, 1, "foreign");
+    assert_eq!(ledger.host_cursor(), Some((EPOCH, 1)));
+    assert_eq!(
+        ledger.read(TERMINAL),
+        ComposerRead::Blocked(BlockReason::Gap)
+    );
+    assert_eq!(ledger.read("terminal-b"), ComposerRead::Empty);
+}
+
+#[test]
+fn current_host_submit_with_null_edit_summary_leaves_its_draft() {
+    let mut ledger = ledger();
+    ledger.observe_host_event(
+        EPOCH,
+        1,
+        HostEvent::Input {
+            terminal_id: TERMINAL,
+            effect: InputEffect::Edit,
+            interrupt: false,
+            submit: Some(true),
+            edits: EditSummary::Unknown,
+        },
+        Some(WRITER),
+        1.0,
+    );
+    assert_eq!(ledger.unconsumed_submit_at(TERMINAL), None);
+    ledger.record_local_command(TERMINAL, 2.0);
+    ledger.record_queued_submit(TERMINAL, 2.0);
+    assert_eq!(
+        ledger.read(TERMINAL),
+        ComposerRead::Draft { cursor_only: false }
     );
 }
 
