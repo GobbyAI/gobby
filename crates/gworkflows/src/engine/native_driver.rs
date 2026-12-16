@@ -26,6 +26,7 @@ use super::pass::{
     AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
     Outcome, PassDriver, PassInput, PassOutcome,
 };
+use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
 use crate::condition::helpers::sessions::HelperQueries;
@@ -62,6 +63,7 @@ pub struct LifecycleContext<'a> {
     pub tool_classes: &'a ToolClassPolicy,
     pub variables: &'a Map<String, Value>,
     pub can_rewrite_input: bool,
+    pub supports_model_context: bool,
     pub is_spawned_agent: bool,
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
@@ -92,8 +94,14 @@ pub enum ReleaseError {
     TimedOut,
 }
 
+/// A deferred snapshot of queued step notices for an admitted delivery.
+pub type StepNoticeRead = BoxFut<'static, Result<Vec<StepTransitionNotice>, DriverError>>;
+
 /// One rule pass for exactly one trigger.
 pub trait PassRunner: Send {
+    /// Defer reading queued notices until eager persistence succeeds.
+    fn defer_step_notice(&mut self, _pending: StepNoticeRead, _immediate: Option<String>) {}
+
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
     fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
         None
@@ -338,7 +346,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
     async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
-            supports_model_context: _,
+            supports_model_context,
             session_id,
             project,
             checkout_origin,
@@ -449,6 +457,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             tool_classes,
             variables: &snapshot,
             can_rewrite_input,
+            supports_model_context,
             is_spawned_agent,
             deadline,
             base_merge_write,
@@ -471,6 +480,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             blocked_tool: String::new(),
             audit_step: None,
             refused_rule: None,
+            step_notice: None,
             ownership,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
@@ -556,6 +566,13 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 .merge(id, &outcome.eager_changes, &claims)
                 .await?;
         }
+        if let Some((pending, immediate)) = runner.step_notice {
+            let pending = if loaded { pending.await? } else { Vec::new() };
+            let notices = outcome
+                .staged_effects
+                .step_notice_context(session_id, pending, immediate);
+            outcome.response.add_context(notices, true);
+        }
         let mut counts = lock(&self.counts);
         let entry = counts.entry(wire.to_owned()).or_default();
         match outcome.outcome {
@@ -615,6 +632,7 @@ struct Runner<'d, S, T> {
     audit_step: Option<Value>,
     /// The agent or step check that refused the call.
     refused_rule: Option<&'static str>,
+    step_notice: Option<(StepNoticeRead, Option<String>)>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
     /// The delivery's session reads, when its caller supplied them.
@@ -624,6 +642,10 @@ struct Runner<'d, S, T> {
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
+        self.step_notice = Some((pending, immediate));
+    }
+
     fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
         let checkout = &mut self.checkout;
         let host = self.ownership.as_ref().map(|lent| lent.host(checkout));

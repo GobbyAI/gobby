@@ -2,6 +2,34 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::event::ContextPart;
+
+/// Stored session queue written by the step transition owner.
+pub const PENDING_STEP_TRANSITION_NOTICE: &str = "enforce_pending_step_transition_notice";
+
+#[derive(Deserialize, Serialize)]
+pub struct StepTransitionNotice {
+    pub id: Uuid,
+    pub text: String,
+}
+
+impl StepTransitionNotice {
+    const CONTRIBUTOR_PREFIX: &str = "step_transition:";
+
+    /// Identify a whole notice contributor. A paged label is intentionally excluded.
+    pub fn contributor_id(label: &str) -> Option<Uuid> {
+        label.strip_prefix(Self::CONTRIBUTOR_PREFIX)?.parse().ok()
+    }
+
+    fn into_context(self) -> ContextPart {
+        (
+            format!("{}{id}", Self::CONTRIBUTOR_PREFIX, id = self.id),
+            self.text,
+        )
+    }
+}
 
 /// Python-compatible staged values. Field validation belongs to the receipt consumer:
 /// a malformed known value must not prevent reading the other fields of a stored payload.
@@ -51,6 +79,12 @@ pub struct StagedEffects {
         skip_serializing_if = "Option::is_none"
     )]
     pub startup_context: Option<Value>,
+    /// Candidate identities from the rule pass or confirmed identities in a stored receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_transition_notice_ids: Vec<Uuid>,
+    /// The current native renderer confirmed the candidate identities.
+    #[serde(skip)]
+    pub step_transition_notices_rendered: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -60,6 +94,35 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
 }
 
 impl StagedEffects {
+    /// Bind the current response's notice effects to the contributors actually rendered.
+    pub fn retain_rendered_step_notices(&mut self, emitted: &[Uuid]) {
+        self.step_transition_notice_ids
+            .retain(|id| emitted.contains(id));
+        self.step_transition_notices_rendered = !self.step_transition_notice_ids.is_empty();
+    }
+
+    pub(crate) fn step_notice_context(
+        &mut self,
+        session: Option<Uuid>,
+        pending: Vec<StepTransitionNotice>,
+        immediate: Option<String>,
+    ) -> Vec<ContextPart> {
+        if let Some(session) = session
+            && !pending.is_empty()
+        {
+            let bound = Value::String(session.to_string());
+            if self.session_id.as_ref().is_none_or(|id| *id == bound) {
+                self.session_id = Some(bound);
+                self.step_transition_notice_ids = pending.iter().map(|notice| notice.id).collect();
+            }
+        }
+        pending
+            .into_iter()
+            .map(StepTransitionNotice::into_context)
+            .chain(immediate.map(|text| ("step_transition".into(), text)))
+            .collect()
+    }
+
     /// Merge `incoming` over `self` without clobbering sibling keys. `session_variables` is a
     /// shallow update, `append_set_variables` appends unique non-empty strings per name, and
     /// `pending_message_ids` appends unseen ids; every other supplied value, `null` included,
@@ -106,6 +169,10 @@ impl StagedEffects {
         }
         for (key, value) in &incoming.extra {
             merged.extra.insert(key.clone(), value.clone());
+        }
+        if !incoming.step_transition_notice_ids.is_empty() {
+            merged.step_transition_notice_ids = incoming.step_transition_notice_ids.clone();
+            merged.step_transition_notices_rendered = incoming.step_transition_notices_rendered;
         }
         merged
     }

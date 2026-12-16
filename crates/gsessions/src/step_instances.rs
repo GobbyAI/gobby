@@ -45,6 +45,7 @@ pub struct ActiveStepInstance {
 #[derive(PartialEq, Eq)]
 pub struct StoredStepPolicy {
     pub id: Uuid,
+    pub updated_at: DateTime<Utc>,
     pub agent_name: String,
     pub current_step: Option<String>,
     pub step_entered_at: Option<DateTime<Utc>>,
@@ -316,6 +317,36 @@ pub async fn save_step_variables(
     Ok(updated != 0)
 }
 
+/// Saves completion changes while the caller holds the session's `StepInstanceMutation` lock.
+/// A false result means the evaluated instance is no longer current.
+pub async fn compare_and_update_step(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    expected: &StoredStepPolicy,
+    step: Option<&str>,
+    variables: &Map<String, Value>,
+) -> Result<bool, TransactionError> {
+    let updated = txn
+        .execute(
+            "UPDATE agent_step_instances
+             SET variables = $1, updated_at = GREATEST($2, updated_at + INTERVAL '1 microsecond'),
+                 current_step = COALESCE($3::text, current_step),
+                 step_action_count = CASE WHEN $3 IS NULL THEN step_action_count ELSE 0 END,
+                 step_entered_at = CASE WHEN $3 IS NULL THEN step_entered_at ELSE $2 END
+             WHERE session_id = $4 AND id = $5 AND updated_at = $6 AND enabled",
+            &[
+                &Json(variables),
+                &Utc::now(),
+                &step,
+                &session_id,
+                &expected.id,
+                &expected.updated_at,
+            ],
+        )
+        .await?;
+    Ok(updated != 0)
+}
+
 /// The stored policy of the session's instance. A disabled one has no installed workflow, because
 /// Python does not resolve its definition (`src/gobby/workflows/step_instances.py:214-216`).
 pub(crate) async fn step_policy(
@@ -332,6 +363,7 @@ pub(crate) async fn step_policy(
 fn row_policy(row: &Row, session_id: Uuid) -> Result<StoredStepPolicy, RowError> {
     Ok(StoredStepPolicy {
         id: row.try_get("id")?,
+        updated_at: row.try_get("updated_at")?,
         agent_name: row.try_get("agent_name")?,
         current_step: row.try_get("current_step")?,
         step_entered_at: row.try_get("step_entered_at")?,
