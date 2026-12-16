@@ -1,3 +1,5 @@
+#[path = "driver_hub/base_merge_authority.rs"]
+mod base_merge_authority;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
 #[path = "driver_hub/dirty_facts.rs"]
