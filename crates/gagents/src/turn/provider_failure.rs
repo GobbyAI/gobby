@@ -12,6 +12,16 @@ use super::{
     put_field, text_field, turn_generation, write_turn_lifecycle, write_turn_status,
 };
 
+/// Open a provider-error attention episode for the current terminal failure.
+pub async fn block_provider_failure(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _generation: i64,
+    _attempts: u64,
+) -> Result<bool, DomainError> {
+    Ok(false)
+}
+
 /// Failure details and the resume budget selected by the caller.
 #[derive(Clone, Copy, Debug)]
 pub struct ProviderFailure<'a> {

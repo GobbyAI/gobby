@@ -1,4 +1,6 @@
-use gobby_agents::turn::provider_failure::{ProviderFailure, record_provider_failure};
+use gobby_agents::turn::provider_failure::{
+    ProviderFailure, block_provider_failure, record_provider_failure,
+};
 use uuid::Uuid;
 
 use super::{
@@ -27,6 +29,101 @@ async fn attention_row(fixture: &Fixture, session: Uuid) -> Result<Value> {
         )
         .await?
         .try_get(0)?)
+}
+
+#[tokio::test]
+async fn explicit_provider_failure_block_opens_one_episode_without_side_effects() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "paused").await?;
+    let failure = record_provider_failure(
+        &pool,
+        session,
+        RETRYABLE,
+        evidence("first", 10),
+        status_sink(),
+    )
+    .await?;
+    let before = attention_row(&fixture, session).await?;
+    assert!(before["state"].is_null());
+
+    assert!(
+        block_provider_failure(&pool, session, failure.generation, 1).await?,
+        "the current terminal provider failure opens an attention episode"
+    );
+    let blocked = attention_row(&fixture, session).await?;
+    assert_eq!(blocked["state"], "blocked");
+    assert_eq!(blocked["kind"], "non_actionable");
+    assert_eq!(blocked["reason"], "provider_error");
+    assert_eq!(
+        blocked["fingerprint"],
+        format!("provider_error:{}:1", failure.generation)
+    );
+    assert_ne!(blocked["attention_id"], before["attention_id"]);
+    assert_eq!(blocked["payload"]["error_type"], RETRYABLE.error_type);
+    assert_eq!(blocked["payload"]["message"], RETRYABLE.message);
+    assert_eq!(
+        blocked["payload"]["turn_lifecycle"],
+        before["payload"]["turn_lifecycle"]
+    );
+
+    fixture
+        .client
+        .execute(
+            "UPDATE attention_states SET seen_at = now() WHERE entry_id = $1",
+            &[&format!("session:{session}")],
+        )
+        .await?;
+    let seen = attention_row(&fixture, session).await?;
+    assert!(!block_provider_failure(&pool, session, failure.generation, 1).await?);
+    assert_eq!(attention_row(&fixture, session).await?, seen);
+    assert_eq!(stored_turn(&fixture, session).await?.0, "paused");
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_provider_failure_block_refuses_absent_or_mismatched_failure() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    assert!(!block_provider_failure(&pool, session, 0, 1).await?);
+    let row = fixture
+        .client
+        .query_opt(
+            "SELECT 1 FROM attention_states WHERE entry_id = $1",
+            &[&format!("session:{session}")],
+        )
+        .await?;
+    assert!(row.is_none());
+
+    let first = begin_turn(&pool, session, evidence("first", 10), status_sink()).await?;
+    let open = attention_row(&fixture, session).await?;
+    assert!(!block_provider_failure(&pool, session, first.generation, 1).await?);
+    assert_eq!(attention_row(&fixture, session).await?, open);
+    let failure = record_provider_failure(
+        &pool,
+        session,
+        RETRYABLE,
+        evidence("first", 11),
+        status_sink(),
+    )
+    .await?;
+    let terminal = attention_row(&fixture, session).await?;
+    assert!(!block_provider_failure(&pool, session, failure.generation - 1, 1).await?);
+    assert!(!block_provider_failure(&pool, session, failure.generation, 2).await?);
+    assert_eq!(attention_row(&fixture, session).await?, terminal);
+
+    let next = begin_turn(&pool, session, evidence("second", 20), status_sink()).await?;
+    let open_again = attention_row(&fixture, session).await?;
+    assert_eq!(
+        open_again["payload"]["turn_lifecycle"]["provider_error"]["attempts"],
+        1
+    );
+    assert!(!block_provider_failure(&pool, session, next.generation, 1).await?);
+    assert_eq!(attention_row(&fixture, session).await?, open_again);
+    Ok(())
 }
 
 #[tokio::test]
