@@ -46,6 +46,29 @@ struct World {
     owner: String,
     confirmation: Option<bool>,
     refuse_stop_metadata: bool,
+    waits: WaitFixture,
+}
+
+pub(super) struct WaitFixture {
+    pub session: Option<Uuid>,
+    pub coordination_count: Option<u64>,
+    pub agent_wait: bool,
+    pub task_wait: bool,
+    pub expected_task: Option<&'static str>,
+    pub forbid_reads: bool,
+}
+
+impl Default for WaitFixture {
+    fn default() -> Self {
+        Self {
+            session: None,
+            coordination_count: Some(0),
+            agent_wait: false,
+            task_wait: false,
+            expected_task: None,
+            forbid_reads: false,
+        }
+    }
 }
 
 pub(super) fn fixture_fact_reads(
@@ -56,6 +79,16 @@ pub(super) fn fixture_fact_reads(
         owner: Uuid::from_u128(0x0c0_0104).to_string(),
         confirmation,
         refuse_stop_metadata,
+        waits: WaitFixture::default(),
+    }
+}
+
+pub(super) fn fixture_wait_reads(waits: WaitFixture) -> impl FactReads {
+    World {
+        owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
+        waits,
     }
 }
 
@@ -145,19 +178,42 @@ impl FactReads for World {
         Box::pin(async { Read::Missing })
     }
 
-    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
-        Box::pin(async { Read::Available(0) })
+    fn active_coordination_wait_count<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async move {
+            assert!(
+                !self.waits.forbid_reads,
+                "unexpected coordination wait read"
+            );
+            if let Some(expected) = self.waits.session {
+                assert_eq!(session_id, expected.to_string());
+            }
+            self.waits
+                .coordination_count
+                .map_or(Read::Unavailable, Read::Available)
+        })
     }
 
-    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Available(false) })
+    fn has_active_agent_wait<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected agent wait read");
+            if let Some(expected) = self.waits.session {
+                assert_eq!(session_id, expected.to_string());
+            }
+            Read::Available(self.waits.agent_wait)
+        })
     }
 
     fn all_tasks_have_durable_stop_wait<'a>(
         &'a self,
-        _task_ids: &'a [&'a str],
+        task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Available(false) })
+        Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected task wait read");
+            if let Some(expected) = self.waits.expected_task {
+                assert_eq!(task_ids, &[expected]);
+            }
+            Read::Available(self.waits.task_wait)
+        })
     }
 
     /// The tool cwd is a directory; every operation marker is missing.
@@ -379,6 +435,7 @@ fn owner_after_delivery(caller: u128, owner: u128, supplied: bool) -> Option<Val
         owner: owner.to_string(),
         confirmation: None,
         refuse_stop_metadata: false,
+        waits: WaitFixture::default(),
     };
     let stored = fixture_runtime().block_on(async {
         let client = pool.get().await.expect("fixture client");
@@ -568,6 +625,7 @@ async fn node_delivery(
         owner: Uuid::from_u128(0x0c0_0104).to_string(),
         confirmation: None,
         refuse_stop_metadata: false,
+        waits: WaitFixture::default(),
     };
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut admission = Admission(0);

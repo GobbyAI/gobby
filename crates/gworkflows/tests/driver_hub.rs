@@ -22,6 +22,8 @@ mod step_completion;
 pub mod step_state_fixtures;
 #[path = "driver_hub/stop_analysis.rs"]
 mod stop_analysis;
+#[path = "driver_hub/stop_wait.rs"]
+mod stop_wait;
 mod support;
 
 use std::sync::{Arc, Mutex};
