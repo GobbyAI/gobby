@@ -53,7 +53,8 @@ fn check(
 
 // Union of the published Python builders and their path/session registrations:
 // safe_evaluator.py:428–447, 478–828, engine/templating.py:51–102,
-// condition_helpers_paths.py:374–383 and condition_helpers_sessions.py:545–618.
+// condition_helpers_paths.py:374–383 and condition_helpers_sessions.py:545–618, less the
+// two helpers ruling 47 removes.
 const PYTHON_HELPERS: &[&str] = &[
     "agent_workspace_read_violation",
     "agent_workspace_write_dirs",
@@ -70,7 +71,6 @@ const PYTHON_HELPERS: &[&str] = &[
     "command_sets_environment",
     "context_instructions",
     "credential_file_access",
-    "dev_pod_launch_refusal",
     "dict",
     "first_unloaded_instruction",
     "get_touched_file_paths",
@@ -132,7 +132,6 @@ const PYTHON_HELPERS: &[&str] = &[
     "str",
     "task_commit_project_path_allowlist_violation",
     "task_has_no_commits",
-    "task_label_update_allowed",
     "task_mutation_requires_tasks_skill",
     "task_needs_human_review",
     "task_state_in",

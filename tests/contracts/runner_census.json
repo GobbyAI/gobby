@@ -1176,7 +1176,7 @@
         "default": 1,
         "param": "interval_hours",
         "seconds": 3600,
-        "source": "src/gobby/runner_maintenance/isolation.py:57",
+        "source": "src/gobby/runner_maintenance/isolation.py:46",
         "wake": null
       },
       "cancel_owner": "gobby.runner_lifecycle_shutdown:_cancel_periodic_tasks",

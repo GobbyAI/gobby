@@ -61,7 +61,6 @@ pub enum Slot {
     TasksCrud,
     TasksLifecycle,
     TasksSession,
-    TasksTeamProgress,
     TasksSearch,
     TasksDependency,
     TasksReadiness,

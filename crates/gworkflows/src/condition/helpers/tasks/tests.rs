@@ -65,27 +65,6 @@ impl TaskQueries for ScriptedTaskQueries {
             Ok(Some(task))
         })
     }
-
-    fn label_update_allowed<'a>(
-        &'a mut self,
-        session_id: &'a str,
-        reference: &'a str,
-    ) -> QueryFuture<'a, bool> {
-        self.0.push(vec![
-            "label_update_allowed".into(),
-            session_id.into(),
-            reference.into(),
-        ]);
-        Box::pin(async move {
-            match (session_id, reference) {
-                ("caller", "#17") => Ok(true),
-                ("caller", "unavailable") => Err(HelperError::Seam),
-                ("caller", "deadline") => Err(HelperError::Deadline),
-                ("caller", "cancelled") => Err(HelperError::Cancelled),
-                _ => Ok(false),
-            }
-        })
-    }
 }
 
 #[tokio::test]
@@ -137,29 +116,4 @@ async fn task_helpers_match_python_results_and_query_references() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-}
-
-#[tokio::test]
-async fn task_label_update_propagates_deadline_and_cancellation() {
-    let mut queries = ScriptedTaskQueries::default();
-    let mut failures = Vec::new();
-    for reference in ["deadline", "cancelled"] {
-        let tool_input = serde_json::json!({"task_id": reference, "labels": []});
-        let args = Args {
-            positional: vec![
-                Value::Str(Arc::from("caller")),
-                Value::from_json(&tool_input).expect("fixture label patch"),
-            ],
-            keywords: Vec::new(),
-        };
-        let actual = call_task_helper(&mut queries, "task_label_update_allowed", &args).await;
-        if !matches!(
-            (reference, &actual),
-            ("deadline", Some(Err(HelperError::Deadline)))
-                | ("cancelled", Some(Err(HelperError::Cancelled)))
-        ) {
-            failures.push((reference, actual));
-        }
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
 }

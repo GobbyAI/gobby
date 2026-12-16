@@ -1,4 +1,4 @@
-"""Per-case seeds for pilot cases: a project, principals, a git history and a claim-flow team.
+"""Per-case seeds for pilot cases: a project, principals and a git history.
 
 Seeds run after readiness and before the before-snapshots. Every id is derived from the case
 name, so a case's project, session refs and agent-run ids are the same in every run; agent-run
@@ -39,7 +39,6 @@ SEED_KINDS = RUNTIME_SEED_KINDS | {
     "project",
     "principal",
     "git",
-    "team",
     "file",
     "symlink",
     FILES_SEED_KIND,
@@ -184,7 +183,7 @@ def apply_case_seeds(
     machine_id: str = E2E_MACHINE_ID,
     histories: Mapping[str, Any] | None = None,
 ) -> SeededCase:
-    """Apply the case's project, principal, git and team seeds in order, as the run's machine.
+    """Apply the case's project, principal and git seeds in order, as the run's machine.
 
     ``histories`` are the startup's named git histories, which a git seed builds by name. Its
     files steps are written last, in order, and a case whose only per-case seed is a files step
@@ -285,12 +284,7 @@ def _apply_case_seeds(
             except SeedError as error:
                 raise SeedError(f"{name}: {error}") from error
         else:
-            from tests.contracts.recorder_v3_team import seed_team
-
-            for principal in seed_team(
-                name, body, database=database, project_id=project_id, run_token=run_token
-            ):
-                principals[principal.label] = principal
+            raise SeedError(f"{name}: seed kind {kind!r} has no handler")
     for body in file_steps:
         try:
             apply_files_seed(

@@ -1,4 +1,4 @@
-"""Only lifecycle closure resolves blockers, regardless of evidence or team membership."""
+"""Only lifecycle closure resolves blockers, regardless of evidence."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.tasks._blocking import _fetch_active_blocker_map
 from gobby.storage.tasks._queries import projected_task_state_sql
 from gobby.tasks.attestations import AttestationSubmission, EvidenceReference, record_attestation
-from tests.fixtures.landing_case import make_landing_case
+from tests.fixtures.landing_case import LandingCase, make_landing_case
 from tests.fixtures.review_approvals import grant_step_writes
-from tests.fixtures.team_case import TeamWorld, make_team_world
+from tests.fixtures.seat_case import make_seat_case
 
 pytestmark = pytest.mark.unit
 
@@ -34,8 +34,8 @@ def world(
     sample_project: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> TeamWorld:
-    return make_team_world(
+) -> LandingCase:
+    return make_seat_case(
         make_landing_case(temp_db, sample_project, tmp_path), tmp_path, monkeypatch
     )
 
@@ -49,28 +49,26 @@ class Views:
 class Epic:
     """An epic with leaves, a maker seat that writes their records, and dependency edges."""
 
-    def __init__(self, world: TeamWorld, title: str) -> None:
+    def __init__(self, world: LandingCase, title: str) -> None:
         self.world = world
-        self.db = world.case.db
+        self.db = world.db
         self.tasks = LocalTaskManager(self.db)
         self.task = self.tasks.create_task(
-            world.case.project_id,
+            world.project_id,
             title,
             task_type="epic",
-            created_in_session_id=world.case.creator,
+            created_in_session_id=world.creator,
         )
-        self.maker = world.case.session("maker", parent=world.case.creator)
-        grant_step_writes(
-            self.db, self.maker, world.case.project_id, MAKER, ("test", "implementation")
-        )
+        self.maker = world.session("maker", parent=world.creator)
+        grant_step_writes(self.db, self.maker, world.project_id, MAKER, ("test", "implementation"))
 
     def leaf(self, title: str) -> Task:
         return self.tasks.create_task(
-            self.world.case.project_id,
+            self.world.project_id,
             title,
             parent_task_id=self.task.id,
             category="code",
-            created_in_session_id=self.world.case.creator,
+            created_in_session_id=self.world.creator,
             validation_criteria=f"{title} lands with an approved implementation record.",
         )
 
@@ -120,17 +118,13 @@ class Epic:
 BLOCKED = Views("blocked", True)
 
 
-async def _admit(world: TeamWorld, epic: Epic) -> None:
-    """Bind an active team to the epic, as the devteam runbook's admit step does."""
-    await world.admit(world.child(epic.task), epic.task)
-
-
-async def test_implementation_evidence_does_not_resolve_open_dependencies(world: TeamWorld) -> None:
+async def test_implementation_evidence_does_not_resolve_open_dependencies(
+    world: LandingCase,
+) -> None:
     epic = Epic(world, "Parallel leaves feed one dependent")
     first, second, dependent = epic.leaf("First"), epic.leaf("Second"), epic.leaf("Dependent")
     epic.blocks(first, dependent)
     epic.blocks(second, dependent)
-    await _admit(world, epic)
 
     # Test commits are registered commits too, but they never finish a leaf.
     epic.link(first, TEST_SHA)
@@ -162,41 +156,37 @@ async def test_implementation_evidence_does_not_resolve_open_dependencies(world:
     assert epic.views(second, dependent) == Views("open", False)
 
 
-async def test_predicate_parity_outside_teams(world: TeamWorld) -> None:
-    teamless = Epic(world, "No team bound")
-    blocker, blocked = teamless.leaf("Blocker"), teamless.leaf("Blocked")
-    teamless.blocks(blocker, blocked)
-    teamless.link(blocker, IMPL_SHA)
-    teamless.record(blocker, "implementation", "approved", sha=IMPL_SHA)
-    # Evidence without an active team does not close the blocker.
-    assert teamless.views(blocker, blocked) == Views("blocked", True)
+async def test_predicate_parity_across_epics(world: LandingCase) -> None:
+    first = Epic(world, "First epic")
+    blocker, blocked = first.leaf("Blocker"), first.leaf("Blocked")
+    first.blocks(blocker, blocked)
+    first.link(blocker, IMPL_SHA)
+    first.record(blocker, "implementation", "approved", sha=IMPL_SHA)
+    # Evidence does not close the blocker.
+    assert first.views(blocker, blocked) == Views("blocked", True)
 
-    teamed = Epic(world, "Team bound")
-    inside = teamed.leaf("Inside")
-    # Admission picks epic mode only when the epic already holds an open leaf.
-    await _admit(world, teamed)
-    teamed.link(inside, IMPL_SHA)
-    teamed.record(inside, "implementation", "approved", sha=IMPL_SHA)
-    # Across epics the team's epic does not hold both tasks, so blocking is unchanged.
-    teamed.blocks(inside, blocked)
-    assert teamed.views(inside, blocked) == Views("blocked", True)
-    across = teamed.leaf("Depends on another epic")
-    teamed.blocks(blocker, across)
-    assert teamed.views(blocker, across) == Views("blocked", True)
+    second = Epic(world, "Second epic")
+    inside = second.leaf("Inside")
+    second.link(inside, IMPL_SHA)
+    second.record(inside, "implementation", "approved", sha=IMPL_SHA)
+    # Blocking across epics follows the same predicate.
+    second.blocks(inside, blocked)
+    assert second.views(inside, blocked) == Views("blocked", True)
+    across = second.leaf("Depends on another epic")
+    second.blocks(blocker, across)
+    assert second.views(blocker, across) == Views("blocked", True)
 
-    # Team membership does not change dependency semantics.
-    dependent = teamed.leaf("Dependent inside")
-    teamed.blocks(inside, dependent)
-    assert teamed.views(inside, dependent) == Views("blocked", True)
+    dependent = second.leaf("Dependent inside")
+    second.blocks(inside, dependent)
+    assert second.views(inside, dependent) == Views("blocked", True)
 
 
-async def test_no_work_and_superseded_blockers(world: TeamWorld) -> None:
+async def test_no_work_and_superseded_blockers(world: LandingCase) -> None:
     epic = Epic(world, "No-work and superseded leaves")
     moot, docs = epic.leaf("Found moot"), epic.leaf("Docs after moot")
     superseded, dependent = epic.leaf("Approved then rejected"), epic.leaf("Waits on it")
     epic.blocks(moot, docs)
     epic.blocks(superseded, dependent)
-    await _admit(world, epic)
 
     epic.record(moot, "implementation", "approved", disposition="moot")
     assert epic.views(moot, docs) == Views("blocked", True)
@@ -211,13 +201,12 @@ async def test_no_work_and_superseded_blockers(world: TeamWorld) -> None:
 
 @pytest.mark.parametrize("field", ["created_at", "sequence"])
 async def test_malformed_implementation_row_never_finishes_a_blocker(
-    world: TeamWorld, field: str
+    world: LandingCase, field: str
 ) -> None:
     """Dependency projections do not interpret even a malformed evidence row."""
     epic = Epic(world, "Malformed implementation row")
     blocker, dependent = epic.leaf("Blocker"), epic.leaf("Waits on it")
     epic.blocks(blocker, dependent)
-    await _admit(world, epic)
     epic.link(blocker, IMPL_SHA)
     body: dict[str, Any] = {
         "kind": "implementation",
