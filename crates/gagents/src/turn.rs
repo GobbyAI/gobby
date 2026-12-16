@@ -13,6 +13,11 @@ use uuid::Uuid;
 
 use crate::attention::parse_turn_start;
 
+mod queued_prompt;
+
+use queued_prompt::QueuedPromptDecision;
+pub use queued_prompt::QueuedPromptObservation;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnSnapshot {
     pub generation: i64,
@@ -329,7 +334,32 @@ pub async fn resumed_work(
     apply_wait_observation(
         pool,
         session_id,
-        WaitObservation::Resume(tool),
+        WaitObservation::Resume {
+            tool,
+            queued_prompt: None,
+        },
+        evidence,
+        status_sink,
+    )
+    .await
+}
+
+/// Confirm resumed work using a queued-prompt fact observed before the transaction.
+pub async fn resumed_work_with_queued_prompt(
+    pool: &Pool,
+    session_id: Uuid,
+    evidence: TurnEvidence,
+    tool: Option<ResumedTool>,
+    queued_prompt: QueuedPromptObservation,
+    status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    apply_wait_observation(
+        pool,
+        session_id,
+        WaitObservation::Resume {
+            tool,
+            queued_prompt: Some(queued_prompt),
+        },
         evidence,
         status_sink,
     )
@@ -341,7 +371,10 @@ enum WaitObservation<'a> {
         token: &'a str,
         resolution: WaitResolution,
     },
-    Resume(Option<ResumedTool>),
+    Resume {
+        tool: Option<ResumedTool>,
+        queued_prompt: Option<QueuedPromptObservation>,
+    },
 }
 
 async fn apply_wait_observation(
@@ -365,7 +398,20 @@ async fn apply_wait_observation(
             Some(Json::Array(waits)) => waits.iter().filter(|wait| wait_fields(wait).is_some()).cloned().collect(),
             _ => Vec::new(),
         };
-        let accepts_resolving_key = matches!(observation, WaitObservation::Resume(_))
+        let stored_key = text_field(&fields, "provider_turn_key");
+        let queued_decision = match &observation {
+            WaitObservation::Resume { queued_prompt: Some(prompt), .. }
+                if evidence.provider_turn_key.as_deref() != stored_key =>
+            {
+                Some((prompt, prompt.decide(&fields, &evidence)))
+            }
+            _ => None,
+        };
+        let adoption = match queued_decision {
+            Some((prompt, QueuedPromptDecision::Adopt)) => Some(prompt),
+            _ => None,
+        };
+        let accepts_resolving_key = matches!(observation, WaitObservation::Resume { .. })
             && !waits.is_empty()
             && waits.iter().all(|wait| {
                 matches!(wait, Json::Object(fields) if text_field(fields, "state") == Some("resolving"))
@@ -373,11 +419,14 @@ async fn apply_wait_observation(
         let reason = match status.as_deref() {
             None => Some(TransitionReason::SessionNotFound),
             Some("expired" | "deleted") => Some(TransitionReason::SessionTerminal),
+            Some(_) if matches!(queued_decision, Some((_, QueuedPromptDecision::Stale))) => {
+                Some(TransitionReason::StaleProviderTurn)
+            }
             Some(_) if evidence.generation.is_some_and(|value| value != generation) => {
                 Some(TransitionReason::StaleGeneration)
             }
-            Some(_) if !accepts_resolving_key && evidence.provider_turn_key.as_deref()
-                .zip(text_field(&fields, "provider_turn_key"))
+            Some(_) if adoption.is_none() && !accepts_resolving_key && evidence.provider_turn_key.as_deref()
+                .zip(stored_key)
                 .is_some_and(|(incoming, stored)| incoming != stored) =>
             {
                 Some(TransitionReason::StaleProviderTurn)
@@ -397,6 +446,11 @@ async fn apply_wait_observation(
             return Ok(result);
         };
         let mut updated = fields.clone();
+        let generation = if let Some(prompt) = adoption {
+            prompt.adopt(&mut updated, generation, prior_status)?
+        } else {
+            generation
+        };
         let next_status = match observation {
             WaitObservation::Resolve { token, resolution } => {
                 if !waits.iter().filter_map(wait_fields).any(|(value, _)| value == token) {
@@ -424,7 +478,7 @@ async fn apply_wait_observation(
                     }
                 }
             }
-            WaitObservation::Resume(tool) => {
+            WaitObservation::Resume { tool, .. } => {
                 waits.clear();
                 put_field(&mut updated, "turn_state", Json::Str("open".into()));
                 if let Some(tool) = tool {
@@ -443,7 +497,9 @@ async fn apply_wait_observation(
         write_turn_lifecycle(tx, &entry_id, &session_key, &Json::Object(updated)).await?;
         write_turn_status(tx, session_id, prior_status, next_status, status_sink).await?;
         result.applied = true;
+        result.generation = generation;
         result.status = Some(next_status.into());
+        result.queued_prompt_adopted = adoption.is_some();
         Ok(result)
     })
     .await
