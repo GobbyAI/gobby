@@ -579,8 +579,7 @@ async fn native_attention_replays_routes_and_reconciles_restart() -> Result<()> 
             ..waived(101, "attention", id, decision)
         });
     }
-    let waivers =
-        WaiverManifest::parse(include_str!("../../../docs/contracts/parity-waivers.json"))?;
+    let waivers = WaiverManifest::parse(include_str!("compare_attention/detached-waivers.json"))?;
     let result = report(&log_path(home.path()), None, &waivers);
     assert!(
         result.is_ok(),
