@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_templates::sync::startup::{
-    StartupIssue, sync_embedded_startup_content, sync_no_worker_startup_content,
+    StartupIssue, sync_embedded_startup_content_with_extractor,
+    sync_no_worker_startup_content_with_extractor,
 };
+use gobby_workflows::condition::regex_specs::cap_patterns;
 
 use crate::startup::sequence::{AfterAdmissionStep, NativeContentSteps};
 
@@ -18,7 +20,14 @@ pub(super) fn worker_template_publisher(pool: &Arc<Pool>) -> NativeContentSteps 
             .install_dir()
             .map(|dir| Path::new(&dir).join("shared"));
         Box::pin(async move {
-            log_issues(sync_embedded_startup_content(&pool, shared_root.as_deref()).await);
+            log_issues(
+                sync_embedded_startup_content_with_extractor(
+                    &pool,
+                    shared_root.as_deref(),
+                    cap_patterns,
+                )
+                .await,
+            );
             Ok(())
         })
     })])
@@ -37,7 +46,10 @@ pub(super) fn no_worker_template_publisher(
         let pool = Arc::clone(&pool);
         let home = home.clone();
         Box::pin(async move {
-            log_issues(sync_no_worker_startup_content(&pool, capture, &home).await);
+            log_issues(
+                sync_no_worker_startup_content_with_extractor(&pool, capture, &home, cap_patterns)
+                    .await,
+            );
             if let Some(published) = published {
                 published()?;
             }

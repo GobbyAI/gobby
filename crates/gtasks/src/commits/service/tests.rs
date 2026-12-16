@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use gobby_core::daemon_git::DaemonGit;
+use gobby_core::daemon_git::{DaemonGit, GitOutcome, SpawnFailure};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
 use super::{
-    auto_link_authorized, link_authorized, persist_admitted_link, persist_admitted_unlink,
-    unlink_authorized,
+    Ancestry, ancestry, auto_link_authorized, link_authorized, persist_admitted_link,
+    persist_admitted_unlink, unlink_authorized,
 };
 use crate::commits::CommitError;
 use crate::commits::authority::task_commit::{AuthorizedTaskCommit, COMMIT_SHA, UNLINK_REASON};
@@ -881,6 +881,179 @@ fn unlink_binding_refuses_a_blank_reason_and_records_nothing() -> Result<()> {
         );
         assert_eq!(links(&client, ROOT).await?, json!([&sha]));
         assert_eq!(unlink_events(&client).await?, 0);
+        Ok(())
+    })
+}
+
+/// A commit git cannot resolve in the fixture checkout.
+const UNRESOLVABLE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn ancestry_separates_a_git_answer_from_no_answer() {
+    let exited = |code: i32, stderr: &str| GitOutcome::Exited {
+        code,
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    assert_eq!(ancestry(exited(0, "")), Ancestry::Ancestor);
+    assert_eq!(ancestry(exited(1, "")), Ancestry::NotAncestor);
+    assert_eq!(
+        ancestry(exited(128, "fatal: Not a valid commit name abc\n")),
+        Ancestry::Unresolved("git merge-base exit 128: fatal: Not a valid commit name abc".into())
+    );
+    assert_eq!(
+        ancestry(exited(2, "")),
+        Ancestry::Unresolved("git merge-base exit 2".into())
+    );
+    assert_eq!(
+        ancestry(exited(-9, "")),
+        Ancestry::Unverified("git merge-base killed by signal 9".into())
+    );
+    assert_eq!(
+        ancestry(GitOutcome::TimedOut {
+            timeout: Duration::from_secs(30),
+            stderr: String::new(),
+        }),
+        Ancestry::Unverified("git merge-base timed out after 30s".into())
+    );
+    assert_eq!(
+        ancestry(GitOutcome::SpawnFailed(SpawnFailure::MissingExecutable(
+            "git".into()
+        ))),
+        Ancestry::Unverified(
+            "git could not start: [Errno 2] No such file or directory: 'git'".into()
+        )
+    );
+}
+
+#[test]
+fn candidate_link_refuses_an_unverified_ancestry_probe_and_stores_nothing() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let present = repo.commit("present", "2026-01-01T00:00:00Z")?;
+        let git = repo.backend();
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([UNRESOLVABLE])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &present, true, &repo.cwd, &git).await
+            })
+            .await;
+        let message = outcome(result)
+            .expect_err("an unverified probe must refuse")
+            .1;
+        let expected = format!(
+            "Could not verify that {UNRESOLVABLE} is an ancestor of {present} \
+             (git merge-base exit 128: "
+        );
+        assert!(
+            message.starts_with(&expected),
+            "unexpected refusal: {message}"
+        );
+        assert!(message.ends_with("). Nothing was linked; retry once git can answer."));
+        assert_eq!(links(&client, ROOT).await?, json!([UNRESOLVABLE]));
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_link_still_refuses_a_linked_commit_it_does_not_descend_from() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        repo.commit("base", "2026-01-01T00:00:00Z")?;
+        repo.git(&["checkout", "-qb", "side"], None)?;
+        let side = repo.commit("side", "2026-01-02T00:00:00Z")?;
+        repo.git(&["checkout", "-q", "trunk"], None)?;
+        let candidate = repo.commit("candidate", "2026-01-03T00:00:00Z")?;
+        let git = repo.backend();
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&side])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &candidate, true, &repo.cwd, &git).await
+            })
+            .await;
+        assert_eq!(
+            outcome(result),
+            Err((
+                "",
+                "Declared candidate must descend from every other linked commit.".to_owned()
+            ))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&side]));
+        Ok(())
+    })
+}
+
+#[test]
+fn plain_link_still_appends_after_an_unresolvable_stored_tip() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let present = repo.commit("present", "2026-01-01T00:00:00Z")?;
+        let git = repo.backend();
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([UNRESOLVABLE])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &present, false, &repo.cwd, &git).await
+            })
+            .await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({
+                "task_id": ROOT, "commits": [UNRESOLVABLE, &present],
+                "declared_candidate": null,
+            }))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([UNRESOLVABLE, &present]));
+        Ok(())
+    })
+}
+
+#[test]
+fn plain_link_refuses_when_git_cannot_start_and_stores_nothing() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let earlier = repo.commit("earlier", "2026-01-01T00:00:00Z")?;
+        let tip = repo.commit("tip", "2026-01-02T00:00:00Z")?;
+        let git = repo.backend();
+        let missing = repo.cwd.join("missing");
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&tip])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &earlier, false, &missing, &git).await
+            })
+            .await;
+        assert_eq!(
+            outcome(result),
+            Err((
+                "",
+                format!(
+                    "Could not verify that {earlier} is an ancestor of {tip} (git could not \
+                     start: [Errno 2] No such file or directory: '{}'). Nothing was linked; \
+                     retry once git can answer.",
+                    missing.display()
+                )
+            ))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&tip]));
         Ok(())
     })
 }
