@@ -197,7 +197,7 @@ const UPDATE_FIELDS: [&str; 10] = [
     "affected_files",
 ];
 
-/// `PATCH /api/tasks/{id}` (`tasks.py:345-392`). The body binds first (422), then the task
+/// `PATCH /api/tasks/{id}` (`tasks.py:345-392`). The body binds first (400), then the task
 /// resolves (404), then extras are refused (400). A body that sets no field answers the task
 /// unchanged and publishes nothing. Labels are refused until the labels pair. The update is
 /// committed before its `task_updated` frame is published; a failure after the commit keeps
@@ -222,7 +222,7 @@ pub(super) async fn update(
         let description = body.string("description", true);
         let priority = body.nullable_int("priority");
         let task_type = body.nullable_task_type();
-        // Bound only for its 422: a present `labels` is refused below.
+        // Bound only for its validation error: a present `labels` is refused below.
         let _ = body.strings("labels");
         let parent_task_id = body.string("parent_task_id", true);
         let category = body.string("category", true);
@@ -563,7 +563,8 @@ async fn resolve_in(
 }
 
 /// A JSON request body read as FastAPI binds a pydantic model, collecting every
-/// field error before answering 422.
+/// field error. A refusal answers the `Validation` class's 400 with FastAPI's `detail` list
+/// unchanged, where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
 struct JsonBody {
     fields: Map<String, Value>,
     errors: Vec<Value>,
@@ -571,11 +572,10 @@ struct JsonBody {
 
 impl JsonBody {
     fn of(bytes: &[u8]) -> Result<Self, Failure> {
-        let unprocessable = |error: Value| {
-            Failure::Detail(StatusCode::UNPROCESSABLE_ENTITY, Value::Array(vec![error]))
-        };
+        let invalid =
+            |error: Value| Failure::Detail(StatusCode::BAD_REQUEST, Value::Array(vec![error]));
         if bytes.is_empty() {
-            return Err(unprocessable(json!({
+            return Err(invalid(json!({
                 "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
             })));
         }
@@ -585,13 +585,13 @@ impl JsonBody {
                 fields,
                 errors: Vec::new(),
             }),
-            Some(other) => Err(unprocessable(json!({
+            Some(other) => Err(invalid(json!({
                 "type": "model_attributes_type",
                 "loc": ["body"],
                 "msg": "Input should be a valid dictionary or object to extract fields from",
                 "input": other,
             }))),
-            None => Err(unprocessable(json!({
+            None => Err(invalid(json!({
                 "type": "json_invalid",
                 "loc": ["body", 0],
                 "msg": "JSON decode error",
@@ -822,7 +822,7 @@ impl JsonBody {
             return Ok(());
         }
         Err(Failure::Detail(
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             Value::Array(self.errors),
         ))
     }
