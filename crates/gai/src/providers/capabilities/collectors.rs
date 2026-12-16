@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub mod agy;
 pub mod claude;
@@ -40,7 +40,8 @@ pub struct CapabilityModel {
     pub provenance: Option<BTreeMap<String, FactProvenance>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningSupport {
     Unknown,
     Unsupported,

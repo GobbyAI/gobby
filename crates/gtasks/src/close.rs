@@ -17,8 +17,11 @@
 
 mod capture;
 mod definition;
+pub mod envelope;
+mod envelope_git;
 mod inflight;
 mod rules;
+mod version_receipts;
 
 use std::fmt;
 
@@ -69,6 +72,12 @@ pub enum CloseRefusal {
     Blocked(ClosureDecision),
     /// The reason is blank or longer than Python allows.
     InvalidReason,
+    /// The explicit close SHA did not resolve to a commit.
+    InvalidCommit,
+    /// The close could not prove the supplied checkout belongs to the task.
+    InvalidProjectPath(String),
+    /// This daemon cannot inspect Git state for a caller on another machine.
+    RemoteSession,
     /// The task does not exist.
     NotFound(String),
     /// The task or its subtree changed under the close, or the decision revision differs from
@@ -95,6 +104,9 @@ impl CloseRefusal {
         match self {
             Self::Blocked(_) => "closure_policy",
             Self::InvalidReason => "invalid_close_reason",
+            Self::InvalidCommit => "invalid_commit_sha",
+            Self::InvalidProjectPath(_) => "invalid_project_path",
+            Self::RemoteSession => "remote_session_ownership",
             Self::NotFound(_) => "task_not_found",
             Self::Stale(_) => "close_state_changed",
             Self::SnapshotUnavailable(_) | Self::Unevaluated => "closure_snapshot_unavailable",
@@ -117,6 +129,9 @@ impl fmt::Display for CloseRefusal {
             Self::InvalidReason => {
                 f.write_str("Task close reason must be nonblank text of at most 120 characters")
             }
+            Self::InvalidCommit => f.write_str("commit_sha must resolve to a commit."),
+            Self::InvalidProjectPath(cause) => f.write_str(cause),
+            Self::RemoteSession => f.write_str("The closing session belongs to another machine."),
             Self::NotFound(task_id) => write!(f, "Task {task_id} not found"),
             // src/gobby/storage/tasks/_models.py:80-87
             Self::Stale(task_id) => write!(
@@ -151,9 +166,17 @@ pub async fn prepare_closure(
     pool: &Pool,
     request: &CloseRequest,
 ) -> Result<PreparedClosure, CloseRefusal> {
+    prepare_with_git(pool, request, None).await
+}
+
+async fn prepare_with_git(
+    pool: &Pool,
+    request: &CloseRequest,
+    evidence: Option<&envelope::GitEvidence>,
+) -> Result<PreparedClosure, CloseRefusal> {
     validate(request)?;
     pool.transaction(None, async |tx| {
-        capture::capture(tx, &capture::Capture::preview(request)).await
+        capture::capture(tx, &capture::Capture::preview(request, evidence)).await
     })
     .await
 }
@@ -176,6 +199,23 @@ pub async fn close_task(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
+    Ok(
+        commit_close(pool, request, evaluator, None, async || Ok(()))
+            .await?
+            .unwrap_or_else(|| Closed {
+                task_id: request.task_id.clone(),
+                closed_ancestors: Vec::new(),
+            }),
+    )
+}
+
+async fn commit_close(
+    pool: &Pool,
+    request: &CloseRequest,
+    evaluator: &dyn ClosureEvaluator,
+    evidence: Option<&envelope::GitEvidence>,
+    recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
+) -> Result<Option<Closed>, CloseRefusal> {
     let task = validate(request)?;
     let pool_identity = std::ptr::from_ref(pool).addr();
     let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
@@ -195,6 +235,7 @@ pub async fn close_task(
                 request,
                 facts: &facts,
                 check_protections: true,
+                evidence,
             };
             let prepared = capture::capture(tx, &capture).await?;
             let parent = parent_of(tx, &request.task_id).await?;
@@ -202,10 +243,7 @@ pub async fn close_task(
         })
         .await?;
     let Some((session, prepared, parent)) = first else {
-        return Ok(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: Vec::new(),
-        });
+        return Ok(None);
     };
     let decision = evaluator
         .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
@@ -226,20 +264,22 @@ pub async fn close_task(
             request: request.clone(),
             facts,
             explicit: true,
+            evidence: evidence.cloned(),
             prepared,
         }],
     };
     walk.collect_ancestors(pool, parent, &request.reason, evaluator)
         .await?;
+    recheck().await?;
     pool.fenced_transaction(None, async |tx| {
         let held = walk.replay(tx).await?;
-        Ok(Closed {
+        Ok(Some(Closed {
             task_id: request.task_id.clone(),
             closed_ancestors: walk.levels[1..held]
                 .iter()
                 .map(|level| level.request.task_id.clone())
                 .collect(),
-        })
+        }))
     })
     .await
 }
@@ -273,6 +313,7 @@ struct Level {
     request: CloseRequest,
     facts: Map<String, Value>,
     explicit: bool,
+    evidence: Option<envelope::GitEvidence>,
     prepared: PreparedClosure,
 }
 
@@ -282,6 +323,7 @@ impl Level {
             request: &self.request,
             facts: &self.facts,
             check_protections: self.explicit,
+            evidence: self.evidence.as_ref(),
         }
     }
 }
@@ -333,6 +375,7 @@ impl Walk {
                 request: ancestor,
                 facts,
                 explicit: false,
+                evidence: None,
                 prepared,
             });
             parent = next;
@@ -412,6 +455,7 @@ async fn prospective(
                 request: ancestor,
                 facts,
                 check_protections: false,
+                evidence: None,
             };
             let prepared = match capture::capture(tx, &capture).await {
                 Ok(prepared) => prepared,
@@ -483,17 +527,33 @@ async fn write_close(
     session: &Option<String>,
     stamp: &mut Option<String>,
 ) -> Result<(), CloseRefusal> {
+    let commits = request
+        .prospective_commits
+        .as_ref()
+        .map(|commits| json!(commits));
+    let candidate = request
+        .facts
+        .get("candidate_commit_sha")
+        .and_then(Value::as_str);
     let closed_at = tx
         .query_opt(
             "UPDATE tasks
                 SET closed_at = COALESCE($4::text::timestamptz, now()), closed_reason = $2,
-                    closed_in_session_id = $3::text::uuid, closed_commit_sha = NULL,
+                    closed_in_session_id = $3::text::uuid, closed_commit_sha = $6,
+                    commits = COALESCE($5::jsonb, commits),
                     escalated_at = NULL, escalation_reason = NULL, is_escalated = FALSE,
                     claimed_by_session_id = NULL,
                     updated_at = COALESCE($4::text::timestamptz, now())
               WHERE id = $1::text::uuid AND closed_at IS NULL
               RETURNING closed_at::text",
-            &[&request.task_id, &request.reason, session, &*stamp],
+            &[
+                &request.task_id,
+                &request.reason,
+                session,
+                &*stamp,
+                &commits,
+                &candidate,
+            ],
         )
         .await?
         .ok_or_else(|| CloseRefusal::Stale(request.task_id.clone()))?
