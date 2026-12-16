@@ -18,6 +18,7 @@ mod response;
 mod review_facts;
 mod rewrite;
 mod state;
+mod stop_accounting;
 mod stop_analysis;
 mod triggers;
 mod unclaimed_work;
@@ -386,6 +387,9 @@ impl NativeLifecycle {
             stop_wait.write_facts(&mut facts);
         }
         unclaimed_work::write_facts(unclaimed, &mut facts);
+        if turn_end && let Some(stop_wait) = &stop_wait {
+            stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
+        }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
