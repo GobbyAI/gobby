@@ -155,6 +155,12 @@ pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 /// The hub's delivery receipt preparation, as a context extension.
 pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
 
+/// The production receipt store over `pool`, the armed serve pool. Nothing binds it yet.
+pub fn receipt_store(pool: Arc<Pool>) -> ReceiptStore {
+    drop(pool);
+    ReceiptStore(Arc::new(UnboundReceiptPreparation))
+}
+
 /// The node checkout transport, until the node hook transport binds it. Every node read
 /// fails closed as a closed channel.
 pub struct UnboundCheckoutBackend;
