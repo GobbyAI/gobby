@@ -260,7 +260,7 @@ def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) 
     log_dir = home / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     files_home = home / "files"
-    files_home.mkdir(exist_ok=True)
+    files_home.mkdir(mode=0o700, exist_ok=True)
     config_path = home / "config.yaml"
     config_path.write_text(
         f"""
