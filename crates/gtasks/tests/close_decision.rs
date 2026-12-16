@@ -17,6 +17,9 @@ mod await_window;
 #[path = "close_decision/envelope.rs"]
 mod envelope;
 
+#[path = "close_decision/fence.rs"]
+mod fence;
+
 #[path = "close_decision/vacated_parent.rs"]
 mod vacated_parent;
 
@@ -67,6 +70,11 @@ const BROKEN_ATTESTATION: &str = "60000000-0000-0000-0000-000000000001";
 type Outcome = Result<ClosureDecision, ClosureEvaluationError>;
 
 fn with_close_database(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()> {
+    with_close_url(async move |client, pool, _url| test(client, pool).await)
+}
+
+/// [`with_close_database`], also passing the database URL for further connections.
+fn with_close_url(test: impl AsyncFnOnce(Client, Pool, String) -> Result<()>) -> Result<()> {
     with_database_url(async move |client, url| {
         client
             .execute(
@@ -85,7 +93,7 @@ fn with_close_database(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Re
             },
         )?
         .with_fence(WriteFence::new(WRITE_TOKEN, 1));
-        test(client, pool).await
+        test(client, pool, url).await
     })
 }
 
