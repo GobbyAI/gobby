@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "agent_run:caller",
   "tags": [
-    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8",
+    "head:78c15f92594d13e282a9d11dc55ec36bbc41638d",
     "scope:startup-registry"
   ],
   "ledger_key": "HTTP GET /api/mcp/tools",
@@ -120,14 +120,6 @@
           {
             "name": "get_task_sessions",
             "brief": "Get all sessions that touched a task. Requires: task_id"
-          },
-          {
-            "name": "team_progress",
-            "brief": "Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff"
-          },
-          {
-            "name": "get_team",
-            "brief": "Read a team's admitted binding: its task, branch, worktree, mode, parent team and reviewer seats."
           },
           {
             "name": "search_tasks",
@@ -956,10 +948,6 @@
           {
             "name": "check_runbook_seats",
             "brief": "Read-only runbook seat guard, the runbook's first step. Requires: requested, catalogue, workspace"
-          },
-          {
-            "name": "admit_team",
-            "brief": "Admit a single-use team for one open task. Requires: task"
           },
           {
             "name": "send_message",
