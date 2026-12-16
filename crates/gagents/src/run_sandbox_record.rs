@@ -244,10 +244,15 @@ fn blank(byte: u8) -> bool {
 /// 10,000-line cap when `retained_path` is trusted under `<gobby_home>/logs/sandbox-violations`,
 /// else zero, as Python's `sandbox_record` reports with no trusted log and no frozen count.
 pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> SandboxViolations {
-    let _ = (gobby_home, retained_path);
+    let root = resolve(&gobby_home.join("logs").join("sandbox-violations"));
+    let raw = Value::String(retained_path.to_owned());
+    let mut budget = LISTING_READ_BUDGET_BYTES;
+    let (count, truncated) = trusted_log(Some(&raw), &root, |_| true).map_or((0, false), |log| {
+        count_violation_lines(log.get(), &mut budget)
+    });
     SandboxViolations {
-        count: 0,
-        truncated: false,
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        truncated,
     }
 }
 
