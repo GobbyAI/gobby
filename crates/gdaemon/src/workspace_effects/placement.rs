@@ -101,6 +101,10 @@ async fn release_settled(
     {
         return Ok(false);
     }
+    settle_claims(owner, attempt)
+}
+
+fn settle_claims(owner: &SpawnOccupancy, attempt: PlacementAttempt) -> anyhow::Result<bool> {
     let [pane, terminal] = claims(attempt);
     let pane_released = owner.settle(pane)?;
     let terminal_released = owner.settle(terminal)?;
@@ -163,6 +167,64 @@ async fn kill_after_guard(
         })
     })
     .await
+}
+
+async fn bind_owned(
+    pool: &Pool,
+    locks: &Registry,
+    owner: &SpawnOccupancy,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> anyhow::Result<bool> {
+    let _settlement = locks.lock(attempt.terminal_id).await;
+    if !owner.holds_all(&claims(attempt))? {
+        return Ok(false);
+    }
+    let bound = pool
+        .transaction(None, async |tx| {
+            storage::bind_owned(tx, attempt, captured).await
+        })
+        .await;
+    let bound = match bound {
+        Err(storage::PlacementError::PaneMoved) => false,
+        other => other?,
+    };
+    if bound {
+        settle_claims(owner, attempt)?;
+    }
+    Ok(bound)
+}
+
+async fn rollback_owned(
+    pool: &Pool,
+    locks: &Registry,
+    owner: &SpawnOccupancy,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> anyhow::Result<Option<storage::PlacementRemoval>> {
+    let _settlement = locks.lock(attempt.terminal_id).await;
+    if !owner.holds_all(&claims(attempt))? {
+        return Ok(None);
+    }
+    for retry in [true, false] {
+        match pool
+            .transaction(None, async |tx| {
+                storage::rollback_owned(tx, attempt, captured).await
+            })
+            .await
+        {
+            Err(storage::PlacementError::PaneMoved) if retry => continue,
+            Err(storage::PlacementError::PaneMoved) => return Ok(None),
+            result => {
+                let removal = result?;
+                if removal.is_some() {
+                    settle_claims(owner, attempt)?;
+                }
+                return Ok(removal);
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
