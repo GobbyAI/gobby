@@ -1,5 +1,5 @@
-//! Global secret writes inside a caller's transaction: `SecretStore.set`, `.delete` and
-//! `.find_persisted_secret_references`.
+//! Global and project-scoped secret writes inside a caller's transaction:
+//! `SecretStore.set`, `.get`, `.delete` and `.find_persisted_secret_references`.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -10,6 +10,15 @@ use uuid::Uuid;
 
 use crate::pystr::{lower, strip};
 use crate::secrets::{SecretError, SecretStore};
+
+/// The encrypted value of `$1` for the nullable project `$2`: the project's own row
+/// first, else the global row. A null `$2` matches the global row alone.
+pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value FROM secrets \
+     WHERE name = $1 \
+       AND project_id IN (COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid), \
+                          '00000000-0000-0000-0000-000000000002'::uuid) \
+     ORDER BY project_id = '00000000-0000-0000-0000-000000000002'::uuid \
+     LIMIT 1";
 
 /// Sorted, as the refusal and the secret list give them.
 pub(crate) const CATEGORIES: [&str; 5] = ["general", "integration", "llm", "mcp_server", "memory"];
@@ -53,12 +62,19 @@ pub async fn get(
     store: &SecretStore,
     name: &str,
 ) -> Result<Option<String>, SecretWriteError> {
+    get_scoped(tx, store, name, None).await
+}
+
+/// The plaintext of `name` for `project_id`, as `tx` sees it: the project's own secret,
+/// else the global one. `None` reads the global secret alone.
+pub async fn get_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<Option<String>, SecretWriteError> {
     let row = tx
-        .query_opt(
-            "SELECT encrypted_value FROM secrets \
-             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
-            &[&normalize_secret_name(name)],
-        )
+        .query_opt(SCOPED_READ, &[&normalize_secret_name(name), &project_id])
         .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -77,6 +93,20 @@ pub async fn set(
     category: &str,
     description: Option<&str>,
 ) -> Result<(), SecretWriteError> {
+    set_scoped(tx, store, name, plaintext, category, description, None).await
+}
+
+/// Encrypts and upserts `name` in exactly `project_id`'s scope, the global one for
+/// `None`. On a hub with no key material, `tx` creates that too.
+pub async fn set_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    description: Option<&str>,
+    project_id: Option<Uuid>,
+) -> Result<(), SecretWriteError> {
     if !CATEGORIES.contains(&category) {
         return Err(SecretWriteError::Invalid(format!(
             "Invalid category '{category}'. Must be one of: ['{}']",
@@ -88,65 +118,35 @@ pub async fn set(
     tx.execute(
         "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id) \
          VALUES (gen_random_uuid(), $1, $2, $3, $4, \
-                 '00000000-0000-0000-0000-000000000002'::uuid) \
+                 COALESCE($5::uuid, '00000000-0000-0000-0000-000000000002'::uuid)) \
          ON CONFLICT (name, project_id) DO UPDATE SET \
              encrypted_value = EXCLUDED.encrypted_value, \
              category = EXCLUDED.category, \
              description = EXCLUDED.description, \
              updated_at = EXCLUDED.updated_at",
-        &[&name, &encrypted, &category, &description],
+        &[&name, &encrypted, &category, &description, &project_id],
     )
     .await?;
     Ok(())
 }
 
-/// The plaintext of `name` for `project_id`. Red stub: reads the global secret only.
-pub async fn get_scoped(
-    tx: &Transaction<'_>,
-    store: &SecretStore,
-    name: &str,
-    _project_id: Option<Uuid>,
-) -> Result<Option<String>, SecretWriteError> {
-    get(tx, store, name).await
+/// Deletes the global secret `name`, and says whether there was one.
+pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, SecretWriteError> {
+    delete_scoped(tx, name, None).await
 }
 
-/// Upserts `name` in `project_id`'s scope. Red stub: writes the global scope only.
-pub async fn set_scoped(
-    tx: &Transaction<'_>,
-    store: &SecretStore,
-    name: &str,
-    plaintext: &str,
-    category: &str,
-    description: Option<&str>,
-    project_id: Option<Uuid>,
-) -> Result<(), SecretWriteError> {
-    if project_id.is_some() {
-        return Err(SecretWriteError::Invalid(
-            "Project-scoped secrets cannot be written yet".to_string(),
-        ));
-    }
-    set(tx, store, name, plaintext, category, description).await
-}
-
-/// Deletes `name` in exactly `project_id`'s scope. Red stub: deletes the global scope only.
+/// Deletes `name` in exactly `project_id`'s scope, the global one for `None`, and says
+/// whether there was one there.
 pub async fn delete_scoped(
     tx: &Transaction<'_>,
     name: &str,
     project_id: Option<Uuid>,
 ) -> Result<bool, SecretWriteError> {
-    if project_id.is_some() {
-        return Ok(false);
-    }
-    delete_global(tx, name).await
-}
-
-/// Deletes the global secret `name`, and says whether there was one.
-pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, SecretWriteError> {
     let deleted = tx
         .execute(
-            "DELETE FROM secrets \
-             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
-            &[&normalize_secret_name(name)],
+            "DELETE FROM secrets WHERE name = $1 \
+             AND project_id = COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid)",
+            &[&normalize_secret_name(name), &project_id],
         )
         .await?;
     Ok(deleted > 0)

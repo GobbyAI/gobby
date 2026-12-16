@@ -160,23 +160,24 @@ impl SecretStore {
     }
 
     pub async fn secret(&self, name: &str) -> Result<Option<String>, SecretError> {
-        let Some(encrypted) = self.encrypted_value(&name.trim().to_lowercase()).await? else {
+        self.secret_scoped(name, None).await
+    }
+
+    /// The secret `name` of `project_id`: the project's own secret, else the global one.
+    /// `None` reads the global secret alone.
+    pub async fn secret_scoped(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Option<String>, SecretError> {
+        let name = name.trim().to_lowercase();
+        let Some(encrypted) = self.encrypted_value(&name, project_id).await? else {
             return Ok(None);
         };
         self.stored_envelope().await?.decrypt(&encrypted).map(Some)
     }
 
-    /// The secret `name` of `project_id`. Red stub: reads the global secret only.
-    pub async fn secret_scoped(
-        &self,
-        name: &str,
-        _project_id: Option<Uuid>,
-    ) -> Result<Option<String>, SecretError> {
-        self.secret(name).await
-    }
-
     /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
-    /// Only the global scope is written yet: a project's secret is refused.
     pub async fn set_in(
         &self,
         name: &str,
@@ -185,14 +186,10 @@ impl SecretStore {
         description: Option<&str>,
         project_id: Option<Uuid>,
     ) -> Result<(), SecretWriteError> {
-        if project_id.is_some() {
-            return Err(SecretWriteError::Invalid(
-                "Project-scoped secrets cannot be written yet".to_string(),
-            ));
-        }
         self.pool
             .transaction(None, async |tx| {
-                secret_write::set(tx, self, name, value, category, description).await
+                secret_write::set_scoped(tx, self, name, value, category, description, project_id)
+                    .await
             })
             .await
     }
@@ -294,14 +291,14 @@ impl SecretStore {
         Envelope::new(&self.unwrap_dek(material).await?)
     }
 
-    async fn encrypted_value(&self, name: &str) -> Result<Option<String>, SecretError> {
+    async fn encrypted_value(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Option<String>, SecretError> {
         let client = self.pool.get().await.map_err(database)?;
         let row = client
-            .query_opt(
-                "SELECT encrypted_value FROM secrets \
-                 WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
-                &[&name],
-            )
+            .query_opt(secret_write::SCOPED_READ, &[&name, &project_id])
             .await
             .map_err(database)?;
         row.map(|row| row.try_get(0).map_err(database)).transpose()
