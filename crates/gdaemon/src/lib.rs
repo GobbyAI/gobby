@@ -40,6 +40,7 @@ mod hook_spool;
 pub mod hook_startup_registration;
 pub mod hook_summary;
 pub mod hook_webhooks;
+pub mod hub_launch;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
