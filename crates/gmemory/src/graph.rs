@@ -612,6 +612,15 @@ pub async fn maintenance_tool_fixture(
     maintenance::fixture_tool(context, tool, arguments).await
 }
 
+/// Observe an admitted project reindex result without changing the global tool dispatch.
+#[doc(hidden)]
+pub async fn project_reindex_tool_fixture(
+    context: &gobby_core::family::FamilyContext,
+    project: uuid::Uuid,
+) -> Option<serde_json::Value> {
+    maintenance::fixture_project_reindex(context, project).await
+}
+
 /// Invoke a graph read tool against an isolated fixture context before gateway registration.
 #[doc(hidden)]
 pub async fn read_tool_fixture(

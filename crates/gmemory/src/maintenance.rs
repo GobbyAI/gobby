@@ -437,9 +437,33 @@ pub(super) async fn fixture_tool(
             })
         }
         "reindex_embeddings" => Some(service.reindex(None).await),
+        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture().await),
         "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
         "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
         _ => None,
+    }
+}
+
+pub(super) async fn fixture_project_reindex(
+    context: &FamilyContext,
+    project: Uuid,
+) -> Option<Value> {
+    Some(Maintenance::new(context)?.reindex(Some(project)).await)
+}
+
+impl Maintenance {
+    async fn rebuild_graph_fixture(self: &Arc<Self>) -> Value {
+        let result = match self.prepare_graph().await {
+            Ok(Some(run)) => self.run_graph(run, None, None).await,
+            Ok(None) => {
+                return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+            }
+            Err(_) => return json!({"success": false, "error": "Knowledge graph rebuild failed"}),
+        };
+        match result {
+            Ok(report) => json!({"success": true, "result": report}),
+            Err(_) => json!({"success": false, "error": "Knowledge graph rebuild failed"}),
+        }
     }
 }
 
