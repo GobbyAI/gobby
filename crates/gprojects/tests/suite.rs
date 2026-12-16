@@ -48,3 +48,6 @@ mod project_recovery;
 mod project_updates;
 #[path = "user_document.rs"]
 mod user_document;
+#[cfg(unix)]
+#[path = "verification_refresh.rs"]
+mod verification_refresh;
