@@ -328,10 +328,10 @@ pub fn recovery_marker_digest(
     use sha2::{Digest as _, Sha256};
 
     let marker = classify_bytes(bytes)?;
-    if let Some(id) = marker.get("id") {
-        if id.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(project) {
-            return Err(MetadataRefusal::RecoveryInvalid);
-        }
+    if let Some(id) = marker.get("id")
+        && id.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(project)
+    {
+        return Err(MetadataRefusal::RecoveryInvalid);
     }
     Ok(Sha256::digest(bytes).into())
 }
