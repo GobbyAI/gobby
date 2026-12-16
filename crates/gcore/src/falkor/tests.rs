@@ -227,6 +227,27 @@ fn compact_response_returns_server_errors() {
 }
 
 #[test]
+fn compact_response_decodes_float_vectors() {
+    let rows = parse_compact_response(RedisValue::Array(vec![
+        header(&["embedding"]),
+        RedisValue::Array(vec![RedisValue::Array(vec![typed(
+            12,
+            RedisValue::Array(vec![
+                RedisValue::BulkString(b"0.12345679104328156".to_vec()),
+                RedisValue::Double(-0.25),
+                RedisValue::BulkString(b"inf".to_vec()),
+            ]),
+        )])]),
+        stats(),
+    ]))
+    .expect("parse compact vector reply");
+    assert_eq!(
+        rows[0]["embedding"],
+        serde_json::json!([f64::from(0.123_456_79_f32), -0.25, null])
+    );
+}
+
+#[test]
 fn compact_response_returns_diagnostics_for_unsupported_markers() {
     let rows = parse_compact_response(RedisValue::Array(vec![
         header(&["node"]),
