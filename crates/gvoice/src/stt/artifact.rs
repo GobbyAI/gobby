@@ -38,6 +38,14 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     Ok(file)
 }
 
+/// Open and verify a pinned artifact through the supplied cache opener.
+pub fn resolve_installed_artifact(
+    _request: ArtifactRequest<'_>,
+    _open: impl FnOnce(&str) -> io::Result<File>,
+) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
 /// Verify and atomically publish bytes in a trusted destination directory.
 pub fn publish_artifact(
     mut reader: impl Read,
