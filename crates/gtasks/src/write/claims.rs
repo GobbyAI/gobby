@@ -3,8 +3,11 @@
 //! Claims with unadopted edits are refused until the shared edit-ledger contract (S8)
 //! can adopt them (src/gobby/workflows/task_claim_state.py:802-848).
 
-use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
-use gobby_core::session_variables::{SessionVariableTransfer, mutate_in};
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
+use gobby_core::session_variables::{
+    SessionVariableError, SessionVariableTransfer, load_defaults, mutate_in,
+};
+use gobby_templates::read_enabled_agent_definition_fenced;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -522,47 +525,239 @@ fn claimed_tasks(variables: &Map<String, Value>) -> Map<String, Value> {
 
 /// Record discovery with the project and any task-bound delegation checked under row locks.
 /// A discovery link supplies no claim authority and leaves the owner untouched.
-pub(crate) async fn link_discovered_task(
+pub(crate) struct TaskSessionLink<'a> {
+    pub project_id: Uuid,
+    pub task_id: Uuid,
+    pub caller: Uuid,
+    /// `None` when the session reference did not resolve; refused after the claim check.
+    pub target: Option<Uuid>,
+    pub action: &'a str,
+    pub current_machine: Uuid,
+}
+
+pub(crate) enum LinkOutcome {
+    Linked,
+    InvalidTarget,
+    TargetConflict { target: Uuid },
+    ClaimConflict { owner: Uuid, seq: Option<i32> },
+}
+
+// The storage action set is broader than the examples in the public tool schema.
+const SESSION_LINK_ACTIONS: &[&str] = &[
+    "worked_on",
+    "discovered",
+    "mentioned",
+    "closed",
+    "created",
+    "claimed",
+    "escalated",
+    "needs_review",
+    "review_approved",
+    "reopened",
+    "de_escalated",
+    "review_rejected",
+    "plan_enhanced",
+    "reviewing",
+];
+
+/// Why a link transaction rolled back.
+enum LinkRefusal {
+    Write(WriteError),
+    /// Another session holds the claim and the caller has no grant to override it. The
+    /// transaction rolls back first, so a fenced read PostgreSQL aborted is never committed.
+    Claim {
+        owner: Uuid,
+        seq: Option<i32>,
+    },
+}
+
+impl From<WriteError> for LinkRefusal {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl From<TransactionError> for LinkRefusal {
+    fn from(error: TransactionError) -> Self {
+        Self::Write(error.into())
+    }
+}
+
+/// Link in Python's refusal order (`_session.py:105-151`): the task, the claim, the target
+/// session, its delegation, then the action.
+pub(crate) async fn link_task(
     pool: &Pool,
-    project_id: Uuid,
+    link: &TaskSessionLink<'_>,
+) -> Result<LinkOutcome, WriteError> {
+    match pool
+        .transaction(None, async |tx| link_in_scope(tx, link).await)
+        .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(LinkRefusal::Claim { owner, seq }) => Ok(LinkOutcome::ClaimConflict { owner, seq }),
+        Err(LinkRefusal::Write(error)) => Err(error),
+    }
+}
+
+/// Whether the caller is a local root session whose installed definition grants
+/// `manage_task_claims`. The definition is read fenced, so a revocation in flight answers Busy
+/// and the grant stays held until the link commits. Every failure denies.
+async fn holds_claim_grant(tx: &Transaction<'_>, link: &TaskSessionLink<'_>) -> bool {
+    let Some(role) = local_claim_role(tx, link).await.ok().flatten() else {
+        return false;
+    };
+    read_enabled_agent_definition_fenced(tx, &role, Some(link.project_id))
+        .await
+        .is_ok_and(|definition| {
+            definition.is_some_and(|definition| definition.body.holds("manage_task_claims"))
+        })
+}
+
+/// The role a local root caller's grant rests on, held until the link's transaction ends. An
+/// existing variable row is held FOR SHARE by the statement that reads the role; with no row,
+/// the table is held against a first insert; an inherited role is read with the defaults held.
+/// Every lock is NOWAIT, so a change in flight fails the read and the grant is denied.
+async fn local_claim_role(
+    tx: &Transaction<'_>,
+    link: &TaskSessionLink<'_>,
+) -> Result<Option<String>, SessionVariableError> {
+    if tx
+        .query_opt(
+            "SELECT 1 FROM sessions
+             WHERE id = $1 AND project_id = $2 AND machine_id = $3
+               AND agent_run_id IS NULL AND COALESCE(agent_depth, 0) = 0",
+            &[&link.caller, &link.project_id, &link.current_machine],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut stored = stored_role(tx, link.caller).await?;
+    if stored.is_none() {
+        tx.execute("LOCK TABLE session_variables IN SHARE MODE NOWAIT", &[])
+            .await?;
+        // A row committed before the lock is read, and held, now.
+        stored = stored_role(tx, link.caller).await?;
+    }
+    let role = match stored.flatten() {
+        Some(role) => Some(role),
+        None => {
+            tx.execute(
+                "LOCK TABLE session_variable_defaults IN SHARE MODE NOWAIT",
+                &[],
+            )
+            .await?;
+            load_defaults(tx, link.caller).await?.remove("_agent_type")
+        }
+    };
+    Ok(match role {
+        Some(Value::String(role)) if !role.is_empty() => Some(role),
+        _ => None,
+    })
+}
+
+/// The session's stored `_agent_type`, its row held FOR SHARE NOWAIT: `None` with no row,
+/// `Some(None)` when the row holds no role.
+async fn stored_role(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<Option<Value>>, TransactionError> {
+    Ok(tx
+        .query_opt(
+            "SELECT variables -> '_agent_type' FROM session_variables
+             WHERE session_id = $1 FOR SHARE NOWAIT",
+            &[&session_id],
+        )
+        .await?
+        .map(|row| row.get(0)))
+}
+
+async fn link_in_scope(
+    tx: &Transaction<'_>,
+    link: &TaskSessionLink<'_>,
+) -> Result<LinkOutcome, LinkRefusal> {
+    let Some(task) = tx
+        .query_opt(
+            "SELECT claimed_by_session_id, seq_num FROM tasks
+             WHERE id = $1 AND project_id = $2 FOR SHARE",
+            &[&link.task_id, &link.project_id],
+        )
+        .await?
+    else {
+        return Err(WriteError::NotFound(link.task_id.to_string()).into());
+    };
+    let reviewing = link.action == "reviewing";
+    // Lock in UUID order so reciprocal cross-session requests use the same order.
+    // Reviews take the exclusive lock up front, including when caller equals target.
+    // An unresolved target locks the caller alone.
+    let lock_sessions = if reviewing {
+        "SELECT id FROM sessions WHERE project_id = $1 AND id IN ($2, $3) ORDER BY id FOR UPDATE"
+    } else {
+        "SELECT id FROM sessions WHERE project_id = $1 AND id IN ($2, $3) ORDER BY id FOR SHARE"
+    };
+    let peer = link.target.unwrap_or(link.caller);
+    let sessions = tx
+        .query(lock_sessions, &[&link.project_id, &link.caller, &peer])
+        .await?;
+    let owner: Option<Uuid> = task.get(0);
+    if !matches!(link.action, "discovered" | "reviewing")
+        && let Some(owner) = owner.filter(|owner| *owner != link.caller)
+        && !has_link_delegation(tx, link.task_id, link.caller, owner).await?
+        && !holds_claim_grant(tx, link).await
+    {
+        return Err(LinkRefusal::Claim {
+            owner,
+            seq: task.get(1),
+        });
+    }
+    // A session missing from the project is refused after the claim check, as Python refuses it.
+    let expected_sessions = if peer == link.caller { 1 } else { 2 };
+    if sessions.len() != expected_sessions {
+        return Err(WriteError::NotFound(link.task_id.to_string()).into());
+    }
+    let Some(target) = link.target else {
+        return Ok(LinkOutcome::InvalidTarget);
+    };
+    if link.caller != target && !has_link_delegation(tx, link.task_id, link.caller, target).await? {
+        return Ok(LinkOutcome::TargetConflict { target });
+    }
+    if !SESSION_LINK_ACTIONS.contains(&link.action) {
+        let allowed = SESSION_LINK_ACTIONS.join("', '");
+        return Err(WriteError::Invalid(format!(
+            "Invalid action '{}'. Must be one of {{'{allowed}'}}",
+            link.action
+        ))
+        .into());
+    }
+    if reviewing {
+        tx.execute(
+            "DELETE FROM session_tasks WHERE session_id = $1 AND action = 'reviewing'",
+            &[&target],
+        )
+        .await?;
+    }
+    insert_session_task(tx, target, link.task_id, link.action).await?;
+    Ok(LinkOutcome::Linked)
+}
+
+async fn has_link_delegation(
+    tx: &Transaction<'_>,
     task_id: Uuid,
     caller: Uuid,
-    target: Uuid,
+    peer: Uuid,
 ) -> Result<bool, WriteError> {
-    pool.transaction(None, async |tx| {
-        if tx
-            .query_opt(
-                "SELECT 1 FROM tasks t
-                 JOIN sessions caller ON caller.project_id = t.project_id
-                 JOIN sessions target ON target.project_id = t.project_id
-                 WHERE t.id = $1 AND t.project_id = $2 AND caller.id = $3 AND target.id = $4
-                 FOR SHARE OF t, caller, target",
-                &[&task_id, &project_id, &caller, &target],
-            )
-            .await?
-            .is_none()
-        {
-            return Err(WriteError::NotFound(task_id.to_string()));
-        }
-        if caller != target
-            && tx
-                .query_opt(
-                    "SELECT 1 FROM agent_runs WHERE task_id = $1
-                       AND status IN ('pending', 'running')
-                       AND ((parent_session_id = $2 AND child_session_id = $3)
-                         OR (parent_session_id = $3 AND child_session_id = $2))
-                     ORDER BY created_at DESC LIMIT 1 FOR SHARE",
-                    &[&task_id, &caller, &target],
-                )
-                .await?
-                .is_none()
-        {
-            return Ok(false);
-        }
-        insert_session_task(tx, target, task_id, "discovered").await?;
-        Ok(true)
-    })
-    .await
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM agent_runs WHERE task_id = $1
+               AND status IN ('pending', 'running')
+               AND ((parent_session_id = $2 AND child_session_id = $3)
+                 OR (parent_session_id = $3 AND child_session_id = $2))
+             ORDER BY created_at DESC LIMIT 1 FOR SHARE",
+            &[&task_id, &caller, &peer],
+        )
+        .await?
+        .is_some())
 }
 
 async fn insert_session_task(
