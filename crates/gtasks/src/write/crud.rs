@@ -3,6 +3,7 @@
 //! src/gobby/storage/tasks/_lifecycle.py:403-554).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -10,9 +11,58 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use tokio_postgres::types::ToSql;
 
 use super::{WriteError, column};
+use crate::close::CloseRefusal;
+use crate::closure::ClosureEvaluator;
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
 const MAX_DEPTH: i32 = 100;
+
+/// A failure of the primary write or of the walk after the write committed.
+#[derive(Debug)]
+pub enum WriteWithCloseError {
+    Write(WriteError),
+    AfterCommit(CloseRefusal),
+}
+
+impl fmt::Display for WriteWithCloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => error.fmt(f),
+            Self::AfterCommit(error) => write!(f, "ancestor close failed after commit: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for WriteWithCloseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Write(error) => Some(error),
+            Self::AfterCommit(error) => Some(error),
+        }
+    }
+}
+
+pub async fn update_task_with_close(
+    pool: &Pool,
+    task_id: &str,
+    patch: &TaskPatch,
+    _evaluator: &dyn ClosureEvaluator,
+) -> Result<Updated, WriteWithCloseError> {
+    update_task(pool, task_id, patch)
+        .await
+        .map_err(WriteWithCloseError::Write)
+}
+
+pub async fn delete_task_with_close(
+    pool: &Pool,
+    task_id: &str,
+    mode: DeleteMode,
+    _evaluator: &dyn ClosureEvaluator,
+) -> Result<Deleted, WriteWithCloseError> {
+    delete_task(pool, task_id, mode)
+        .await
+        .map_err(WriteWithCloseError::Write)
+}
 
 /// A typed partial update. `None` leaves a column alone; `Some(None)` writes
 /// NULL where the column allows it. Wire presence is the shared S10 rule's and is
