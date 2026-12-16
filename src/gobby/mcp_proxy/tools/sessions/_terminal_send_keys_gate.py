@@ -46,6 +46,7 @@ _VERSIONED_BUILDS = {
     "claude": re.compile(r"\d+(?:\.\d+)+"),
     "grok": re.compile(r"grok-\d+(?:\.\d+)+-[a-z0-9_]+-[a-z0-9_]+"),
 }
+_CLAUDE_BUNDLE = re.compile(r"\d+(?:\.\d+)+@[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+")
 _CREDENTIAL_PROMPT = re.compile(
     r"\b(password|passphrase|passcode|pin|api[ _-]?key|token|secret|otp)\b[^\n]*:\s*$",
     re.IGNORECASE,
@@ -131,6 +132,45 @@ class _Seat:
         return pid, read[1]
 
 
+def _claude_bundles(build: Path) -> Path | None:
+    if len(build.parts) < 7 or build.parts[-4:] != ("claude.app", "Contents", "MacOS", "claude"):
+        return None
+    bundle = build.parents[3]
+    bundles = bundle.parent
+    if (
+        bundles.name == "bundles"
+        and bundles.parent.name == "versions"
+        and _CLAUDE_BUNDLE.fullmatch(bundle.name) is not None
+    ):
+        return bundles
+    return None
+
+
+def _claude_version_link(versions: Path, installed: Path) -> bool:
+    """Verify the PATH launcher reaches this build through a version link in ``versions``."""
+    located = shutil.which("claude")
+    if located is None or not (path := Path(located)).is_absolute():
+        return False
+    visited: set[Path] = set()
+    through_version = False
+    try:
+        while True:
+            path = path.parent.resolve(strict=True) / path.name
+            if path == installed:
+                return through_version
+            if path in visited:
+                return False
+            visited.add(path)
+            target = path.readlink()
+            through_version |= (
+                path.parent == versions
+                and _VERSIONED_BUILDS["claude"].fullmatch(path.name) is not None
+            )
+            path = path.parent / target
+    except (OSError, RuntimeError):
+        return False
+
+
 def _agent_cli(executable: str) -> str | None:
     """The agent CLI a foreground executable is an installed build of, or None.
 
@@ -141,6 +181,8 @@ def _agent_cli(executable: str) -> str | None:
     running session keeps its build across an update, so a version-named sibling in the
     installed build's own directory counts too. Planting one there grants nothing: whoever
     can write that directory can already replace the installed build itself.
+    Claude bundles also share the installed bundle's root. A legacy Claude build beside a
+    version link counts only when the PATH launcher still follows that link to the installed build.
     """
     running = _on_disk(executable)
     if running is None:
@@ -158,6 +200,15 @@ def _agent_cli(executable: str) -> str | None:
             and build.fullmatch(running.name) is not None
         ):
             return cli
+        if cli == "claude" and (bundles := _claude_bundles(installed)) is not None:
+            if _claude_bundles(running) == bundles:
+                return cli
+            if (
+                running.parent == bundles.parent
+                and _VERSIONED_BUILDS["claude"].fullmatch(running.name) is not None
+                and _claude_version_link(running.parent, installed)
+            ):
+                return cli
     return None
 
 

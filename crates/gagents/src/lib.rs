@@ -42,6 +42,7 @@ pub mod runs;
 pub mod session_port;
 pub mod session_start_activation;
 pub mod sessions_read;
+pub mod spawn_capability_facts;
 pub mod spawn_capability_recollect;
 pub mod spawn_eligibility;
 pub mod spawn_evaluation;

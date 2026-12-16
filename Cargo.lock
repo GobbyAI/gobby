@@ -2622,6 +2622,7 @@ dependencies = [
  "axum",
  "chrono",
  "form_urlencoded",
+ "gobby-ai",
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
@@ -2695,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.159"
+version = "0.1.160"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2726,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.136"
+version = "1.9.137"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2849,6 +2850,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "rustix",
  "schemars",
  "scrypt",
  "serde",
@@ -2898,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.188"
+version = "0.4.189"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2973,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.99"
+version = "0.9.100"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3017,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "anyhow",
  "clap",
@@ -3099,6 +3101,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-test-support",
+ "gobby-workflows",
  "hyper-util",
  "log",
  "md-5",
@@ -3290,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "base64 0.22.1",
  "bincode",

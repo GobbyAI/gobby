@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::attention::{AttentionRoster, AttentionState, AttentionStore, RosterEntry, RosterScope};
+use crate::host::AttentionHost;
+
+mod updates;
+use updates::{AttentionUpdates, UpdateRoute};
 
 const ROSTER_PATH: &str = "/api/attention/roster";
 const ROSTER_CLAIM: RouteClaim = RouteClaim {
@@ -30,12 +34,18 @@ const ROSTER_CLAIM: RouteClaim = RouteClaim {
     peer: PeerRule::Any,
     kind: Kind::Any,
 };
-const CLAIMS: &[RouteClaim] = &[ROSTER_CLAIM];
+const CLAIMS: &[RouteClaim] = &[
+    ROSTER_CLAIM,
+    UpdateRoute::Metadata.claim(),
+    UpdateRoute::Seen.claim(),
+    UpdateRoute::Respond.claim(),
+];
 
 /// The dormant attention family uses the shared store and front-door admission.
 pub struct AttentionFamily {
     store: Option<Arc<AttentionStore>>,
     terminal_lease: Option<Arc<TerminalLease>>,
+    updates: AttentionUpdates,
 }
 
 impl AttentionFamily {
@@ -43,12 +53,19 @@ impl AttentionFamily {
         Self {
             store,
             terminal_lease: None,
+            updates: AttentionUpdates::default(),
         }
     }
 
     /// Project attach details through the installed terminal inventory when available.
     pub fn with_terminal_lease(mut self, lease: Arc<TerminalLease>) -> Self {
         self.terminal_lease = Some(lease);
+        self
+    }
+
+    /// Supply terminal effects for native attention responses.
+    pub fn with_attention_host(mut self, host: Arc<dyn AttentionHost>) -> Self {
+        self.updates.host = Some(host);
         self
     }
 
@@ -120,7 +137,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false)
+        CLAIMS
+            .iter()
+            .any(|claim| claim.matches(&parts.method, parts.uri.path(), false))
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -137,6 +156,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
             let (parts, body) = request.into_parts();
             if ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false) {
                 Err(self.roster_response(&parts).await)
+            } else if let Some((route, entry)) = UpdateRoute::matched(&parts) {
+                Err(self
+                    .updates
+                    .serve(self.store.as_ref(), route, entry, &parts, body)
+                    .await)
             } else {
                 Ok(Request::from_parts(parts, body))
             }
