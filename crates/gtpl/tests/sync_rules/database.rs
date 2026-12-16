@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_templates::sync::rules::{
     DispositionReport, RuleFile, RuleScan, migrate_rule_delivery_dispositions, sync_bundled_rules,
+    sync_bundled_rules_with_extractor,
 };
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -599,6 +601,41 @@ fn rule_sync_checks_integer_range_at_publication() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "synth-valid-priority");
     assert_eq!(rows[0]["priority"], 1000);
+}
+
+#[test]
+fn rule_sync_passes_body_text_to_the_injected_extractor() {
+    static SAW_RULE_TEXT: AtomicBool = AtomicBool::new(false);
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let fixture = Fixture::new(&db);
+    let files = [RuleFile {
+        relative_path: Path::new("extractor.yaml"),
+        text: "rules:\n  synth-extractor:\n    event: before_tool\n    effect: {type: block, reason: synthetic extractor input}\n",
+        project_id: None,
+    }];
+    let report = fixture.runtime.block_on(sync_bundled_rules_with_extractor(
+        &fixture.pool,
+        RuleScan {
+            files: &files,
+            tag: "gobby",
+            project_id: None,
+            authoritative: true,
+        },
+        |text| {
+            if text == "synthetic extractor input" {
+                SAW_RULE_TEXT.store(true, Ordering::Relaxed);
+            }
+            Vec::new()
+        },
+    ));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.synced, 1);
+    assert!(
+        SAW_RULE_TEXT.load(Ordering::Relaxed),
+        "publication should pass the normalized rule body to the injected extractor"
+    );
 }
 
 #[test]
