@@ -4,6 +4,7 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
 pub mod agent_workspace_maintenance;
