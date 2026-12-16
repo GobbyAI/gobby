@@ -26,6 +26,257 @@ const ATTEMPT: PlacementAttempt = PlacementAttempt {
     attempt_id: Uuid::from_u128(8),
 };
 
+fn lifecycle<'a>(
+    fixture: &'a Fixture,
+    locks: &'a Registry,
+    owner: &'a SpawnOccupancy,
+) -> PlacementLifecycle<'a> {
+    PlacementLifecycle {
+        pool: &fixture.pool,
+        locks,
+        owner,
+        machine_id: MACHINE,
+        project_id: PROJECT,
+        spawn_budget: Duration::from_secs(30),
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_refuses_foreign_scope_before_dispatch_or_reservation() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let lifecycle = lifecycle(&fixture, &locks, &owner);
+    for terminal in [
+        Terminal {
+            machine_id: Uuid::from_u128(31),
+            ..pending()
+        },
+        Terminal {
+            project_id: Uuid::from_u128(32),
+            ..pending()
+        },
+    ] {
+        let result = lifecycle
+            .spawn(
+                ATTEMPT,
+                &terminal,
+                async |_| anyhow::bail!("foreign scope must not reserve a pane"),
+                async |_| panic!("foreign scope must not dispatch host I/O"),
+            )
+            .await?;
+        assert!(
+            matches!(result, SpawnPlacement::Refused),
+            "foreign scope must be refused"
+        );
+        assert_eq!(pane_binding(&fixture.pool).await?, None);
+        assert_claim_state(&owner, false)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_adopts_same_scope_live_unheld_terminal_without_owned_claims() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let lifecycle = lifecycle(&fixture, &locks, &owner);
+    let terminal = Terminal {
+        state: State::Live,
+        locator: Some(json!({"host_terminal_id": "fixture-slot"})),
+        locator_key: Some("native:fixture-host:fixture-slot".to_owned()),
+        host_epoch: Some("fixture-host".to_owned()),
+        ..pending()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| repository::insert(tx, &terminal).await)
+        .await?;
+    let hold = claim(SpawnResource::Terminal(terminal.id));
+    owner.mark(hold)?;
+    assert!(
+        !lifecycle
+            .adopt(ATTEMPT.pane_id, terminal.id, insert_pane)
+            .await?
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, None);
+    assert!(owner.settle(hold)?);
+    assert!(
+        lifecycle
+            .adopt(ATTEMPT.pane_id, terminal.id, insert_pane)
+            .await?,
+        "same-scope live unheld terminal should be adopted"
+    );
+    let reader = Fixture::connect(&fixture.db)?;
+    assert_eq!(
+        pane_binding(&reader).await?,
+        Some((Some(terminal.id), false))
+    );
+    assert_eq!(read_attempt(&reader).await?, terminal);
+    assert_claim_state(&owner, false)?;
+    assert!(
+        !lifecycle
+            .adopt(Uuid::from_u128(33), terminal.id, async |_| {
+                anyhow::bail!("an already bound terminal must not reserve another pane")
+            })
+            .await?
+    );
+    Ok(())
+}
+
+async fn fixture_dispatch_outcome(pool: &Pool, terminal_id: Uuid, state: State) -> Terminal {
+    let client = pool.get().await.expect("get fixture connection");
+    client
+        .execute(
+            "UPDATE terminals SET state=$2, locator='{\"host_terminal_id\":\"fixture-slot\"}',
+             locator_key='native:fixture-host:fixture-slot',host_epoch='fixture-host'
+         WHERE id=$1",
+            &[&terminal_id, &state.as_str()],
+        )
+        .await
+        .expect("record fixture host outcome");
+    read_attempt(pool).await.expect("read durable host outcome")
+}
+
+#[tokio::test]
+async fn lifecycle_commits_reservation_before_dispatch_and_binds_before_releasing_claims()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let lifecycle = lifecycle(&fixture, &locks, &owner);
+    let reader = Fixture::connect(&fixture.db)?;
+    let result = lifecycle
+        .spawn(ATTEMPT, &pending(), insert_pane, async |durable| {
+            assert_eq!(
+                read_attempt(&reader)
+                    .await
+                    .expect("read committed pending row"),
+                *durable
+            );
+            assert_eq!(durable.state, State::Pending);
+            assert!(
+                durable
+                    .spawn_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("workspace:"))
+            );
+            assert_eq!(
+                pane_binding(&reader).await.expect("read committed pane"),
+                Some((None, true))
+            );
+            assert!(
+                owner
+                    .holds_all(&claims(ATTEMPT))
+                    .expect("read exact claims")
+            );
+            Ok(fixture_dispatch_outcome(&reader, durable.id, State::Live).await)
+        })
+        .await?;
+    assert!(
+        matches!(result, SpawnPlacement::Bound),
+        "confirmed live shell should bind"
+    );
+    assert_eq!(
+        pane_binding(&reader).await?,
+        Some((Some(ATTEMPT.terminal_id), true))
+    );
+    assert_claim_state(&owner, false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_rolls_back_proven_exit_and_retains_cancelled_dispatch_claims() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let placement = lifecycle(&fixture, &locks, &owner);
+    let reader = Fixture::connect(&fixture.db)?;
+    let result = placement
+        .spawn(ATTEMPT, &pending(), insert_pane, async |durable| {
+            Ok(fixture_dispatch_outcome(&reader, durable.id, State::Exited).await)
+        })
+        .await?;
+    let SpawnPlacement::RolledBack(removal) = result else {
+        anyhow::bail!("a durable exit should return the committed rollback delta");
+    };
+    assert_eq!(removal.workspace_id, WORKSPACE);
+    assert_eq!(
+        removal.change["removed_panes"][0]["id"],
+        json!(ATTEMPT.pane_id)
+    );
+    assert_eq!(pane_binding(&reader).await?, None);
+    assert_claim_state(&owner, false)?;
+
+    let unknown_fixture = Fixture::new().await?;
+    let unknown_owner = ready_owner()?;
+    let placement = lifecycle(&unknown_fixture, &locks, &unknown_owner);
+    let result = placement
+        .spawn(ATTEMPT, &pending(), insert_pane, async |_| Err(Uncertain))
+        .await?;
+    assert!(matches!(result, SpawnPlacement::Retained));
+    assert_eq!(
+        pane_binding(&unknown_fixture.pool).await?,
+        Some((None, true))
+    );
+    assert_eq!(
+        read_attempt(&unknown_fixture.pool).await?.state,
+        State::Pending
+    );
+    assert!(unknown_owner.holds_all(&claims(ATTEMPT))?);
+
+    let timed_out_fixture = Fixture::new().await?;
+    let timed_out_owner = ready_owner()?;
+    let placement = PlacementLifecycle {
+        spawn_budget: Duration::from_millis(10),
+        ..lifecycle(&timed_out_fixture, &locks, &timed_out_owner)
+    };
+    let dispatch_started = Cell::new(false);
+    let result = placement
+        .spawn(ATTEMPT, &pending(), insert_pane, async |_| {
+            dispatch_started.set(true);
+            std::future::pending().await
+        })
+        .await?;
+    assert!(dispatch_started.get());
+    assert!(matches!(result, SpawnPlacement::Retained));
+    assert_eq!(
+        pane_binding(&timed_out_fixture.pool).await?,
+        Some((None, true))
+    );
+    assert_eq!(
+        read_attempt(&timed_out_fixture.pool).await?.state,
+        State::Pending
+    );
+    assert!(timed_out_owner.holds_all(&claims(ATTEMPT))?);
+
+    let cancelled_fixture = Fixture::new().await?;
+    let placement = lifecycle(&cancelled_fixture, &locks, &owner);
+    let received = tokio::sync::Notify::new();
+    let terminal = pending();
+    {
+        let run = placement.spawn(ATTEMPT, &terminal, insert_pane, async |_| {
+            received.notify_one();
+            std::future::pending().await
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            () = received.notified() => {},
+            _ = &mut run => panic!("dispatch completed without a host outcome"),
+        }
+    }
+    assert_eq!(
+        pane_binding(&cancelled_fixture.pool).await?,
+        Some((None, true))
+    );
+    assert_eq!(
+        read_attempt(&cancelled_fixture.pool).await?.state,
+        State::Pending
+    );
+    assert!(owner.holds_all(&claims(ATTEMPT))?);
+    Ok(())
+}
+
 struct Fixture {
     db: RunDatabase,
     pool: Pool,
