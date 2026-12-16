@@ -268,10 +268,16 @@ pub(crate) mod hub {
                 .pid_named(lease_name)
                 .await?
                 .context("the case's lease session is connected")?;
-            self.admin
+            let terminated: bool = self
+                .admin
                 .client
-                .query_one("SELECT pg_terminate_backend($1, 1000)", &[&pid])
-                .await?;
+                .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+                .await?
+                .try_get(0)?;
+            ensure!(
+                terminated,
+                "the lease session {pid} terminated within 5 seconds"
+            );
             Ok(pid)
         }
     }
@@ -544,11 +550,14 @@ mod on_hub {
                     Some(Arc::clone(&pause)),
                 );
                 tokio::pin!(gate);
-                let reached = tokio::select! {
-                    _ = pause.reached() => true,
-                    _ = &mut gate => false,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => false,
-                };
+                let reached = timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ = pause.reached() => true,
+                        _ = &mut gate => false,
+                    }
+                })
+                .await
+                .unwrap_or(false);
                 let seen = hub.prefixed().await?;
                 pause.resume();
                 if reached {
@@ -591,11 +600,14 @@ mod on_hub {
                     Some(Arc::clone(&pause)),
                 );
                 tokio::pin!(gate);
-                let reached = tokio::select! {
-                    _ = pause.reached() => true,
-                    _ = &mut gate => false,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => false,
-                };
+                let reached = timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ = pause.reached() => true,
+                        _ = &mut gate => false,
+                    }
+                })
+                .await
+                .unwrap_or(false);
                 let fence = hub.fence_holders(key).await?;
                 let held = hub.lease_holders().await?;
                 pause.resume();
