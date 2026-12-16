@@ -1,5 +1,7 @@
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
+#[path = "driver_hub/dirty_facts.rs"]
+mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
 #[path = "support/lifecycle_fixtures.rs"]

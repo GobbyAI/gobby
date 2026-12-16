@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -85,18 +85,49 @@ async fn fetch_chunks(
     }))
 }
 
+pub(super) async fn load_cached_whisper<T: Send + 'static>(
+    cache_path: PathBuf,
+    model: &PinnedArtifact,
+    vad: &PinnedArtifact,
+    limits: DownloadLimits,
+    load: impl FnOnce(File, File) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let deadline = artifact_deadline(limits)?;
+    let (model_name, vad_name) = (model.filename, vad.filename);
+    let (model, vad) = timeout_at(deadline, async {
+        let (model_file, vad_file) = tokio::task::spawn_blocking(move || {
+            let cache = hold_artifact_cache(&cache_path)?;
+            Ok::<_, io::Error>((
+                open_cache_artifact(&cache, model_name)?,
+                open_cache_artifact(&cache, vad_name)?,
+            ))
+        })
+        .await??;
+        let model_file = verify_file(model_file, model, limits.max_bytes, deadline).await?;
+        let vad_file = verify_file(vad_file, vad, limits.max_bytes, deadline).await?;
+        Ok::<_, io::Error>((model_file, vad_file))
+    })
+    .await
+    .map_err(|_| ErrorKind::TimedOut)??;
+    tokio::task::spawn_blocking(move || load(model, vad)).await?
+}
+
+fn artifact_deadline(limits: DownloadLimits) -> io::Result<Instant> {
+    if limits.max_bytes == 0 || limits.timeout.is_zero() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Instant::now()
+        .checked_add(limits.timeout)
+        .ok_or_else(|| ErrorKind::InvalidInput.into())
+}
+
 async fn resolve_artifact<S: Stream<Item = io::Result<Bytes>>>(
     cache: Arc<HeldFolder>,
     artifact: &PinnedArtifact,
     limits: DownloadLimits,
     fetch: impl AsyncFnOnce() -> io::Result<S>,
 ) -> io::Result<File> {
-    if limits.max_bytes == 0 || limits.timeout.is_zero() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let deadline = Instant::now()
-        .checked_add(limits.timeout)
-        .ok_or(ErrorKind::InvalidInput)?;
+    let deadline = artifact_deadline(limits)?;
     timeout_at(deadline, async {
         match open_cache_artifact(&cache, artifact.filename) {
             Ok(file) => return verify_file(file, artifact, limits.max_bytes, deadline).await,
