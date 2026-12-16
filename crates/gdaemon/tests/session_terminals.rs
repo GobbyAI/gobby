@@ -316,3 +316,99 @@ fn session_terminals_bind_a_terminal_session() -> anyhow::Result<()> {
     database.teardown()?;
     Ok(())
 }
+
+const PRIOR: Uuid = Uuid::from_u128(0x38691000_0000_4000_8000_000000000001);
+const REBOUND: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000001);
+const FIRST_BIND: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000002);
+const SAME_BIND: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000003);
+const REFUSED_BIND: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000004);
+const BYSTANDER: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000005);
+const WORKSPACE: Uuid = Uuid::from_u128(0x38693000_0000_4000_8000_000000000001);
+const TAB: Uuid = Uuid::from_u128(0x38693000_0000_4000_8000_000000000002);
+
+/// The pane over `terminal`, labelled with the terminal's name.
+fn pane_sql(reference: u8, terminal: Uuid, label: &str) -> String {
+    let pane = Uuid::from_u128(0x38694000_0000_4000_8000_000000000000 + u128::from(reference));
+    format!(
+        "INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label)
+         VALUES ('{pane}', '{TAB}', {reference}, '{terminal}', true, '{label}');"
+    )
+}
+
+fn labels(client: &mut postgres::Client) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    Ok(client
+        .query(
+            "SELECT terminal_id::text, label FROM workspace_panes ORDER BY ref",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// A bind that moves a terminal from the session it was last bound to clears that
+/// terminal's pane label in the bind's transaction, as Python's `bind_session` does
+/// (`storage/terminals.py:517-518`). A first bind, a rebind by the same session, a
+/// refused bind and another terminal's pane keep their labels.
+#[test]
+fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    let at = "2026-01-01 00:00:00+00";
+    client.batch_execute(&format!(
+        "{}{}{}{}{}{}{}
+         UPDATE terminals SET last_bound_session_id = '{PRIOR}'
+             WHERE id IN ('{REBOUND}', '{REFUSED_BIND}', '{BYSTANDER}');
+         UPDATE terminals SET last_bound_session_id = '{SESSION}' WHERE id = '{SAME_BIND}';
+         INSERT INTO workspaces (id, machine_id, ref, name)
+             VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'pane-labels');
+         INSERT INTO workspace_tabs (id, workspace_id, ref, project_id, position, layout)
+             VALUES ('{TAB}', '{WORKSPACE}', 0, '{HOME}', 0, '{{}}'::jsonb);
+         {}{}{}{}{}",
+        session_sql(SESSION, 1, "terminal", "active", &json!({})),
+        session_sql(PRIOR, 2, "terminal", "expired", &json!({})),
+        terminal_sql(REBOUND, HOME, "live", None, at),
+        terminal_sql(FIRST_BIND, HOME, "live", None, at),
+        terminal_sql(SAME_BIND, HOME, "live", None, at),
+        terminal_sql(REFUSED_BIND, AWAY, "live", None, at),
+        terminal_sql(BYSTANDER, HOME, "live", None, at),
+        pane_sql(0, REBOUND, "rebound"),
+        pane_sql(1, FIRST_BIND, "first"),
+        pane_sql(2, SAME_BIND, "same"),
+        pane_sql(3, REFUSED_BIND, "refused"),
+        pane_sql(4, BYSTANDER, "bystander"),
+    ))?;
+    let pool = pool(&database)?;
+    let terminals = SessionTerminals::new(Arc::clone(&pool));
+    let runtime = runtime()?;
+    for terminal in [REBOUND, FIRST_BIND, SAME_BIND, REFUSED_BIND] {
+        runtime.block_on(terminals.bind_session(&terminal.to_string(), SESSION, HOME));
+    }
+
+    assert_eq!(
+        bindings(&mut client, &[REBOUND, FIRST_BIND, SAME_BIND, REFUSED_BIND])?,
+        vec![
+            (REBOUND, Some(SESSION), Some(SESSION)),
+            (FIRST_BIND, Some(SESSION), Some(SESSION)),
+            (SAME_BIND, Some(SESSION), Some(SESSION)),
+            (REFUSED_BIND, None, Some(PRIOR)),
+        ],
+        "three binds land and the other project's row refuses"
+    );
+    assert_eq!(
+        labels(&mut client)?,
+        vec![
+            (REBOUND.to_string(), None),
+            (FIRST_BIND.to_string(), Some("first".to_owned())),
+            (SAME_BIND.to_string(), Some("same".to_owned())),
+            (REFUSED_BIND.to_string(), Some("refused".to_owned())),
+            (BYSTANDER.to_string(), Some("bystander".to_owned())),
+        ],
+        "only the rebound terminal's pane label is cleared"
+    );
+
+    drop(terminals);
+    drop(pool);
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}

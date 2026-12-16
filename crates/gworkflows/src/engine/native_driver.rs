@@ -156,6 +156,20 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// The fact reads and admitted project path for the after-tool ledger reconcile, lent only
+    /// when the driver loaded the session's variables (hooks.py:721). None skips it.
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        None
+    }
+
+    /// Reread the session's stored variables after a clean-ledger release.
+    fn reload_variables(
+        &mut self,
+        _session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
+    }
+
     /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
@@ -186,14 +200,25 @@ pub trait DriverLifecycle: Send + Sync {
     fn enforces_tools(&self) -> bool {
         false
     }
+
+    /// The declared name of the skill a claimed task needing TDD adds, from the lifecycle's
+    /// observer reads; None when it declares none.
+    fn tdd_skill(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
 /// whether the event reconciles claims through the projection (state_manager.py:562-567).
+/// `tdd_skill` is the declared name the extra-skill refresh adds (task_claim_projection.py:96).
+/// `inherited_active_task_id` is a predecessor's selection (:77-83), which only a successor
+/// handoff supplies; event merges carry None.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimMerge {
     pub reconcile: bool,
     pub observed_claim_task_id: Option<String>,
+    pub tdd_skill: Option<String>,
+    pub inherited_active_task_id: Option<String>,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -508,6 +533,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
+            variables_loaded: loaded,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -584,6 +610,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
                 ),
                 observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+                tdd_skill: self.lifecycle.tdd_skill(),
+                inherited_active_task_id: None,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)
@@ -659,6 +687,8 @@ struct Runner<'d, S, T> {
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
+    /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
+    variables_loaded: bool,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -668,6 +698,20 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
 
     fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
         self.ownership.as_ref().map(ownership::LentOwnership::reads)
+    }
+
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        match self.fact_reads() {
+            Some((reads, Some(path))) if self.variables_loaded => Some((reads, path)),
+            _ => None,
+        }
+    }
+
+    fn reload_variables(
+        &mut self,
+        session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        self.driver.store.load(session_id)
     }
 
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
