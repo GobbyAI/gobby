@@ -3,6 +3,8 @@
 //! Every other outcome fails closed: a missed deadline is `TimedOut`, and transport,
 //! refusal and decode failures are `Failed` with generic text that carries no worker text.
 
+use std::time::Duration;
+
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -10,7 +12,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{CLOSURE_POLICY_OP, EVALUATION_BOUND, WorkerClosureEvaluator};
+use super::{EVALUATION_BOUND, WorkerClosureEvaluator};
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 
@@ -119,7 +122,7 @@ async fn the_op_receives_the_held_rows_and_its_typed_answer_keeps_blocker_order(
     assert_eq!(
         rig.worker.frames(),
         [(
-            CLOSURE_POLICY_OP.to_owned(),
+            "evaluate_closure_policy".to_owned(),
             json!({
                 "snapshot": serde_json::to_value(snapshot()).unwrap(),
                 "agent": agent(),
@@ -147,6 +150,8 @@ async fn an_unanswered_op_times_out_at_the_bound() {
         matches!(answer, Err(ClosureEvaluationError::TimedOut)),
         "{answer:?}"
     );
+    assert_eq!(EVALUATION_BOUND, Duration::from_secs(300));
+    assert_eq!(EVALUATION_BOUND, INVOKE_DEADLINE);
     assert_eq!(started.elapsed(), EVALUATION_BOUND);
 }
 

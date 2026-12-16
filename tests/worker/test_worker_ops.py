@@ -341,6 +341,7 @@ def test_op_table_at_this_head() -> None:
         "recovery.dead_handoff_resume",
         "recovery.wake_replay_open",
         "submit_live_wakes",
+        "submit_notice_wakes",
         "poll_live_wakes",
         "recovery.feedback_orphan_mark",
         "recovery.memory_dream_reconcile",
