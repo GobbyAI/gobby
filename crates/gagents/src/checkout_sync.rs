@@ -29,9 +29,6 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Python's `check-ref-format` timeout.
 const REF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Outlasts the longest clone sync: a pull and a push at `CLONE_TIMEOUT` each.
-const SYNC_LEASE_SECONDS: u64 = 300;
-
 fn failure(error: impl Into<String>) -> Value {
     json!({"success": false, "error": error.into()})
 }
@@ -360,57 +357,72 @@ async fn clone_sync_owned(
             "Detached clone '{id}' cannot be synced"
         ))));
     }
-    let conn = pool.get().await.map_err(DomainError::internal)?;
-    // One sync holds the row at a time: its mark is a lease that runs from the mark's time.
-    // Other writers (attribution, release) may touch the row meanwhile, so the lease is the
-    // mark time and no row version. A mark older than the lease belongs to a sync that never
-    // finished, and is taken over.
-    let lease = conn
-        .query_opt(
-            &format!("UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting' AND (status IS DISTINCT FROM 'syncing' OR updated_at < now() - interval '{SYNC_LEASE_SECONDS} seconds') RETURNING updated_at::text"),
+    // One sync holds the clone at a time: the holder owns the clone's advisory lock in an
+    // open transaction, from before its mark to after its final write. The lock ends with
+    // that transaction, so a crashed or dropped sync frees the clone at once, and a `syncing`
+    // mark nobody holds is taken over.
+    let mut lock_conn = pool.get().await.map_err(DomainError::internal)?;
+    let hold = lock_conn
+        .transaction()
+        .await
+        .map_err(DomainError::internal)?;
+    if !try_hold(&hold, id).await? {
+        return Ok(Err(
+            clone_unavailable(&pool, id, "clone_sync_in_progress").await?
+        ));
+    }
+    let marked = pool
+        .get()
+        .await
+        .map_err(DomainError::internal)?
+        .execute(
+            "UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting'",
             &[&id],
         )
         .await
         .map_err(DomainError::internal)?;
-    let Some(lease) = lease.map(|row| row.get::<_, String>(0)) else {
-        let status = conn
-            .query_opt("SELECT status FROM clones WHERE id=$1", &[&id])
-            .await
-            .map_err(DomainError::internal)?
-            .and_then(|row| row.get::<_, Option<String>>(0));
-        return Ok(Err(match status.as_deref() {
-            Some("syncing") => {
-                json!({"success": false, "id": id, "error_code": "clone_sync_in_progress"})
-            }
-            Some("deleting") => removal_in_progress(id),
-            _ => failure(format!("Clone not found: {id}")),
-        }));
-    };
-    drop(conn);
+    if marked == 0 {
+        return Ok(Err(clone_unavailable(
+            &pool,
+            id,
+            "worktree_removal_in_progress",
+        )
+        .await?));
+    }
     let result = run_blocking({
         let path = PathBuf::from(&checkout.path);
         move || sync_clone(&path, direction)
     })
     .await;
     let succeeded = matches!(&result, Ok(outcome) if outcome.success);
-    // Finalize only while this sync's lease holds: a deletion since the mark wins, and past
-    // the lease another sync may hold the row. Git's timeouts end a sync well inside it.
-    let fence = format!(
-        "WHERE id=$1 AND status='syncing' AND $2::text::timestamptz > now() - interval '{SYNC_LEASE_SECONDS} seconds'"
-    );
-    let restore = format!("UPDATE clones SET status='active', updated_at=now() {fence}");
+    // The final write runs in the holding transaction and commits with the lock's release.
+    // It needs the clone still `syncing`: a deletion since the mark wins.
     let sql = if succeeded {
-        format!(
-            "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() {fence}"
-        )
+        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1 AND status='syncing'"
     } else {
-        restore.clone()
+        RESTORE_CLONE
     };
-    if let Err(error) = finalize(&pool, &sql, id, &lease).await {
-        // Python's `finally`: whatever failed, try once more to hand the row back. Should
-        // that fail too, the lease lets the next sync take the row over.
-        let _ = finalize(&pool, &restore, id, &lease).await;
-        return Err(error);
+    let settled = match hold.execute(sql, &[&id]).await {
+        Ok(rows) => hold.commit().await.map(|()| rows),
+        Err(error) => Err(error),
+    };
+    let settled = match settled {
+        Ok(rows) => rows,
+        Err(error) => {
+            // Python's `finally`: hand the clone back, under a fresh hold so a sync that
+            // started since the lost one keeps its mark. Should that fail too, the next sync
+            // takes the unheld mark over.
+            let _ = restore_clone(&pool, id).await;
+            return Err(DomainError::internal(error));
+        }
+    };
+    if settled == 0 {
+        return Ok(Err(json!({
+            "success": false,
+            "id": id,
+            "error_code": "clone_sync_unsettled",
+            "error": format!("Clone {id} left 'syncing' during the sync; its result was not recorded"),
+        })));
     }
     let result = result?;
     if succeeded {
@@ -422,13 +434,48 @@ async fn clone_sync_owned(
     ))))
 }
 
-async fn finalize(pool: &Pool, sql: &str, id: Uuid, lease: &str) -> Result<u64, DomainError> {
-    pool.get()
+const RESTORE_CLONE: &str =
+    "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing'";
+
+/// Take the clone's sync lock for the life of `hold`, or `false` when another sync has it.
+async fn try_hold(hold: &tokio_postgres::Transaction<'_>, id: Uuid) -> Result<bool, DomainError> {
+    Ok(hold
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&format!("gobby.clone_sync:{id}")],
+        )
         .await
         .map_err(DomainError::internal)?
-        .execute(sql, &[&id, &lease])
+        .get(0))
+}
+
+async fn restore_clone(pool: &Pool, id: Uuid) -> Result<(), DomainError> {
+    let mut conn = pool.get().await.map_err(DomainError::internal)?;
+    let hold = conn.transaction().await.map_err(DomainError::internal)?;
+    if try_hold(&hold, id).await? {
+        hold.execute(RESTORE_CLONE, &[&id])
+            .await
+            .map_err(DomainError::internal)?;
+        hold.commit().await.map_err(DomainError::internal)?;
+    }
+    Ok(())
+}
+
+/// The refusal for a clone no sync may take: `deleting`, gone, or else `held`.
+async fn clone_unavailable(pool: &Pool, id: Uuid, held: &str) -> Result<Value, DomainError> {
+    let status = pool
+        .get()
         .await
-        .map_err(DomainError::internal)
+        .map_err(DomainError::internal)?
+        .query_opt("SELECT status FROM clones WHERE id=$1", &[&id])
+        .await
+        .map_err(DomainError::internal)?
+        .map(|row| row.get::<_, Option<String>>(0));
+    Ok(match status {
+        None => failure(format!("Clone not found: {id}")),
+        Some(Some(status)) if status == "deleting" => removal_in_progress(id),
+        Some(_) => json!({"success": false, "id": id, "error_code": held}),
+    })
 }
 
 async fn run_blocking<T: Send + 'static>(

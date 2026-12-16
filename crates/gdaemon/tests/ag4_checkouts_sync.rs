@@ -732,64 +732,72 @@ async fn clone_status(fixture: &Fixture) -> Result<String> {
         .get(0))
 }
 
-async fn set_clone_status(fixture: &Fixture, status: &str, age_seconds: f64) -> Result<()> {
+async fn set_clone_status(fixture: &Fixture, status: &str) -> Result<()> {
     fixture
         .pool
         .get()
         .await?
         .execute(
-            "UPDATE clones SET status=$2, updated_at=now() - make_interval(secs => $3) WHERE id=$1",
-            &[&CLONE, &status, &age_seconds],
+            "UPDATE clones SET status=$2 WHERE id=$1",
+            &[&CLONE, &status],
         )
         .await?;
     Ok(())
 }
 
-/// One sync holds a clone at a time: a second sync on a fresh `syncing` mark is refused and
-/// runs no Git, and a clone being deleted is refused and stays `deleting`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_clone_refuses_held_and_deleting_rows() -> Result<()> {
-    let fixture = Fixture::open(Base::Advanced).await?;
-    let before = tokio::task::block_in_place(|| fixture.git_state())?;
-    for (status, error_code) in [
-        ("syncing", "clone_sync_in_progress"),
-        ("deleting", "worktree_removal_in_progress"),
-    ] {
-        set_clone_status(&fixture, status, 0.0).await?;
-        let answer = fixture
-            .mcp(
-                &api_key(),
-                "gobby-clones",
-                "sync_clone",
-                &json!({"clone_id": CLONE.to_string()}),
-            )
-            .await;
-        assert_eq!(
-            answer,
-            json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": error_code}})
-        );
-        assert_eq!(clone_status(&fixture).await?, status);
-    }
-    assert_eq!(tokio::task::block_in_place(|| fixture.git_state())?, before);
-    Ok(())
-}
-
-/// A `syncing` mark older than the lease belongs to a sync that never finished: the next sync
-/// takes the row over, pulls, and hands the row back `active`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_clone_takes_over_an_expired_mark() -> Result<()> {
-    let fixture = Fixture::open(Base::Advanced).await?;
-    set_clone_status(&fixture, "syncing", 600.0).await?;
-    let answer = fixture
+async fn sync_clone(fixture: &Fixture) -> Value {
+    fixture
         .mcp(
             &api_key(),
             "gobby-clones",
             "sync_clone",
             &json!({"clone_id": CLONE.to_string()}),
         )
-        .await;
+        .await
+}
+
+/// One sync holds a clone at a time: while another holder has the clone's sync lock, a sync
+/// is refused and runs no Git; a clone being deleted is refused and stays `deleting`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_refuses_held_and_deleting_rows() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = tokio::task::block_in_place(|| fixture.git_state())?;
+    {
+        let mut conn = fixture.pool.get().await?;
+        let hold = conn.transaction().await?;
+        let held: bool = hold
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&format!("gobby.clone_sync:{CLONE}")],
+            )
+            .await?
+            .get(0);
+        assert!(held, "the test holds the clone's sync lock");
+        assert_eq!(
+            sync_clone(&fixture).await,
+            json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "clone_sync_in_progress"}})
+        );
+        assert_eq!(clone_status(&fixture).await?, "active");
+        hold.rollback().await?;
+    }
+    set_clone_status(&fixture, "deleting").await?;
     assert_eq!(
-        answer,
+        sync_clone(&fixture).await,
+        json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "worktree_removal_in_progress"}})
+    );
+    assert_eq!(clone_status(&fixture).await?, "deleting");
+    assert_eq!(tokio::task::block_in_place(|| fixture.git_state())?, before);
+    Ok(())
+}
+
+/// A `syncing` mark that no sync holds belongs to a sync that never finished: the next sync
+/// takes the clone over, pulls, and hands it back `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_takes_over_an_unheld_mark() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    set_clone_status(&fixture, "syncing").await?;
+    assert_eq!(
+        sync_clone(&fixture).await,
         json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
     );
     assert_eq!(clone_status(&fixture).await?, "active");
