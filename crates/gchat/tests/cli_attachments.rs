@@ -83,6 +83,44 @@ fn formats_prompt_with_sanitized_local_paths_and_complete_files() {
 }
 
 #[test]
+fn falsey_attachment_fields_use_their_aliases() {
+    for falsey in [json!(false), json!(0), json!([]), json!({})] {
+        let scratch = Scratch::new();
+        let output = scratch
+            .prepare(
+                "see files",
+                &[json!({
+                    "name": falsey,
+                    "filename": "notes.txt",
+                    "base64": falsey,
+                    "data": "aGVsbG8="
+                })],
+            )
+            .expect("use attachment aliases for falsey fields");
+        let notes = scratch.file(0, "notes.txt");
+        assert_eq!(
+            output,
+            format!("see files\n\nAttachments:\n{}", notes.display())
+        );
+        assert_eq!(fs::read(notes).expect("notes bytes"), b"hello");
+    }
+}
+
+#[test]
+fn attachment_name_is_normalized_before_ascii_sanitization() {
+    let scratch = Scratch::new();
+    let output = scratch
+        .prepare("see files", &[attachment("\u{212a}elvin.txt")])
+        .expect("prepare attachment with Kelvin sign");
+    let notes = scratch.file(0, "Kelvin.txt");
+    assert_eq!(
+        output,
+        format!("see files\n\nAttachments:\n{}", notes.display())
+    );
+    assert_eq!(fs::read(notes).expect("notes bytes"), b"hello");
+}
+
+#[test]
 fn rejects_too_many_attachments_before_creating_a_directory() {
     let scratch = Scratch::new();
     let files = vec![attachment("notes.txt"); 11];
