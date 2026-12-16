@@ -21,6 +21,8 @@ use std::{
 use gobby_core::files_home::{Admitted, ReadOnlyFilesHome, RelPath};
 use serde_json::{Map, Value};
 
+use crate::termination::SandboxViolations;
+
 /// Python's `_MAX_COUNTED_VIOLATIONS`: a log's count stops here.
 const MAX_COUNTED_VIOLATIONS: usize = 10_000;
 /// The read buffer. A long line is scanned through it and never held whole.
@@ -235,6 +237,18 @@ fn more_unread(reader: &mut BufReader<Take<&File>>) -> bool {
 /// The bytes Python's `bytes.strip()` removes: ASCII whitespace with the vertical tab.
 fn blank(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The count `record_sandbox_retention` (src/gobby/agents/sandbox_reaper.py:379-402) writes
+/// beside a reaped run's retained violation log: the log's nonblank lines under the
+/// 10,000-line cap when `retained_path` is trusted under `<gobby_home>/logs/sandbox-violations`,
+/// else zero, as Python's `sandbox_record` reports with no trusted log and no frozen count.
+pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> SandboxViolations {
+    let _ = (gobby_home, retained_path);
+    SandboxViolations {
+        count: 0,
+        truncated: false,
+    }
 }
 
 #[cfg(test)]

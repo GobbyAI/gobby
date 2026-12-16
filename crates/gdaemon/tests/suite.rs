@@ -180,6 +180,9 @@ mod hooks_webhooks;
 mod http_contracts;
 
 #[cfg(unix)]
+mod sandbox_reaper;
+
+#[cfg(unix)]
 mod session_terminals;
 
 #[path = "sessions_artifact_dispatch.rs"]

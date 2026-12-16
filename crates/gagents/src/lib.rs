@@ -35,6 +35,7 @@ mod run_liveness;
 pub mod run_outcome;
 pub mod run_reads;
 mod run_sandbox_record;
+pub use run_sandbox_record::retained_violation_count;
 pub mod run_store;
 pub mod runs;
 pub mod session_port;
