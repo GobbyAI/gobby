@@ -13,6 +13,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use futures_util::future::try_join;
 use gobby_core::admission::py_strip;
+use gobby_core::checkout_paths::{PathError, Target};
 use gobby_core::held_directory;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use rustix::io::Errno;
@@ -21,7 +22,6 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
-use crate::checkout_paths::{PathError, Target};
 use crate::user_document::{Refused, blocking};
 
 const TIMEOUT: Duration = Duration::from_secs(10);

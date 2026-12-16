@@ -16,7 +16,7 @@ use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 /// Why a path was not opened.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PathError {
+pub enum PathError {
     /// It leads out of the checkout, or a link replaced a part of it after it was resolved.
     Outside,
     /// Nothing of the wanted kind holds it.
@@ -29,16 +29,16 @@ pub(crate) enum PathError {
 
 /// A path below a checkout whose root is held open.
 #[derive(Debug)]
-pub(crate) struct Target {
+pub struct Target {
     root: OwnedFd,
     /// The resolved path below the root. It is empty for the root itself.
-    pub(crate) relative: PathBuf,
+    pub relative: PathBuf,
 }
 
 impl Target {
     /// Resolves `requested` against the checkout at `root`. An absolute path replaces the root, as
     /// `pathlib` joins them, so one inside the checkout is served.
-    pub(crate) fn resolve(root: &Path, requested: &str) -> Result<Self, PathError> {
+    pub fn resolve(root: &Path, requested: &str) -> Result<Self, PathError> {
         let (base, _) = realpath(root);
         let (target, unresolved) = realpath(&base.join(requested));
         let relative = target
@@ -57,17 +57,17 @@ impl Target {
     }
 
     /// Another handle on the held root.
-    pub(crate) fn root(&self) -> Result<OwnedFd, PathError> {
+    pub fn root(&self) -> Result<OwnedFd, PathError> {
         fcntl_dupfd_cloexec(&self.root, 0).map_err(PathError::Unopened)
     }
 
     /// Opens the directory the path names.
-    pub(crate) fn directory(self) -> Result<OwnedFd, PathError> {
+    pub fn directory(self) -> Result<OwnedFd, PathError> {
         enter(self.root, &self.relative)
     }
 
     /// Holds the existing parent and returns the leaf name without opening it.
-    pub(crate) fn parent(self) -> Result<(OwnedFd, OsString), PathError> {
+    pub fn parent(self) -> Result<(OwnedFd, OsString), PathError> {
         let (Some(parent), Some(name)) = (self.relative.parent(), self.relative.file_name()) else {
             return Err(PathError::Missing);
         };
@@ -75,7 +75,7 @@ impl Target {
     }
 
     /// Finds the regular file the path names.
-    pub(crate) fn file(self) -> Result<FileEntry, PathError> {
+    pub fn file(self) -> Result<FileEntry, PathError> {
         let (parent, name) = self.parent()?;
         let found = statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW);
         match found.as_ref().map(kind) {
@@ -93,15 +93,15 @@ impl Target {
 
 /// A regular file in a directory that is held open.
 #[derive(Debug)]
-pub(crate) struct FileEntry {
+pub struct FileEntry {
     parent: OwnedFd,
-    pub(crate) name: OsString,
-    pub(crate) size: u64,
+    pub name: OsString,
+    pub size: u64,
 }
 
 impl FileEntry {
     /// Opens the file for reading. The open does not wait for a pipe that took its name.
-    pub(crate) fn open(&self) -> Result<File, PathError> {
+    pub fn open(&self) -> Result<File, PathError> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let file = openat(&self.parent, &self.name, flags, Mode::empty()).map_err(|error| {
             if is_link(&self.parent, &self.name) {
@@ -119,25 +119,25 @@ impl FileEntry {
 }
 
 /// One name in a directory, with what it leads to when links are followed.
-pub(crate) struct Child {
-    pub(crate) name: OsString,
+pub struct Child {
+    pub name: OsString,
     stat: Result<Stat, Errno>,
 }
 
 impl Child {
-    pub(crate) fn is_dir(&self) -> bool {
+    pub fn is_dir(&self) -> bool {
         self.stat
             .as_ref()
             .is_ok_and(|stat| kind(stat) == FileType::Directory)
     }
 
-    pub(crate) fn size(&self) -> io::Result<u64> {
+    pub fn size(&self) -> io::Result<u64> {
         self.stat.as_ref().map(size).map_err(|&error| error.into())
     }
 }
 
 /// The names in a held directory, in its own order. A link's target is looked at and never opened.
-pub(crate) fn children(directory: &OwnedFd) -> io::Result<Vec<Child>> {
+pub fn children(directory: &OwnedFd) -> io::Result<Vec<Child>> {
     let mut children = Vec::new();
     for entry in Dir::read_from(directory)? {
         let name = OsStr::from_bytes(entry?.file_name().to_bytes()).to_owned();
