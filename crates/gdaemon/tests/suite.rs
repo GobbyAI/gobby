@@ -412,6 +412,7 @@ mod service_drain;
 mod service_lifecycle;
 
 mod skills_family;
+mod skills_http;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;

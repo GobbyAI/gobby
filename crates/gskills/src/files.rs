@@ -460,7 +460,7 @@ fn encoded_size(value: &Value) -> Result<usize, DomainError> {
 }
 
 /// Python's LIKE escape for a literal prefix.
-fn like_escape(prefix: &str) -> String {
+pub(crate) fn like_escape(prefix: &str) -> String {
     prefix
         .replace('\\', "\\\\")
         .replace('%', "\\%")
