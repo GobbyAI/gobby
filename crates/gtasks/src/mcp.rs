@@ -9,6 +9,7 @@
 //! Every handler returns the tool's bare result, as Python's internal registry hands it to both
 //! of its transports. The gateway shapes it for `/mcp`.
 
+mod claim_transfer;
 mod descriptors;
 mod evidence;
 mod isoformat;
@@ -36,6 +37,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::write::WriteError;
+use crate::write::claim_transfer::CheckoutProbe;
 
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
@@ -201,10 +203,13 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 
 /// The dormant claim candidate, separate from the production registry until activation.
 /// `publisher` carries the `task_progress` frames an escalation or de-escalation sends.
+/// `probe` inspects a claim holder's checkout before a release or hand-off; without one, both
+/// refuse as an unresolved checkout.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<Fragment> {
     vec![Fragment {
         slot: Slot::TasksLifecycle,
@@ -212,6 +217,7 @@ pub fn claim_candidate_fragments(
             pool,
             current_machine,
             publisher,
+            probe,
         }),
     }]
 }
@@ -220,6 +226,7 @@ struct ClaimCandidate {
     pool: Arc<Pool>,
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 }
 
 impl ToolFamily for ClaimCandidate {
@@ -227,7 +234,12 @@ impl ToolFamily for ClaimCandidate {
         ToolServer::new(
             TASKS_SERVER,
             TASKS_DESCRIPTION,
-            write::claim_candidate(&self.pool, self.current_machine, self.publisher.clone()),
+            write::claim_candidate(
+                &self.pool,
+                self.current_machine,
+                self.publisher.clone(),
+                self.probe.clone(),
+            ),
         )
     }
 }
