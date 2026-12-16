@@ -86,6 +86,9 @@ mod secret_routes;
 #[path = "secret_save.rs"]
 mod secret_save;
 
+#[path = "secret_scope.rs"]
+mod secret_scope;
+
 #[path = "secret_write.rs"]
 mod secret_write;
 
