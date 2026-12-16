@@ -32,7 +32,6 @@
         "fault MCP gobby-agents:get_inter_session_message",
         "fault MCP gobby-agents:get_inter_session_messages",
         "fault MCP gobby-agents:wait_for_coordination",
-        "fault MCP gobby-agents:admit_team",
         "fault MCP gobby-agents:check_runbook_seats"
       ]
     },
@@ -74,10 +73,6 @@
       {
         "server": "gobby-agents",
         "tool": "wait_for_coordination"
-      },
-      {
-        "server": "gobby-agents",
-        "tool": "admit_team"
       },
       {
         "server": "gobby-agents",

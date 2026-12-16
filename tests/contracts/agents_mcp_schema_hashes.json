@@ -1,9 +1,5 @@
 [
   {
-    "tool": "gobby-agents:admit_team",
-    "sha256": "02bbe7e855f12bcfa673c1c2914a602b55c8c94f6219aa88ee1d05cd0746ac13"
-  },
-  {
     "tool": "gobby-agents:apply_agent_definition",
     "sha256": "2c1548dd470d9966ed76fa108cb5e1a3645805f3c395f29da3bb11667e55dd0d"
   },

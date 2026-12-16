@@ -1,4 +1,4 @@
-version: "5.2.0"
+version: "5.2.1"
 
 # This project's operating structure for seats: domain roots, worktrees, launch
 # defaults, tab layout, load and quiet hours. Bundled definitions carry roles
@@ -73,10 +73,8 @@ rules:
               "src/gobby/communications/adapters/telegram.py",
               "src/gobby/communications/adapters/telegram_inbound.py",
               "crates/gcore/assets/schema/migrations/487_comms_message_destination_key.sql",
-              "src/gobby/workflows/condition_helpers_pods.py",
               "src/gobby/workflows/condition_helpers_paths.py",
               "src/gobby/agents/team_lifecycle.py",
-              "src/gobby/mcp_proxy/tools/tasks/_team_progress.py",
               "src/gobby/install/shared/workflows/agents/dev-team-lead.yaml",
               "src/gobby/install/shared/workflows/rules/roles/seat-write-scope.yaml",
               "src/gobby/install/shared/workflows/rules/roles/seat-spawn-policy.yaml",
@@ -217,7 +215,6 @@ rules:
               "src/gobby/storage/isolation_cleanup.py",
               "src/gobby/install/bin_release_identity.py",
               "src/gobby/cli/daemon_lifecycle.py",
-              "src/gobby/tasks/claim_flow.py",
               "src/gobby/tasks/close_receipts.py",
               "src/gobby/tasks/land_commit.py",
               "src/gobby/servers/routes/attention*.py",

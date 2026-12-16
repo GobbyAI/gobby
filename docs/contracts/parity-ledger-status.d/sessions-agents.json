@@ -400,8 +400,8 @@
     "note": "Python `src/gobby/servers/routes/agents.py::update_definition`; Rust blocker: implement native agent definition CRUD and run lifecycle/query HTTP handlers. Owner: #21564 Attention, agents, dispatch, and worktrees."
   },
   "MCP gobby-agents:admit_team": {
-    "status": "proxied",
-    "note": "Python `src/gobby/mcp_proxy/tools/runbook_seat_tools.py::admit_team_tool`; Rust blocker: implement native single-use team admission and team-tree creation under the landing lock. Owner: #21564 Attention, agents, dispatch, and worktrees. Registry flip: #21570 MCP registries."
+    "status": "dropped by decision #26032",
+    "note": "Removed with team admission, claim flow and team progress by ruling 47 (#26032); the tool no longer registers."
   },
   "MCP gobby-agents:apply_agent_definition": {
     "status": "proxied",
