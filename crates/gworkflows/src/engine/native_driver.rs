@@ -17,7 +17,7 @@ use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleAuditRecord, RuleDriver, RuleResult,
+    RuleAuditRecord, RuleDriver, RuleResult, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
@@ -143,7 +143,12 @@ pub trait PassRunner: Send {
         Box::pin(async { None })
     }
 
-    /// Apply the clean-ledger releases the ownership facts found (commit_guard.py:731-754).
+    /// Lend the opt-in Stop analyzer for this delivery.
+    fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
+        None
+    }
+
+    /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
         _releases: &'a [CleanLedgerRelease],
@@ -344,7 +349,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         sessions.entry(session_id).or_default().clone()
     }
 
-    async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
+    async fn admitted(
+        &self,
+        input: DriverInput<'_>,
+        stop_analysis: Option<StopAnalysisHost<'_>>,
+    ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
             supports_model_context,
@@ -483,6 +492,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             refused_rule: None,
             step_notice: None,
             ownership,
+            stop_analysis,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
@@ -601,12 +611,7 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            let deadline = input.deadline;
-            tokio::time::timeout_at(deadline.into(), self.admitted(input))
-                .await
-                .unwrap_or(Err(DriverError::DeadlineExceeded))
-        })
+        self.evaluate_with_optional_stop_analysis(input, None)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
@@ -636,6 +641,7 @@ struct Runner<'d, S, T> {
     step_notice: Option<(StepNoticeRead, Option<String>)>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    stop_analysis: Option<StopAnalysisHost<'d>>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
@@ -643,6 +649,10 @@ struct Runner<'d, S, T> {
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
+        self.stop_analysis
+    }
+
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
         self.step_notice = Some((pending, immediate));
     }

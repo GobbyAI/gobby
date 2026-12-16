@@ -58,6 +58,7 @@ pub struct DeliveryOwnership<'a> {
 }
 
 /// Stop analysis reads and execution metadata from the admitted delivery owner.
+#[derive(Clone, Copy)]
 pub struct StopAnalysisHost<'a> {
     pub reads: &'a dyn FactReads,
     pub project_path: Option<&'a str>,

@@ -20,7 +20,10 @@ use gobby_workflows::engine::{
     OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
-use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
+use gobby_workflows::evidence::{
+    EvidenceReadUnavailable, ReverseRequest, SuffixRequest, TranscriptEvidenceReads,
+    TranscriptHandle, TranscriptScope,
+};
 use gobby_workflows::seams::{
     CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
     PathFact, PathKind,
@@ -41,11 +44,36 @@ const ROOT: &str = "/main";
 /// One checkout at ROOT where a.rs is tracked, clean and held by `owner`.
 struct World {
     owner: String,
+    confirmation: Option<bool>,
+    refuse_stop_metadata: bool,
 }
 
-pub(super) fn fixture_fact_reads() -> impl FactReads {
+pub(super) fn fixture_fact_reads(
+    confirmation: Option<bool>,
+    refuse_stop_metadata: bool,
+) -> impl FactReads {
     World {
         owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation,
+        refuse_stop_metadata,
+    }
+}
+
+struct UnreadTranscript;
+
+impl TranscriptEvidenceReads for UnreadTranscript {
+    fn open_reverse(
+        &mut self,
+        _: &ReverseRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        panic!("metadata refusal must precede transcript reads");
+    }
+
+    fn open_suffix(
+        &mut self,
+        _: &SuffixRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        panic!("metadata refusal must precede transcript reads");
     }
 }
 
@@ -248,25 +276,68 @@ impl FactReads for World {
         &'a self,
         _session_id: &'a str,
     ) -> BoxFut<'a, Read<StopSessionRow>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Available(StopSessionRow {
+                    project_id: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                })
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Available(ValidationDetectionConfig {
+                    enabled: true,
+                    builtin_matchers_enabled: true,
+                    disabled_builtin_matcher_ids: Vec::new(),
+                    recognized_wrappers: Vec::new(),
+                    wrapper_rules: Vec::new(),
+                    custom_matchers: Vec::new(),
+                })
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_project_metadata<'a>(
         &'a self,
         _project_path: &'a str,
     ) -> BoxFut<'a, Read<Map<String, Value>>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Unavailable
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_transcript<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async move {
+            if self.refuse_stop_metadata {
+                let transcript: Box<dyn TranscriptEvidenceReads + Send> =
+                    Box::new(UnreadTranscript);
+                Read::Available((
+                    TranscriptScope {
+                        session: session_id.to_owned(),
+                        transcript: "/fixture/transcript.jsonl".into(),
+                        provider: "claude".into(),
+                    },
+                    transcript,
+                ))
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn confirm_found_work_shirk<'a>(
@@ -274,7 +345,7 @@ impl FactReads for World {
         _message: &'a str,
         _user_prompt: &'a str,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async { self.confirmation.map_or(Read::Missing, Read::Available) })
     }
 
     fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
@@ -306,6 +377,8 @@ fn owner_after_delivery(caller: u128, owner: u128, supplied: bool) -> Option<Val
     );
     let world = World {
         owner: owner.to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
     };
     let stored = fixture_runtime().block_on(async {
         let client = pool.get().await.expect("fixture client");
@@ -493,6 +566,8 @@ async fn node_delivery(
     .with_node_checkout(move || Box::new(node.clone()));
     let world = World {
         owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
     };
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut admission = Admission(0);
