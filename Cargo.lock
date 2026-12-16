@@ -3046,6 +3046,7 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
+ "form_urlencoded",
  "gobby-core",
  "serde_json",
  "sha2 0.11.0",

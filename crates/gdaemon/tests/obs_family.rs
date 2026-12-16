@@ -525,11 +525,20 @@ async fn project_keyed_surfaces_filter_before_projection() -> Result<()> {
             fixture["response"]["projection"]["value"],
             "{name}: confined projection counts only own and global rows"
         );
-        let control = door.get(&uri, Some(&operator)).await?.json()?;
-        assert_ne!(
-            at(&control, &path),
-            fixture["response"]["projection"]["value"],
-            "{name}: the unconfined operator sees the foreign rows"
+        let control = door.get(&uri, Some(&operator)).await?;
+        assert_eq!(control.status, StatusCode::OK, "{name}: operator status");
+        let all_projects = match name {
+            "obs_gap_admin_stats" => json!(2),
+            "obs_gap_tokens_timeseries" => {
+                json!([{"timestamp": "2026-08-01T12:00:00Z", "tokens_spent": 2015}])
+            }
+            "obs_gap_usage" => json!(1010),
+            _ => anyhow::bail!("missing operator expectation for {name}"),
+        };
+        assert_eq!(
+            at(&control.json()?, &path),
+            all_projects,
+            "{name}: the operator projection includes the seeded foreign rows"
         );
         checked += 1;
     }

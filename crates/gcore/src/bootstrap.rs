@@ -92,6 +92,10 @@ impl std::fmt::Debug for HubDatabaseBootstrap {
     }
 }
 
+/// The front door's configured listening port, available in a family context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonPort(pub u16);
+
 /// Return the loopback `(http, ws)` ports Python binds behind the front door.
 pub fn backend_ports(daemon_port: u16, websocket_port: u16) -> anyhow::Result<(u16, u16)> {
     match (
