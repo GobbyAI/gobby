@@ -907,7 +907,7 @@ Targets:
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for the attention compare verifier
 
-**Research context.** Implement `RouteFamily::check_proxied` for the roster.
+**Research context.** In Compare mode, compare the paired native and Python roster GET responses. The native router uses the same admitted roster handler as the route claim.
 The comparison normalizes only:
 - epoch and seq, which come from different processes in compare mode;
 - `since` and `seen_at`;
