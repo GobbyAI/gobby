@@ -330,7 +330,8 @@ impl HookHandlers for Script {
                     json!("2851582c-2f9f-463c-852d-7f8bacb39aea"),
                 );
             }
-            if self.replay_fixture {
+            // A settled replay answers; a releasing start answers the scripted response.
+            if self.replay_fixture && event.metadata.contains_key("_compaction_settled") {
                 Ok(HookResponse {
                     context: Some("start replay".into()),
                     ..Default::default()
@@ -1885,4 +1886,208 @@ fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() 
         .expect("the delivery's receipt was prepared");
     assert_eq!(staged.session_variables, Some(json!({"replayed": true})));
     assert_eq!(staged.pending_message_ids, Some(json!(["held-message"])));
+}
+
+/// Dispatch one `kind` delivery for the compaction-held session through `manager`, with the
+/// synthetic transcript and `source`, receipt-routed under `receipt_delivery_id`.
+fn settling_dispatch(
+    manager: &mut HookManager,
+    script: &Script,
+    kind: HookEventType,
+    source: &str,
+    receipt_delivery_id: Option<&str>,
+) -> Result<HookResponse, DispatchError> {
+    let mut delivery = event(kind);
+    delivery.data =
+        json!({"source": source, "trigger": "auto", "transcript_path": "/synthetic/main.jsonl"})
+            .as_object()
+            .unwrap()
+            .clone();
+    let mut release = Release;
+    ready(manager.dispatch(
+        &script.ports(),
+        AdmittedDelivery {
+            event: &mut delivery,
+            receipt_delivery_id,
+            scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: script.deadline,
+            admission: &mut release,
+        },
+    ))
+}
+
+#[test]
+fn a_failed_held_replay_still_carries_its_startup_staged_effects_into_the_delivery_receipt() {
+    use Action::*;
+    let mut calls = vec![ScanNewest, ScanAfter];
+    // The held auto PreCompact replays rule first, and its handler fails.
+    calls.extend(activated_until_post_activation());
+    calls.extend([
+        HandlerExists,
+        Briefing,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+    ]);
+    // The settling delivery.
+    calls.extend(activated_until_post_activation());
+    calls.extend([
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    let mut script = Script::new(calls);
+    script.replay_fixture = true;
+    script.activate_deferred = true;
+    script.held_startup_staged = Some(json!({
+        "session_variables": {"replayed": true},
+        "pending_message_ids": ["held-message"],
+    }));
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    assert_eq!(
+        settling_dispatch(
+            &mut manager,
+            &script,
+            HookEventType::PreCompact,
+            "compact",
+            None
+        ),
+        Ok(HookResponse::default())
+    );
+    let response = settling_dispatch(
+        &mut manager,
+        &script,
+        HookEventType::BeforeAgent,
+        "startup",
+        Some("settling-delivery"),
+    )
+    .unwrap();
+    assert_eq!(response.context.as_deref(), Some("settling"));
+    script.finished();
+    let staged = receipt
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the delivery's receipt was prepared");
+    assert_eq!(staged.session_variables, Some(json!({"replayed": true})));
+    assert_eq!(staged.pending_message_ids, Some(json!(["held-message"])));
+}
+
+/// A held Claude PostCompact whose activation stages `{replayed}`, released by a start whose
+/// handler refuses with an ingress error.
+fn ingress_refused_start_after_a_held_replay() -> Script {
+    use Action::*;
+    let mut calls = vec![ScanNewest, ScanAfter];
+    calls.extend(activated_until_post_activation());
+    calls.extend([
+        HandlerExists,
+        Briefing,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    // The releasing start runs its handler first.
+    calls.extend([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+    ]);
+    let mut script = Script::new(calls);
+    script.replay_fixture = true;
+    script.activate_deferred = true;
+    script.held_startup_staged = Some(json!({"session_variables": {"replayed": true}}));
+    script.handler_response = Err(HandlerError::Ingress {
+        reason: "fixture refusal".into(),
+    });
+    script
+}
+
+#[test]
+fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_receipt() {
+    let script = ingress_refused_start_after_a_held_replay();
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    assert_eq!(
+        settling_dispatch(
+            &mut manager,
+            &script,
+            HookEventType::PostCompact,
+            "compact",
+            None
+        ),
+        Ok(HookResponse::default())
+    );
+    let response = settling_dispatch(
+        &mut manager,
+        &script,
+        HookEventType::SessionStart,
+        "startup",
+        Some("refused-delivery"),
+    )
+    .unwrap();
+    script.finished();
+    assert_eq!(response.decision, HookDecision::Block);
+    assert_eq!(response.reason.as_deref(), Some("fixture refusal"));
+    assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
+    let staged = receipt
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the refused delivery's receipt was prepared");
+    assert_eq!(staged.session_variables, Some(json!({"replayed": true})));
+}
+
+#[test]
+fn an_ingress_refused_delivery_without_a_receipt_route_refuses_carried_startup_staged_effects() {
+    let script = ingress_refused_start_after_a_held_replay();
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    assert_eq!(
+        settling_dispatch(
+            &mut manager,
+            &script,
+            HookEventType::PostCompact,
+            "compact",
+            None
+        ),
+        Ok(HookResponse::default())
+    );
+    assert_eq!(
+        settling_dispatch(
+            &mut manager,
+            &script,
+            HookEventType::SessionStart,
+            "startup",
+            None
+        ),
+        Err(DispatchError::Rule(DriverError::SeamUnavailable))
+    );
+    script.finished();
+    assert!(receipt.0.lock().unwrap().take().is_none());
 }
