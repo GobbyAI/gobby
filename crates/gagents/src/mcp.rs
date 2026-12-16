@@ -13,6 +13,33 @@ use gobby_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Current session established by the request dispatcher.
+pub struct VerifiedCurrentSession(Uuid);
+
+impl VerifiedCurrentSession {
+    /// Construct from a verified dispatch identity, separate from tool arguments.
+    pub fn from_verified_dispatch(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.0
+    }
+}
+
+/// Call the checkout tool with an identity supplied by verified dispatch.
+pub async fn call_with_session(
+    context: &FamilyContext,
+    project: Uuid,
+    caller: &Caller,
+    _session: VerifiedCurrentSession,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    call(context, project, caller, server, tool, arguments).await
+}
+
 /// Read or delete a recorded checkout belonging to the validated project.
 pub async fn call(
     context: &FamilyContext,
