@@ -18,6 +18,7 @@ pub mod switch;
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use tokio::sync::watch;
 
 pub use families::{AI, AiFamily, DormantFamily};
@@ -25,7 +26,7 @@ pub use providers::{PROVIDERS, ProvidersFamily};
 pub use switch::AI_EMBEDDING_SWITCH;
 
 use config::{AiConfigSnapshot, SecretSource};
-use host::AiHost;
+use host::{AiHost, HostRequest, HostResponse, TransportError};
 use local_context::LocalContextService;
 use providers::version_gate::VersionGate;
 
@@ -36,12 +37,27 @@ pub struct LocalStore {
     pub machine_id: String,
 }
 
+/// A sender for endpoint-health probes with the snapshot used to build the request.
+pub trait EndpointHealthHttp: Send + Sync {
+    /// Admits one probe request. The caller holds the published configuration's read guard
+    /// across this call, so it must return its future at once: never block or await, never
+    /// read or publish the AI configuration (that would deadlock its publisher), and do no
+    /// I/O before returning. All I/O belongs to the returned future, which the caller owns and
+    /// may drop at any point to retire the request.
+    fn send(
+        &self,
+        snapshot: Arc<AiConfigSnapshot>,
+        request: HostRequest,
+    ) -> BoxFut<'_, Result<HostResponse, TransportError>>;
+}
+
 /// The shared state of the AI family: the published configuration, the secret source and the
 /// host seam that every provider call and child process goes through.
 pub struct AiState {
     config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
     secrets: Arc<dyn SecretSource>,
     host: Arc<dyn AiHost>,
+    health_http: Option<Arc<dyn EndpointHealthHttp>>,
     version_gate: VersionGate,
     local_store: Option<LocalStore>,
     local_context: Option<Arc<LocalContextService>>,
@@ -59,12 +75,33 @@ impl AiState {
         Self::with_serve_pool(config, secrets, host, None)
     }
 
+    /// Constructs shared AI state with an explicit endpoint-health sender. Only endpoint health
+    /// probes use it; every other call still goes through `host`.
+    pub fn with_endpoint_health_http(
+        config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+        health_http: Arc<dyn EndpointHealthHttp>,
+    ) -> Arc<Self> {
+        Self::build(config, secrets, host, None, Some(health_http))
+    }
+
     /// Construct family state with the daemon's optional local observation store.
     pub fn with_serve_pool(
         config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
         secrets: Arc<dyn SecretSource>,
         host: Arc<dyn AiHost>,
         local_store: Option<LocalStore>,
+    ) -> Arc<AiState> {
+        Self::build(config, secrets, host, local_store, None)
+    }
+
+    fn build(
+        config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+        local_store: Option<LocalStore>,
+        health_http: Option<Arc<dyn EndpointHealthHttp>>,
     ) -> Arc<AiState> {
         let local_context = local_store
             .as_ref()
@@ -73,6 +110,7 @@ impl AiState {
             config,
             secrets,
             host,
+            health_http,
             version_gate: VersionGate::default(),
             local_store,
             local_context,
@@ -107,5 +145,10 @@ impl AiState {
 
     pub fn host(&self) -> &dyn AiHost {
         self.host.as_ref()
+    }
+
+    /// The explicitly owned endpoint-health sender, when one was bound.
+    pub(crate) fn endpoint_health_http(&self) -> Option<&dyn EndpointHealthHttp> {
+        self.health_http.as_deref()
     }
 }
