@@ -41,9 +41,16 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     Ok(file)
 }
 
-/// Hold an existing private cache directory for confined artifact opens.
-pub fn hold_artifact_cache(_path: &Path) -> io::Result<HeldFolder> {
-    Err(io::ErrorKind::Unsupported.into())
+/// Hold an existing private cache directory for confined artifact opens on Unix.
+///
+/// Other platforms return [`io::ErrorKind::Unsupported`] before accessing `path`.
+pub fn hold_artifact_cache(path: &Path) -> io::Result<HeldFolder> {
+    HeldFolder::hold_private(path).map_err(|error| match error {
+        FilesHomeError::Untrusted(_) => io::Error::new(io::ErrorKind::PermissionDenied, error),
+        FilesHomeError::Io(error) => error,
+        FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
+        error => io::Error::other(error),
+    })
 }
 
 /// Open a regular artifact entry below a held, trusted cache directory.

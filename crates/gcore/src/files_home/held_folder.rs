@@ -12,7 +12,8 @@ use super::windows::held::Folder;
 
 /// A folder held open, so every read and write below it starts from the folder itself.
 ///
-/// Unlike [`super::FilesHome`] it takes a folder of any owner or mode.
+/// Use [`Self::hold_private`] when the folder needs the private ownership and mode
+/// checks of [`super::FilesHome`].
 #[derive(Debug)]
 pub struct HeldFolder(Folder);
 
@@ -20,6 +21,22 @@ impl HeldFolder {
     /// Holds the folder at `path`, an absolute path that names no link.
     pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
         Folder::hold(path).map(Self)
+    }
+
+    /// Holds an existing owner-only folder below trusted ancestors on Unix.
+    ///
+    /// Uses the private files-home policy and creates no capture directory.
+    /// Other platforms return [`FilesHomeError::Unsupported`] before accessing `path`.
+    pub fn hold_private(path: &Path) -> Result<Self, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            Folder::hold_private(path).map(Self)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Holds the folder `name` in this folder.

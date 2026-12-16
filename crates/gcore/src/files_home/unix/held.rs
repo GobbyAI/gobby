@@ -7,8 +7,8 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 
-use super::super::FilesHomeError;
 use super::super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
+use super::super::{FilesHomeError, Hooks};
 use super::{refuse_component, refuse_leaf};
 
 #[derive(Debug)]
@@ -25,6 +25,11 @@ impl Folder {
             folder = folder.folder(component.as_os_str())?;
         }
         Ok(folder)
+    }
+
+    pub(in crate::files_home) fn hold_private(path: &Path) -> Result<Self, FilesHomeError> {
+        let (held, _) = super::hold(path, false, false, &Hooks::default())?;
+        Ok(Self(held.root))
     }
 
     pub(in crate::files_home) fn folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
