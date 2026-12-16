@@ -305,6 +305,7 @@ async fn droid_style_matches_python() {
         system_prompt: Some("Use the catalog".into()),
         limits: ToolLoopLimits {
             max_turns: None,
+            max_tool_calls: 1,
             ..ToolLoopLimits::default()
         },
     };
@@ -316,16 +317,10 @@ async fn droid_style_matches_python() {
         let session = mcp.await.ok()?;
         let line = requests.recv().await?;
         let request: Value = serde_json::from_str(&line).expect("valid JSON-RPC request");
-        let notification = |notification| {
-            json!({
-                "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
-                "type":"notification", "method":"droid.session_notification", "params":{"notification":notification}
-            })
-        };
         responses
             .send(format!(
                 "{}\n",
-                notification(json!({
+                droid_notification(json!({
                     "type":"droid_working_state_changed", "newState":"executing_tool"
                 }))
             ))
@@ -342,10 +337,12 @@ async fn droid_style_matches_python() {
         for frame in [
             json!({"jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
                 "type":"response", "id":request["id"], "result":{"messageId":"fixture-message"}}),
-            notification(json!({"type":"create_message", "message":{
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response",
+                "id":request["id"], "error":{"code":-32000, "message":"stale duplicate"}}),
+            droid_notification(json!({"type":"create_message", "message":{
                 "role":"assistant", "content":[{"type":"text", "text":"Found "}, {"type":"text", "text":"A."}]
             }})),
-            notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
         ] {
             responses.send(format!("{frame}\n")).await.ok()?;
         }
@@ -380,6 +377,136 @@ async fn droid_style_matches_python() {
     assert_eq!(outcome.calls_used, 1);
     assert_eq!(outcome.stop_reason, StopReason::Completed);
     assert!(TcpStream::connect_timeout(&address, IO_TIMEOUT).is_err());
+}
+
+fn droid_notification(notification: Value) -> Value {
+    json!({
+        "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+        "type":"notification", "method":"droid.session_notification", "params":{"notification":notification}
+    })
+}
+
+#[tokio::test]
+async fn droid_style_interrupts_on_a_refused_mcp_reservation() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(4);
+    let (responses, inbound) = tokio::sync::mpsc::channel(4);
+    let (connection, mcp) = tokio::sync::oneshot::channel::<DroidToolChatSession>();
+    let request = DroidToolChatRequest {
+        prompt: "Read one catalog entry".into(),
+        system_prompt: None,
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 1,
+            ..ToolLoopLimits::default()
+        },
+    };
+    let exchange = |session| {
+        assert!(connection.send(session).is_ok());
+        DroidToolChatStream { outbound, inbound }
+    };
+    let peer = async {
+        let session = mcp.await.ok()?;
+        let line = requests.recv().await?;
+        let prompt: Value = serde_json::from_str(&line).unwrap();
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response",
+                "id":prompt["id"], "result":{"messageId":"fixture-message"}}),
+            droid_notification(
+                json!({"type":"droid_working_state_changed", "newState":"executing_tool"}),
+            ),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        let mut replies = Vec::new();
+        for id in [1, 2] {
+            let (status, body) = post(
+                session.address,
+                Some(session.authorization_header()),
+                serde_json::to_vec(&lookup(id)).unwrap(),
+            )
+            .await;
+            assert_eq!(status, 200);
+            replies.push(serde_json::from_slice::<Value>(&body).unwrap());
+        }
+        let line = requests.recv().await?;
+        let interrupt: Value = serde_json::from_str(&line).unwrap();
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response", "id":interrupt["id"], "result":{}}),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        Some((interrupt, replies))
+    };
+    let (outcome, transcript) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_droid_tool_chat(catalog.clone(), request, exchange),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    let outcome = outcome.expect("budget refusal returns a stopped outcome");
+    let (interrupt, replies) = transcript.expect("an interrupt followed the MCP refusal");
+    assert_eq!(
+        interrupt,
+        json!({
+            "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+            "type":"request", "id":"2", "method":"droid.interrupt_session", "params":{}
+        })
+    );
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["content"][0]["text"],
+        "[error: max_tool_calls exhausted before tool execution]"
+    );
+    assert_eq!(outcome.calls_used, 1);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 1);
+    assert_eq!(outcome.stop_reason, StopReason::MaxToolCalls);
+    assert!(outcome.text.is_empty());
+}
+
+#[tokio::test]
+async fn droid_style_terminates_on_disabled_native_interactions() {
+    for method in ["droid.request_permission", "droid.ask_user"] {
+        let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+        let (responses, inbound) = tokio::sync::mpsc::channel(5);
+        let request = DroidToolChatRequest {
+            prompt: "Read a catalog entry".into(),
+            system_prompt: None,
+            limits: ToolLoopLimits::default(),
+        };
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response", "id":"1", "result":{}}),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"working"})),
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"request", "id":"peer", "method":method, "params":{}}),
+            droid_notification(json!({"type":"create_message", "message":{
+                "role":"assistant", "content":[{"type":"text", "text":"Ignored after refusal"}]
+            }})),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.try_send(format!("{frame}\n")).unwrap();
+        }
+        drop(responses);
+        let error = tokio::time::timeout(
+            IO_TIMEOUT,
+            run_droid_tool_chat(Arc::new(Catalog::default()), request, |_| {
+                DroidToolChatStream { outbound, inbound }
+            }),
+        )
+        .await
+        .expect("fixture exchange is bounded")
+        .expect_err("disabled native interaction is terminal");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let prompt: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+        assert_eq!(prompt["method"], "droid.add_user_message");
+        let refusal: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["id"], "peer");
+        assert_eq!(refusal["error"]["code"], -32000);
+        assert!(requests.try_recv().is_err());
+    }
 }
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
