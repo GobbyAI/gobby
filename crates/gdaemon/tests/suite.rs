@@ -191,6 +191,9 @@ mod hook_webhook_adapter;
 mod http_contracts;
 
 #[cfg(unix)]
+mod sandbox_reaper;
+
+#[cfg(unix)]
 mod session_terminals;
 
 #[cfg(unix)]
