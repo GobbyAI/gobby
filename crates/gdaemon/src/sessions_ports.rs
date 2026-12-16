@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::hook_activation_reconcile::{TerminalPickup, TerminalPickupBackfill};
+use gobby_core::config::decode_dynamic_segment;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -221,17 +222,116 @@ impl TerminalPickupBackfill for PoolTerminalPickup {
 /// a refresh fails.
 pub struct PoolContextOverridesRead {
     pool: Arc<Pool>,
+    /// Held across the read and its publication, so an older snapshot can never replace
+    /// a newer one.
+    last_good: tokio::sync::Mutex<Option<Vec<(String, i32)>>>,
 }
 
 impl PoolContextOverridesRead {
     pub fn new(pool: Arc<Pool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            last_good: tokio::sync::Mutex::new(None),
+        }
     }
 }
 
 impl ContextOverridesRead for PoolContextOverridesRead {
     fn context_window_overrides(&self) -> BoxFut<'_, Result<Vec<(String, i32)>, DomainError>> {
-        let _ = &self.pool;
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move {
+            let mut last_good = self.last_good.lock().await;
+            match stored_overrides(&self.pool).await {
+                Ok(overrides) => {
+                    *last_good = Some(overrides.clone());
+                    Ok(overrides)
+                }
+                Err(error) => last_good.clone().ok_or(error),
+            }
+        })
     }
+}
+
+const OVERRIDE_PREFIX: &str = "context_window_overrides.";
+
+/// Every stored override in key order, Python's load order. One bad row fails the read,
+/// as it fails Python's whole configuration refresh.
+async fn stored_overrides(pool: &Pool) -> Result<Vec<(String, i32)>, DomainError> {
+    let rows = pool
+        .read_snapshot(async |tx| {
+            tx.query(
+                "SELECT key, value FROM config_store WHERE starts_with(key, $1) ORDER BY key",
+                &[&OVERRIDE_PREFIX],
+            )
+            .await
+        })
+        .await
+        .map_err(|_: TransactionError| {
+            DomainError::new(
+                DomainErrorClass::Unavailable,
+                "context window overrides are unavailable",
+            )
+        })?;
+    rows.iter()
+        .map(|row| {
+            let key: &str = row.try_get(0).ok()?;
+            let value: &str = row.try_get(1).ok()?;
+            override_entry(key, value)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Validation,
+                "a stored context window override is not valid",
+            )
+        })
+}
+
+/// One `context_window_overrides.{model_match}` row: the decoded model and its window.
+fn override_entry(key: &str, value: &str) -> Option<(String, i32)> {
+    let segment = key.strip_prefix(OVERRIDE_PREFIX)?;
+    if segment.contains('.') {
+        return None;
+    }
+    let model = decode_dynamic_segment(segment).ok()?;
+    let window = lax_int(&serde_json::from_str(value).ok()?)?;
+    Some((model, i32::try_from(window).ok()?))
+}
+
+/// Pydantic's lax `int`: an integer, a float with no fraction, a bool, or integer text.
+fn lax_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        Value::Number(number) => number.as_i64().or_else(|| {
+            let float = number.as_f64()?;
+            (float.fract() == 0.0 && float.abs() < 9.2e18).then_some(float as i64)
+        }),
+        Value::String(text) => lax_int_text(text.trim()),
+        _ => None,
+    }
+}
+
+/// A sign, ASCII digits with single underscores between them, and an optional fraction
+/// of zeros only, as pydantic reads integer text.
+fn lax_int_text(text: &str) -> Option<i64> {
+    let whole = match text.split_once('.') {
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|byte| byte == b'0') => {
+            whole
+        }
+        Some(_) => return None,
+        None => text,
+    };
+    let (negative, digits) = match whole.as_bytes().first()? {
+        b'-' => (true, &whole[1..]),
+        b'+' => (false, &whole[1..]),
+        _ => (false, whole),
+    };
+    let grouped = !digits.is_empty()
+        && digits
+            .split('_')
+            .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
+    if !grouped {
+        return None;
+    }
+    let magnitude: i64 = digits.replace('_', "").parse().ok()?;
+    Some(if negative { -magnitude } else { magnitude })
 }

@@ -585,7 +585,7 @@ fn sessions_ports_read_context_window_overrides() -> anyhow::Result<()> {
         r#"
         INSERT INTO config_store (key, value) VALUES
             ('context_window_overrides.b-model', '1000'),
-            ('context_window_overrides.a%2emodel', '"2000"'),
+            ('context_window_overrides.a%2Emodel', '"2000"'),
             ('context_window_overrides.c-model', '3000.0'),
             ('context_window_overrides.d-model', 'true'),
             ('context_window_overrides.e-model', '" 4_000 "'),
