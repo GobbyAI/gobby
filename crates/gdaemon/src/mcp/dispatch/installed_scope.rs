@@ -201,13 +201,22 @@ async fn resolve_installed_scope_from_hub(
 }
 
 async fn evaluate_installed_scope_from_hub(
-    _driver: &PassDriver,
+    driver: &PassDriver,
     pool: Arc<Pool>,
     session: AdmittedScopeSession,
-    _call: CanonicalCall,
+    call: CanonicalCall,
 ) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
-    resolve_installed_scope_from_hub(pool, session).await?;
-    Ok(None)
+    let snapshot = resolve_installed_scope_from_hub(Arc::clone(&pool), session).await?;
+    let source = HubRuleSource::new(Arc::clone(&pool));
+    evaluate_with_current_binding(
+        driver,
+        &source,
+        snapshot,
+        session,
+        call,
+        async move |admitted| resolve_installed_scope_from_hub(pool, admitted).await,
+    )
+    .await
 }
 
 #[derive(PartialEq, Eq)]
