@@ -169,17 +169,6 @@ pub trait TaskQueries {
     /// Resolve an ID in the binding's admitted project. An unknown reference is
     /// `Ok(None)`; a failed read stays an error.
     fn task_id<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<String>>;
-
-    /// Return whether `session_id` belongs to the admitted scope and is the caller
-    /// holding the grant for this task. Check the scope and grant with the task
-    /// read in one operation, without a check-to-read gap. Return false on refusal.
-    /// The condition converts failed reads to false and propagates deadline and
-    /// cancellation errors.
-    fn label_update_allowed<'a>(
-        &'a mut self,
-        session_id: &'a str,
-        reference: &'a str,
-    ) -> QueryFuture<'a, bool>;
 }
 
 /// Agent definition reads scoped like [`SessionQueries`].

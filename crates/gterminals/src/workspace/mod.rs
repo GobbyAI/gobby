@@ -9,6 +9,11 @@ pub(crate) mod occupancy;
 mod ops;
 pub mod pane_io;
 pub mod placement;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until workspace read composition")
+)]
+mod read_selection;
 pub(crate) mod read_sweep;
 pub(crate) mod read_ws;
 mod repository;

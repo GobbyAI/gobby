@@ -117,6 +117,18 @@ pub(super) async fn capture(
         return Err(CloseRefusal::CrossProject);
     }
     let resolved = definition::resolve(tx, session.as_ref(), task_project).await?;
+    if capture
+        .evidence
+        .is_some_and(|evidence| evidence.enforce_close_scope)
+        && let Some(message) = definition::close_scope_refusal(
+            tx,
+            Uuid::parse_str(task_id).map_err(|_| CloseRefusal::NotFound(task_id.into()))?,
+            session_id,
+        )
+        .await?
+    {
+        return Err(CloseRefusal::ScopeForbidden(message));
+    }
     if capture.check_protections
         && resolved.respects_protections
         && let Some(session) = &session

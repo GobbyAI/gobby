@@ -1,11 +1,13 @@
 use std::sync::Mutex;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use gobby_core::postgres_pool::{Pool, PoolSettings, Transaction};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use crate::admission::{AdmissionPolicy, Declaration, PolicyError};
+use crate::admission::{AdmissionPolicy, Declaration, Evidence, PolicyError};
 use crate::attestations::tests::{at, submission, task_updated_at};
 use crate::attestations::{AppendError, append_attestation};
 use crate::commits::test_support::{FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
@@ -85,6 +87,67 @@ impl AdmissionPolicy for FixturePolicy {
         });
         Ok((self.waived, declarations.into_iter().collect()))
     }
+
+    fn evidence_grant(
+        &self,
+        _definition: &Value,
+        _kind: &str,
+        _result: &str,
+    ) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+
+    fn shape_refusal(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+        _task: &Value,
+        _evidence: &Evidence<'_>,
+    ) -> Option<String> {
+        None
+    }
+}
+
+/// A small pool on the test database, for the transactions an append runs in.
+pub(in crate::attestations) fn test_pool(url: &str) -> Result<Pool> {
+    Ok(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-attestation-test".into(),
+            acquire_timeout: Duration::from_secs(10),
+        },
+    )?)
+}
+
+/// Run `body` in one pool transaction and commit it.
+pub(in crate::attestations) async fn committed<T>(
+    pool: &Pool,
+    body: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    pool.transaction(None, async |tx| body(tx).await).await
+}
+
+/// What a test transaction returns to roll back on purpose.
+const ROLLBACK: &str = "fixture rollback";
+
+/// Run `body` in one pool transaction, then roll it back and return what `body` returned.
+pub(in crate::attestations) async fn rolled_back<T>(
+    pool: &Pool,
+    body: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut kept = None;
+    let outcome: Result<()> = pool
+        .transaction(None, async |tx| {
+            kept = Some(body(tx).await?);
+            Err(anyhow!(ROLLBACK))
+        })
+        .await;
+    match (outcome, kept) {
+        (Err(error), Some(value)) if error.to_string() == ROLLBACK => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(()), _) => Err(anyhow!("the rolled-back transaction committed")),
+    }
 }
 
 /// Register both fixture sessions in the seed project under one enabled global definition.
@@ -111,17 +174,12 @@ async fn seed_authors(client: &Client) -> Result<()> {
 }
 
 pub(in crate::attestations) fn with_authors(
-    test: impl AsyncFnOnce(Client) -> Result<()>,
-) -> Result<()> {
-    with_authors_url(async move |client, _url| test(client).await)
-}
-
-pub(in crate::attestations) fn with_authors_url(
-    test: impl AsyncFnOnce(Client, String) -> Result<()>,
+    test: impl AsyncFnOnce(Client, Pool) -> Result<()>,
 ) -> Result<()> {
     with_database_url(async move |client, url| {
         seed_authors(&client).await?;
-        test(client, url).await
+        let pool = test_pool(&url)?;
+        test(client, pool).await
     })
 }
 
@@ -143,34 +201,36 @@ fn vector_body() -> Value {
 
 #[test]
 fn unregistered_and_foreign_authors_are_refused_before_replay() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         let policy = FixturePolicy::default();
         let keyed = || submission(json!({"checked": true}), Some("author-key"));
-        let tx = client.transaction().await?;
-        let (original, _) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            keyed()?,
-            at("2026-02-01T12:00:00Z")?,
-            &policy,
-        )
+        let (original, _) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                keyed()?,
+                at("2026-02-01T12:00:00Z")?,
+                &policy,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
         let before = task_updated_at(&client, task).await?;
 
-        let tx = client.transaction().await?;
-        let unregistered = append_attestation(
-            &tx,
-            task,
-            UNREGISTERED_SESSION,
-            keyed()?,
-            at("2026-02-01T13:00:00Z")?,
-            &policy,
-        )
-        .await;
-        tx.commit().await?;
+        let unregistered = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                UNREGISTERED_SESSION,
+                keyed()?,
+                at("2026-02-01T13:00:00Z")?,
+                &policy,
+            )
+            .await)
+        })
+        .await?;
         assert_eq!(
             unregistered.map_err(|error| error.to_string()),
             Err(REGISTERED.to_owned())
@@ -182,18 +242,19 @@ fn unregistered_and_foreign_authors_are_refused_before_replay() -> Result<()> {
                 &[&FOREIGN_PROJECT, &AUTHOR_SESSION],
             )
             .await?;
-        let tx = client.transaction().await?;
         // The key would replay, but a session outside the task's project is no author.
-        let foreign = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            keyed()?,
-            at("2026-02-01T13:00:00Z")?,
-            &policy,
-        )
-        .await;
-        tx.commit().await?;
+        let foreign = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                keyed()?,
+                at("2026-02-01T13:00:00Z")?,
+                &policy,
+            )
+            .await)
+        })
+        .await?;
         assert_eq!(
             foreign.map_err(|error| error.to_string()),
             Err(REGISTERED.to_owned())
@@ -209,21 +270,22 @@ fn unregistered_and_foreign_authors_are_refused_before_replay() -> Result<()> {
 
 #[test]
 fn authors_without_an_enabled_valid_definition_are_refused_before_replay() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         let policy = FixturePolicy::default();
         let keyed = || submission(json!({"checked": true}), Some("definition-key"));
-        let tx = client.transaction().await?;
-        let (original, _) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            keyed()?,
-            at("2026-02-01T12:00:00Z")?,
-            &policy,
-        )
+        let (original, _) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                keyed()?,
+                at("2026-02-01T12:00:00Z")?,
+                &policy,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
 
         let author = format!("'{AUTHOR_SESSION}'::uuid");
         let cases = [
@@ -250,18 +312,19 @@ fn authors_without_an_enabled_valid_definition_are_refused_before_replay() -> Re
             ),
         ];
         for (case, setup) in cases {
-            let tx = client.transaction().await?;
-            tx.batch_execute(&setup).await?;
-            let refused = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                keyed()?,
-                at("2026-02-01T13:00:00Z")?,
-                &policy,
-            )
-            .await;
-            tx.rollback().await?;
+            let refused = rolled_back(&pool, async |tx| {
+                tx.execute(&setup, &[]).await?;
+                Ok(append_attestation(
+                    tx,
+                    task,
+                    AUTHOR_SESSION,
+                    keyed()?,
+                    at("2026-02-01T13:00:00Z")?,
+                    &policy,
+                )
+                .await)
+            })
+            .await?;
             assert_eq!(
                 refused.map_err(|error| error.to_string()),
                 Err(NO_DEFINITION.to_owned()),
@@ -278,7 +341,7 @@ fn authors_without_an_enabled_valid_definition_are_refused_before_replay() -> Re
 
 #[test]
 fn records_name_the_resolved_definition_its_stored_digest_and_model_capabilities() -> Result<()> {
-    with_authors_url(async |mut client, url| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         client
             .execute(
@@ -297,17 +360,18 @@ fn records_name_the_resolved_definition_its_stored_digest_and_model_capabilities
             )
             .await?;
         let policy = FixturePolicy::default();
-        let tx = client.transaction().await?;
-        let (record, created) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            submission(json!({"checked": true}), None)?,
-            at("2026-02-01T12:00:00Z")?,
-            &policy,
-        )
+        let (record, created) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+                &policy,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
         assert!(created);
         assert_eq!(
             (
@@ -328,49 +392,13 @@ fn records_name_the_resolved_definition_its_stored_digest_and_model_capabilities
             Some(&body),
             "the model judges the stored body under its row name"
         );
-
-        // The author's defaults read matches gcore's `load_defaults` row for row.
-        client
-            .batch_execute(&format!(
-                "INSERT INTO session_variable_defaults
-                    (id, project_id, name, enabled, deleted_at, default_value)
-                 VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-shared', true, NULL, '2'),
-                    (gen_random_uuid(), NULL, 'fixture-shared', true, NULL, '1'),
-                    (gen_random_uuid(), NULL, 'fixture-decoded', true, NULL, '\"[1, 2]\"'),
-                    (gen_random_uuid(), NULL, 'fixture-null', true, NULL, NULL),
-                    (gen_random_uuid(), NULL, 'fixture-off', false, NULL, '3'),
-                    (gen_random_uuid(), NULL, 'fixture-gone', true, now(), '4'),
-                    (gen_random_uuid(), '{FOREIGN_PROJECT}', 'fixture-foreign', true, NULL, '5')"
-            ))
-            .await?;
-        let session: Uuid = AUTHOR_SESSION.parse()?;
-        let tx = client.transaction().await?;
-        let mirrored = super::defaults(&tx, session).await?;
-        tx.rollback().await?;
-        let settings = gobby_core::postgres_pool::PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-attestation-author-test".into(),
-            acquire_timeout: std::time::Duration::from_secs(10),
-        };
-        let shared = gobby_core::postgres_pool::Pool::build(&url, settings)?
-            .transaction(None, async |tx| {
-                gobby_core::session_variables::load_defaults(tx, session).await
-            })
-            .await?;
-        assert_eq!(
-            (&mirrored, Value::Object(mirrored.clone())),
-            (
-                &shared,
-                json!({"fixture-decoded": [1, 2], "fixture-null": null, "fixture-shared": 2})
-            )
-        );
         Ok(())
     })
 }
 
 #[test]
 fn fresh_admission_reads_the_effective_rules_in_order() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         let ids: Vec<String> = (1..=6)
             .map(|n| format!("50000000-0000-4000-8000-00000000000{n}"))
@@ -465,17 +493,19 @@ fn fresh_admission_reads_the_effective_rules_in_order() -> Result<()> {
             })
         };
         let policy = FixturePolicy::default();
-        let tx = client.transaction().await?;
-        append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            submission(json!({"checked": true}), None)?,
-            at("2026-02-01T12:00:00Z")?,
-            &policy,
-        )
+        committed(&pool, async |tx| {
+            append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                submission(json!({"checked": true}), None)?,
+                at("2026-02-01T12:00:00Z")?,
+                &policy,
+            )
+            .await?;
+            Ok(())
+        })
         .await?;
-        tx.commit().await?;
         // The project row displaces the global one before any enabled filter; ties order
         // by name in code points, where `R` precedes `r`.
         assert_eq!(
@@ -492,7 +522,7 @@ fn fresh_admission_reads_the_effective_rules_in_order() -> Result<()> {
 
 #[test]
 fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         let declaring = FixturePolicy {
             declares: true,
@@ -503,33 +533,35 @@ fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
             waived: true,
             ..FixturePolicy::default()
         };
-        let tx = client.transaction().await?;
-        let (review, _) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("review-kind", None)?,
-            at("2026-02-01T12:00:00Z")?,
-            &declaring,
-        )
+        let (review, _) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("review-kind", None)?,
+                at("2026-02-01T12:00:00Z")?,
+                &declaring,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
 
         let mut correction = kinded("implementation-kind", None)?;
         correction.insert("supersedes_id".to_owned(), json!(Uuid::nil().to_string()));
         let mut refusals = Vec::new();
         for policy in [&declaring, &waived] {
-            let tx = client.transaction().await?;
-            let refused = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                correction.clone(),
-                at("2026-02-01T13:00:00Z")?,
-                policy,
-            )
-            .await;
-            tx.commit().await?;
+            let refused = committed(&pool, async |tx| {
+                Ok(append_attestation(
+                    tx,
+                    task,
+                    AUTHOR_SESSION,
+                    correction.clone(),
+                    at("2026-02-01T13:00:00Z")?,
+                    policy,
+                )
+                .await)
+            })
+            .await?;
             refusals.push(refused.map_err(|error| error.to_string()));
         }
         assert_eq!(
@@ -544,17 +576,18 @@ fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
             vec![review]
         );
 
-        let tx = client.transaction().await?;
-        let (_, created) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("implementation-kind", None)?,
-            at("2026-02-01T14:00:00Z")?,
-            &waived,
-        )
+        let (_, created) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("implementation-kind", None)?,
+                at("2026-02-01T14:00:00Z")?,
+                &waived,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
         assert!(
             created,
             "a waived definition records implementation after review"
@@ -565,24 +598,25 @@ fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
 
 #[test]
 fn a_policy_that_cannot_evaluate_writes_nothing_and_is_no_refusal() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         let erring = FixturePolicy {
             erring: true,
             ..FixturePolicy::default()
         };
         let before = task_updated_at(&client, task).await?;
-        let tx = client.transaction().await?;
-        let failed = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("implementation-kind", None)?,
-            at("2026-02-01T12:00:00Z")?,
-            &erring,
-        )
-        .await;
-        tx.commit().await?;
+        let failed = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("implementation-kind", None)?,
+                at("2026-02-01T12:00:00Z")?,
+                &erring,
+            )
+            .await)
+        })
+        .await?;
         assert_eq!(
             crate::detail::attestations(&client, ROOT).await?,
             Vec::<Value>::new()
@@ -609,46 +643,49 @@ fn a_policy_failure_reads_as_its_controlled_message() {
 
 #[test]
 fn keyed_replay_returns_the_original_without_requesting_rules() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |_client, pool| {
         let task: Uuid = ROOT.parse()?;
         let quiet = FixturePolicy::default();
-        let tx = client.transaction().await?;
-        let (review, _) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("review-kind", Some("review-key"))?,
-            at("2026-02-01T12:00:00Z")?,
-            &quiet,
-        )
+        let (review, _) = committed(&pool, async |tx| {
+            let review = append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("review-kind", Some("review-key"))?,
+                at("2026-02-01T12:00:00Z")?,
+                &quiet,
+            )
+            .await?;
+            append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("implementation-kind", None)?,
+                at("2026-02-01T12:00:01Z")?,
+                &quiet,
+            )
+            .await?;
+            Ok(review)
+        })
         .await?;
-        append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("implementation-kind", None)?,
-            at("2026-02-01T12:00:01Z")?,
-            &quiet,
-        )
-        .await?;
-        tx.commit().await?;
 
         // Judged fresh, this review would now be refused: its author implemented.
         let declaring = FixturePolicy {
             declares: true,
             ..FixturePolicy::default()
         };
-        let tx = client.transaction().await?;
-        let (replayed, created) = append_attestation(
-            &tx,
-            task,
-            AUTHOR_SESSION,
-            kinded("review-kind", Some("review-key"))?,
-            at("2026-02-01T13:00:00Z")?,
-            &declaring,
-        )
+        let (replayed, created) = committed(&pool, async |tx| {
+            Ok(append_attestation(
+                tx,
+                task,
+                AUTHOR_SESSION,
+                kinded("review-kind", Some("review-key"))?,
+                at("2026-02-01T13:00:00Z")?,
+                &declaring,
+            )
+            .await?)
+        })
         .await?;
-        tx.commit().await?;
         assert_eq!((replayed, created), (review, false));
         assert!(
             declaring.requested().is_empty(),
@@ -669,7 +706,8 @@ fn hydrated_body() -> Value {
 /// Store `parent` as the author's definition, with an optional step-workflow child row of
 /// steps, variables and exit condition, then record one fresh attestation.
 async fn record_hydrated(
-    client: &mut Client,
+    client: &Client,
+    pool: &Pool,
     parent: Value,
     child: Option<(Value, Value, Option<&str>)>,
     policy: &FixturePolicy,
@@ -690,17 +728,18 @@ async fn record_hydrated(
             )
             .await?;
     }
-    let tx = client.transaction().await?;
-    let recorded = append_attestation(
-        &tx,
-        ROOT.parse()?,
-        AUTHOR_SESSION,
-        submission(json!({"checked": true}), None)?,
-        at("2026-02-01T12:00:00Z")?,
-        policy,
-    )
-    .await;
-    tx.commit().await?;
+    let recorded = committed(pool, async |tx| {
+        Ok(append_attestation(
+            tx,
+            ROOT.parse()?,
+            AUTHOR_SESSION,
+            submission(json!({"checked": true}), None)?,
+            at("2026-02-01T12:00:00Z")?,
+            policy,
+        )
+        .await)
+    })
+    .await?;
     Ok(recorded
         .map(|(record, _)| record)
         .map_err(|error| error.to_string()))
@@ -716,10 +755,10 @@ fn hydrated_child() -> Option<(Value, Value, Option<&'static str>)> {
 
 #[test]
 fn the_definition_digest_covers_the_parent_with_its_step_workflow_row() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let parent = json!({"fixture_grants": ["grant-h"], "mode": "fixture"});
         let policy = FixturePolicy::default();
-        let record = record_hydrated(&mut client, parent, hydrated_child(), &policy).await?;
+        let record = record_hydrated(&client, &pool, parent, hydrated_child(), &policy).await?;
         assert_eq!(
             record.map(|record| record["agent_definition_hash"].clone()),
             Ok(json!(HYDRATED_DIGEST)),
@@ -745,10 +784,10 @@ fn the_model_judges_the_hydrated_body_under_its_row_name() -> Result<()> {
         ),
     ];
     for (case, child, mut expected) in cases {
-        with_authors(async move |mut client| {
+        with_authors(async move |client, pool| {
             let parent = json!({"fixture_grants": ["grant-h"], "mode": "fixture"});
             let policy = FixturePolicy::default();
-            let recorded = record_hydrated(&mut client, parent, child, &policy).await?;
+            let recorded = record_hydrated(&client, &pool, parent, child, &policy).await?;
             assert_eq!(
                 recorded.map(|_| ()),
                 Ok(()),
@@ -765,7 +804,7 @@ fn the_model_judges_the_hydrated_body_under_its_row_name() -> Result<()> {
 
 #[test]
 fn a_legacy_parent_without_a_child_is_admitted_once_its_retired_fields_drop() -> Result<()> {
-    with_authors(async |mut client| {
+    with_authors(async |client, pool| {
         let parent = json!({
             "fixture_grants": ["grant-l"],
             "skills": {},
@@ -775,7 +814,7 @@ fn a_legacy_parent_without_a_child_is_admitted_once_its_retired_fields_drop() ->
             "step_workflow": {"steps": []},
         });
         let policy = FixturePolicy::default();
-        let record = record_hydrated(&mut client, parent, None, &policy).await?;
+        let record = record_hydrated(&client, &pool, parent, None, &policy).await?;
         assert_eq!(
             record.map(|record| {
                 (

@@ -326,11 +326,6 @@ impl TaskQueries for HookRuleTaskQueries<'_> {
             }))
         })
     }
-
-    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
-        // Refuse until the owning managed-team authority read is available.
-        Box::pin(async { Ok(false) })
-    }
 }
 
 /// Reject malformed UUID candidates before the owner resolver's SQL cast.
@@ -625,11 +620,6 @@ impl TaskQueries for StepTaskQueries<'_, '_> {
                 labels: task.labels,
             }))
         })
-    }
-
-    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
-        // Refuse until the owning managed-team authority read is available.
-        Box::pin(async { Ok(false) })
     }
 }
 

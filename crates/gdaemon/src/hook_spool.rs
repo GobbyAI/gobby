@@ -143,12 +143,12 @@ pub(crate) async fn quarantine(
     reason: &'static str,
     identity: &SpoolIdentity,
     boundary: fn(&Path, &'static str),
-) -> Result<()> {
+) -> Result<bool> {
     let path = path.to_owned();
     let identity = identity.clone();
     tokio::task::spawn_blocking(move || {
         let Some(claim) = DrainClaim::take(&path, &identity)? else {
-            return Ok(());
+            return Ok(false);
         };
         let directory = path
             .parent()
@@ -172,10 +172,9 @@ pub(crate) async fn quarantine(
         fs::rename(&claim.path, directory.join(format!("{stem}.json")))?;
         File::open(&directory)?.sync_all()?;
         File::open(claim.path.parent().context("claim has no parent")?)?.sync_all()?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(true)
     })
-    .await??;
-    Ok(())
+    .await?
 }
 
 const DRAIN_CLAIMS: &str = ".drain-claims";

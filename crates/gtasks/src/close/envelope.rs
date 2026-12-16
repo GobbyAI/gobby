@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -31,12 +32,33 @@ pub struct CloseEnvelope<'a> {
     pub expected_closure_revision: Option<&'a str>,
 }
 
+/// Read foreign-owned dirt in a validated checkout for the supplied task paths.
+pub trait ForeignClosePaths: Send + Sync {
+    fn foreign_dirty<'a>(
+        &'a self,
+        owner: &'a str,
+        project: &'a str,
+        checkout: &'a Path,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Option<BTreeSet<String>>>;
+}
+
+/// Capture the candidate's close inputs with the daemon's ownership read seam.
+pub async fn prepare_close_envelope_with_ownership(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    ownership: &dyn ForeignClosePaths,
+) -> Result<PreparedClosure, CloseRefusal> {
+    let observed = hydrate(pool, envelope, Some(ownership)).await?;
+    prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
+}
+
 /// Capture the effective inputs of a close without mutating the task.
 pub async fn prepare_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    let observed = hydrate(pool, envelope).await?;
+    let observed = hydrate(pool, envelope, None).await?;
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
@@ -47,7 +69,28 @@ pub async fn finalize_close_envelope(
     evaluator: &dyn ClosureEvaluator,
     publisher: Option<&dyn FramePublisher>,
 ) -> Result<Closed, CloseRefusal> {
-    let observed = hydrate(pool, envelope).await?;
+    finalize(pool, envelope, evaluator, publisher, None).await
+}
+
+/// Finalize with the same foreign ownership read used by candidate preview.
+pub async fn finalize_close_envelope_with_ownership(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    evaluator: &dyn ClosureEvaluator,
+    publisher: Option<&dyn FramePublisher>,
+    ownership: &dyn ForeignClosePaths,
+) -> Result<Closed, CloseRefusal> {
+    finalize(pool, envelope, evaluator, publisher, Some(ownership)).await
+}
+
+async fn finalize(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    evaluator: &dyn ClosureEvaluator,
+    publisher: Option<&dyn FramePublisher>,
+    ownership: Option<&dyn ForeignClosePaths>,
+) -> Result<Closed, CloseRefusal> {
+    let observed = hydrate(pool, envelope, ownership).await?;
     let request = &observed.request;
     let closed = commit_close(
         pool,
@@ -55,7 +98,7 @@ pub async fn finalize_close_envelope(
         evaluator,
         observed.evidence.as_ref(),
         async || {
-            if observed != hydrate(pool, envelope).await? {
+            if observed != hydrate(pool, envelope, ownership).await? {
                 return Err(CloseRefusal::Stale(request.task_id.clone()));
             }
             Ok(())
@@ -109,6 +152,7 @@ async fn publish_close(pool: &Pool, publisher: &dyn FramePublisher, task: &str) 
 }
 
 struct Inputs {
+    project: String,
     repo: Option<PathBuf>,
     integration_checkout: Option<PathBuf>,
     task_worktree: Option<PathBuf>,
@@ -144,9 +188,11 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
         .await
         .map_err(row_error)?
         .ok_or_else(|| CloseRefusal::NotFound(envelope.task_id.into()))?;
+    let project: String = row.try_get(0).map_err(row_error)?;
     let closed = row.try_get(2).map_err(row_error)?;
     if closed {
         return Ok(Inputs {
+            project,
             repo: None,
             integration_checkout: None,
             task_worktree: None,
@@ -159,7 +205,6 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
             revision: None,
         });
     }
-    let project: String = row.try_get(0).map_err(row_error)?;
     let caller_project: Option<String> = row.try_get(5).map_err(row_error)?;
     if caller_project
         .as_ref()
@@ -312,6 +357,7 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
     )
     .map_err(row_error)?;
     Ok(Inputs {
+        project,
         repo,
         integration_checkout,
         task_worktree,
@@ -325,7 +371,11 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
     })
 }
 
-async fn hydrate(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Observation, CloseRefusal> {
+async fn hydrate(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    ownership: Option<&dyn ForeignClosePaths>,
+) -> Result<Observation, CloseRefusal> {
     let input = inputs(pool, envelope).await?;
     let mut request = CloseRequest {
         task_id: envelope.task_id.to_owned(),
@@ -345,8 +395,9 @@ async fn hydrate(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Observatio
     let mut unique = HashSet::new();
     let mut linked: Vec<_> = input
         .linked
-        .into_iter()
-        .filter(|sha| unique.insert(sha.clone()))
+        .iter()
+        .filter(|&sha| unique.insert(sha))
+        .cloned()
         .collect();
     let backend = DaemonGit::new();
     let mut repo = input.repo.as_deref().map(|root| Git {
@@ -442,12 +493,12 @@ async fn hydrate(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Observatio
     }
     let attribution = inspect_attribution(
         envelope.task_id,
-        &input.variables,
-        &input.attribution_checkouts,
+        &input,
         &backend,
         repo.as_ref(),
         &resolved,
         linked.len(),
+        ownership,
     )
     .await;
     request.facts = json!({
@@ -471,6 +522,7 @@ async fn hydrate(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Observatio
     Ok(Observation {
         request,
         evidence: Some(GitEvidence {
+            enforce_close_scope: ownership.is_some(),
             revision: input.revision,
             caller: envelope
                 .session_id
@@ -633,18 +685,21 @@ fn attribution_state(variables: &Value, task: &str) -> Value {
         variables["task_edited_file_checkouts"][task],
         variables["task_edited_file_checkouts_history"][task],
         variables["claimed_tasks"],
+        variables["session_dirty_files"],
+        variables["session_dirty_file_checkouts"],
     ])
 }
 
 async fn inspect_attribution(
     task: &str,
-    variables: &Value,
-    validated: &BTreeMap<String, AttributedCheckout>,
+    input: &Inputs,
     backend: &DaemonGit,
     repo: Option<&Git<'_>>,
     linked: &[String],
     linked_count: usize,
+    ownership: Option<&dyn ForeignClosePaths>,
 ) -> Attribution {
+    let variables = &input.variables;
     let raw = strings(&variables["task_edited_files"][task]);
     let live = &variables["task_edited_file_checkouts"][task];
     let history = &variables["task_edited_file_checkouts_history"][task];
@@ -691,8 +746,9 @@ async fn inspect_attribution(
         }
         checkouts.insert(repo.root.to_string_lossy().into_owned(), paths);
     }
+    let owner = input.attribution_owner.map(|id| id.to_string());
     for (root, paths) in checkouts {
-        let checkout = match validated.get(&root) {
+        let checkout = match input.attribution_checkouts.get(&root) {
             Some(AttributedCheckout::Inspect(path)) => Some(path.as_path()),
             Some(AttributedCheckout::Ignore) => continue,
             Some(AttributedCheckout::Unavailable) => None,
@@ -709,14 +765,57 @@ async fn inspect_attribution(
             root: checkout,
         };
         match checkout.dirty_paths(&paths).await {
-            Some(dirty) if !dirty.is_empty() => {
-                result.dirty.insert(root, dirty);
+            Some(mut dirty) => {
+                if let Some((ownership, owner)) = ownership.zip(owner.as_deref()) {
+                    let eligible = clear_of_owned_dirt(variables, &root, &dirty);
+                    if !eligible.is_empty() {
+                        match ownership
+                            .foreign_dirty(owner, &input.project, checkout.root, &eligible)
+                            .await
+                        {
+                            Some(foreign) => dirty.retain(|path| {
+                                !eligible.contains(path) || !foreign.contains(path)
+                            }),
+                            None => result.complete = false,
+                        }
+                    }
+                }
+                if !dirty.is_empty() {
+                    result.dirty.insert(root, dirty);
+                }
             }
-            Some(_) => {}
             None => result.unavailable.push(root),
         }
     }
     result
+}
+
+fn clear_of_owned_dirt(
+    variables: &Value,
+    root: &str,
+    dirty: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let dirty_checkouts = &variables["session_dirty_file_checkouts"];
+    let visible = strings(&dirty_checkouts[root]);
+    let recorded: BTreeSet<_> = dirty_checkouts
+        .as_object()
+        .into_iter()
+        .flat_map(|checkouts| checkouts.values().flat_map(strings))
+        .collect();
+    let mut owned = strings(&variables["session_dirty_files"]);
+    owned.retain(|path| visible.contains(path) || !recorded.contains(path));
+    dirty
+        .iter()
+        .filter(|path| !owned.iter().any(|owned_path| paths_overlap(path, owned_path)))
+        .cloned()
+        .collect()
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    left == "."
+        || right == "."
+        || Path::new(left).starts_with(right)
+        || Path::new(right).starts_with(left)
 }
 
 #[derive(PartialEq)]
@@ -727,6 +826,7 @@ struct Observation {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct GitEvidence {
+    pub(super) enforce_close_scope: bool,
     revision: Option<String>,
     caller: Option<Uuid>,
     attribution_owner: Option<Uuid>,

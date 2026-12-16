@@ -3,6 +3,7 @@
 
 mod adapters;
 pub(crate) mod candidates;
+pub mod chat;
 mod cli_runner;
 pub(crate) mod embed;
 pub(crate) mod embed_cache;
@@ -16,6 +17,7 @@ pub mod readiness;
 pub mod startup;
 pub mod status;
 pub mod tool_chat;
+pub mod tool_lease;
 pub mod tools;
 
 pub(crate) use endpoint::vllm_origin;
