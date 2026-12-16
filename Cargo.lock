@@ -3077,6 +3077,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-plans"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-port"
 version = "0.1.0"
 dependencies = [
