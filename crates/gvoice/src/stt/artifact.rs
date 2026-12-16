@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
+use gobby_core::files_home::held_folder::HeldFolder;
 use reqwest::StatusCode;
 use reqwest::header::{AsHeaderName, HeaderMap, LOCATION};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,11 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     }
     file.rewind()?;
     Ok(file)
+}
+
+/// Open a regular artifact entry below a held, trusted cache directory.
+pub fn open_cache_artifact(_cache: &HeldFolder, _filename: &str) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Open and verify a pinned artifact through the supplied cache opener.
