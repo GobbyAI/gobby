@@ -8687,6 +8687,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 **Dormant ACP close and delete (pair 8, #26381).** Candidate `d1014f8a5fb352b55cff2df30361814a97b69399` landed at `767ce2b307d51a7463b9118d3c94f18289ae34f4` (702), closed with four owned blobs verified. RED 3857 `ae3f4819e3df789e5453fc1b7ae365e106e7f719` reached seven intended assertions (MATCH `2e2d0723`). GREEN 3858 passed 7/7 without a hub or selected skips (MATCH `1f022ea0`). Exact reviews `3fbdac7c` and `415f92dc` passed. Parent #26013 records activation requirements for effect-time workspace and policy, the provider target, and actual-client capabilities.
 
 **Dormant web-chat handoff dispatch (pair 9, #26399).** Candidate `09adfbed4a4f3b775f6c12e794d07cc5126ae4d3` landed at `c880ca493e33007c6763dde34380c77c2c83a781`, closed with four scoped files verified. RED 3890 `131eb913ea6d2f367bc488d75144ff0f7d53095f` reached seven intended failures (`508597f3`). GREEN 3891 passed 7/7 (`54d11341`). Static `6f177179` and security scope `ff964f79` passed. Activation must bind or revalidate predecessor identity at the provider effect and settle exact queued outcomes through Sessions' existing authority.
+
+**Dormant CLI proxy attachment preparation (#26417).** Candidate `e096e54e26dc4a12a60df77e22a1fb642f940d26` landed at `946a6d86e64cc2dbe21cbdc913ccd66761170ac0`, closed. GREEN 3929 passed 9/9 (`b97097fe`). Exact static `65063b00` and security `70726400` passed. Live activation remains with #26013.
 <!-- gport:end found:CHAT-2 -->
 
 ### VOICE
@@ -8961,6 +8963,10 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 **Rule `run_command` executor seam (pair 9, #26386).** Candidate `306a2f6f7e7faebc8842f728a71e0bdedf56d67a` landed at `dd50b25f27866673e69a994f9f62e02a4e7cf22f`. Pass stdin uses normalized tool input with rewriting disabled. An admitted attempt that fails is recorded as applied. An unavailable executor leaves it unapplied. Native refuses the whole command reply for nonfinite numbers, numeric overflow, lone surrogate escapes or excessive JSON depth. The Git apply fixture has an object-key order residual with matching parsed values. RED `dfbf2eec` matched (`20aa20fa`). GREEN 3836 `7be27f7a` matched (`a0dfb6df`), 18/18 focused cases, one normalization library case, 1,191/1,191 package tests and strict Clippy. Static `c5d5a86d`, security `1cff68a7`. Activation remains separate.
 
 **Blocked-tool recovery remediation (#26431).** Candidate `c863e5344b7645ffe8c58115a388c6d172b47691` landed at `07433fef62fea4d786947bcc1bf1bc6cbf1ae208`. RED 3960 `d3eab66e` matched six intended retry-count failures and two passing controls. GREEN 3961 passed 8/8 recovery cases (`304c672e`) and 145/145 lifecycle observers (`cdf2ad49`) on hub 60893. The match affects retry accounting and the rule pass still runs. Strict Clippy and rustfmt passed. The no-function admission and still-owed trusted block producer are recorded under RULE-1B debt. Closing `986de463`.
+
+**Inline MCP effect and late delivery (#26410).** Reviewed merge `55f3c7e1fd59710281df89a7e0fc3ea4937773d9` landed at `c663ea21c3370cfd305995660d644a59341bcc90`. A successful inline call records the writable success variable and can stage it for receipt. Late results drain only on an allowed hook with a model-context destination and a lent port. The fix for review HOLD `29078058` reuses the rendered argument map when a declined cache attempt falls back to deferred dispatch. RED 3875 `5fd7167847` matched nine intended failures and one control. GREEN 3876 `fb37c6397a` passed 250/250 (`96925d4f`). The reviewed merge passed 268 focused cases, rustfmt and strict test Clippy, with static `01292228` and security `42ad8c03` passes. Production port binding and reserved success-variable enqueue authority remain prerequisites for cutover. Closing `c5768eef`.
+
+**D3 merge observation on the admitted checkout (#26433).** Candidate `e5ecc27016a209e33d29243d92c08cd3818d5af6` landed at `b86712dd48cc7313c5534911e2d1c31bdaedd415`. With no explicit Git `-C`, the observer uses the delivered cwd as spelled. The node reads remain bounded and commit credit survives a missing second parent, with no hub fallback. RED 3958 `58191589` matched the one intended `/.` cwd mismatch (`d8580637`). GREEN 3959 passed 146/146 lifecycle observers, 2/2 library observers and 4/4 base-merge authority cases (`7b000bc5`), including the cross-project allowance and missing-capability refusal. Static `68b306d4` and security `59973cb6` passed. Remote project-root discovery is separate in #26447. Closing `b8e996de`.
 <!-- gport:end found:RULE-1B -->
 
 ### RULE-2
@@ -9240,6 +9246,13 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - From R0, for NODEHUB and S4-NODE: node-to-hub calls carry the node API key on every request in 1.0 (operator, 2026-11-18 21:38 CT; a port reading of the operator's 22:40 CT message keeps this key for 1.0), and the hub derives the machine from the verified key.
 - From R0: node-to-hub authentication stays behind one seam at the hub front door (crates/gdaemon/src/front_door/auth.rs). Identity comes from the node credential, never from the request body, so a per-node keypair or mutual TLS can replace the bearer key without changing node request bodies (a port reading of the operator's 2026-11-18 22:40 CT message).
 - From R0, for NODEHUB and S4-NODE: a hosted node option needs tenant-scoped keys, key rotation and a public-CA certificate; none is built for 1.0. The operator's 2026-11-18 22:40 CT message says "If I ever sell a cloud hosted option I will have nodes on machines I don't control"; the requirements are a port reading of it.
+
+**Dormant node request bounds and report redaction (#26436).** Candidate `3b0c1e2db898f491d00d3b2a11b04ce7a640f3f8` landed at `85528c911da3726ae87e35ffaa0798cdbcf005b4`. Ruling `31d9dbb6` approved four differences:
+
+- V5 retains Rust's existing `u64` and `i64` field widths. Python can represent negative values in unconstrained PID, option and epoch or schema fields, and larger integers in counters and exit codes.
+- The last top-level `v` token selects the version gate. The subsequent Rust typed decode rejects duplicate struct fields, while Python's JSON decoder keeps the last duplicate.
+- The Rust decoder rejects special JSON floats that Python's decoder recognizes.
+- A non-limit stream error maps to HTTP 422 `invalid_body` in the dormant Rust intake seam. Python transport errors escape the route handler.
 <!-- gport:end found:NODEHUB -->
 
 ### CP-WAVE4-REVIEW
