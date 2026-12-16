@@ -113,7 +113,7 @@ fn parse_endpoint(text: &str) -> Option<SocketAddr> {
         )),
         32 => {
             let mut octets = [0u8; 16];
-            for (word, chunk) in octets.chunks_exact_mut(4).enumerate() {
+            for (word, chunk) in octets.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let hex = address.get(word * 8..word * 8 + 8)?;
                 chunk.copy_from_slice(&u32::from_str_radix(hex, 16).ok()?.to_ne_bytes());
             }

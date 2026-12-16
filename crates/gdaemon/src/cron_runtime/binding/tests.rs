@@ -1,12 +1,13 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use gobby_cron::admission::ManualAdmission;
-use gobby_cron::model::RunStatus;
+use gobby_cron::model::{CronJob, RunStatus};
 use gobby_cron::runs::Runs;
 use gobby_cron::scheduler::{RECONCILIATION_PENDING, Scheduler, SchedulerConfig};
 use serde_json::{Value, json};
@@ -23,6 +24,45 @@ use crate::lifecycle::worker_handshake::{
 };
 
 use super::{CronBinding, CronLease, CronRuntime, CronSettings};
+
+#[test]
+fn workspace_backup_dispatch_requires_native_system_binding() -> Result<()> {
+    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+        tokio_postgres::Config::new(),
+        tokio_postgres::NoTls,
+    ))
+    .build()?;
+    let binding = CronBinding::new(
+        pool,
+        || Err(anyhow::anyhow!("test does not capture runtime settings")),
+        |_, _, _| async { None },
+        |_| async {},
+    );
+    let now = Utc::now();
+    let mut job: CronJob = serde_json::from_value(json!({
+        "id": Uuid::new_v4(),
+        "project_id": Uuid::new_v4(),
+        "name": "fixture-workspace-backup",
+        "schedule_type": "cron",
+        "action_type": "handler",
+        "action_config": { "handler": "agent.workspaces" },
+        "is_system": true,
+        "created_at": now,
+        "updated_at": now,
+    }))?;
+
+    assert_eq!(binding.workspace_maintenance_for(&job), None);
+    let root = Path::new("/fixture/agents_workspaces");
+    let active = binding.with_workspace_maintenance(root.to_path_buf());
+    assert_eq!(active.workspace_maintenance_for(&job), Some(root));
+    job.is_system = false;
+    assert_eq!(active.workspace_maintenance_for(&job), None);
+    job.is_system = true;
+    job.action_config
+        .insert("handler".to_owned(), json!("memory.dream"));
+    assert_eq!(active.workspace_maintenance_for(&job), None);
+    Ok(())
+}
 
 #[tokio::test]
 async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {

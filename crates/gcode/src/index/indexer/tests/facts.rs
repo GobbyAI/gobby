@@ -754,8 +754,8 @@ mod serial_db {
     use super::super::super::IndexOutcome;
     use super::super::super::file::{write_content_only_file_facts, write_parsed_file_facts};
     use super::super::super::local_imports::{
-        resolve_local_import_calls, resolve_local_import_inheritance,
-        resolve_project_local_import_inheritance,
+        resolve_local_import_calls, resolve_local_import_inheritance, resolve_pending_in_chunks,
+        resolve_project_local_import_calls, resolve_project_local_import_inheritance,
     };
     use super::super::super::sink::PostgresCodeFactSink;
     use super::super::super::{IndexOptions, IndexRequest, index_files};
@@ -1233,6 +1233,342 @@ mod serial_db {
             "type member and helper resolve; missing does not"
         );
         assert_eq!(pending_local_import_count(&mut conn, &project_id), 0);
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn calls_sharing_candidate_files_resolve_in_one_lookup() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-batch-lookup");
+        let names: Vec<String> = (0..200).map(|index| format!("helper_{index}")).collect();
+        let symbols: Vec<Symbol> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| foo_symbol(&project_id, name, index * 20, "function", None))
+            .collect();
+        let expected: Vec<(String, String)> = symbols
+            .iter()
+            .map(|symbol| (symbol.name.clone(), symbol.id.clone()))
+            .collect();
+        write_foo_symbols(&mut conn, &project_id, symbols);
+        write_named_local_import_calls(&mut conn, &project_id, &names);
+
+        let repair =
+            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
+                .expect("resolve the shared candidate set");
+        assert_eq!(repair.resolved, 200);
+        assert_eq!(
+            repair.lookups, 1,
+            "200 names over one candidate set took {} lookups",
+            repair.lookups
+        );
+        for (name, id) in expected {
+            let row = call_row(&mut conn, &project_id, &name);
+            assert_eq!(row.target_kind, "symbol", "{name}");
+            assert_eq!(row.symbol_id.map(|id| id.to_string()), Some(id), "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn calls_over_many_candidate_sets_resolve_in_one_lookup() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-batch-many-sets");
+        let rel_of = |module: usize| format!("src/m{module}.rs");
+        let mut expected = Vec::new();
+        for module in 0..100 {
+            let rel = rel_of(module);
+            let hash = format!("hash-m{module}");
+            let symbols: Vec<Symbol> = ["a", "b"]
+                .iter()
+                .enumerate()
+                .map(|(index, stem)| {
+                    let name = format!("{stem}_{module}");
+                    type_symbol(
+                        &project_id,
+                        &rel,
+                        &hash,
+                        &name,
+                        index * 20,
+                        "rust",
+                        "function",
+                    )
+                })
+                .collect();
+            expected.extend(
+                symbols
+                    .iter()
+                    .map(|symbol| (symbol.name.clone(), symbol.id.clone())),
+            );
+            let parse = ParseResult {
+                symbols,
+                imports: Vec::new(),
+                calls: Vec::new(),
+                inheritance: Vec::new(),
+                source: b"pub fn a() {}\npub fn b() {}\n".to_vec(),
+            };
+            write_facts(&mut conn, &project_id, &rel, "rust", &hash, parse);
+        }
+        let rel = "src/app.rs";
+        let hash = "hash-app";
+        let go = type_symbol(&project_id, rel, hash, "go", 0, "rust", "function");
+        let calls = expected
+            .iter()
+            .zip(1..)
+            .map(|((name, _), line)| {
+                let module: usize = name[2..].parse().expect("module index");
+                CallRelation::new(go.id.clone(), name.clone(), rel.to_string(), line)
+                    .with_local_import_target(name.clone(), vec![rel_of(module)])
+            })
+            .collect();
+        let parse = ParseResult {
+            symbols: vec![go],
+            imports: Vec::new(),
+            calls,
+            inheritance: Vec::new(),
+            source: b"fn go() {}\n".to_vec(),
+        };
+        write_facts(&mut conn, &project_id, rel, "rust", hash, parse);
+
+        let repair =
+            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
+                .expect("resolve many candidate sets");
+        assert_eq!(repair.resolved, 200);
+        assert_eq!(
+            repair.lookups, 1,
+            "100 candidate sets in one chunk took {} lookups",
+            repair.lookups
+        );
+        for (name, id) in expected {
+            let row = call_row(&mut conn, &project_id, &name);
+            assert_eq!(row.symbol_id.map(|id| id.to_string()), Some(id), "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn batch_lookup_keeps_module_prefix_fallback_and_ambiguity() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-batch-mixed");
+        let helper = foo_symbol(&project_id, "helper", 0, "function", None);
+        let dup_one = foo_symbol(&project_id, "dup", 20, "function", None);
+        let dup_two = foo_symbol(&project_id, "dup", 40, "function", None);
+        let helper_id = helper.id.clone();
+        write_foo_symbols(&mut conn, &project_id, vec![helper, dup_one, dup_two]);
+        let deep_rel = "src/foo/deep.rs";
+        let deep_hash = "hash-deep";
+        let deep = type_symbol(
+            &project_id,
+            deep_rel,
+            deep_hash,
+            "deep",
+            0,
+            "rust",
+            "function",
+        );
+        let deep_id = deep.id.clone();
+        // A unique `dup` under the module prefix must not rescue the ambiguous exact hit.
+        let deep_dup = type_symbol(
+            &project_id,
+            deep_rel,
+            deep_hash,
+            "dup",
+            20,
+            "rust",
+            "function",
+        );
+        let parse = ParseResult {
+            symbols: vec![deep, deep_dup],
+            imports: Vec::new(),
+            calls: Vec::new(),
+            inheritance: Vec::new(),
+            source: b"pub fn deep() {}\npub fn dup() {}\n".to_vec(),
+        };
+        write_facts(&mut conn, &project_id, deep_rel, "rust", deep_hash, parse);
+        let names = ["helper", "deep", "dup", "missing"].map(str::to_string);
+        write_named_local_import_calls(&mut conn, &project_id, &names);
+
+        let repair =
+            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
+                .expect("resolve the mixed candidate set");
+        assert_eq!(
+            repair.resolved, 2,
+            "helper exactly and deep by module prefix"
+        );
+        assert_eq!(repair.lookups, 1, "one candidate set is one lookup");
+        let helper_row = call_row(&mut conn, &project_id, "helper");
+        assert_eq!(
+            helper_row.symbol_id.map(|id| id.to_string()),
+            Some(helper_id)
+        );
+        let deep_row = call_row(&mut conn, &project_id, "deep");
+        assert_eq!(deep_row.symbol_id.map(|id| id.to_string()), Some(deep_id));
+        for name in ["dup", "missing"] {
+            let row = call_row(&mut conn, &project_id, name);
+            assert_eq!(row.target_kind, "unresolved", "{name}");
+            assert!(row.symbol_id.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn each_resolve_chunk_commits_before_the_next_starts() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-chunk-commit");
+        let names: Vec<String> = (0..5).map(|index| format!("helper_{index}")).collect();
+        let symbols = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| foo_symbol(&project_id, name, index * 20, "function", None))
+            .collect();
+        write_foo_symbols(&mut conn, &project_id, symbols);
+        write_named_local_import_calls(&mut conn, &project_id, &names);
+        let mut observer = db::connect_readwrite(&crate::test_env::postgres_test_database_url(
+            "indexer chunk observer",
+        ))
+        .expect("observer connection");
+        let pending = db::read_project_local_import_calls(&mut conn, &project_id).expect("pending");
+
+        let mut seen = Vec::new();
+        let repair = resolve_pending_in_chunks(
+            &mut conn,
+            &project_id,
+            &local_machine_id(),
+            pending,
+            2,
+            || {
+                seen.push(pending_local_import_count(&mut observer, &project_id));
+                false
+            },
+        )
+        .expect("resolve in chunks");
+        assert_eq!(repair.resolved, 5);
+        assert_eq!(
+            seen,
+            vec![5, 3, 1],
+            "another connection sees each chunk committed before the next starts"
+        );
+        assert_eq!(pending_local_import_count(&mut conn, &project_id), 0);
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn a_cut_after_one_chunk_keeps_it_and_leaves_the_rest_pending() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-chunk-cut");
+        let names: Vec<String> = (0..5).map(|index| format!("helper_{index}")).collect();
+        let symbols = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| foo_symbol(&project_id, name, index * 20, "function", None))
+            .collect();
+        write_foo_symbols(&mut conn, &project_id, symbols);
+        write_named_local_import_calls(&mut conn, &project_id, &names);
+        let pending = db::read_project_local_import_calls(&mut conn, &project_id).expect("pending");
+
+        let mut checks = 0;
+        let repair = resolve_pending_in_chunks(
+            &mut conn,
+            &project_id,
+            &local_machine_id(),
+            pending,
+            2,
+            || {
+                checks += 1;
+                checks > 1
+            },
+        )
+        .expect("resolve the first chunk");
+        assert_eq!(repair.resolved, 2, "only the first chunk ran");
+        assert_eq!(repair.pending, 2);
+        assert_eq!(pending_local_import_count(&mut conn, &project_id), 3);
+
+        let repair =
+            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
+                .expect("resolve the remainder");
+        assert_eq!(repair.resolved, 3);
+        assert_eq!(pending_local_import_count(&mut conn, &project_id), 0);
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn project_drain_dirties_promoted_call_owner_graph_pending() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-call-dirty");
+        let names = vec!["helper".to_string()];
+        let helper = foo_symbol(&project_id, "helper", 0, "function", None);
+        write_foo_symbols(&mut conn, &project_id, vec![helper]);
+        write_named_local_import_calls(&mut conn, &project_id, &names);
+        mark_owner_fully_synced(&mut conn, &project_id, "src/app.rs", "hash-app");
+
+        let repair =
+            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
+                .expect("drain");
+        assert_eq!(repair.resolved, 1);
+        let project_uuid = db::id_param(&project_id).expect("uuid");
+        let row = conn
+            .query_one(
+                "SELECT graph_synced, graph_sync_attempted_at IS NULL, vectors_synced
+                 FROM code_indexed_files
+                 WHERE project_id = $1 AND file_path = 'src/app.rs' AND content_hash = 'hash-app'",
+                &[&project_uuid],
+            )
+            .expect("owner flags");
+        let graph_synced: bool = row.get(0);
+        let attempt_cleared: bool = row.get(1);
+        let vectors_synced: bool = row.get(2);
+        assert!(
+            !graph_synced,
+            "a drained call promotion must send its owner back to graph sync"
+        );
+        assert!(attempt_cleared);
+        assert!(vectors_synced);
+    }
+
+    /// `src/app.rs` calling each of `names` through one `use crate::foo::{..}`.
+    fn write_named_local_import_calls(
+        conn: &mut postgres::Client,
+        project_id: &str,
+        names: &[String],
+    ) {
+        let rel = "src/app.rs";
+        let hash = "hash-app";
+        let go = type_symbol(project_id, rel, hash, "go", 0, "rust", "function");
+        let foo = vec!["src/foo.rs".to_string(), "src/foo/mod.rs".to_string()];
+        let calls = names
+            .iter()
+            .zip(1..)
+            .map(|(name, line)| {
+                CallRelation::new(go.id.clone(), name.clone(), rel.to_string(), line)
+                    .with_local_import_target(name.clone(), foo.clone())
+            })
+            .collect();
+        let parse = ParseResult {
+            symbols: vec![go],
+            imports: Vec::new(),
+            calls,
+            inheritance: Vec::new(),
+            source: b"use crate::foo::*;\nfn go() {}\n".to_vec(),
+        };
+        write_facts(conn, project_id, rel, "rust", hash, parse);
     }
 
     fn pending_local_import_count(conn: &mut postgres::Client, project_id: &str) -> i64 {

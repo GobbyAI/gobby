@@ -98,8 +98,9 @@ fn read(method: &Method, path: &str) -> Option<Read> {
         .then_some(Read::Object)
 }
 
-/// The native writes: create, delete, the two dependency edge routes and comment create
-/// and delete. PATCH stays with Python until the shared field-presence contract lands.
+/// The native writes: create, delete, the two dependency edge routes, comment create and
+/// delete, and the release-claim, escalate, de-escalate and reopen transitions. PATCH stays
+/// with Python until the shared field-presence contract lands.
 fn write(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix(PREFIX) else {
         return false;
@@ -117,8 +118,18 @@ fn write(method: &Method, path: &str) -> bool {
     }
     matches!(
         (method, segments.as_slice()),
-        (&Method::POST, [] | [_, "dependencies" | "comments"])
-            | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
+        (
+            &Method::POST,
+            [] | [
+                _,
+                "dependencies"
+                    | "comments"
+                    | "release-claim"
+                    | "escalate"
+                    | "de-escalate"
+                    | "reopen"
+            ]
+        ) | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
     )
 }
 

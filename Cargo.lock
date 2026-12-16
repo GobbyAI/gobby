@@ -3193,6 +3193,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-yaml",
@@ -3205,8 +3206,15 @@ dependencies = [
 name = "gobby-source"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
  "gobby-core",
+ "gobby-test-support",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
@@ -3229,6 +3237,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tower-service",
  "tracing",
  "uuid",
@@ -3298,12 +3307,12 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
- "fancy-regex",
  "futures-util",
  "gobby-core",
  "gobby-test-support",
  "libc",
  "regex",
+ "regex-syntax",
  "rustix",
  "schemars",
  "serde",

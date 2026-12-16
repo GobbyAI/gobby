@@ -126,10 +126,18 @@ pub(crate) fn memory_write_policy(
     match scope {
         ToolScopeEvaluation::NoMatch => Ok(MemoryWritePolicy::Compiled),
         ToolScopeEvaluation::Decision(ToolScope::Restrict) => Ok(MemoryWritePolicy::Restrict),
-        ToolScopeEvaluation::NotEvaluated | ToolScopeEvaluation::Decision(_) => {
-            Err(PolicyError::Refused)
+        ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal) => {
+            visible_global_memory_policy(call).ok_or(PolicyError::Refused)
         }
+        ToolScopeEvaluation::NotEvaluated => Err(PolicyError::Refused),
     }
+}
+
+fn visible_global_memory_policy(call: &CanonicalCall) -> Option<MemoryWritePolicy> {
+    if call.server != "gobby-memory" {
+        return None;
+    }
+    MemoryWritePolicy::visible_global_for(&call.tool)
 }
 
 /// Execute a native Memory write using the classification of this exact live call.
@@ -213,11 +221,17 @@ pub(super) async fn bind_native_dispatch(
     call: &CanonicalCall,
     policy: Option<&dyn PreDispatch>,
 ) -> Result<Option<BoundDispatch>, PolicyError> {
-    let Some(scope) = context.authorized_scope.get() else {
-        return Ok(None);
-    };
-    let Ok(mut bound) = bind_verified_dispatch(inbound, scope) else {
-        return Ok(None);
+    let requires_scope = requires_memory_write_scope(&call.server, &call.tool);
+    let Some((scope, mut bound)) = context.authorized_scope.get().and_then(|scope| {
+        bind_verified_dispatch(inbound, scope)
+            .ok()
+            .map(|bound| (scope, bound))
+    }) else {
+        return if requires_scope {
+            Err(PolicyError::Refused)
+        } else {
+            Ok(None)
+        };
     };
     if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
         policy,
@@ -248,14 +262,25 @@ pub(super) async fn bind_native_dispatch(
         if matches!(
             tool_scope,
             ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-        ) {
+        ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+            && visible_global_memory_policy(call).is_some())
+        {
             bound.authority = DispatchAuthority::new(Lease(
                 Arc::downgrade(&bound.receipt),
                 Some((call.clone(), tool_scope)),
             ));
+            return Ok(Some(bound));
         }
     }
-    Ok(Some(bound))
+    if requires_scope {
+        Err(PolicyError::Refused)
+    } else {
+        Ok(Some(bound))
+    }
+}
+
+fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
+    server == "gobby-memory" && MemoryFamily::is_write_tool(tool)
 }
 
 /// Mints the dispatch authority of the verified request `parts`, whose admission the
@@ -419,6 +444,10 @@ async fn dispatch(
         return Err(InProcessDispatchError::SeamUnavailable);
     };
     match tools.table().dispatch(server, tool) {
+        // This path does not evaluate the nested call's own policy.
+        Dispatch::Native(_) if requires_memory_write_scope(server, tool) => {
+            Err(InProcessDispatchError::Unauthorized)
+        }
         Dispatch::Native(_) => {
             let context = ToolContext {
                 session_id: receipt.session_id.clone(),

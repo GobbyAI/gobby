@@ -1,4 +1,8 @@
-use super::{GitChildError, GitExit, is_git_variable, run_git};
+use super::{
+    CLONE_ENV_ALLOW, GitChildError, GitExit, GitHubRepository, clone_github, github_clone_command,
+    is_git_variable, run_git,
+};
+use crate::child::{EnvPolicy, ProviderEnvironment, compose_env};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
@@ -199,6 +203,151 @@ fn process_alive(pid: i32) -> bool {
                 .starts_with('Z')
         });
     exists && !zombie
+}
+
+#[test]
+fn github_repository_accepts_only_origin_safe_names_and_references() {
+    let accepted = GitHubRepository::new("example", "skills.v2", Some("release/stable"));
+    assert_eq!(
+        accepted.as_ref().map(|repository| (
+            repository.owner(),
+            repository.repository(),
+            repository.reference()
+        )),
+        Some(("example", "skills.v2", Some("release/stable")))
+    );
+    for (owner, repository, reference) in [
+        ("", "skills", None),
+        ("..", "skills", None),
+        ("example", ".", None),
+        ("exa mple", "skills", None),
+        ("example@host", "skills", None),
+        ("example", "skills/extra", None),
+        ("example", "skills", Some("")),
+        ("example", "skills", Some("--upload-pack=marker")),
+        ("example", "skills", Some("main..marker")),
+        ("example", "skills", Some("main;marker")),
+    ] {
+        assert_eq!(GitHubRepository::new(owner, repository, reference), None);
+    }
+}
+
+#[test]
+fn github_clone_refuses_unconfined_destination_before_launch() {
+    let Some(repository) = GitHubRepository::new("example", "skills", None) else {
+        panic!("fixture repository must validate");
+    };
+    for (stage, destination) in [
+        (
+            Path::new("relative-stage"),
+            Path::new("relative-stage/checkout"),
+        ),
+        (
+            Path::new("/stage-marker"),
+            Path::new("/other-marker/checkout"),
+        ),
+        (
+            Path::new("/stage-marker"),
+            Path::new("/stage-marker/nested/checkout"),
+        ),
+    ] {
+        assert_eq!(
+            clone_github(&repository, stage, destination, GIT_TIMEOUT),
+            Err(GitChildError::SpawnFailed)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn github_clone_policy_pins_isolated_profile_without_launch() {
+    let Some(repository) = GitHubRepository::new("example", "skills", Some("stable")) else {
+        panic!("fixture repository must validate");
+    };
+    let stage = Path::new("/stage-parent-marker/stage-marker");
+    let (args, overlay) = github_clone_command(&repository, stage, &stage.join("checkout"));
+    let expected: Vec<OsString> = [
+        "-c",
+        "credential.helper=",
+        "-c",
+        "core.askPass=",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "http.proxy=",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.sslVerify=true",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "clone",
+        "--quiet",
+        "--no-tags",
+        "--single-branch",
+        "--depth=1",
+        "--no-recurse-submodules",
+        "--template=",
+        "--branch=stable",
+        "--",
+        "https://github.com/example/skills.git",
+        "/stage-parent-marker/stage-marker/checkout",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    assert_eq!(args, expected);
+
+    let ambient: ProviderEnvironment = [
+        ("PATH", "/path-marker"),
+        ("HOME", "/home-marker"),
+        ("XDG_CONFIG_HOME", "/xdg-marker"),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'url.marker.insteadOf'='https://github.com/'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_SSL_NO_VERIFY", "1"),
+        ("GIT_ASKPASS", "/askpass-marker"),
+        ("SSH_ASKPASS", "/askpass-marker"),
+        ("HTTPS_PROXY", "http://proxy-marker"),
+        ("https_proxy", "http://proxy-marker"),
+        ("ALL_PROXY", "http://proxy-marker"),
+        ("NO_PROXY", "marker"),
+        ("SSL_CERT_FILE", "/ca-marker"),
+        ("CURL_CA_BUNDLE", "/ca-marker"),
+        ("GITHUB_TOKEN", "token-marker"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    .collect();
+    let child = compose_env(
+        &ambient,
+        &EnvPolicy::Clear {
+            allow: CLONE_ENV_ALLOW,
+            overlay,
+        },
+    );
+    let expected: ProviderEnvironment = [
+        ("PATH", "/path-marker"),
+        ("HOME", "/stage-parent-marker/stage-marker"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CEILING_DIRECTORIES", "/stage-parent-marker"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("GCM_INTERACTIVE", "never"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    .collect();
+    assert_eq!(child, expected);
 }
 
 fn init_repo() -> anyhow::Result<tempfile::TempDir> {

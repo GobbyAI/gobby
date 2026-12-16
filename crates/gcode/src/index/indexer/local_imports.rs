@@ -31,6 +31,9 @@ pub struct LocalImportRepair {
     pub pending: usize,
     pub resolved: usize,
     pub owners: Vec<String>,
+    /// Calls the pass made into the `db` symbol resolvers. Each call runs one
+    /// statement, or two when an exact-file miss falls back to module prefixes.
+    pub lookups: usize,
 }
 
 /// Resolve every pending `local_import` call written for `file_paths` during this
@@ -66,65 +69,98 @@ pub(crate) fn resolve_project_local_import_calls(
     resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)
 }
 
-/// Resolve and promote `pending` in one transaction. Once `deadline` passes, the
-/// pass stops before its next lookup and promotes only the calls it reached; the
-/// rest stay `local_import` for the next whole-project index.
+/// Resolve and promote `pending` in chunks of `LOCAL_IMPORT_RESOLVE_CHUNK`, each
+/// committed before the next starts. `deadline` is checked before each chunk, so a
+/// pass can run one chunk past it; the calls it did not reach stay `local_import`
+/// for the next whole-project index.
 fn resolve_pending_local_import_calls(
     conn: &mut Client,
     project_id: &str,
     machine_id: &str,
-    mut pending: Vec<CallRelation>,
+    pending: Vec<CallRelation>,
     deadline: Option<Instant>,
 ) -> anyhow::Result<LocalImportRepair> {
-    let mut lookups = HashMap::new();
-    let mut resolved_count = 0usize;
-    let mut replacements = Vec::with_capacity(pending.len());
-    // One transaction covers every lookup and write, so the pass commits once.
-    let mut tx = conn.transaction()?;
-    for call in &pending {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    resolve_pending_in_chunks(
+        conn,
+        project_id,
+        machine_id,
+        pending,
+        LOCAL_IMPORT_RESOLVE_CHUNK,
+        expired,
+    )
+}
+
+/// Pending calls resolved and promoted per transaction. Each commit trades its size
+/// (row locks held, one promotion write) against the work redone when a pass is cut
+/// or its process is killed before the commit: everything since the last commit
+/// stays `local_import` and is resolved again by the next run. 500 is one
+/// `api::promote_local_import_calls` write batch, so each commit writes one batch.
+/// The inheritance pass promotes row by row with a graph-dirty write per row, a
+/// different per-commit cost, so its `INHERITANCE_PROMOTION_BATCH` is not reused.
+const LOCAL_IMPORT_RESOLVE_CHUNK: usize = 500;
+
+/// Resolve and promote `pending` `chunk_size` calls per transaction. `stop` is
+/// checked before each chunk; `true` leaves that chunk and the rest pending. Each
+/// chunk answers its calls with at most one batch resolver call per lookup kind,
+/// and answers carry across chunks.
+pub(super) fn resolve_pending_in_chunks(
+    conn: &mut Client,
+    project_id: &str,
+    machine_id: &str,
+    pending: Vec<CallRelation>,
+    chunk_size: usize,
+    mut stop: impl FnMut() -> bool,
+) -> anyhow::Result<LocalImportRepair> {
+    let mut answers = CalleeAnswers::new();
+    let mut repair = LocalImportRepair::default();
+    let mut owners = BTreeSet::new();
+    for chunk in pending.chunks(chunk_size.max(1)) {
+        if stop() {
             break;
         }
-        let resolved =
-            match resolve_pending_callee(&mut tx, project_id, machine_id, call, &mut lookups)? {
+        let mut tx = conn.transaction()?;
+        repair.lookups +=
+            resolve_chunk_lookups(&mut tx, project_id, machine_id, chunk, &mut answers)?;
+        let mut replacements = Vec::with_capacity(chunk.len());
+        let mut promoted_owners = BTreeSet::new();
+        for call in chunk {
+            match answers.get(&lookup_key(call)).cloned().flatten() {
                 Some(id) => {
-                    resolved_count += 1;
-                    resolved_symbol_call(call, id)
+                    repair.resolved += 1;
+                    promoted_owners.insert((call.file_path.as_str(), call.content_hash.as_str()));
+                    replacements.push(resolved_symbol_call(call, id));
                 }
-                None => unresolved_call(call),
-            };
-        replacements.push(resolved);
+                None => replacements.push(unresolved_call(call)),
+            }
+        }
+        api::promote_local_import_calls(&mut tx, project_id, chunk, &replacements)?;
+        // The new CALLS edges reach the graph only when the owner syncs again; the
+        // dirty commits with its chunk, so a later failure cannot strand it.
+        for (file_path, content_hash) in promoted_owners {
+            db::dirty_graph_sync_for_file(&mut tx, project_id, file_path, content_hash)?;
+        }
+        tx.commit()?;
+        repair.pending += chunk.len();
+        owners.extend(pending_call_owners(chunk));
     }
-    pending.truncate(replacements.len());
-    api::promote_local_import_calls(&mut tx, project_id, &pending, &replacements)?;
-    tx.commit()?;
-    let owners = pending_call_owners(&pending);
-    Ok(LocalImportRepair {
-        pending: pending.len(),
-        resolved: resolved_count,
-        owners: owners.into_iter().collect(),
-    })
+    repair.owners = owners.into_iter().collect();
+    Ok(repair)
 }
 
 /// The lookup a pending call needs. Calls that share a lookup and candidate
-/// files get the same answer, so the pass runs each distinct lookup once.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// files get the same answer, so the pass looks each distinct key up once.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum CalleeLookup {
     DefaultExport,
     TypeMember { qualifier: String, name: String },
     Callee { name: String },
 }
 
-type CalleeLookups = HashMap<(CalleeLookup, Vec<String>), Option<String>>;
+type LookupKey = (CalleeLookup, Vec<String>);
+type CalleeAnswers = HashMap<LookupKey, Option<String>>;
 
-fn resolve_pending_callee(
-    conn: &mut impl GenericClient,
-    project_id: &str,
-    machine_id: &str,
-    call: &CallRelation,
-    lookups: &mut CalleeLookups,
-) -> anyhow::Result<Option<String>> {
-    let candidate_files = call.local_import_candidate_files();
+fn lookup_key(call: &CallRelation) -> LookupKey {
     let lookup = if call.local_import_uses_default_export_fallback() {
         CalleeLookup::DefaultExport
     } else if let Some(qualifier) = call.local_import_type_member_qualifier() {
@@ -137,29 +173,57 @@ fn resolve_pending_callee(
             name: call.callee_name.clone(),
         }
     };
-    let key = (lookup, candidate_files);
-    if let Some(resolved) = lookups.get(&key) {
-        return Ok(resolved.clone());
+    (lookup, call.local_import_candidate_files())
+}
+
+/// Answer every key in `chunk` not yet in `answers`, with one batch resolver call
+/// per lookup kind that has keys. Returns the number of resolver calls made.
+fn resolve_chunk_lookups(
+    conn: &mut impl GenericClient,
+    project_id: &str,
+    machine_id: &str,
+    chunk: &[CallRelation],
+    answers: &mut CalleeAnswers,
+) -> anyhow::Result<usize> {
+    let mut seen = BTreeSet::new();
+    let mut callees = Vec::new();
+    let mut members = Vec::new();
+    let mut defaults = Vec::new();
+    for call in chunk {
+        let key = lookup_key(call);
+        if answers.contains_key(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        let files = key.1.clone();
+        match &key.0 {
+            CalleeLookup::DefaultExport => defaults.push((files, key)),
+            CalleeLookup::TypeMember { qualifier, name } => {
+                members.push(((files, qualifier.clone(), name.clone()), key));
+            }
+            CalleeLookup::Callee { name } => callees.push(((files, name.clone()), key)),
+        }
     }
-    let (lookup, candidate_files) = &key;
-    let resolved = match lookup {
-        CalleeLookup::DefaultExport => {
-            db::resolve_default_import_symbol_id(conn, project_id, machine_id, candidate_files)?
-        }
-        CalleeLookup::TypeMember { qualifier, name } => db::resolve_local_type_member_symbol_id(
-            conn,
-            project_id,
-            machine_id,
-            candidate_files,
-            qualifier,
-            name,
-        )?,
-        CalleeLookup::Callee { name } => {
-            db::resolve_local_callee_symbol_id(conn, project_id, machine_id, candidate_files, name)?
-        }
-    };
-    lookups.insert(key, resolved.clone());
-    Ok(resolved)
+    let mut calls = 0;
+    if !callees.is_empty() {
+        let (requests, keys): (Vec<_>, Vec<_>) = callees.into_iter().unzip();
+        let ids = db::resolve_local_callee_symbol_ids(conn, project_id, machine_id, &requests)?;
+        answers.extend(keys.into_iter().zip(ids));
+        calls += 1;
+    }
+    if !members.is_empty() {
+        let (requests, keys): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+        let ids =
+            db::resolve_local_type_member_symbol_ids(conn, project_id, machine_id, &requests)?;
+        answers.extend(keys.into_iter().zip(ids));
+        calls += 1;
+    }
+    if !defaults.is_empty() {
+        let (requests, keys): (Vec<_>, Vec<_>) = defaults.into_iter().unzip();
+        let ids = db::resolve_default_import_symbol_ids(conn, project_id, machine_id, &requests)?;
+        answers.extend(keys.into_iter().zip(ids));
+        calls += 1;
+    }
+    Ok(calls)
 }
 
 fn pending_call_owners(pending: &[CallRelation]) -> BTreeSet<String> {
@@ -261,10 +325,12 @@ fn resolve_pending_local_import_inheritance(
     let pending_count = pending.len();
     let mut owners = BTreeSet::new();
     let mut to_promote = Vec::new();
+    let mut lookups = 0usize;
     for original in pending {
         let mut updated = original.clone();
         let mut changed = false;
         if original.source_kind == CallTargetKind::LocalImport {
+            lookups += 1;
             let candidates = original.source_local_import_candidate_files();
             if let Some(id) = db::resolve_local_callee_symbol_id(
                 conn,
@@ -280,6 +346,7 @@ fn resolve_pending_local_import_inheritance(
             }
         }
         if original.target_kind == CallTargetKind::LocalImport {
+            lookups += 1;
             let candidates = original.target_local_import_candidate_files();
             if let Some(id) = db::resolve_local_callee_symbol_id(
                 conn,
@@ -319,6 +386,7 @@ fn resolve_pending_local_import_inheritance(
         pending: pending_count,
         resolved: resolved_count,
         owners: owners.into_iter().collect(),
+        lookups,
     })
 }
 

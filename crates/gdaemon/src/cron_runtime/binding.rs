@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use deadpool_postgres::Pool;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::executor::{ActionResult, action_timeout};
-use gobby_cron::model::{ActionType, RunStatus};
+use gobby_cron::model::{ActionType, CronJob, RunStatus};
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::protection::{self, ProtectedRun};
 use gobby_cron::runs::Runs;
@@ -20,6 +21,7 @@ use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
+use crate::agent_workspace_maintenance::run_workspace_cron;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, LEASE_LOSS_BOUND};
 use crate::periodic::driver::Backoff;
 use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry};
@@ -50,6 +52,7 @@ pub struct CronBinding {
     emit: Box<dyn Fn(Uuid) -> Event + Send + Sync>,
     output_files: Option<OutputFiles>,
     domain_actions: Option<DomainActions>,
+    workspace_maintenance_root: Option<PathBuf>,
 }
 
 impl CronBinding {
@@ -75,6 +78,7 @@ impl CronBinding {
             emit: Box::new(move |id| Box::pin(emit(id))),
             output_files: None,
             domain_actions: None,
+            workspace_maintenance_root: None,
         }
     }
 
@@ -86,6 +90,18 @@ impl CronBinding {
     pub fn with_domain_worker(mut self, exchange: watch::Receiver<Option<ExchangeClient>>) -> Self {
         self.domain_actions = Some(DomainActions::new(exchange));
         self
+    }
+
+    /// Route the system workspace backup to its native owner after activation.
+    pub fn with_workspace_maintenance(mut self, root: PathBuf) -> Self {
+        self.workspace_maintenance_root = Some(root);
+        self
+    }
+
+    fn workspace_maintenance_for(&self, job: &CronJob) -> Option<&Path> {
+        self.workspace_maintenance_root.as_deref().filter(|_| {
+            job.is_system && SystemJobAction::for_job(job) == Some(SystemJobAction::AgentWorkspaces)
+        })
     }
 }
 
@@ -273,7 +289,14 @@ impl CronLease {
         if *stop.borrow() {
             return;
         }
-        if let Some(actions) = &self.binding.domain_actions
+        let outcome = if let Some(root) = self.binding.workspace_maintenance_for(&claim.job) {
+            let work = run_native_workspace_job(root, &claim.job, settings.running_timeout);
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => None,
+                result = work => Some(result),
+            }
+        } else if let Some(actions) = &self.binding.domain_actions
             && claim.job.action_type != ActionType::Shell
         {
             if let Err(error) = self
@@ -283,8 +306,10 @@ impl CronLease {
                 tracing::warn!(%run_id, %error, "cron domain dispatch failed");
             }
             return;
-        }
-        let Some(outcome) = (self.binding.dispatch)(claim, settings, stop.clone()).await else {
+        } else {
+            (self.binding.dispatch)(claim, settings, stop.clone()).await
+        };
+        let Some(outcome) = outcome else {
             return;
         };
         tokio::select! {
@@ -493,6 +518,28 @@ impl CronLease {
             )
             .await?;
         Ok(())
+    }
+}
+
+async fn run_native_workspace_job(
+    root: &Path,
+    job: &CronJob,
+    default_timeout: Duration,
+) -> RunOutcome {
+    let result = async {
+        let budget = action_timeout(job.action_config.get("timeout_seconds"), default_timeout)?;
+        tokio::time::timeout(budget, run_workspace_cron(root))
+            .await
+            .context("workspace backup time limit exceeded")?
+    }
+    .await;
+    match result {
+        Ok(output) => RunOutcome::Action(ActionResult {
+            status: RunStatus::Completed,
+            output: Some(output),
+            error: None,
+        }),
+        Err(error) => RunOutcome::Failed(error.to_string()),
     }
 }
 

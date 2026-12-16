@@ -10,6 +10,9 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(unix)]
+#[path = "agent_workspace_maintenance.rs"]
+mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
@@ -149,8 +152,14 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hook_inbox_drain.rs"]
+mod hook_inbox_drain;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
+
+#[path = "hooks_agent_run_recovery.rs"]
+mod hooks_agent_run_recovery;
 
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
