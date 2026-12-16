@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    BaseMergeBranches, BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError,
-    DriverStore, ProjectRecord, ReleaseBounds, ReleaseError, project, release_bounds,
+    BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore,
+    ProjectRecord, ReleaseBounds, ReleaseError, base_merge_authority, project, release_bounds,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
@@ -253,6 +253,23 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
+    fn base_merge_checkout<'a>(
+        &'a self,
+        session_id: Uuid,
+        project_id: Uuid,
+        checkout_root: &'a Path,
+        origin: EpochScope,
+    ) -> BoxFut<'a, Option<std::path::PathBuf>> {
+        Box::pin(base_merge_authority::main_checkout(
+            self.pool,
+            self.machine_id,
+            session_id,
+            project_id,
+            checkout_root,
+            origin,
+        ))
+    }
+
     /// project_checkouts.py:363-423 on the admitted machine: this hub's own for a local
     /// delivery, the node's for a remote one. A missing or sentinel row answers no primary.
     fn checkout_roots<'a>(
@@ -460,15 +477,16 @@ impl OwnedHubDriverStore {
 }
 
 impl DriverStore for OwnedHubDriverStore {
-    fn base_merge_branches<'a>(
+    fn base_merge_checkout<'a>(
         &'a self,
         session_id: Uuid,
         project_id: Uuid,
         checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        origin: EpochScope,
+    ) -> BoxFut<'a, Option<std::path::PathBuf>> {
         Box::pin(async move {
             self.store()
-                .base_merge_branches(session_id, project_id, checkout_root)
+                .base_merge_checkout(session_id, project_id, checkout_root, origin)
                 .await
         })
     }
