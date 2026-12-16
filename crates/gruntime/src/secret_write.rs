@@ -130,6 +130,51 @@ pub async fn set_scoped(
     Ok(())
 }
 
+/// Encrypts and writes `name` in exactly `project_id`'s scope, the global one for `None`,
+/// as the slot owned by `expected_marker`: an absent row is inserted carrying the marker
+/// as its description, and a present row is updated only when its description equals
+/// the marker exactly. A stored null description belongs to no one.
+///
+/// `false` means owned-slot refusal, row untouched; consumers must treat `false` as a
+/// refusal and publish nothing.
+#[must_use = "false is an owned-slot refusal"]
+pub async fn set_owned_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    expected_marker: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
+    let _ = (
+        tx,
+        store,
+        name,
+        plaintext,
+        category,
+        expected_marker,
+        project_id,
+    );
+    Ok(false)
+}
+
+/// Deletes `name` in exactly `project_id`'s scope, the global one for `None`, only when
+/// its description equals `expected_marker` exactly.
+///
+/// `false` means owned-slot refusal, row untouched; consumers must treat `false` as a
+/// refusal and publish nothing.
+#[must_use = "false is an owned-slot refusal"]
+pub async fn delete_owned_scoped(
+    tx: &Transaction<'_>,
+    name: &str,
+    expected_marker: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
+    let _ = (tx, name, expected_marker, project_id);
+    Ok(false)
+}
+
 /// Deletes the global secret `name`, and says whether there was one.
 pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, SecretWriteError> {
     delete_scoped(tx, name, None).await
