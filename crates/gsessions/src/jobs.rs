@@ -133,6 +133,7 @@ fn effects(
             transitioned_at,
             seq_num,
             source: row.try_get(4)?,
+            pulse_fence: None,
             session_ref: Some(session_ref_text(
                 session_id,
                 project_id,

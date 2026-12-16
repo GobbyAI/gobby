@@ -99,6 +99,15 @@ impl MetadataGuard {
         }
     }
 
+    /// Reads the held marker with a byte limit. A larger marker is unreadable as invalid data.
+    #[cfg(unix)]
+    pub fn read_bounded(&self, max_bytes: u64) -> Result<Option<Metadata>, MetadataRefusal> {
+        match platform::read_metadata_bounded(&self.dir, max_bytes)? {
+            None => Ok(None),
+            Some(bytes) => classify_bytes(&bytes).map(Some),
+        }
+    }
+
     /// Publish a marker if absent. Returns false when a marker already exists.
     pub fn publish(&self, metadata: &Metadata) -> io::Result<bool> {
         platform::store_metadata(&self.dir, metadata, ExistingMarker::Keep)
@@ -107,6 +116,14 @@ impl MetadataGuard {
     /// Replace the marker. Validate the current marker under this guard before replacing it.
     pub fn replace(&self, metadata: &Metadata) -> io::Result<()> {
         platform::store_metadata(&self.dir, metadata, ExistingMarker::Replace).map(|_| ())
+    }
+
+    /// Replace a marker while preserving its ordinary permission bits, or use 0600 if absent.
+    /// Refuses serialized output above the byte limit. Validate the current marker under
+    /// this guard before replacing it.
+    #[cfg(unix)]
+    pub fn replace_preserving_mode(&self, metadata: &Metadata, max_bytes: u64) -> io::Result<()> {
+        platform::replace_preserving_mode(&self.dir, metadata, max_bytes)
     }
 
     /// Remove the marker. Verify ownership of the current marker under this guard first.

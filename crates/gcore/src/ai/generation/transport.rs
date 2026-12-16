@@ -292,10 +292,9 @@ pub(crate) fn parse_daemon_agentic(value: &Value) -> Result<DaemonAgenticResult,
     })
 }
 
-/// Build the direct-route OpenAI-compatible request body for one completion
-/// turn. Threads the target's optional `reasoning_effort` through so direct
-/// Tool-loop and one-shot routes keep their profile reasoning pins.
-pub(crate) fn build_request_body(
+/// Encodes one OpenAI-compatible completion request for the resolved target.
+/// Preserves the optional profile reasoning effort in tool and one-shot turns.
+pub fn build_request_body(
     target: &DirectGenerationTarget,
     request: &ChatCompletionRequest<'_>,
 ) -> Value {

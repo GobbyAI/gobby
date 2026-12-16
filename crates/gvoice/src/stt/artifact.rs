@@ -1,7 +1,70 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
 // Voice plan §7 pins the byte host returned by the upstream no-follow lookup.
 const WHISPER_BYTE_HOST: &str = "us.aws.cdn.hf.co";
+
+/// Compare a reader's complete contents with a pinned lowercase SHA-256 digest.
+pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result<bool> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()) == expected_sha256)
+}
+
+/// Verify an installed artifact and return the same open file at its start.
+pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::Result<File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "installed Whisper artifact must be a regular file",
+        ));
+    }
+    file.rewind()?;
+    if !verify_sha256(&mut file, expected_sha256)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper artifact digest mismatch",
+        ));
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+/// Verify and atomically publish bytes in a trusted destination directory.
+pub fn publish_artifact(
+    mut reader: impl Read,
+    destination: &Path,
+    expected_sha256: &str,
+) -> io::Result<()> {
+    let directory = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    let file = temporary.as_file_mut();
+    io::copy(&mut reader, file)?;
+    file.flush()?;
+    file.rewind()?;
+    if !verify_sha256(&mut *file, expected_sha256)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper artifact digest mismatch",
+        ));
+    }
+    file.sync_all()?;
+    temporary
+        .persist(destination)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
 
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
 pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
