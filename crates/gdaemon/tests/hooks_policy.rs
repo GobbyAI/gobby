@@ -156,7 +156,7 @@ impl PostDispatch for RewriteProbe {
                 "project_id": scope.and_then(|scope| scope.project_id()),
                 "dispatch_project_id": scope.and_then(|scope| scope.dispatch_project_id()),
                 "same_authority": scope.map(|scope| Some(scope.authority()) == context.effect_authority.as_ref()),
-                "stamped": context.policy_stamp.get().is_some(),
+                "stamped": context.native_rewrite_stamp() == Some(call),
             }));
         })
     }
