@@ -71,8 +71,8 @@ mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
 
-#[path = "suite/ag4_tree_adoption.rs"]
-mod ag4_tree_adoption;
+#[path = "ag4_checkouts_read.rs"]
+mod ag4_checkouts_read;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -181,6 +181,9 @@ mod hooks_webhooks;
 
 #[path = "http_contracts.rs"]
 mod http_contracts;
+
+#[cfg(unix)]
+mod session_terminals;
 
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;

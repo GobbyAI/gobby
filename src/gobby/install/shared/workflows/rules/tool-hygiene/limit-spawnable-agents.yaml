@@ -1,4 +1,4 @@
-version: "1.0.2"
+version: "2.0.0"
 tags: [tool-hygiene, enforcement, gobby, default]
 
 rules:
@@ -14,7 +14,7 @@ rules:
       and tool_input.get('tool_name') == 'spawn_agent'
       and not spawn_target_allowed(
         event.metadata.get('_platform_session_id'), tool_input.get('tool_name'),
-        tool_input.get('agent'), tool_input.get('resume_session_id'))
+        tool_input.get('agent'))
     effects:
       - type: block
         mcp_tools: ["gobby-agents:spawn_agent"]
@@ -23,7 +23,5 @@ rules:
           allows: ["*"] for any agent, the named agents, or none when empty.
           The agent the call starts must be allowed: an omitted agent
           means "default", and so does every agent in the target's
-          fallback_agent chain. Name the agent in agent: a caller resuming
-          a seat passes agent=<the seat's type> with
-          resume_session_id.
+          fallback_agent chain. Name the agent in agent.
           Send the work to your parent with gobby-agents:send_message instead.

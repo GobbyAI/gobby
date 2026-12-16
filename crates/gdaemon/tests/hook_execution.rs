@@ -27,7 +27,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
-    session_codex_observations,
+    receipt_store, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -2524,6 +2524,58 @@ fn a_live_only_request_stores_its_receipt_under_the_live_id() -> Result<()> {
             "state": "prepared",
             "staged_payload": staged(),
         })]
+    );
+    Ok(())
+}
+
+/// The production receipt store is the hub's own: a bound session's delivery under an
+/// envelope id leaves one prepared receipt in `hook_receipt_effects`, carrying its staged
+/// effects.
+#[test]
+fn the_production_receipt_store_keeps_a_bound_delivery_receipt() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let execution = binding(
+        &hub,
+        Parts {
+            receipts: Some(receipt_store(Arc::clone(&hub.pool)).0),
+            ..Parts::with(&Recorder::new(staging))
+        },
+    );
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let outcome = run(&execution, &delivery)?;
+
+    let stored = connect_readwrite_without_grant(hub.database.url())?
+        .query(
+            "SELECT to_jsonb(receipt)::text FROM (
+                 SELECT original_envelope_id, current_envelope_id, session_id,
+                        delivery_generation, state, staged_payload
+                 FROM hook_receipt_effects
+             ) receipt",
+            &[],
+        )?
+        .iter()
+        .map(|row| -> Result<Value> { Ok(serde_json::from_str(row.try_get(0)?)?) })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        (outcome.map(|outcome| outcome.evaluated), stored),
+        (
+            Ok(true),
+            vec![json!({
+                "original_envelope_id": ENVELOPE,
+                "current_envelope_id": ENVELOPE,
+                "session_id": SESSION,
+                "delivery_generation": 1,
+                "state": "prepared",
+                "staged_payload": staged(),
+            })],
+        )
     );
     Ok(())
 }

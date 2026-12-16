@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_row_inbound_threaded",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-slack",
+    "query": {},
+    "headers": {},
+    "body": {
+      "type": "event_callback",
+      "event": {
+        "type": "message",
+        "user": "U0CORPUS0211",
+        "channel": "C0CORPUS0001",
+        "text": "corpus row capture inbound threaded",
+        "ts": "1700000011.000400",
+        "thread_ts": "1700000010.000300"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "identity_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "platform_thread_id",
+        "session_id",
+        "status",
+        "error",
+        "metadata_json",
+        "created_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "identity_id": "uuid_ordinal",
+        "session_id": "uuid_ordinal",
+        "created_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

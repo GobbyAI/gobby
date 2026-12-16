@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::header::{CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use futures_util::future::join;
+use gobby_core::checkout_paths::{Child, FileEntry, PathError, Target, children};
 use gobby_core::domain_error::DomainErrorClass;
 use serde_json::{Value, json};
 
@@ -19,7 +20,6 @@ use super::{Query, Wanted};
 use crate::attachments::content::{Content, respond};
 use crate::attachments::{guessed_type, split_extension};
 use crate::checkout_git;
-use crate::checkout_paths::{Child, FileEntry, PathError, Target, children};
 use crate::errors::refused;
 use crate::user_document::{Refused, blocking, reply};
 

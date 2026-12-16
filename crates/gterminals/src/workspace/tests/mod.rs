@@ -2,7 +2,9 @@ mod arrangement;
 mod fixture;
 mod lifecycle;
 mod pane_io;
+mod pane_labels;
 mod pane_submit;
+mod read_selection;
 mod read_sweep;
 mod snapshot;
 

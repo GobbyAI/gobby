@@ -35,6 +35,10 @@ unsafe extern "C" {
         actions: *mut libc::posix_spawn_file_actions_t,
         path: *const libc::c_char,
     ) -> libc::c_int;
+    fn posix_spawn_file_actions_addfchdir_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: libc::c_int,
+    ) -> libc::c_int;
 }
 
 /// The process group a launched process joins.
@@ -67,6 +71,13 @@ impl Launch<'_> {
     /// Starts the process, as `Command::spawn` does: a NUL in the program, an argument or the
     /// environment is `InvalidInput`; any other failure carries the system's error number.
     pub(in crate::child) fn spawn(&mut self) -> io::Result<Child> {
+        self.spawn_with_directory(None)
+    }
+
+    pub(in crate::child) fn spawn_with_directory(
+        &mut self,
+        directory: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Child> {
         let text = |value: &OsStr| CString::new(value.as_bytes()).map_err(|_| nul_found());
         let argv = std::iter::once(self.program)
             .chain(self.args.iter().copied())
@@ -87,6 +98,13 @@ impl Launch<'_> {
         let (candidates, searched) = candidates(self.program, self.cwd, path)?;
 
         let mut actions = Actions::new()?;
+        if let Some(directory) = directory {
+            // Apply before stdio remapping: the held descriptor may occupy a low slot.
+            // SAFETY: the actions and borrowed descriptor are live through posix_spawn.
+            check(unsafe {
+                posix_spawn_file_actions_addfchdir_np(&raw mut actions.0, directory.as_raw_fd())
+            })?;
+        }
         // Raised duplicates of low sources, held open until the launch.
         let mut raised = Vec::new();
         let mut parents: [Option<OwnedFd>; 3] = [None, None, None];
@@ -119,7 +137,9 @@ impl Launch<'_> {
         if let Some(keep) = self.keep {
             actions.inherit(keep.as_raw_fd())?;
         }
-        if let Some(cwd) = &cwd {
+        if directory.is_none()
+            && let Some(cwd) = &cwd
+        {
             // SAFETY: valid actions and a NUL-terminated path that outlives the launch.
             check(unsafe {
                 posix_spawn_file_actions_addchdir_np(&raw mut actions.0, cwd.as_ptr())

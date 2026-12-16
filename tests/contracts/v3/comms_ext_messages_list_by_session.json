@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_by_session",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "session_id": "9a1a073b-f534-5cfd-8e95-593a6762b43b"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "sender",
+        "agent": "synthetic-comms-seat",
+        "fixed_session": true
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus list sessionless"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus list session bound",
+          "session_id": "9a1a073b-f534-5cfd-8e95-593a6762b43b"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "id": "@uuid:1@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus list session bound",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": "9a1a073b-f534-5cfd-8e95-593a6762b43b",
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "Synthetic Comms Seat (comms_ext_messages_list_by_session#1)"
+        }
+      }
+    ]
+  },
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at"
+  ]
+}

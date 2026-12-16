@@ -30,6 +30,13 @@ impl<'a> LentOwnership<'a> {
         }
     }
 
+    /// The lent reads and the admitted project path, None when empty, with no checkout path
+    /// resolved.
+    pub(super) fn reads(&self) -> (&dyn FactReads, Option<&str>) {
+        let path = Some(self.project_path.as_str()).filter(|path| !path.is_empty());
+        (self.reads, path)
+    }
+
     /// The host, with the tool directory resolved now: only when the facts ask for it, past
     /// their event, session and project gates, and only for a nonempty project path
     /// (hooks.py:585-617).

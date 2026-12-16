@@ -68,41 +68,33 @@ gaps without duplicating a seat. Relaunch a missing Triage first the same way.
 
 ## Launch a DevTeam
 
-Run the single dev-team pipeline for either a task or epic with task, workspace
-and report_to. Seat models come from the project policy's `agent_model_defaults`
-map, or from each definition, unless a `<seat>_model` input overrides them. It launches developer,
-code-reviewer and dev-team-lead in Dev Team - #N. The pair uses the registered
-task tree; the lead stays in main. admit_team chooses single-task or epic mode.
-The bundled file is dev-team.yaml; there is no separate epic pipeline.
+Run the single dev-team pipeline for either a task or epic with task, workspace,
+project_path and report_to. Seat models come from the project policy's `agent_model_defaults`
+map, or from each definition, unless a `<seat>_model` input overrides them. It launches the
+requested seats among developer, code-reviewer and dev-team-lead in Dev Team - #N. The pair
+works in the task's worktree, reusing the one linked to the task or creating branch
+task-<seq>; the lead stays in project_path and edits no implementation. The bundled file is
+dev-team.yaml; there is no separate epic pipeline.
 
-claim_flow is declared in the pipeline and applied atomically by record_attestation:
-implement requires test-before, implementation, test-after, self-review and
-validation; review requires independent-review and validation; a rejection returns
-the claim to implement; completed review moves it to the lead's validate stage.
-Each stage validates against task.validation_criteria with stage and a per-criterion
-[{criterion, met, how}] list. Results follow each kind's allowed_results and guidance.
+The developer holds the task's claim; the lead takes it with hand_off_task_claim to
+validate, land and close, and hands it back for a fix. Each attestation validates against
+task.validation_criteria with a per-criterion [{criterion, met, how}] list, and results
+follow each kind's allowed_results and guidance.
 
 The lead checks attestations and security, lands, validates the integrated SHA
 after landing, records closing and closes. Developers and reviewers never land,
 merge, close or delete worktrees. The lead deletes only clean merged worktrees
 after associated seats end, without force. Superseded evidence remains in history.
 
-For an epic retain the primary pair and shared tree; the lead schedules ready
-leaves and parallel child teams through the same pipeline using parent_team_id.
-An epic has one lead. A run with parent_team_id launches developer and reviewer
-seats in its child tree but no lead: the guard maps its dev-team-lead seat to the
-epic team's live lead, connect-epic-lead messages that lead the child's team, tree
-and seats, and at validate the daemon hands the epic lead the leaf's claim. The
-epic lead lands the leaf into the epic branch under clean-tree coordination,
-validates, closes it and removes the clean child tree. Once every descendant is
-closed, an epic team seat may claim the epic root for final validation. The lead's named
-integration-leaf step provides a claimable task for implementation repairs and
-final integration checks; the lead performs base merges. Final review is independent
-of all descendant code/test authors and binds the candidate and subtree_revision.
+For a leaf under an epic, run dev-team without dev-team-lead and introduce the leaf's
+seats to the epic's lead yourself. The epic lead lands each leaf into the epic branch
+under clean-tree coordination, validates, closes it and removes the clean child tree,
+and performs base merges. Final review is independent of all descendant code/test
+authors and binds the candidate and subtree_revision.
 
-Relaunch missing seats with seats and team_id, the original admission execution,
-preserving the task, tree and provider/model/effort defaults. Never duplicate a live
-team. Report through the configured report target and use durable waits.
+A run launches every requested seat and never adopts a live seat, so relaunch only the
+missing seats with `seats`; a seat from an earlier run learns of later seats from
+report_to. Report through the configured report target and use durable waits.
 
 ## Launch planning
 

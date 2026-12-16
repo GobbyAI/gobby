@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from gobby.agents import team_teardown
 from gobby.agents import workspace_backups as agent_workspaces
 from gobby.agents.agent_workspaces import workspace_anchor, workspace_git_dir
 from gobby.agents.workspace_backups import (
@@ -158,10 +157,10 @@ async def test_backup_runs_only_from_the_nightly_cron(
     temp_db: HubDatabase,
 ) -> None:
     # No lifecycle event backs up the workspace: the event scheduler is gone and no
-    # handoff, compaction, session start or end, or team teardown site commits.
+    # handoff, compaction, or session start or end site commits.
     assert not hasattr(agent_workspaces, "schedule_workspace_commit")
     assert not hasattr(agent_workspaces, "drain_workspace_commits")
-    for lifecycle_module in (_terminal, _agent, _session_end, materialize, team_teardown):
+    for lifecycle_module in (_terminal, _agent, _session_end, materialize):
         source = inspect.getsource(lifecycle_module)
         assert "commit_workspace" not in source, lifecycle_module.__name__
     assert "init_cron(" in inspect.getsource(orchestration.init_orchestration)

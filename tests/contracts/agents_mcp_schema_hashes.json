@@ -1,9 +1,5 @@
 [
   {
-    "tool": "gobby-agents:admit_team",
-    "sha256": "02bbe7e855f12bcfa673c1c2914a602b55c8c94f6219aa88ee1d05cd0746ac13"
-  },
-  {
     "tool": "gobby-agents:apply_agent_definition",
     "sha256": "2c1548dd470d9966ed76fa108cb5e1a3645805f3c395f29da3bb11667e55dd0d"
   },
@@ -14,10 +10,6 @@
   {
     "tool": "gobby-agents:can_spawn_agent",
     "sha256": "920006258d14ef80c7071d59161af0eabd44eeeaad1cca6e288924a8d8b6ea97"
-  },
-  {
-    "tool": "gobby-agents:check_runbook_seats",
-    "sha256": "0fce0e89a852d83f77ee187b7930872da83443939bfdc3b50f19fc7f5b5cb953"
   },
   {
     "tool": "gobby-agents:evaluate_spawn",

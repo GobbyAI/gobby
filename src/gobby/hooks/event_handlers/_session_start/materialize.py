@@ -260,11 +260,9 @@ def activate_materialized_session(
             )
     if handler._session_manager is not None:
         try:
-            from gobby.agents.agent_workspaces import bind_epic_workspace
             from gobby.agents.workspace_bindings import bind_session_workspace
 
             bind_session_workspace(handler._session_manager.db, session_id)
-            bind_epic_workspace(handler._session_manager.db, session_id)
         except Exception as exc:
             handler.logger.warning(
                 "Failed to bind agent workspace for session %s: %s", session_id, exc

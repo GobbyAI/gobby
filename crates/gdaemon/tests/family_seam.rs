@@ -678,6 +678,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "admin_lifecycle",
             "chat",
             "checkouts",
+            "communications",
             "cron",
             "code_index",
             "health",
@@ -689,6 +690,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "rules",
             "runtime_signed",
             "sessions",
+            "skills",
             "source_control",
             "startup_progress",
             "templates",
@@ -813,6 +815,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "cron",
             "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
@@ -840,6 +843,7 @@ fn families_list_holds_no_surface() {
             "admin_lifecycle",
             "chat",
             "checkouts",
+            "communications",
             "cron",
             "code_index",
             "health",
@@ -851,6 +855,7 @@ fn families_list_holds_no_surface() {
             "rules",
             "runtime_signed",
             "sessions",
+            "skills",
             "source_control",
             "startup_progress",
             "templates",
@@ -1351,6 +1356,7 @@ fn activation_plan_excludes_surfaces() {
             "admin_lifecycle",
             "chat",
             "checkouts",
+            "communications",
             "cron",
             "code_index",
             "health",
@@ -1362,6 +1368,7 @@ fn activation_plan_excludes_surfaces() {
             "rules",
             "runtime_signed",
             "sessions",
+            "skills",
             "source_control",
             "startup_progress",
             "templates",
@@ -1407,6 +1414,7 @@ async fn composition_preserves_startup() {
             "admin_lifecycle",
             "chat",
             "checkouts",
+            "communications",
             "cron",
             "code_index",
             "health",
@@ -1418,6 +1426,7 @@ async fn composition_preserves_startup() {
             "rules",
             "runtime_signed",
             "sessions",
+            "skills",
             "source_control",
             "startup_progress",
             "templates",
@@ -1451,6 +1460,7 @@ async fn composition_preserves_startup() {
                 "admin_lifecycle",
                 "chat",
                 "checkouts",
+                "communications",
                 "cron",
                 "code_index",
                 "health",
@@ -1462,6 +1472,7 @@ async fn composition_preserves_startup() {
                 "rules",
                 "runtime_signed",
                 "sessions",
+                "skills",
                 "source_control",
                 "startup_progress",
                 "templates",
@@ -1804,4 +1815,85 @@ fn no_lease_scoped_job_can_be_registered() {
         present.is_empty(),
         "lease-scoped job registration surfaces remain: {present:?}"
     );
+}
+
+/// COMMS-1 A1.3: the registered communications family is dormant. With no `front_door.routes`
+/// entry the message list reaches Python unchanged, whether a worker answers (forwarded) or
+/// none does (the front door's backend-down 503). Under a Native override the family answers
+/// it itself in both worker modes, nothing reaching the backend: a keyed caller meets the hub
+/// outage answer of a pool-less family, and a request with no credential meets 401
+/// `missing_auth`.
+#[cfg(unix)]
+#[tokio::test]
+async fn communications_family_is_dormant_by_default() {
+    const MESSAGES: &str = "/api/comms/messages";
+    let family = FAMILIES
+        .iter()
+        .find(|family| family.name() == "communications")
+        .expect("the communications family is registered");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    assert_eq!(
+        family.prefixes(),
+        [
+            "/api/comms/channels",
+            "/api/comms/messages",
+            "/api/comms/send"
+        ]
+    );
+    let key = format!("Bearer {}", gobby_core::api_key_format::encode(&[0x2c; 32]));
+    let keyed = || {
+        Request::get(MESSAGES)
+            .header("authorization", &key)
+            .body(Body::empty())
+            .expect("keyed request")
+    };
+    let (hub_status, hub_body) = gobby_core::domain_error::http::python::hub_unavailable();
+
+    let (worker, mut seen) = capturing_backend().await;
+    let no_worker = common::refused_addr().await;
+    for (mode, upstream) in [("worker", worker), ("no worker", no_worker)] {
+        let state =
+            FrontDoorState::new(upstream, BackendState::Down, auth(Some(Arc::new(FixedKey))));
+
+        let label = format!("{mode}, compiled default");
+        let dormant = door(state.clone(), FAMILIES, &BTreeMap::new());
+        let response = send(&dormant, keyed(), loopback_peer()).await;
+        if upstream == worker {
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            assert_eq!(body_text(response).await, "backend", "{label}");
+            let got = only_forwarded(&mut seen, &label);
+            assert_eq!(got.uri, MESSAGES, "{label}");
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{label}"
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&body_text(response).await).expect("a JSON body");
+            assert_eq!(
+                body["status"], "unavailable",
+                "{label}: the backend-down answer"
+            );
+        }
+
+        let label = format!("{mode}, Native override");
+        let routes = BTreeMap::from([("communications".to_owned(), RouteBackend::Native)]);
+        let native = door(state, FAMILIES, &routes);
+        let response = send(&native, keyed(), loopback_peer()).await;
+        assert_eq!(response.status(), hub_status, "{label}");
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("a JSON body");
+        assert_eq!(body, hub_body, "{label}: the pool-less family's answer");
+        let response = send(&native, get(MESSAGES), loopback_peer()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{label}: no credential"
+        );
+        assert!(
+            seen.try_recv().is_err(),
+            "{label}: no request reached the backend"
+        );
+    }
 }

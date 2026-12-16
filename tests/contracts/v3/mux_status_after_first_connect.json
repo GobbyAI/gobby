@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+    "head:78c15f92594d13e282a9d11dc55ec36bbc41638d"
   ],
   "ledger_key": "HTTP GET /api/mcp/status",
   "request": {
@@ -55,7 +55,7 @@
       "success": true,
       "total_servers": 30,
       "connected_servers": 23,
-      "cached_tools": 325,
+      "cached_tools": 321,
       "server_health": {
         "gobby-decisions": {
           "state": "connected",

@@ -7,8 +7,7 @@
     "composer",
     "node",
     "batch",
-    "replay",
-    "team"
+    "replay"
   ],
   "step_ops": {
     "delivery": [
@@ -37,11 +36,6 @@
       "request_replay",
       "close"
     ],
-    "team": [
-      "admit_team",
-      "get_team",
-      "check_runbook_seats"
-    ],
     "seed": [
       "seed_session",
       "set_session_status",
@@ -54,9 +48,7 @@
       "report_pane",
       "set_focus",
       "set_foreground",
-      "advance_clock",
-      "start_team_execution",
-      "close_task"
+      "advance_clock"
     ]
   },
   "collaborators": [
@@ -72,13 +64,6 @@
     "launcher",
     "code_index"
   ],
-  "team_pipeline": {
-    "name": "synthetic-team-pipeline",
-    "steps": [
-      "admit",
-      "synthetic-seat"
-    ]
-  },
   "references": {
     "coordination_waits": "agents_completion",
     "completion_waits": "agents_completion",
