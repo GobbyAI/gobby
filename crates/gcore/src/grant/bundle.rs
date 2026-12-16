@@ -103,6 +103,13 @@ impl PrincipalKind {
     pub fn is_managed(self) -> bool {
         matches!(self, Self::AgentRun | Self::ToolChat | Self::Maintenance)
     }
+
+    /// Whether a tool-chat principal may run the gcode command these words name: reads only,
+    /// and of `graph` only `view`.
+    pub fn admits_tool_chat_gcode(words: &[&str]) -> bool {
+        let _ = words;
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

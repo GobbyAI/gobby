@@ -56,6 +56,14 @@ impl Target {
         Ok(Self { root, relative })
     }
 
+    /// Names `relative` below the directory `held` without resolving anything. Only plain names
+    /// and `.` are accepted, so the path cannot climb out of `held` by its spelling, and every
+    /// later open refuses a link on the way.
+    pub fn below(held: &OwnedFd, relative: &Path) -> Result<Self, PathError> {
+        let _ = (held, relative);
+        Err(PathError::Unopened(Errno::NOSYS))
+    }
+
     /// Another handle on the held root.
     pub fn root(&self) -> Result<OwnedFd, PathError> {
         fcntl_dupfd_cloexec(&self.root, 0).map_err(PathError::Unopened)
@@ -88,6 +96,13 @@ impl Target {
             parent,
             name,
         })
+    }
+
+    /// Opens the regular file the path names, by the descriptor alone. A special file is refused as
+    /// `Unopened(Errno::INVAL)` without waiting on it.
+    pub fn open_file(self) -> Result<File, PathError> {
+        let _ = self;
+        Err(PathError::Unopened(Errno::NOSYS))
     }
 }
 
