@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,13 +140,15 @@ def _terminal(pgid: int | None = 4321) -> SimpleNamespace:
     return SimpleNamespace(id=TERMINAL_ID, process={} if pgid is None else {"pgid": pgid})
 
 
+@pytest.fixture
+def stub_agent_clis() -> bool:
+    return True
+
+
 @pytest.fixture(autouse=True)
-def _installed_clis(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> Iterator[pytest.MonkeyPatch]:
-    with monkeypatch.context() as installed_clis:
-        install_agent_clis(installed_clis, tmp_path)
-        yield installed_clis
+def _installed_clis(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stub_agent_clis: bool) -> None:
+    if stub_agent_clis:
+        install_agent_clis(monkeypatch, tmp_path)
 
 
 def _installed_executable(name: str) -> str:
@@ -392,6 +395,7 @@ def test_only_the_installed_grok_or_a_sibling_build_beside_it_is_an_agent_cli(
     assert gate._agent_cli(str(tmp_path / "missing" / build.name)) is None
 
 
+@pytest.mark.parametrize("stub_agent_clis", [False])
 @pytest.mark.parametrize(
     ("installed", "foreground", "expected"),
     [
@@ -399,6 +403,7 @@ def test_only_the_installed_grok_or_a_sibling_build_beside_it_is_an_agent_cli(
         ("bundle", "direct", "claude"),
         ("bundle", "older-bundle", "claude"),
         ("bundle", "newer-bundle", "claude"),
+        ("bundle-without-version-link", "direct", None),
         ("direct", "older-bundle", None),
         ("bundle", "foreign-bundle", None),
         ("bundle", "foreign-version", None),
@@ -407,12 +412,10 @@ def test_only_the_installed_grok_or_a_sibling_build_beside_it_is_an_agent_cli(
 def test_claude_builds_follow_the_path_launchers_install_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    _installed_clis: pytest.MonkeyPatch,
     installed: str,
     foreground: str,
     expected: str | None,
 ) -> None:
-    _installed_clis.undo()
     tmp_path = tmp_path.resolve(strict=True)
     versions = tmp_path / "share" / "claude" / "versions"
     suffix = Path("claude.app/Contents/MacOS/claude")
@@ -430,10 +433,17 @@ def test_claude_builds_follow_the_path_launchers_install_tree(
     version_link.symlink_to(current.relative_to(versions))
     launcher = tmp_path / "bin" / "claude"
     launcher.parent.mkdir()
-    launcher.symlink_to(version_link if installed == "bundle" else builds["direct"])
+    targets = {
+        "bundle": (version_link, current),
+        "bundle-without-version-link": (current, current),
+        "direct": (builds["direct"], builds["direct"]),
+    }
+    link_target, resolved_target = targets[installed]
+    launcher.symlink_to(link_target)
     monkeypatch.setenv("PATH", str(launcher.parent))
-    assert gate.shutil.which("claude") == str(launcher)
-    assert launcher.resolve(strict=True) == (current if installed == "bundle" else builds["direct"])
+    assert shutil.which("claude") == str(launcher)
+    assert launcher.resolve(strict=True) == resolved_target
+    assert gate._installed_cli("claude") == resolved_target
     assert builds[foreground].resolve(strict=True) == builds[foreground]
 
     assert gate._agent_cli(str(builds[foreground])) == expected
