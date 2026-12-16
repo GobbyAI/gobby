@@ -77,13 +77,13 @@ fn closure_bad_policy_fails_closed_and_runs_no_effects() {
     );
 
     rule["definition_json"]["effects"] =
-        json!([{"type":"set_variable","name":"synthetic","value":true}]);
+        json!([{"type":"set_variable","variable":"synthetic","value":true}]);
     let denied = policy.evaluate(&case.snapshot, &case.agent, &[rule]);
     assert!(!denied.allowed);
     assert_eq!(
         denied.blockers,
         [
-            "Invalid closure rule synthetic-closure-block_effect: task_close rules may only return block decisions"
+            "Invalid closure rule synthetic-closure-block_effect: task_close effects allow only block, reason and when"
         ]
     );
 }
