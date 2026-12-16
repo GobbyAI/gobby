@@ -1,5 +1,7 @@
+//! Plan path validation after checkout selection.
+
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanPathError {
@@ -15,6 +17,84 @@ pub enum PlanPathError {
     NotRegularFile(PathBuf),
 }
 
+/// Resolve an existing regular plan file within the already selected checkout.
+/// Relative paths are rooted at the checkout. Symlink components of the plan
+/// path are refused even when their targets are inside that checkout.
 pub fn normalize_plan_path(root: &Path, plan_path: &Path) -> Result<PathBuf, PlanPathError> {
-    Ok(root.join(plan_path))
+    let root = root
+        .canonicalize()
+        .map_err(|source| PlanPathError::Checkout {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    let lexical = collapse_dot_segments(&root.join(plan_path));
+    // Windows canonicalization returns a verbatim prefix. Compare ordinary
+    // absolute input against that same checkout without following the input.
+    #[cfg(windows)]
+    let (comparison_path, comparison_root) = (dos_spelling(&lexical), dos_spelling(&root));
+    #[cfg(not(windows))]
+    let (comparison_path, comparison_root) = (&lexical, &root);
+    let relative = comparison_path
+        .strip_prefix(comparison_root)
+        .map_err(|_| PlanPathError::Escape(plan_path.to_path_buf()))?;
+    let mut current = root.clone();
+    for component in relative {
+        current.push(component);
+        if current.is_symlink() {
+            return Err(PlanPathError::Symlink(plan_path.to_path_buf()));
+        }
+    }
+
+    let resolved = current
+        .canonicalize()
+        .map_err(|source| PlanPathError::Unresolvable {
+            path: plan_path.to_path_buf(),
+            source,
+        })?;
+    if !resolved.starts_with(root) {
+        return Err(PlanPathError::Escape(plan_path.to_path_buf()));
+    }
+    if !resolved.is_file() {
+        return Err(PlanPathError::NotRegularFile(plan_path.to_path_buf()));
+    }
+    Ok(resolved)
+}
+
+// This runs on an absolute path before touching its components, like abspath.
+fn collapse_dot_segments(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(component.as_os_str()),
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+fn dos_spelling(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut spelling = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = OsString::from("\\\\");
+            unc.push(server);
+            unc.push("\\");
+            unc.push(share);
+            unc
+        }
+        _ => return path.to_path_buf(),
+    };
+    spelling.push(components.as_path());
+    spelling.into()
 }
