@@ -24,6 +24,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
+use gobby_core::write_fence::WriteFence;
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -3594,6 +3595,38 @@ fn delete_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<ToolRegistry> 
     )])?)
 }
 
+/// [`delete_registry`] over a pool armed with the write fence, as the daemon's pool is: the
+/// vacated-parent close runs in a fenced transaction, which an unarmed pool refuses.
+async fn armed_delete_registry(
+    client: &Client,
+    url: &str,
+    evaluator: &Arc<Vacated>,
+) -> Result<ToolRegistry> {
+    const TOKEN: &str = "tasks-mcp-delete-test";
+    client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture')",
+            &[&TOKEN],
+        )
+        .await?;
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-gtasks-mcp-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(TOKEN, 1));
+    let evaluator: Arc<dyn ClosureEvaluator> = Arc::clone(evaluator) as _;
+    Ok(registry(vec![delete_candidate_fragment(
+        Arc::new(pool),
+        MACHINE.parse()?,
+        evaluator,
+    )])?)
+}
+
 /// A stored task as (id, project, parent, sequence number, open).
 type TaskRow = (String, String, Option<String>, i64, bool);
 /// A dependency edge as (task, depends on, type).
@@ -4015,7 +4048,7 @@ fn delete_task_closes_the_vacated_parent_through_the_evaluator() -> Result<()> {
             )
             .await?;
             let evaluator = Vacated::new(allow);
-            let registry = delete_registry(&url, &evaluator)?;
+            let registry = armed_delete_registry(&client, &url, &evaluator).await?;
             assert_eq!(
                 registry
                     .call(
