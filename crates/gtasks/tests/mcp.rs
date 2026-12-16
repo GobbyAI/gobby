@@ -15,6 +15,8 @@
 mod closure;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
+#[path = "mcp/foreign_uuids.rs"]
+mod foreign_uuids;
 #[path = "mcp/update.rs"]
 mod update;
 
@@ -3981,10 +3983,11 @@ fn delete_task_without_a_session_needs_one_only_for_a_claimed_task() -> Result<(
 }
 
 /// Unresolvable references answer Python's bare error with the resolver's text
-/// (`_lifecycle_delete.py:26-29`). Python deletes a task of another project named by its
-/// UUID; native refuses it as a task that does not exist (declared difference).
+/// (`_lifecycle_delete.py:26-29`). A task of another project named by its UUID resolves
+/// without project scope (`_resolution.py:52-56`) and is deleted as Python deletes it, by its
+/// own `#N`.
 #[test]
-fn delete_task_answers_not_found_and_keeps_other_projects_tasks() -> Result<()> {
+fn delete_task_answers_not_found_and_deletes_another_projects_task_by_uuid() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
         client
@@ -4011,10 +4014,6 @@ fn delete_task_answers_not_found_and_keeps_other_projects_tasks() -> Result<()> 
                 "other#1",
                 "Task reference 'other#1' does not match scoped project 'guarded-links'".to_owned(),
             ),
-            (
-                DELETE_FOREIGN_TASK,
-                format!("Task {DELETE_FOREIGN_TASK} not found"),
-            ),
         ] {
             assert_eq!(
                 registry
@@ -4030,6 +4029,21 @@ fn delete_task_answers_not_found_and_keeps_other_projects_tasks() -> Result<()> 
             );
         }
         assert_eq!(task_graph(&client).await?, before);
+        assert_eq!(
+            registry
+                .call(
+                    TASKS,
+                    "delete_task",
+                    session_context(LINK_CALLER, LINK_PROJECT),
+                    json!({"task_id": DELETE_FOREIGN_TASK, "cascade": true}),
+                )
+                .await?,
+            json!({"ref": "#1", "deleted_task_id": DELETE_FOREIGN_TASK})
+        );
+        assert_eq!(
+            task_graph(&client).await?,
+            without(&before, &[DELETE_FOREIGN_TASK])
+        );
         Ok(())
     })
 }
@@ -4091,9 +4105,10 @@ fn delete_task_closes_the_vacated_parent_through_the_evaluator() -> Result<()> {
 /// the named task only (`_lifecycle_delete.py:36`, `_lifecycle.py:470-530`) and so deletes a
 /// child or dependent another session claims; native refuses the whole cascade, naming the
 /// claimed task, and keeps the graph (declared difference, coordinator ruling on order 3651).
-/// Every member, closed ones included, takes the named task's authority rule. A member outside
-/// the caller's project refuses the cascade too, without naming that task or its owner. An
-/// installed `manage_task_claims` grant admits the cascade.
+/// Every member, closed ones included, takes the named task's authority rule. A member of
+/// another project is deleted with the cascade, as Python's walk deletes it
+/// (`_lifecycle.py:470-530` reads no project). An installed `manage_task_claims` grant admits
+/// the cascade.
 #[test]
 fn delete_task_cascade_needs_authority_over_every_task_it_deletes() -> Result<()> {
     with_database_url(async |url, client| {
@@ -4147,9 +4162,9 @@ fn delete_task_cascade_needs_authority_over_every_task_it_deletes() -> Result<()
         );
         assert_eq!(task_graph(&client).await?, before);
 
-        // A cascade member outside the caller's project refuses the cascade without naming
-        // that task or its owner. A closed member that keeps a claim needs authority like any
-        // claimed task, as Python's named-task rule reads the claim whatever the state.
+        // A cascade member of another project is deleted with the cascade. A closed member
+        // that keeps a claim needs authority like any claimed task, as Python's named-task
+        // rule reads the claim whatever the state.
         client
             .execute(
                 "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
@@ -4190,13 +4205,12 @@ fn delete_task_cascade_needs_authority_over_every_task_it_deletes() -> Result<()
                 &[&DELETE_CLOSED_CHILD],
             )
             .await?;
-        let before = task_graph(&client).await?;
+        let seeded = task_graph(&client).await?;
         assert_eq!(
             cascade("#7").await?,
-            json!({
-                "error": "Cannot delete_task: the cascade from task #7 reaches tasks outside project 'guarded-links'."
-            })
+            json!({"ref": "#7", "deleted_task_id": DELETE_ROOT})
         );
+        let before = without(&seeded, &[DELETE_ROOT, DELETE_FOREIGN_TASK]);
         assert_eq!(task_graph(&client).await?, before);
         assert_eq!(
             cascade("#8").await?,
