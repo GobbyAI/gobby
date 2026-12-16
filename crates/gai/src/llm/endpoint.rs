@@ -18,7 +18,7 @@ use super::generation::{
 use super::images::{PreparedImage, prepare_image_inputs};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationEndpoint};
-use crate::host::{HostRequest, HostResponse, HostTimeouts, TransportError};
+use crate::host::{AiHost, HostRequest, HostResponse, HostTimeouts, TransportError};
 use crate::registry::CapabilityBinding;
 
 /// The OpenAI client's connect and read timeouts (local_provider_adapters.py:35-47).
@@ -101,11 +101,17 @@ pub(super) async fn generate(
     let credential = key
         .as_deref()
         .and_then(crate::local_context::LocalContextCredential::from_key);
+    let exchange = EndpointExchange {
+        host: state.host(),
+        config,
+        name,
+        has_key: key.is_some(),
+    };
     drop(key);
 
     let requested = resolve_model(attempt.model.as_deref(), &endpoint.model);
     let model = if protocol == Protocol::Vllm {
-        served_model(state, &endpoint.api_base, auth.as_ref(), &requested).await?
+        served_model(&exchange, &endpoint.api_base, auth.as_ref(), &requested).await?
     } else {
         requested
     };
@@ -147,10 +153,10 @@ pub(super) async fn generate(
             } else {
                 endpoint.api_base.clone()
             };
-            openai_chat(state, &base, auth.as_ref(), &chat, attempt, format).await
+            openai_chat(&exchange, &base, auth.as_ref(), &chat, attempt, format).await
         }
-        Protocol::Lmstudio => lmstudio_chat(state, &endpoint, auth.as_ref(), &chat).await,
-        Protocol::Ollama => ollama_chat(state, &endpoint, &chat).await,
+        Protocol::Lmstudio => lmstudio_chat(&exchange, &endpoint, auth.as_ref(), &chat).await,
+        Protocol::Ollama => ollama_chat(&exchange, &endpoint, &chat).await,
     }
 }
 
@@ -212,32 +218,44 @@ fn json_headers(auth: Option<&HeaderValue>) -> HeaderMap {
     headers
 }
 
-async fn send(
-    state: &AiState,
-    method: Method,
-    url: String,
-    headers: HeaderMap,
-    body: Bytes,
-    timeouts: HostTimeouts,
-) -> Result<HostResponse, GenerationFailure> {
-    let request = HostRequest {
-        method,
-        url,
-        headers,
-        body,
-        timeouts,
-    };
-    state.host().send(request).await.map_err(|error| {
-        let message = match error {
-            TransportError::Timeout => "Request timed out.",
-            TransportError::Connect(_) => "Connection error.",
-            TransportError::Other(_) => "Transport error.",
+struct EndpointExchange<'a> {
+    host: &'a dyn AiHost,
+    config: &'a AiConfigSnapshot,
+    name: &'a str,
+    has_key: bool,
+}
+
+impl EndpointExchange<'_> {
+    async fn send(
+        &self,
+        method: Method,
+        url: String,
+        headers: HeaderMap,
+        body: Bytes,
+        timeouts: HostTimeouts,
+    ) -> Result<HostResponse, GenerationFailure> {
+        let request = HostRequest {
+            method,
+            url,
+            headers,
+            body,
+            timeouts,
         };
-        GenerationFailure::classified(
-            GenerationError::Failed(message.into()),
-            JsonExhaustionKind::Retryable,
-        )
-    })
+        self.host
+            .send_generation(self.config, self.name, self.has_key, request)
+            .await
+            .map_err(|error| {
+                let message = match error {
+                    TransportError::Timeout => "Request timed out.",
+                    TransportError::Connect(_) => "Connection error.",
+                    TransportError::Other(_) => "Transport error.",
+                };
+                GenerationFailure::classified(
+                    GenerationError::Failed(message.into()),
+                    JsonExhaustionKind::Retryable,
+                )
+            })
+    }
 }
 
 fn json_body(payload: &Value) -> Result<Bytes, GenerationFailure> {
@@ -261,7 +279,7 @@ fn success(response: HostResponse) -> Result<HostResponse, GenerationFailure> {
 
 /// `OpenAICompatibleLocalProviderAdapter.generate_text_result` (:248-295).
 async fn openai_chat(
-    state: &AiState,
+    exchange: &EndpointExchange<'_>,
     base: &str,
     auth: Option<&HeaderValue>,
     chat: &Chat<'_>,
@@ -298,16 +316,16 @@ async fn openai_chat(
         payload["response_format"] = json!({"type": "json_object"});
     }
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let response = send(
-        state,
-        Method::POST,
-        url,
-        json_headers(auth),
-        json_body(&payload)?,
-        OPENAI_TIMEOUTS,
-    )
-    .await
-    .and_then(success)?;
+    let response = exchange
+        .send(
+            Method::POST,
+            url,
+            json_headers(auth),
+            json_body(&payload)?,
+            OPENAI_TIMEOUTS,
+        )
+        .await
+        .and_then(success)?;
     let data: Value = serde_json::from_slice(&response.body)
         .map_err(|_| failed("OpenAI-compatible endpoint returned invalid JSON"))?;
     let content = data["choices"][0]["message"]["content"]
@@ -335,7 +353,7 @@ fn integer_fields(usage: &Value) -> Option<Map<String, Value>> {
 
 /// `LMStudioLocalProviderAdapter.generate_text_result` and `_post_chat` (:357-421).
 async fn lmstudio_chat(
-    state: &AiState,
+    exchange: &EndpointExchange<'_>,
     endpoint: &GenerationEndpoint,
     auth: Option<&HeaderValue>,
     chat: &Chat<'_>,
@@ -360,7 +378,7 @@ async fn lmstudio_chat(
         "max_output_tokens": chat.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
     });
     let url = format!("{}/api/v1/chat", origin(&endpoint.api_base));
-    let data = native_chat(state, url, json_headers(auth), &payload, "LM Studio").await?;
+    let data = native_chat(exchange, url, json_headers(auth), &payload, "LM Studio").await?;
     let usage = token_usage(
         data.get("stats").filter(|stats| stats.is_object()),
         "input_tokens",
@@ -375,7 +393,7 @@ async fn lmstudio_chat(
 /// `OllamaLocalProviderAdapter.generate_text_result` and `_post_chat` (:435-493). The chat
 /// POST carries no configured key.
 async fn ollama_chat(
-    state: &AiState,
+    exchange: &EndpointExchange<'_>,
     endpoint: &GenerationEndpoint,
     chat: &Chat<'_>,
 ) -> Result<TextResult, GenerationFailure> {
@@ -398,7 +416,7 @@ async fn ollama_chat(
         payload["options"] = json!({"num_predict": max_tokens});
     }
     let url = format!("{}/api/chat", origin(&endpoint.api_base));
-    let data = native_chat(state, url, json_headers(None), &payload, "Ollama").await?;
+    let data = native_chat(exchange, url, json_headers(None), &payload, "Ollama").await?;
     let usage = token_usage(Some(&data), "prompt_eval_count", "eval_count");
     let text = data["message"]["content"]
         .as_str()
@@ -411,22 +429,22 @@ async fn ollama_chat(
 /// The shared `_post_chat` shape: `raise_for_status`, `response.json()` and the object check.
 /// Both refusals after the status are Python `ValueError`s.
 async fn native_chat(
-    state: &AiState,
+    exchange: &EndpointExchange<'_>,
     url: String,
     headers: HeaderMap,
     payload: &Value,
     label: &str,
 ) -> Result<Value, GenerationFailure> {
-    let response = send(
-        state,
-        Method::POST,
-        url,
-        headers,
-        json_body(payload)?,
-        NATIVE_CHAT_TIMEOUTS,
-    )
-    .await
-    .and_then(success)?;
+    let response = exchange
+        .send(
+            Method::POST,
+            url,
+            headers,
+            json_body(payload)?,
+            NATIVE_CHAT_TIMEOUTS,
+        )
+        .await
+        .and_then(success)?;
     match serde_json::from_slice::<Value>(&response.body) {
         Ok(data @ Value::Object(_)) => Ok(data),
         Ok(_) => {
@@ -516,22 +534,22 @@ pub(crate) fn vllm_origin(api_base: &str) -> String {
 /// `resolve_vllm_served_model` (agents/local_model.py:417-482): one `GET {origin}/v1/models`,
 /// then `auto` takes the single served model and an explicit model must be served.
 async fn served_model(
-    state: &AiState,
+    exchange: &EndpointExchange<'_>,
     api_base: &str,
     auth: Option<&HeaderValue>,
     requested: &str,
 ) -> Result<String, GenerationFailure> {
     let url = format!("{}/v1/models", vllm_origin(api_base));
-    let response = send(
-        state,
-        Method::GET,
-        url,
-        json_headers(auth),
-        Bytes::new(),
-        VLLM_MODELS_TIMEOUTS,
-    )
-    .await
-    .and_then(success)?;
+    let response = exchange
+        .send(
+            Method::GET,
+            url,
+            json_headers(auth),
+            Bytes::new(),
+            VLLM_MODELS_TIMEOUTS,
+        )
+        .await
+        .and_then(success)?;
     let catalog: Value = serde_json::from_slice(&response.body)
         .map_err(|_| failed("vLLM endpoint returned invalid model catalog JSON"))?;
     let served = served_model_ids(&catalog);

@@ -158,6 +158,9 @@ mod hooks_node;
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
 
+#[path = "hooks_receipts.rs"]
+mod hooks_receipts;
+
 #[path = "hooks_replay.rs"]
 mod hooks_replay;
 
