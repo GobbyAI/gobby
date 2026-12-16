@@ -274,12 +274,29 @@ async fn write_commit_links(
     Ok(())
 }
 
+/// What `git merge-base --is-ancestor` established about two commits.
+#[derive(Debug, PartialEq, Eq)]
+enum Ancestry {
+    Ancestor,
+    NotAncestor,
+    /// Git exited with an error, such as a commit it cannot resolve; the cause names it.
+    Unresolved(String),
+    /// Git gave no answer: it timed out, could not start or was killed; the cause names why.
+    Unverified(String),
+}
+
+fn ancestry(outcome: GitOutcome) -> Ancestry {
+    match outcome {
+        GitOutcome::Exited { code: 0, .. } => Ancestry::Ancestor,
+        GitOutcome::Exited { code: 1, .. } => Ancestry::NotAncestor,
+        GitOutcome::Exited { code, .. } if code >= 2 => Ancestry::Unresolved(String::new()),
+        _ => Ancestry::Unverified(String::new()),
+    }
+}
+
 async fn is_ancestor(git: &DaemonGit, checkout: &Path, base: &str, tip: &str) -> bool {
     let args = ["merge-base", "--is-ancestor", "--", base, tip];
-    matches!(
-        git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await,
-        GitOutcome::Exited { code: 0, .. }
-    )
+    ancestry(git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await) == Ancestry::Ancestor
 }
 
 async fn persist_admitted_link(
