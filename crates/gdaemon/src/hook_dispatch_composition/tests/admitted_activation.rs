@@ -12,13 +12,15 @@ use gobby_ingress::{
         compaction::UnboundCompactionReader,
         ordering::{AdmittedDelivery, HookCallerScope, HookManager},
     },
+    seams::{HandlerError, HookHandlers},
     sessions::{activation::UnboundDeferredMaterialization, coordinator::SessionCoordinator},
 };
 use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
 use gobby_workflows::{
     engine::driver::{DriverError, PassProject},
-    event::{HookDecision, HookEvent},
+    event::{HookDecision, HookEvent, HookEventType, HookResponse},
 };
+use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -28,8 +30,9 @@ use super::{
 };
 use super::{HubRuleSource, NativeRuleDriver, OwnedHubDriverStore, hook_definition_reads};
 use crate::{
-    front_door::hook_runtime::policy::SessionActivation,
-    hook_dispatch_composition::HookDispatchComposition, lifecycle::worker_ops::WorkerOps,
+    agent_workspaces::AgentWorkspaceBinding, front_door::hook_runtime::policy::SessionActivation,
+    hook_dispatch_composition::HookDispatchComposition,
+    hook_preparation::SessionStartDefinitionActivation, lifecycle::worker_ops::WorkerOps,
 };
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +69,35 @@ impl SessionActivation for ActivationRecorder {
     }
 }
 
+struct SessionStartHandlers<'a>(&'a Fixture);
+
+impl HookHandlers for SessionStartHandlers<'_> {
+    fn has_handler(&self, event: HookEventType) -> bool {
+        event == HookEventType::SessionStart || self.0.has_handler(event)
+    }
+
+    fn handle_session_start<'a>(
+        &'a self,
+        _: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async { Ok(HookResponse::default()) })
+    }
+
+    fn handle_session_end<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        self.0.handle_session_end(event)
+    }
+
+    fn handle_event<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        self.0.handle_event(event)
+    }
+}
+
 #[test]
 fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Result<()> {
     let database = database()?;
@@ -95,6 +127,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
             let coordinator = SessionCoordinator::default();
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(worker_rx);
+            let handlers = SessionStartHandlers(fixture.as_ref());
             let composition = HookDispatchComposition {
                 mcp_registry: None,
                 pool: &pool,
@@ -111,7 +144,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                 health: fixture.as_ref(),
                 transcript: &UnboundCompactionReader,
                 deferred: &UnboundDeferredMaterialization,
-                handlers: fixture.as_ref(),
+                handlers: &handlers,
                 rules: &driver,
                 observers: fixture.as_ref(),
                 webhooks: fixture.as_ref(),
@@ -140,6 +173,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                             admission: &mut Release,
                         },
                         &activation,
+                        None,
                     )
                     .await;
                 if refused {
@@ -174,6 +208,80 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                     },
                 ],
                 "activation must run once for each verified scope before rules"
+            );
+
+            let definition = Uuid::new_v4();
+            let name = "fixture-admitted-session-start";
+            let body = json!({
+                "provider": "inherit",
+                "surfaces": ["persona"],
+                "prompts": {"persona": "Fixture SessionStart persona."},
+            });
+            pool.transaction(None, async |tx| {
+                tx.execute(
+                    "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+                     VALUES ($1, $2, true, $3, 'custom')",
+                    &[&definition, &name, &body],
+                )
+                .await?;
+                tx.execute(
+                    "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)",
+                    &[&json!(name).to_string()],
+                )
+                .await?;
+                Ok::<_, gobby_core::postgres_pool::TransactionError>(())
+            })
+            .await?;
+            let workspace = tempfile::tempdir()?;
+            let binding = SessionStartDefinitionActivation::new(
+                Arc::clone(&pool),
+                AgentWorkspaceBinding::new(workspace.path().to_owned()),
+                HUB,
+            );
+            let mut hook = event(LOCAL_SESSION);
+            hook.event_type = HookEventType::SessionStart;
+            fixture.seen.lock().unwrap().clear();
+            let response = composition
+                .dispatch_with_activation(
+                    &mut manager,
+                    AdmittedDelivery {
+                        event: &mut hook,
+                        receipt_delivery_id: None,
+                        scope: EpochScope::Local,
+                        caller: Some(HookCallerScope::Project {
+                            caller_project: PROJECT,
+                            admitted_project: Some(PROJECT),
+                        }),
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        admission: &mut Release,
+                    },
+                    &activation,
+                    Some(&binding),
+                )
+                .await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            assert!(
+                fixture.seen.lock().unwrap().contains(&Seen::Rule(
+                    Some(LOCAL_SESSION),
+                    PassProject::Project(PROJECT)
+                )),
+                "SessionStart reaches rule evaluation with the admitted session"
+            );
+            let persisted = pool
+                .get()
+                .await?
+                .query_opt(
+                    "SELECT definition_id, session_project_id
+                     FROM session_agent_definition_bindings WHERE session_id = $1",
+                    &[&LOCAL_SESSION],
+                )
+                .await?
+                .map(|row| (row.get::<_, Uuid>(0), row.get::<_, Option<Uuid>>(1)));
+            assert_eq!(
+                persisted,
+                Some((definition, Some(PROJECT))),
+                "admitted local SessionStart persists the configured definition binding"
             );
             Ok(())
         })

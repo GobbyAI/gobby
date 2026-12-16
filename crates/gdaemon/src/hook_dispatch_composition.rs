@@ -98,6 +98,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
+        _definition_binding: Option<&'a crate::hook_preparation::SessionStartDefinitionActivation>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         self.dispatch_inner(manager, delivery, Some(activation), None)
     }
