@@ -22,14 +22,22 @@ mod lifecycle_fixtures {
 }
 
 mod subject {
-    use super::{BTreeSet, HookEvent, Read, ScriptedReads};
+    use gobby_workflows::engine::observers::task_bindings::{
+        pending_native_failure_candidates, retire_native_failures,
+    };
 
-    pub async fn candidates(_: &ScriptedReads, _: &HookEvent) -> Read<BTreeSet<String>> {
-        Read::Available(BTreeSet::new())
+    use super::{BTreeSet, FIXTURE_SESSION, HookEvent, Read, ScriptedReads};
+
+    pub async fn candidates(reads: &ScriptedReads, event: &HookEvent) -> Read<BTreeSet<String>> {
+        pending_native_failure_candidates(reads, FIXTURE_SESSION, event).await
     }
 
-    pub async fn retire(_: &ScriptedReads, _: &HookEvent, _: &BTreeSet<String>) -> Read<()> {
-        Read::Available(())
+    pub async fn retire(
+        reads: &ScriptedReads,
+        event: &HookEvent,
+        failed: &BTreeSet<String>,
+    ) -> Read<()> {
+        retire_native_failures(reads, FIXTURE_SESSION, event, failed).await
     }
 }
 
