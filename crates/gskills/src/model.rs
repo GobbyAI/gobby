@@ -51,5 +51,7 @@ pub struct SkillUpdate {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryEvent {
+    Created { skill_id: Uuid },
+    Updated { skill_id: Uuid },
     Deleted { skill_id: Uuid },
 }

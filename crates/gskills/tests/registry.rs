@@ -163,7 +163,9 @@ async fn registry_transactions_are_atomic_and_emit_once() -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     let (send, events) = mpsc::channel();
     let registry = fixture.registry(move |event| {
-        let RegistryEvent::Deleted { skill_id } = event;
+        let RegistryEvent::Deleted { skill_id } = event else {
+            panic!("unexpected registry event: {event:?}");
+        };
         let state = tokio::task::block_in_place(|| runtime.block_on(deleted(&observer, skill_id)));
         send.send((skill_id, state))
             .expect("event receiver stays open");

@@ -1,13 +1,51 @@
 //! Registration of the Skills surface in the shared front door.
 
+use std::sync::Arc;
+
 use axum::Router;
+use axum::http::Method;
 use axum::http::request::Parts;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
+use uuid::Uuid;
 
-pub struct SkillsFamily;
+use crate::http::{HttpServices, claims, router};
+use crate::registry::Registry;
+use crate::scanner::Scanner;
 
-pub static SKILLS: SkillsFamily = SkillsFamily;
+pub struct SkillsFamily {
+    http: Option<HttpServices>,
+}
+
+pub static SKILLS: SkillsFamily = SkillsFamily { http: None };
+
+impl SkillsFamily {
+    /// Bind the services supplied by a trusted HTTP composition.
+    pub fn with_http_services(
+        registry: Arc<Registry>,
+        scanner: Arc<Scanner>,
+        default_project: Option<Uuid>,
+    ) -> Self {
+        Self {
+            http: Some(HttpServices {
+                registry,
+                scanner,
+                default_project,
+            }),
+        }
+    }
+}
+
+impl BrowserScope for SkillsFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        if method == Method::GET && claims(method, path) {
+            Some(ObjectScope::ProjectSelector)
+        } else {
+            None
+        }
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SkillsFamily {
     fn name(&self) -> &'static str {
@@ -23,10 +61,18 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SkillsFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        router(self.http.clone())
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        claims(&parts.method, parts.uri.path())
+    }
+
+    fn preflight_owned(&self, method: &Method, path: &str) -> bool {
+        claims(method, path)
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
     }
 }

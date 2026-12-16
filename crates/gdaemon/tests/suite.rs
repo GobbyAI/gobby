@@ -71,6 +71,9 @@ mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
 
+#[path = "ag4_checkouts_read.rs"]
+mod ag4_checkouts_read;
+
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
 #[path = "ai_family_shells.rs"]
@@ -406,6 +409,7 @@ mod service_drain;
 mod service_lifecycle;
 
 mod skills_family;
+mod skills_http;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;

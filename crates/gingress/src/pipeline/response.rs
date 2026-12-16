@@ -1,7 +1,7 @@
 //! Manager-owned response diagnostics.
 
 use gobby_core::telemetry::Telemetry;
-use gobby_workflows::event::{ContextPart, HookEvent, HookResponse};
+use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 
 use super::{DispatchError, ordering::DispatchPorts};
@@ -72,6 +72,21 @@ pub(super) async fn complete_response(
             return Err(error);
         }
         tracing::warn!("hook response enrichment failed");
+    }
+    if !preserve_original
+        && event.source == SessionSource::Grok
+        && event.event_type == HookEventType::PostCompact
+        && !workflow_context.is_empty()
+    {
+        // PostCompact cannot carry context to Grok directly. Give the pending owner
+        // any rule context that enrichment did not already add to the response.
+        let existing = response.context_contributors();
+        response.add_context(
+            workflow_context
+                .into_iter()
+                .filter(|part| !existing.contains(part)),
+            false,
+        );
     }
     // Grok processes the actual CLI response. Observer-only enrichment must
     // never affect its preserved decision and reason.
