@@ -12,8 +12,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::registry::{activation_plan, selectable};
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use gobby_daemon::periodic::{SegmentSpec, steps};
-use gobby_daemon::sessions_ports::{PoolMemoryRead, PoolPipelinesRead};
-use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope};
+use gobby_daemon::sessions_ports::{PoolMemoryRead, PoolPipelinesRead, PoolSkillsRead};
+use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope, SkillsRead};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
 
@@ -67,6 +67,10 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
                          ('{HOME}', 'cancelled', '{INACTIVE}'),
                          ('{AWAY}', 'running', '{FOREIGN}'),
                          ('{HOME}', 'pending', NULL)) AS rows(project_id, status, session_id);
+
+            INSERT INTO session_skills (session_id, skill_name)
+            VALUES ('{FIRST}', 'synthetic-alpha'), ('{FIRST}', 'synthetic-beta'),
+                   ('{SECOND}', 'synthetic-alpha'), ('{FOREIGN}', 'synthetic-gamma');
         "#))?;
     }
 
@@ -82,6 +86,7 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
     let second = Uuid::parse_str(SECOND)?;
     let inactive = Uuid::parse_str(INACTIVE)?;
     let empty = Uuid::parse_str(EMPTY)?;
+    let foreign = Uuid::parse_str(FOREIGN)?;
     let home = ProjectScope::Confined(Uuid::parse_str(HOME)?);
     let away = ProjectScope::Confined(Uuid::parse_str(AWAY)?);
 
@@ -90,6 +95,7 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
         .build()?
         .block_on(async move {
             let memory = PoolMemoryRead(Arc::clone(&pool));
+            let skills = PoolSkillsRead(Arc::clone(&pool));
             let pipelines = PoolPipelinesRead(pool);
             let counts = [
                 memory
@@ -100,21 +106,37 @@ fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
                 memory.memories_created(second, home).await,
                 memory.memories_created(empty, home).await,
             ];
+            // Python's distinct count; confined to another project, a session counts nothing.
+            let skills_used = [
+                skills.skills_used(first, ProjectScope::Unconfined).await,
+                skills.skills_used(first, home).await,
+                skills.skills_used(first, away).await,
+                skills.skills_used(second, home).await,
+                skills.skills_used(foreign, away).await,
+                skills.skills_used(foreign, home).await,
+                skills.skills_used(empty, home).await,
+            ];
             let active = pipelines
                 .active_execution_sessions(&[second, inactive, first, empty, first])
                 .await;
             let no_sessions = pipelines.active_execution_sessions(&[]).await;
-            (counts, active, no_sessions)
+            (counts, skills_used, active, no_sessions)
         });
     database.teardown()?;
 
-    let (counts, active, no_sessions) = actual;
+    let (counts, skills_used, active, no_sessions) = actual;
     let counts = counts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let skills_used = skills_used.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut active = active?;
     active.sort_unstable(); // Python reduces these rows to a set, without SQL ordering.
     assert_eq!(
-        (counts, active, no_sessions?),
-        (vec![3, 2, 1, 1, 0], vec![first, second], vec![])
+        (counts, skills_used, active, no_sessions?),
+        (
+            vec![3, 2, 1, 1, 0],
+            vec![2, 2, 0, 1, 1, 0, 0],
+            vec![first, second],
+            vec![]
+        )
     );
     Ok(())
 }

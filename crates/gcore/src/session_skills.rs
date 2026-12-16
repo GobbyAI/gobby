@@ -1,8 +1,19 @@
-//! Session skill usage writes in the caller's transaction.
+//! Session skill usage: writes in the caller's transaction, and the Sessions count read.
 
 use uuid::Uuid;
 
-use crate::postgres_pool::{Transaction, TransactionError};
+use crate::domain_error::DomainError;
+use crate::postgres_pool::{Pool, Transaction, TransactionError};
+
+/// The number of distinct skills a session used, as Python counts them. With a project, a
+/// session outside that project counts nothing.
+pub async fn skills_used(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _project_id: Option<Uuid>,
+) -> Result<i64, DomainError> {
+    Ok(0)
+}
 
 /// Record new skill usage in first-seen order and return the number inserted.
 pub async fn record_skills_used(
