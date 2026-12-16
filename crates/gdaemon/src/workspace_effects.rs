@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
 /// Asks one owner set within the per-call bound. Every op error, and every reply that
 /// is not a list of the asked ids, is uncertain.
@@ -20,9 +20,17 @@ async fn ask<C: WorkerChannel + Send + 'static>(
     asked: &[Uuid],
 ) -> Result<Vec<Uuid>, Uncertain> {
     let reply = ops
-        .invoke(op, params, Instant::now() + OWNER_PROBE_BOUND)
+        .invoke_read_only(op, params, Instant::now() + OWNER_PROBE_BOUND)
         .await
-        .map_err(|_| Uncertain)?;
+        .map_err(|error| match error {
+            OpError::NotServing
+            | OpError::UnknownCommand
+            | OpError::OpFailed(_)
+            | OpError::Deadline
+            | OpError::Unwritten
+            | OpError::Channel
+            | OpError::Inadmissible => Uncertain,
+        })?;
     let held: Vec<Uuid> = serde_json::from_value(reply).map_err(|_| Uncertain)?;
     if held.iter().all(|id| asked.contains(id)) {
         Ok(held)
@@ -73,7 +81,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> gobby_terminals::workspace_pane_i
         gobby_terminals::workspace_pane_io::PaneSnapshot,
         gobby_terminals::workspace_pane_io::PaneCaptureError,
     > {
-        use crate::lifecycle::worker_ops::OpError;
         use gobby_terminals::workspace_pane_io::{PaneCaptureError, PaneSnapshot};
 
         let capture = self

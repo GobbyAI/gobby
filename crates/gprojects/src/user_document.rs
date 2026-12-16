@@ -22,11 +22,14 @@ use crate::services::ProjectServices;
 
 /// The route both methods answer.
 pub const PATH: &str = "/api/files/user-md";
+pub(crate) const HUB_PATH: &str = "/api/hub/user";
 
 /// The document's two rows, answered after the refusal gate and the credential check.
 pub const CLAIMS: &[RouteClaim] = &[
     claim(Method::GET, PathMatch::Exact(PATH)),
     claim(Method::PUT, PathMatch::Exact(PATH)),
+    claim(Method::GET, PathMatch::Exact(HUB_PATH)),
+    claim(Method::PUT, PathMatch::Exact(HUB_PATH)),
 ];
 
 /// The document's name below `files_home`.
@@ -139,6 +142,59 @@ pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -
 async fn get(home: &Path) -> Result<String, Refused> {
     let root = owned_root(home).await?;
     blocking(move || read_document(root.as_deref())).await
+}
+
+pub(crate) async fn check_put(
+    services: &ProjectServices,
+    headers: &HeaderMap,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> gobby_core::route_family::ProxiedCheck {
+    use gobby_core::route_family::ProxiedCheck;
+
+    if status != StatusCode::OK {
+        return ProxiedCheck::Skipped;
+    }
+    let Ok(request_content) = read_content(
+        headers,
+        Body::from(axum::body::Bytes::copy_from_slice(request)),
+    )
+    .await
+    else {
+        return ProxiedCheck::Mismatch("/status".into());
+    };
+    if serde_json::from_slice::<Value>(response).ok() != Some(json!({ "content": request_content }))
+    {
+        return ProxiedCheck::Mismatch("/content".into());
+    }
+    let Ok(root) = owned_root(services.home()).await else {
+        return ProxiedCheck::Skipped;
+    };
+    match blocking(move || {
+        let files = hold(root.as_deref(), StatusCode::NOT_FOUND)?;
+        let file = match files.open_read(&document()?) {
+            Ok(file) => file,
+            Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(Refused::files_home(&error, StatusCode::NOT_FOUND)),
+        };
+        if file.len() != request_content.len() as u64 {
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(request_content.len());
+        files
+            .read_range(&file, 0..file.len(), &mut bytes)
+            .map_err(|error| Refused::Internal(error.to_string()))?;
+        Ok(bytes == request_content.as_bytes())
+    })
+    .await
+    {
+        Ok(true) => ProxiedCheck::Verified,
+        Ok(false) => ProxiedCheck::Mismatch("stored document differs".into()),
+        Err(_) => ProxiedCheck::Skipped,
+    }
 }
 
 async fn put(home: &Path, headers: &HeaderMap, body: Body) -> Result<String, Refused> {

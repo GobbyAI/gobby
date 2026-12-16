@@ -29,12 +29,14 @@ pub struct NewAttachment {
     pub mime_type: String,
     pub size_bytes: i32,
     pub claim_token: Uuid,
+    pub namespace: super::namespace::AttachmentNamespace,
 }
 
 impl NewAttachment {
     /// The directory below `files_home` that holds the attachment's one file.
     pub fn directory(&self) -> String {
-        directory(self.project_id, self.id)
+        self.namespace
+            .storage_path(directory(self.project_id, self.id))
     }
 
     /// The file's path below `files_home`.
@@ -189,6 +191,19 @@ pub async fn published(
     let filter = "published IS TRUE";
     pool.transaction(None, async |transaction| {
         stored(transaction, id, filter).await
+    })
+    .await
+}
+
+pub(super) async fn exists(pool: &Pool, id: Uuid) -> Result<bool, TransactionError> {
+    pool.transaction(None, async |transaction| {
+        let row = transaction
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM chat_attachments WHERE id = $1)",
+                &[&id],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
     })
     .await
 }
