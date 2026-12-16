@@ -179,6 +179,9 @@ mod hooks_webhooks;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[cfg(unix)]
+mod session_terminals;
+
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
 

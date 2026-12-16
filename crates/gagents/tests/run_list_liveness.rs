@@ -228,7 +228,8 @@ impl Fixture {
 
     /// The listed run `id`, from a 200 answer.
     async fn run(&self, id: Uuid) -> TestResult<Value> {
-        let (status, body) = read(list_runs(&self.pool, None).await).await?;
+        let home = tempfile::tempdir()?;
+        let (status, body) = read(list_runs(&self.pool, home.path(), None).await).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         let id = id.to_string();
         let runs = body["runs"].as_array().cloned().unwrap_or_default();

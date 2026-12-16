@@ -911,3 +911,21 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       checkpoint cutover for binary promotion and schema steps. It supersedes D13's live Compare
       day and the provision that retained it in ruling 36. Ruling 36 already superseded ruling
       14's rollback provisions and continues to govern fix-forward, backups and recovery.
+
+50. Cross-project access is a permission, and permissions live in agent definitions and rules
+    (Josh, 2026-12-16, about 11:30 to 11:36 AM Central, over Telegram to the port coordinator
+    gobby#23332). Josh said "Skills can be project or global based. Agents shouldn't be restricted though. If they need to be restricted we do that with gobby rules."
+    Then he said "Think about the DX. If I am working in my personal project and I need an agent to work with another agent in the game-goblins project, I might need them to be able to access skills and memories from that project. Permissions on what can be read and written needs to be handled in agent definitions or runbooks, not hardcoded."
+    He added "We shouldn't let this block cutover or cleanup, but we need to make sure we're on the same page."
+
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Project and global scope determine which row a name or `#N` identifies. Agent definitions
+      and rules determine who can read or write it. By default an agent may read and write
+      another project's skills, memories and tasks.
+    - Native code adds no refusal based on the caller's project. The port preserves existing
+      Python refusals. This ruling does not block cutover or cleanup.
+    - Ownership integrity still applies. A path or checkout owned by one project cannot be
+      adopted by another.
+    - The 2026-12-04 decision on a browser tied to one project stands until Josh changes it.
+    - #26362 inventories existing hardcoded cross-project access limits after the port so they
+      can move into agent definitions and rules.

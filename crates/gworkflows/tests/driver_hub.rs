@@ -14,8 +14,12 @@ mod observer_variables;
 mod observer_writes;
 #[path = "driver_hub/ownership_release.rs"]
 mod ownership_release;
+#[path = "driver_hub/path_host.rs"]
+mod path_host;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
+#[path = "driver_hub/review_facts.rs"]
+mod review_facts;
 #[path = "driver_hub/step_completion.rs"]
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
@@ -25,6 +29,8 @@ mod stop_analysis;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
 mod support;
+#[path = "driver_hub/unclaimed_work.rs"]
+mod unclaimed_work;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
