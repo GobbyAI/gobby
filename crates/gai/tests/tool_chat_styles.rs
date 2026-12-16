@@ -173,6 +173,7 @@ async fn loopback_mcp_server_matches_python() {
 
 mod claude {
     use std::future::{Future, poll_fn};
+    use std::net::Shutdown;
     use std::sync::{Mutex, mpsc};
     use std::task::Poll;
 
@@ -317,21 +318,40 @@ mod claude {
             release: Mutex::new(released),
         });
         let run = run_claude_tool_chat(executor, request(2), |session| async move {
-            let tool = tokio::spawn(async move { exchange_call(&session, 2).await });
-            in_flight.await.unwrap();
-            reported.send(tool).unwrap();
+            let socket = tokio::task::spawn_blocking(move || {
+                let address = session.address;
+                let mut socket = TcpStream::connect_timeout(&address, IO_TIMEOUT).unwrap();
+                socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+                let body = lookup(2).to_string();
+                write!(
+                    socket,
+                    "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: {}\r\n\
+                       Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    session.authorization_header(),
+                    body.len()
+                )
+                .unwrap();
+                socket
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(IO_TIMEOUT, in_flight)
+                .await
+                .unwrap()
+                .unwrap();
+            socket.shutdown(Shutdown::Both).unwrap();
+            drop(socket);
+            reported.send(()).unwrap();
             Ok(ClaudeToolChatCompletion::MaxTurns)
         });
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
-            Ok(tool) = &mut report => {
+            Ok(()) = &mut report => {
                 let is_pending = poll_fn(|context| Poll::Ready(run.as_mut().poll(context).is_pending())).await;
                 assert!(is_pending, "the session must drain its in-flight executor");
                 release.send(()).unwrap();
-                let result = tokio::time::timeout(IO_TIMEOUT, &mut run).await.unwrap();
-                assert_eq!(tool.await.unwrap()["result"]["isError"], false);
-                result
+                tokio::time::timeout(IO_TIMEOUT, &mut run).await.unwrap()
             }
         };
         assert!(
