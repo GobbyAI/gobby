@@ -1,5 +1,7 @@
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
+#[path = "driver_hub/dirty_facts.rs"]
+mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
 #[path = "support/lifecycle_fixtures.rs"]
@@ -14,6 +16,8 @@ mod observer_variables;
 mod observer_writes;
 #[path = "driver_hub/ownership_release.rs"]
 mod ownership_release;
+#[path = "driver_hub/path_host.rs"]
+mod path_host;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
 #[path = "driver_hub/review_facts.rs"]
@@ -22,6 +26,8 @@ mod review_facts;
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
+#[path = "driver_hub/stop_accounting.rs"]
+mod stop_accounting;
 #[path = "driver_hub/stop_analysis.rs"]
 mod stop_analysis;
 #[path = "driver_hub/stop_wait.rs"]

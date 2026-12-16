@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_core::{hook_ledger::EpochScope, project::GLOBAL_PROJECT_ID, route_family::BoxFut};
 use gobby_workflows::{
     engine::{
         driver::{
@@ -10,12 +10,14 @@ use gobby_workflows::{
             PassProject, RuleDriver,
         },
         pass::Outcome,
+        receipt_effects::StagedEffects,
         tool_class::ToolClassPolicy,
     },
     event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use super::ready;
 use crate::{
@@ -28,6 +30,8 @@ use crate::{
             SessionPreparation, Webhooks,
         },
         project::{ProjectCheckout, ProjectReads, ProjectSession},
+        receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
+        rules::{CapturedResult, DiscoveryResults, HookDiscovery},
     },
     seams::{GrokPendingContext, HandlerError, HookHandlers, PendingContextError},
     sessions::{activation::DeferredMaterialization, preparation::CachedProjectSession},
@@ -53,6 +57,7 @@ enum Action {
     Reconcile,
     ToolClasses,
     Rule,
+    Discovery,
     BlockingWebhook,
     Enrich,
     Process,
@@ -74,6 +79,7 @@ struct Script {
     project_error: Option<DispatchError>,
     webhook_response: Option<HookResponse>,
     deferred_response: Option<HookResponse>,
+    inventory: Option<&'static str>,
     replay_fixture: bool,
     routed: Mutex<Vec<HookEventType>>,
 
@@ -97,6 +103,7 @@ impl Script {
             project_error: None,
             webhook_response: None,
             deferred_response: None,
+            inventory: None,
             replay_fixture: false,
             routed: Mutex::new(vec![]),
             observer: Mutex::new(None),
@@ -133,6 +140,7 @@ impl Script {
             handlers: self,
             grok: self,
             rules: self,
+            discovery: None,
             observers: self,
             webhooks: self,
         }
@@ -424,6 +432,59 @@ impl RuleDriver for Script {
     }
 }
 
+impl DiscoveryResults for Script {
+    fn format(&self, result: &CapturedResult) -> Result<String, DispatchError> {
+        Ok(result.result.as_str().unwrap().into())
+    }
+
+    fn suggested_names(&self, _: &str) -> Result<HashSet<String>, DispatchError> {
+        panic!("server inventory does not read skill suggestions")
+    }
+
+    fn stage_suggested_names(&self, _: &str, _: &[String]) -> Result<(), DispatchError> {
+        panic!("server inventory does not stage skill suggestions")
+    }
+}
+
+impl HookDiscovery for Script {
+    fn list_servers<'a>(
+        &'a self,
+        project: Uuid,
+        name_filter: &'a str,
+    ) -> BoxFut<'a, Option<Value>> {
+        self.call(Action::Discovery);
+        assert_eq!(project.to_string(), GLOBAL_PROJECT_ID);
+        assert_eq!(name_filter, "fixture-*");
+        Box::pin(async { self.inventory.map(Value::from) })
+    }
+}
+
+#[derive(Default)]
+struct InventoryReceipt(Mutex<Option<StagedEffects>>);
+
+impl ReceiptPreparation for InventoryReceipt {
+    fn prepare<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async move {
+            assert!(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .replace(request.staged_effects.clone())
+                    .is_none()
+            );
+            Ok(Some(PreparedReceipt {
+                receipt_id: "inventory-receipt".into(),
+                original_envelope_id: request.envelope_id.into(),
+                delivery_generation: 1,
+                force_continue_count: None,
+            }))
+        })
+    }
+}
+
 impl ResponseObservers for Script {
     fn enrich<'a>(
         &'a self,
@@ -639,6 +700,109 @@ fn rule_block_short_circuits() {
     assert_eq!(response, script.rule_response);
     assert_eq!(script.exported.lock().unwrap().len(), 2);
     script.finished();
+}
+
+fn first_turn_inventory(
+    inventory: Option<&'static str>,
+    decision: HookDecision,
+) -> (HookResponse, StagedEffects) {
+    use Action::*;
+    let mut calls = vec![
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        Discovery,
+    ];
+    if decision == HookDecision::Allow {
+        calls.extend([BlockingWebhook, Handle]);
+    }
+    calls.extend([Enrich, Process, Broadcast, Webhook]);
+    let mut script = Script::new(calls);
+    script.inventory = inventory;
+    script.rule_response.decision = decision;
+    script.rule_response.reason =
+        (decision == HookDecision::Block).then(|| "fixture rule block".into());
+    script.rule_response.metadata.insert(
+        "mcp_calls".into(),
+        json!([
+            {"server": "fixture", "tool": "other", "inject_result": true},
+            {
+                "server": "_proxy", "tool": "list_mcp_servers", "inject_result": true,
+                "arguments": {"name_filter": "fixture-*", "project_id": "untrusted"}
+            }
+        ]),
+    );
+    let ports = DispatchPorts {
+        discovery: Some(&script),
+        ..script.ports()
+    };
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let mut release = Release;
+    let response = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(manager.dispatch(
+            &ports,
+            AdmittedDelivery {
+                event: &mut delivery,
+                receipt_delivery_id: Some("inventory-delivery"),
+                scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Operator),
+                received_at: OffsetDateTime::UNIX_EPOCH,
+                deadline: script.deadline,
+                admission: &mut release,
+            },
+        ))
+        .unwrap();
+    script.finished();
+    let staged = receipt.0.lock().unwrap().take().unwrap();
+    (response, staged)
+}
+
+#[test]
+fn first_turn_inventory_runs_before_the_handler_in_verified_scope() {
+    let (response, staged) = first_turn_inventory(Some("fixture inventory"), HookDecision::Allow);
+    assert_eq!(
+        response.context_contributors(),
+        [(
+            "mcp:_proxy/list_mcp_servers".into(),
+            "fixture inventory".into()
+        )]
+    );
+    assert_eq!(
+        staged.session_id,
+        Some(json!("2851582c-2f9f-463c-852d-7f8bacb39aea"))
+    );
+    assert_eq!(
+        staged.session_variables,
+        Some(json!({"servers_listed": true}))
+    );
+}
+
+#[test]
+fn first_turn_inventory_failure_preserves_decision_and_can_retry() {
+    for decision in [HookDecision::Allow, HookDecision::Block] {
+        let (response, staged) = first_turn_inventory(None, decision);
+        assert_eq!(response.decision, decision);
+        if decision == HookDecision::Block {
+            assert_eq!(response.reason.as_deref(), Some("fixture rule block"));
+        }
+        assert!(response.context_contributors().is_empty());
+        assert!(staged == StagedEffects::default());
+    }
 }
 
 #[test]

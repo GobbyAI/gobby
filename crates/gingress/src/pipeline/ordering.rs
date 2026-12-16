@@ -28,6 +28,7 @@ use super::{
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
     receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt},
     response::complete_response,
+    rules::{HookDiscovery, capture_first_turn_discovery},
 };
 use crate::{
     adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
@@ -109,6 +110,7 @@ pub struct DispatchPorts<'a> {
     pub handlers: &'a dyn HookHandlers,
     pub grok: &'a dyn GrokPendingContext,
     pub rules: &'a dyn RuleDriver,
+    pub discovery: Option<&'a dyn HookDiscovery>,
     pub observers: &'a dyn ResponseObservers,
     pub webhooks: &'a dyn Webhooks,
 }
@@ -389,19 +391,34 @@ async fn dispatch_routed(
     let RuleEvaluation {
         response: rule,
         session_id,
-        staged_effects,
+        mut staged_effects,
         has_eager_changes,
     } = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
     let receipt = match effect {
         RoutedEffect::Receipt(owner, id) => session_id.map(|session| ((owner, id), session)),
         _ => None,
     };
+    let discovery_context = if event.event_type == HookEventType::BeforeAgent
+        && let Some(session_id) = session_id
+    {
+        let context =
+            capture_first_turn_discovery(&rule, project.project, ports.discovery, deadline).await?;
+        if !context.is_empty() {
+            staged_effects = staged_effects.merge(&StagedEffects {
+                session_id: Some(json!(session_id)),
+                session_variables: Some(json!({"servers_listed": true})),
+                ..Default::default()
+            });
+        }
+        context
+    } else {
+        Vec::new()
+    };
     let has_staged_effects = staged_effects != StagedEffects::default();
     if receipt.is_none() && (has_eager_changes || has_staged_effects) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
     }
-
-    let (response, rule, preserve_original) = if rule.decision != HookDecision::Allow {
+    let (mut response, rule, preserve_original) = if rule.decision != HookDecision::Allow {
         (rule, None, true)
     } else if let Some(response) = ports.webhooks.blocking(event, deadline).await? {
         (response, Some(rule), true)
@@ -459,6 +476,7 @@ async fn dispatch_routed(
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
     }
 
+    response.add_context(discovery_context, false);
     let response =
         complete_response(ports, event, response, rule, preserve_original, false).await?;
     Ok((response, prepared))
