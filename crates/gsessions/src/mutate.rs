@@ -121,6 +121,7 @@ pub(crate) fn status_transition(
         seq_num: row.seq_num,
         source: row.source.clone(),
         session_ref: Some(session_ref(row)),
+        pulse_fence: None,
     }
 }
 

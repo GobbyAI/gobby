@@ -11,7 +11,9 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::{ports::AutomaticTerminalRepair, processor::Processor};
+use gobby_sessions::{
+    activity_pulse::ActivityPulse, ports::AutomaticTerminalRepair, processor::Processor,
+};
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
@@ -27,6 +29,7 @@ pub struct ComposedPreparationOwner<'a> {
     remaining: &'a dyn PreparationOwner,
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
+    activity_pulse: Option<&'a ActivityPulse>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -36,6 +39,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             remaining,
             receipt_inbox: None,
             automatic_terminal_repair: None,
+            activity_pulse: None,
         }
     }
 
@@ -50,11 +54,9 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
-    #[cfg(test)]
-    fn with_activity_pulse(
-        self,
-        _pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
-    ) -> Self {
+    /// Bind the daemon's process-local activity handle for this hook composition.
+    pub fn with_activity_pulse(mut self, pulse: &'a ActivityPulse) -> Self {
+        self.activity_pulse = Some(pulse);
         self
     }
 
@@ -112,6 +114,11 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
             && let (Some(inbox), Some(session)) = (self.receipt_inbox, session)
         {
             return Box::pin(self.sessions.settle_receipts(inbox, scope, session));
+        }
+        if let (PreparationEffect::ActivityPulse, Some(pulse), Some(session)) =
+            (effect, self.activity_pulse, session)
+        {
+            return Box::pin(self.sessions.record_activity_pulse(scope, session, pulse));
         }
         match effect {
             PreparationEffect::BackfillTerminal

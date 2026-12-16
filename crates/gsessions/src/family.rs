@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::activity_pulse::ActivityPulse;
 use crate::browser::SessionsScope;
 use crate::composer::ComposerReleasePort;
 use crate::events::StatusEffects;
@@ -41,10 +42,27 @@ pub fn status_sink(ctx: &FamilyContext) -> StatusSink {
     let publisher = ctx.publisher();
     let publish: StatusSink =
         Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
-    match ctx.extension::<StatusWorker>() {
+    let sink = match ctx.extension::<StatusWorker>() {
         Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
         None => publish,
-    }
+    };
+    let Some(pulse) = ctx.extension::<ActivityPulse>() else {
+        return sink;
+    };
+    Arc::new(move |effects| {
+        let ended = effects.event == "session_deleted"
+            || effects.transition.as_ref().is_some_and(|transition| {
+                matches!(
+                    transition.status.as_str(),
+                    "expired" | "deleted" | "cancelled" | "closed" | "completed"
+                )
+            });
+        let session_id = effects.session_id;
+        sink(effects);
+        if ended {
+            pulse.remove(&session_id.to_string());
+        }
+    })
 }
 
 /// What every Sessions operation needs from the daemon that serves it.
@@ -271,5 +289,77 @@ impl<S: SessionsHost> RouteFamily<S> for SessionsFamily {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeDelta};
+    use gobby_core::family::{ContextParts, Extensions, config_channel};
+
+    use super::*;
+    use crate::activity_pulse::next_pulse_order;
+    use crate::events::StatusTransition;
+
+    #[test]
+    fn delayed_expiry_preserves_new_activity_for_the_same_session() {
+        let pulse = ActivityPulse::default();
+        let ordinary = Uuid::from_u128(1);
+        let revived = Uuid::from_u128(2);
+        let revived_key = revived.to_string();
+        let project_id = Uuid::from_u128(3);
+        let earlier = DateTime::UNIX_EPOCH;
+        let fresh = earlier + TimeDelta::seconds(1);
+
+        let worker_pulse = pulse.clone();
+        let worker_key = revived_key.clone();
+        let worker = StatusWorker(Arc::new(move |_, params| {
+            if params["session_id"].as_str() == Some(worker_key.as_str()) {
+                worker_pulse.record(&worker_key, fresh);
+            }
+        }));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let mut extensions = Extensions::new();
+        extensions.insert(pulse.clone());
+        extensions.insert(worker);
+        let sink = status_sink(&FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: PathBuf::new(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        }));
+        let expiry = |session_id| StatusEffects {
+            session_id,
+            project_id,
+            event: "session_updated",
+            transition: Some(StatusTransition {
+                session_id,
+                project_id,
+                agent_run_id: None,
+                status: "expired".to_owned(),
+                transitioned_at: fresh,
+                seq_num: None,
+                source: "synthetic".to_owned(),
+                session_ref: None,
+                pulse_fence: Some(next_pulse_order()),
+            }),
+        };
+
+        let ordinary_key = ordinary.to_string();
+        pulse.record(&ordinary_key, earlier);
+        sink(expiry(ordinary));
+        assert_eq!(pulse.last(&ordinary_key), None);
+
+        pulse.record(&revived_key, earlier);
+        // The worker records the revived session before the expiry observer resumes.
+        sink(expiry(revived));
+        assert_eq!(pulse.last(&revived_key), Some(fresh));
     }
 }

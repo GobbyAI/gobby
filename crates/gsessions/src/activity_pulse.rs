@@ -5,6 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 
+#[cfg(test)]
+pub(crate) fn next_pulse_order() -> u64 {
+    0
+}
+
 /// A shared handle indexed by canonical platform session ID.
 #[derive(Clone, Default)]
 pub struct ActivityPulse {
