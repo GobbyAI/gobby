@@ -12,6 +12,7 @@ pub struct StatusTransition {
     pub seq_num: Option<i32>,
     pub source: String,
     pub session_ref: Option<String>,
+    /// Local pulse order captured while the terminal mutation still holds its row lock.
     #[serde(skip)]
     pub pulse_fence: Option<u64>,
 }

@@ -50,17 +50,14 @@ pub fn status_sink(ctx: &FamilyContext) -> StatusSink {
         return sink;
     };
     Arc::new(move |effects| {
-        let ended = effects.event == "session_deleted"
-            || effects.transition.as_ref().is_some_and(|transition| {
-                matches!(
-                    transition.status.as_str(),
-                    "expired" | "deleted" | "cancelled" | "closed" | "completed"
-                )
-            });
+        let fence = effects
+            .transition
+            .as_ref()
+            .and_then(|transition| transition.pulse_fence);
         let session_id = effects.session_id;
         sink(effects);
-        if ended {
-            pulse.remove(&session_id.to_string());
+        if let Some(fence) = fence {
+            pulse.remove_before(&session_id.to_string(), fence);
         }
     })
 }
