@@ -84,6 +84,16 @@ pub fn publish_artifact(
     Ok(())
 }
 
+/// Verify and publish a complete artifact byte response.
+pub fn publish_byte_response(
+    _status: StatusCode,
+    _body: impl Read,
+    _destination: &Path,
+    _expected_sha256: &str,
+) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
 pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
     let (scheme, remainder) = locator.split_once("://")?;
