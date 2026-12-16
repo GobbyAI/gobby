@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::http::request::Parts;
 use axum::http::{Method, Request};
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
@@ -71,6 +72,47 @@ fn concrete(path: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[test]
+fn canonical_hub_routes_are_inventoried_while_default_is_proxy() {
+    assert_eq!(family().default_backend(), RouteBackend::Proxy);
+
+    let expected = BTreeSet::from([
+        ("GET", "/api/hub/user"),
+        ("PUT", "/api/hub/user"),
+        ("GET", "/api/hub/chat/attachments/limits"),
+        ("GET", "/api/hub/chat/attachments/{attachment_id}/content"),
+        ("POST", "/api/hub/chat/attachments"),
+        ("DELETE", "/api/hub/chat/attachments/{attachment_id}"),
+    ]);
+    let actual: Vec<_> = ROUTES
+        .iter()
+        .filter(|row| {
+            under(row.path, "/api/hub/user") || under(row.path, "/api/hub/chat/attachments")
+        })
+        .map(|row| (row.method, row.path))
+        .collect();
+    assert_eq!(
+        actual.iter().copied().collect::<BTreeSet<_>>(),
+        expected,
+        "prepared hub inventory must match the canonical methods and paths"
+    );
+    assert_eq!(actual.len(), expected.len(), "duplicate hub inventory rows");
+}
+
+#[test]
+fn canonical_user_document_is_claimed_for_compare() {
+    let mut put = parts(Method::PUT, "/api/hub/user");
+    put.extensions
+        .insert(Admission::Admitted(Caller::BreakGlass));
+    assert!(
+        family().claims(&put),
+        "the route table must select the Projects verifier for a canonical PUT"
+    );
+
+    put.uri = "/api/hub/user/unknown".parse().unwrap();
+    assert!(!family().claims(&put));
 }
 
 #[test]

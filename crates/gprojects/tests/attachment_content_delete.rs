@@ -12,7 +12,7 @@ use axum::http::{Method, Request, Response, StatusCode, header};
 use gobby_core::admission::{AgentClaims, Caller, ObjectScope, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::attachments::cleanup::{
     AttachmentOwner, CleanupOutcome, CleanupScope, remove_owned_attachment,
 };
@@ -257,6 +257,31 @@ async fn content_matches_python() {
             json!({"detail": "Attachment not found"})
         )
     );
+}
+
+#[tokio::test]
+async fn compare_rejects_attachment_delete_success_while_row_remains() {
+    let (_database, pool) = database().await.expect("the isolated test hub is required");
+    let fixture = Fixture::new();
+    let family = fixture
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let family: &dyn RouteFamily<()> = &family;
+    let attachment = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let mut delete = attachment.delete(Caller::BreakGlass);
+    *delete.uri_mut() = format!("/api/hub/chat/attachments/{}", attachment.id)
+        .parse()
+        .unwrap();
+    let (parts, _) = delete.into_parts();
+
+    assert!(matches!(
+        family
+            .check_proxied(&parts, b"", StatusCode::OK, br#"{"ok":true}"#)
+            .await,
+        ProxiedCheck::Mismatch(_)
+    ));
+    assert_eq!(attachment.claim(&pool).await, Some(None));
+    assert_eq!(fs::read(&attachment.path).unwrap(), BYTES);
 }
 
 #[tokio::test]
