@@ -38,6 +38,7 @@ pub mod session_start_activation;
 pub mod sessions_read;
 pub mod spawn_eligibility;
 pub mod spawn_evaluation;
+pub mod spawn_fact_sources;
 pub mod spawn_launch_model;
 pub mod spawn_model_compatibility;
 pub mod spawn_occupancy;
