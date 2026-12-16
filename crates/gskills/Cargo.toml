@@ -12,7 +12,7 @@ description = "Workspace-private gdaemon Skills family"
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["query"] }
 bzip2 = "=0.6.1"
 crc32fast = "=1.5.0"
 fancy-regex = "=0.11.0"
@@ -34,7 +34,7 @@ tree-sitter = "=0.25.10"
 tree-sitter-python = "=0.25.0"
 tree-sitter-yaml = "=0.7.2"
 unicode-normalization = "=0.1.25"
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [dev-dependencies]
 anyhow = "1"
