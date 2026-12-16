@@ -14,8 +14,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::hook_session_end::{
-    OwnerSessionEndReleases, ReapedSessionEndSandbox, SessionEndRelease, SessionEndReleases,
-    SessionEndSandboxReaping, SessionEndSandboxRequest, SessionEndScope, SessionEndTermination,
+    OwnerScopedSessionEndStatus, OwnerSessionEndReleases, ReapedSessionEndSandbox,
+    ScopedSessionEndStatus, SessionEndRelease, SessionEndReleases, SessionEndSandboxReaping,
+    SessionEndSandboxRequest, SessionEndScope, SessionEndTermination,
     terminate_admitted_session_end, terminate_session_end,
 };
 use gobby_ingress::{
@@ -27,6 +28,10 @@ use gobby_ingress::{
             ManagedRunState, admit_session_end_run,
         },
     },
+};
+use gobby_sessions::{
+    end_status::{EndDisposition, EndStatusOutcome},
+    events::StatusEffects,
 };
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Value, json};
@@ -415,6 +420,81 @@ fn seed_release_owners(admin: &mut postgres::Client, project: Uuid) -> anyhow::R
              resume_metadata_json = jsonb_build_object('spawn_lease_run_id', '{ADMITTED}')
          WHERE id = '{ADMITTED}';"
     ))?;
+    Ok(())
+}
+
+#[test]
+fn dormant_session_end_status_preserves_the_scoped_owner_outcome() -> anyhow::Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    seed_runs(database.url())?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    let scope = SessionEndScope {
+        machine_id: Uuid::parse_str(MACHINE)?,
+        project_id: admin
+            .query_one(
+                "UPDATE sessions SET status = 'awaiting_handoff' WHERE id = $1 RETURNING project_id",
+                &[&ENDED],
+            )?
+            .try_get(0)?,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-end-status-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(DEPLOYMENT, 1));
+    let effects = Arc::new(Mutex::new(Vec::<StatusEffects>::new()));
+    let observed = Arc::clone(&effects);
+    let writer = OwnerScopedSessionEndStatus::new(
+        &pool,
+        Arc::new(move |effect| observed.lock().unwrap().push(effect)),
+    );
+    let end = |scope, disposition| runtime.block_on(writer.write(scope, ENDED, disposition));
+    let foreign = SessionEndScope {
+        project_id: Uuid::new_v4(),
+        ..scope
+    };
+    assert!(matches!(
+        end(foreign, EndDisposition::SpawnedClear)?,
+        EndStatusOutcome::NotFoundInScope
+    ));
+    assert!(effects.lock().unwrap().is_empty());
+    assert!(
+        matches!(
+            end(scope, EndDisposition::Ordinary)?,
+            EndStatusOutcome::AwaitingHandoff
+        ),
+        "an admitted ordinary end must report the owner's handoff hold"
+    );
+    assert!(effects.lock().unwrap().is_empty());
+
+    let EndStatusOutcome::Applied(row) = end(scope, EndDisposition::SpawnedClear)? else {
+        anyhow::bail!("an admitted spawned clear must expire the awaiting session");
+    };
+    assert_eq!(row.status.as_deref(), Some("expired"));
+    assert!(matches!(
+        end(scope, EndDisposition::SpawnedClear)?,
+        EndStatusOutcome::AlreadyTerminal
+    ));
+    let status: String = admin
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&ENDED])?
+        .try_get(0)?;
+    assert_eq!(status, "expired");
+    let effects = effects.lock().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].event, "session_expired");
+    assert_eq!(effects[0].session_id, ENDED);
+    assert_eq!(effects[0].project_id, scope.project_id);
+    drop(admin);
+    database.teardown()?;
     Ok(())
 }
 

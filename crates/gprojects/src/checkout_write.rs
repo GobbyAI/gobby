@@ -153,7 +153,7 @@ fn parse_object(
     }
 }
 
-fn parse_fields<const N: usize>(
+pub(crate) fn parse_fields<const N: usize>(
     headers: &HeaderMap,
     bytes: &[u8],
     names: [&str; N],

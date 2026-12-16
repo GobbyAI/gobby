@@ -31,6 +31,7 @@ mod hook_receipt_settlement;
 pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
+mod hook_spool;
 pub mod hook_startup_registration;
 pub mod hook_summary;
 pub mod lease;

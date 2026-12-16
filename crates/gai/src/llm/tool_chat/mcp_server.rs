@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::body::Bytes;
@@ -9,11 +10,13 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Router, routing::post};
-use gobby_core::ai::generation::{StopReason, ToolCall, ToolExecutor, ToolLoopLimits, ToolSchema};
+use gobby_core::ai::generation::{
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+};
 use gobby_core::constant_time_eq;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -48,6 +51,8 @@ impl ToolRuntimeMcpServer {
             executor,
             limits,
             budget: Mutex::new(Budget::default()),
+            active_calls: AtomicUsize::new(0),
+            calls_drained: Notify::new(),
             shutdown: shutdown_signal.clone(),
         });
         let router = Router::new()
@@ -79,6 +84,10 @@ impl ToolRuntimeMcpServer {
         &self.run.authorization
     }
 
+    pub(super) fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.run.schemas.iter().map(|schema| schema.name.as_str())
+    }
+
     /// Accounts for one provider turn.
     pub fn record_turn(&self) {
         let mut budget = self.run.budget();
@@ -87,9 +96,24 @@ impl ToolRuntimeMcpServer {
 
     /// Stops the listener and awaits its teardown.
     pub async fn stop(self) -> io::Result<()> {
-        let Self { shutdown, task, .. } = self;
+        self.stop_and_count().await.map(|_| ())
+    }
+
+    pub(super) async fn stop_and_count(self) -> io::Result<usize> {
+        let Self {
+            run,
+            shutdown,
+            task,
+            ..
+        } = self;
         drop(shutdown);
-        task.await.map_err(io::Error::other)?
+        let result = task.await.map_err(io::Error::other);
+        while run.active_calls.load(Ordering::Acquire) != 0 {
+            run.calls_drained.notified().await;
+        }
+        result??;
+        let calls = run.budget().calls;
+        Ok(calls)
     }
 }
 
@@ -99,6 +123,8 @@ struct Run {
     executor: Arc<dyn ToolExecutor>,
     limits: ToolLoopLimits,
     budget: Mutex<Budget>,
+    active_calls: AtomicUsize,
+    calls_drained: Notify,
     shutdown: watch::Receiver<()>,
 }
 
@@ -194,7 +220,7 @@ async fn handle(State(run): State<Arc<Run>>, request: Request) -> Response {
     }
 }
 
-async fn call_tool(run: &Run, id: &Value, params: &Value) -> Response {
+async fn call_tool(run: &Arc<Run>, id: &Value, params: &Value) -> Response {
     let Some(name) = params["name"].as_str() else {
         return rpc_error(id, -32602, "Invalid tools/call params");
     };
@@ -219,8 +245,9 @@ async fn call_tool(run: &Run, id: &Value, params: &Value) -> Response {
             .cloned()
             .unwrap_or_else(|| json!({})),
     };
-    let executor = Arc::clone(&run.executor);
-    let text = match tokio::task::spawn_blocking(move || executor.execute(&call)).await {
+    run.active_calls.fetch_add(1, Ordering::Relaxed);
+    let active = ActiveCall(Arc::clone(run));
+    let text = match tokio::task::spawn_blocking(move || active.execute(&call)).await {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => format!("[error: {error}]"),
         Err(_) => "[error: tool worker failed]".into(),
@@ -228,23 +255,44 @@ async fn call_tool(run: &Run, id: &Value, params: &Value) -> Response {
     tool_result(id, text)
 }
 
+// A client may disconnect while its blocking executor call is still running.
+// Keep the reservation with the worker so shutdown observes actual completion.
+struct ActiveCall(Arc<Run>);
+
+impl ActiveCall {
+    fn execute(self, call: &ToolCall) -> Result<String, ToolError> {
+        self.0.executor.execute(call)
+    }
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        if self.0.active_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.calls_drained.notify_one();
+        }
+    }
+}
+
 fn tool_result(id: &Value, text: String) -> Response {
-    let is_error = text
-        .trim_start()
+    let is_error = tool_result_is_error(&text);
+    rpc_result(
+        id,
+        json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
+    )
+}
+
+pub(super) fn tool_result_is_error(text: &str) -> bool {
+    text.trim_start()
         .as_bytes()
         .get(..6)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"[error"))
-        || serde_json::from_str::<Value>(&text).is_ok_and(|value| {
+        || serde_json::from_str::<Value>(text).is_ok_and(|value| {
             value["success"] == false
                 || value["ok"] == false
                 || value["error_code"]
                     .as_str()
                     .is_some_and(|code| !code.is_empty())
-        });
-    rpc_result(
-        id,
-        json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
-    )
+        })
 }
 
 fn rpc_result(id: &Value, result: Value) -> Response {

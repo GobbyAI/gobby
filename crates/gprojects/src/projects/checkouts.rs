@@ -9,11 +9,13 @@ use axum::http::{Response, StatusCode};
 use gobby_core::admission::{Admission, Caller, of};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::attachments::database;
 use crate::checkout_files::CHECKOUT_FREE;
+use crate::checkout_write::parse_fields;
 use crate::services::ProjectServices;
 use crate::user_document::{Refused, reply};
 
@@ -21,6 +23,7 @@ use super::cwd_marker_checkout::{
     CheckoutRegistrationError, RegistrationContext, validate_checkout_root,
 };
 use super::repository::{CheckoutWrite, write_checkout};
+use super::{CheckoutMutation, MUTATION_BODY_LIMIT, checkout_mutation, require_owned};
 
 /// A refusal from the checkout service, before transport-specific rendering.
 #[derive(Debug)]
@@ -110,6 +113,113 @@ pub(super) fn local_machine(
         ));
     }
     Ok(machine)
+}
+
+pub(crate) async fn check_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    let Some(route) = checkout_mutation(parts.uri.path()) else {
+        return Skipped;
+    };
+    if !status.is_success() || request.len() > MUTATION_BODY_LIMIT {
+        return Skipped;
+    }
+    let Some(pool) = services.serve_pool() else {
+        return Skipped;
+    };
+    let (path_project, rebind_machine) = match &route {
+        CheckoutMutation::Init => (None, None),
+        CheckoutMutation::Checkout(project, machine) => (Some(*project), machine.as_deref()),
+        CheckoutMutation::MissingProject => return Mismatch("project ID in path".into()),
+    };
+    let Ok(machine) = local_machine(services, parts.uri.path(), rebind_machine) else {
+        return Skipped;
+    };
+    if require_owned(pool, parts, None, services.hub_machine_id())
+        .await
+        .is_err()
+    {
+        return Skipped;
+    }
+    let is_init = path_project.is_none();
+    let rebind = rebind_machine.is_some();
+    if status != StatusCode::OK && (status != StatusCode::CREATED || is_init || rebind) {
+        return Mismatch("checkout response status".into());
+    }
+    let field = if is_init { "path" } else { "root_path" };
+    let Ok([requested]) = parse_fields(&parts.headers, request, [field]) else {
+        return Mismatch("checkout request path".into());
+    };
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("/checkout".into());
+    };
+    let Some(project) = path_project.or_else(|| json_uuid(&answer["id"])) else {
+        return Mismatch("/id".into());
+    };
+    let checkout = &answer["checkout"];
+    if json_uuid(&checkout["machine_id"]) != Some(machine) {
+        return Mismatch("/checkout/machine_id".into());
+    }
+    let Some(root) = checkout["root_path"]
+        .as_str()
+        .filter(|path| Path::new(path).is_absolute())
+    else {
+        return Mismatch("/checkout/root_path".into());
+    };
+    let Ok(connection) = pool.get().await else {
+        return Skipped;
+    };
+    let row = connection
+        .query_opt(
+            "SELECT c.root_path FROM project_checkouts c JOIN projects p ON p.id = c.project_id
+         WHERE c.machine_id = $1 AND c.project_id = $2 AND ($3 OR p.deleted_at IS NULL)",
+            &[&machine, &project, &rebind],
+        )
+        .await;
+    drop(connection);
+    match row {
+        Ok(Some(row)) => match row.try_get::<_, &str>(0) {
+            Ok(stored) if stored == root => {}
+            Ok(_) => return Mismatch("/checkout/root_path".into()),
+            Err(_) => return Skipped,
+        },
+        Ok(None) => return Mismatch("checkout row missing".into()),
+        Err(_) => return Skipped,
+    }
+
+    if requested == root {
+        return Verified;
+    }
+    // A successful init can select a marker above the requested directory.
+    // Resolve aliases only after the response agrees with the stored checkout.
+    let selected = if is_init {
+        #[cfg(unix)]
+        {
+            super::initialize::selected_root(requested).await
+        }
+        #[cfg(not(unix))]
+        return Skipped;
+    } else {
+        let context = context(services, parts, machine);
+        validate_checkout_root(pool, &context, machine, &requested, &project.to_string())
+            .await
+            .map_err(CheckoutMutationError::from)
+    };
+    match selected {
+        Ok(path) if path == Path::new(root) => Verified,
+        Ok(_) => Mismatch("/checkout/root_path".into()),
+        Err(_) => Skipped,
+    }
+}
+
+fn json_uuid(value: &Value) -> Option<Uuid> {
+    Uuid::parse_str(value.as_str()?).ok()
 }
 
 pub(super) fn context<'a>(

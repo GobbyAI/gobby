@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
-use gobby_core::ai::generation::{ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema};
+use gobby_core::ai::generation::{
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -30,6 +33,263 @@ impl ToolExecutor for Catalog {
 }
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn codex_style_matches_python() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<Value>(8);
+    let (responses, inbound) = tokio::sync::mpsc::channel(8);
+    let request = CodexToolChatRequest {
+        prompt: "Read catalog entry A".into(),
+        system_prompt: Some("Use the catalog".into()),
+        project_path: Some("/synthetic/repo".into()),
+        model: Some("fixture-model".into()),
+        reasoning_effort: Some("low".into()),
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 2,
+            ..ToolLoopLimits::default()
+        },
+    };
+
+    let peer = async {
+        let thread = requests.recv().await?;
+        responses
+            .send(
+                json!({"jsonrpc":"2.0", "id":thread["id"], "result":{"thread":{"id":"thread-a"}}}),
+            )
+            .await
+            .ok()?;
+        let turn = requests.recv().await?;
+        for response in [
+            json!({"jsonrpc":"2.0", "id":turn["id"], "result":{"turn":{"id":"turn-a"}}}),
+            json!({"jsonrpc":"2.0", "id":"call-a", "method":"item/tool/call", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{"entry":"A"}
+            }}),
+            json!({"jsonrpc":"2.0", "id":17, "method":"item/tool/call", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{}
+            }}),
+        ] {
+            responses.send(response).await.ok()?;
+        }
+        let success = requests.recv().await?;
+        let failure = requests.recv().await?;
+        for response in [
+            json!({"jsonrpc":"2.0", "method":"rawResponse/completed", "params":{"threadId":"thread-a", "turnId":"turn-a"}}),
+            json!({"jsonrpc":"2.0", "method":"item/completed", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "item":{"type":"agentMessage", "text":"Looking up A."}
+            }}),
+            json!({"jsonrpc":"2.0", "method":"turn/completed", "params":{
+                "turn":{"id":"other-turn", "threadId":"other-thread", "status":"completed"}
+            }}),
+            json!({"jsonrpc":"2.0", "method":"item/completed", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "item":{"content":[{"type":"output_text", "text":"Found A."}]}
+            }}),
+            json!({"jsonrpc":"2.0", "method":"turn/completed", "params":{
+                "threadId":"thread-a", "turn":{"id":"turn-a", "status":"completed"}
+            }}),
+        ] {
+            responses.send(response).await.ok()?;
+        }
+        Some([thread, turn, success, failure])
+    };
+
+    let (outcome, frames) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_codex_tool_chat(catalog.clone(), request, outbound, inbound),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    assert!(outcome.is_ok(), "Codex exchange failed: {outcome:?}");
+    let outcome = outcome.unwrap();
+    let [thread, turn, success, failure] = frames.expect("complete JSON-RPC exchange");
+    assert_eq!(
+        thread,
+        json!({"jsonrpc":"2.0", "id":1, "method":"thread/start", "params":{
+            "cwd":"/synthetic/repo", "model":"fixture-model", "approvalPolicy":"never", "sandbox":"read-only",
+            "ephemeral":true, "experimentalRawEvents":true, "dynamicTools":[{
+                "type":"function", "name":"lookup", "description":"Read a synthetic catalog entry", "inputSchema":{"type":"object"}
+            }]
+        }})
+    );
+    assert_eq!(
+        turn,
+        json!({"jsonrpc":"2.0", "id":2, "method":"turn/start", "params":{
+            "threadId":"thread-a", "effort":"low", "input":[
+                {"type":"text", "text":"Use the catalog"}, {"type":"text", "text":"Read catalog entry A"}
+            ]
+        }})
+    );
+    assert_eq!(
+        success,
+        json!({"jsonrpc":"2.0", "id":"call-a", "result":{
+            "success":true, "contentItems":[{"type":"inputText", "text":"catalog entry: A"}]
+        }})
+    );
+    assert_eq!(
+        failure,
+        json!({"jsonrpc":"2.0", "id":17, "result":{
+            "success":false, "contentItems":[{"type":"inputText", "text":"[error: missing catalog entry]"}]
+        }})
+    );
+    assert_eq!(outcome.text, "Found A.");
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(outcome.calls_used, 2);
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn codex_style_keeps_notifications_before_turn_start_reply() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel(5);
+    let (responses, inbound) = tokio::sync::mpsc::channel(5);
+    let request = CodexToolChatRequest {
+        prompt: "Summarize the catalog".into(),
+        system_prompt: None,
+        project_path: None,
+        model: None,
+        reasoning_effort: None,
+        limits: ToolLoopLimits {
+            max_turns: None,
+            ..ToolLoopLimits::default()
+        },
+    };
+    for frame in [
+        json!({"jsonrpc":"2.0", "id":1, "result":{"thread":{"id":"thread-a"}}}),
+        json!({"jsonrpc":"2.0", "method":"rawResponse/completed", "params":{"threadId":"thread-a", "turnId":"turn-a"}}),
+        json!({"jsonrpc":"2.0", "method":"item/completed", "params":{
+            "threadId":"thread-a", "turnId":"turn-a", "delta":"Catalog summarized.",
+            "item":{"content":"Stale text"}
+        }}),
+        json!({"jsonrpc":"2.0", "method":"turn/completed", "params":{
+            "threadId":"thread-a", "turn":{"id":"turn-a", "status":"completed"}
+        }}),
+        json!({"jsonrpc":"2.0", "id":2, "result":{"turn":{"id":"turn-a"}}}),
+    ] {
+        responses.try_send(frame).unwrap();
+    }
+    drop(responses);
+
+    let outcome = tokio::time::timeout(
+        IO_TIMEOUT,
+        run_codex_tool_chat(catalog.clone(), request, outbound, inbound),
+    )
+    .await
+    .expect("fixture exchange is bounded")
+    .expect("early completion is retained");
+    assert_eq!(outcome.text, "Catalog summarized.");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 0);
+    assert_eq!(requests.try_recv().unwrap()["method"], "thread/start");
+    assert_eq!(requests.try_recv().unwrap()["method"], "turn/start");
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn codex_style_rejects_a_non_string_method_on_a_matching_reply_id() {
+    let (outbound, mut requests) = tokio::sync::mpsc::channel(2);
+    let (responses, inbound) = tokio::sync::mpsc::channel(1);
+    responses
+        .try_send(json!({
+            "jsonrpc":"2.0", "id":1, "method":false, "result":{"thread":{"id":"thread-a"}}
+        }))
+        .unwrap();
+    drop(responses);
+    let request = CodexToolChatRequest {
+        prompt: "Summarize the catalog".into(),
+        system_prompt: None,
+        project_path: None,
+        model: None,
+        reasoning_effort: None,
+        limits: ToolLoopLimits::default(),
+    };
+
+    let error = run_codex_tool_chat(Arc::new(Catalog::default()), request, outbound, inbound)
+        .await
+        .expect_err("a malformed request cannot establish the thread");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(requests.try_recv().unwrap()["method"], "thread/start");
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn codex_style_interrupts_before_dispatching_over_budget() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel(8);
+    let (responses, inbound) = tokio::sync::mpsc::channel(8);
+    let request = CodexToolChatRequest {
+        prompt: "Read catalog entry A".into(),
+        system_prompt: None,
+        project_path: None,
+        model: None,
+        reasoning_effort: Some("auto".into()),
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 1,
+            ..ToolLoopLimits::default()
+        },
+    };
+
+    for frame in [
+        json!({"jsonrpc":"2.0", "id":1, "result":{"thread":{"id":"thread-a"}}}),
+        json!({"jsonrpc":"2.0", "id":2, "result":{"turn":{"id":"turn-a"}}}),
+        json!({"jsonrpc":"2.0", "id":"foreign", "method":"item/tool/call", "params":{
+            "threadId":"thread-a", "turnId":"other-turn", "tool":"lookup", "arguments":{"entry":"foreign"}
+        }}),
+        json!({"jsonrpc":"2.0", "id":"first", "method":"item/tool/call", "params":{
+            "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{"entry":"A"}
+        }}),
+        json!({"jsonrpc":"2.0", "method":"rawResponse/completed", "params":{"threadId":"thread-a", "turnId":"turn-a"}}),
+        json!({"jsonrpc":"2.0", "id":"second", "method":"item/tool/call", "params":{
+            "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{"entry":"B"}
+        }}),
+        json!({"jsonrpc":"2.0", "id":3, "result":{}}),
+        json!({"jsonrpc":"2.0", "method":"turn/completed", "params":{
+            "threadId":"thread-a", "turn":{"id":"turn-a", "status":"interrupted"}
+        }}),
+    ] {
+        responses.try_send(frame).unwrap();
+    }
+
+    let outcome = tokio::time::timeout(
+        IO_TIMEOUT,
+        run_codex_tool_chat(catalog.clone(), request, outbound, inbound),
+    )
+    .await
+    .expect("fixture exchange is bounded")
+    .expect("budget stop returns an outcome");
+    assert_eq!(outcome.stop_reason, StopReason::MaxToolCalls);
+    assert_eq!(outcome.calls_used, 1);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 1);
+    assert!(outcome.text.is_empty());
+    let _thread = requests.try_recv().unwrap();
+    let turn = requests.try_recv().unwrap();
+    assert!(turn["params"].get("effort").is_none());
+    let foreign = requests.try_recv().unwrap();
+    assert_eq!(foreign["error"]["code"], -32602);
+    assert_eq!(foreign["id"], "foreign");
+    let first = requests.try_recv().unwrap();
+    assert_eq!(first["result"]["success"], true);
+    let interrupt = requests.try_recv().unwrap();
+    assert_eq!(
+        interrupt,
+        json!({"jsonrpc":"2.0", "id":3, "method":"turn/interrupt", "params":{
+            "threadId":"thread-a", "turnId":"turn-a"
+        }})
+    );
+    let second = requests.try_recv().unwrap();
+    assert_eq!(
+        second,
+        json!({"jsonrpc":"2.0", "id":"second", "result":{
+            "success":false, "contentItems":[{"type":"inputText", "text":"[error: max_tool_calls exhausted before tool execution]"}]
+        }})
+    );
+    assert!(requests.try_recv().is_err());
+}
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
     let authorization = authorization
@@ -169,4 +429,203 @@ async fn loopback_mcp_server_matches_python() {
         .unwrap()
         .unwrap();
     assert!(TcpStream::connect_timeout(&address, IO_TIMEOUT).is_err());
+}
+
+mod claude {
+    use std::future::{Future, poll_fn};
+    use std::net::Shutdown;
+    use std::sync::{Mutex, mpsc};
+    use std::task::Poll;
+
+    use gobby_ai::llm::tool_chat::claude::{
+        ClaudeToolChatAnswer, ClaudeToolChatCompletion, ClaudeToolChatRequest,
+        ClaudeToolChatSession, ClaudeToolInvocation, run_claude_tool_chat,
+    };
+    use gobby_core::ai::generation::StopReason;
+    use gobby_core::ai_types::TokenUsage;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn request(max_tool_calls: usize) -> ClaudeToolChatRequest {
+        ClaudeToolChatRequest {
+            prompt: "Read the synthetic catalog entry".into(),
+            system_prompt: Some("Use the supplied catalog".into()),
+            model: Some("requested-model".into()),
+            reasoning_effort: Some("auto".into()),
+            limits: ToolLoopLimits {
+                max_turns: Some(2),
+                max_tool_calls,
+                ..ToolLoopLimits::default()
+            },
+        }
+    }
+
+    async fn exchange_call(session: &ClaudeToolChatSession, id: u32) -> Value {
+        let (status, response) = post(
+            session.address,
+            Some(session.authorization_header()),
+            serde_json::to_vec(&lookup(id)).unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    fn expected_trace() -> Vec<ClaudeToolInvocation> {
+        vec![ClaudeToolInvocation {
+            tool_name: "lookup".into(),
+            arguments: json!({"entry": "fixture"}),
+            result_size_bytes: "catalog entry: fixture".len(),
+            ok: true,
+        }]
+    }
+
+    #[tokio::test]
+    async fn claude_style_matches_python() {
+        let executor = Arc::new(Catalog::default());
+        let result = run_claude_tool_chat(executor.clone(), request(1), |session| async move {
+            assert_eq!(session.server_name, "repo");
+            assert_eq!(session.allowed_tools, ["mcp__repo__lookup"]);
+            assert_eq!(session.address.ip(), Ipv4Addr::LOCALHOST);
+            assert_eq!(session.request.prompt, "Read the synthetic catalog entry");
+            assert_eq!(
+                session.request.system_prompt.as_deref(),
+                Some("Use the supplied catalog")
+            );
+            assert_eq!(session.request.reasoning_effort, None);
+            assert_eq!(session.request.limits.max_turns, Some(2));
+            let called = exchange_call(&session, 1).await;
+            assert_eq!(
+                called["result"]["content"][0]["text"],
+                "catalog entry: fixture"
+            );
+            Ok(ClaudeToolChatCompletion::Answer(ClaudeToolChatAnswer {
+                text: "Fixture answer".into(),
+                tool_use_count: 1,
+                turns: Some(2),
+                tools: [("mcp__repo__lookup".into(), 1)].into(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                    total_tokens: Some(5),
+                }),
+                applied_reasoning_effort: Some("low".into()),
+                ..ClaudeToolChatAnswer::default()
+            }))
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "Claude-style exchange failed: {:?}",
+            result.as_ref().err()
+        );
+        let result = result.unwrap();
+        assert_eq!(result.answer.text, "Fixture answer");
+        assert_eq!(result.answer.model.as_deref(), Some("requested-model"));
+        assert_eq!(result.answer.turns, Some(2));
+        assert_eq!(result.answer.tool_use_count, 1);
+        assert_eq!(result.answer.tools["mcp__repo__lookup"], 1);
+        assert_eq!(result.answer.usage.unwrap().total_tokens, Some(5));
+        assert_eq!(
+            result.answer.applied_reasoning_effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(result.stop_reason, StopReason::MaxToolCalls);
+        assert!(result.budget_exhausted);
+        assert!(result.trace_available);
+        assert_eq!(result.trace, expected_trace());
+        assert_eq!(result.calls_used, 1);
+        assert_eq!(executor.0.load(Ordering::Relaxed), 1);
+    }
+
+    struct BoundedCatalog {
+        catalog: Catalog,
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl ToolExecutor for BoundedCatalog {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            self.catalog.schemas()
+        }
+
+        fn execute(&self, call: &ToolCall) -> Result<String, ToolError> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(IO_TIMEOUT)
+                .map_err(|_| ToolError::new("synthetic executor deadline elapsed"))?;
+            self.catalog.execute(call)
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_style_drains_bounded_executor_on_turn_limit() {
+        let (started, in_flight) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        let (reported, mut report) = oneshot::channel();
+        let executor = Arc::new(BoundedCatalog {
+            catalog: Catalog::default(),
+            started: Mutex::new(Some(started)),
+            release: Mutex::new(released),
+        });
+        let run = run_claude_tool_chat(executor, request(2), |session| async move {
+            let socket = tokio::task::spawn_blocking(move || {
+                let address = session.address;
+                let mut socket = TcpStream::connect_timeout(&address, IO_TIMEOUT).unwrap();
+                socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+                let body = lookup(2).to_string();
+                write!(
+                    socket,
+                    "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: {}\r\n\
+                       Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    session.authorization_header(),
+                    body.len()
+                )
+                .unwrap();
+                socket
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(IO_TIMEOUT, in_flight)
+                .await
+                .unwrap()
+                .unwrap();
+            socket.shutdown(Shutdown::Both).unwrap();
+            drop(socket);
+            reported.send(()).unwrap();
+            Ok(ClaudeToolChatCompletion::MaxTurns)
+        });
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result,
+            Ok(()) = &mut report => {
+                let is_pending = poll_fn(|context| Poll::Ready(run.as_mut().poll(context).is_pending())).await;
+                assert!(is_pending, "the session must drain its in-flight executor");
+                release.send(()).unwrap();
+                tokio::time::timeout(IO_TIMEOUT, &mut run).await.unwrap()
+            }
+        };
+        assert!(
+            result.is_ok(),
+            "bounded Claude-style exchange failed: {:?}",
+            result.as_ref().err()
+        );
+        let result = result.unwrap();
+        assert_eq!(result.stop_reason, StopReason::MaxTurns);
+        assert_eq!(result.answer.text, "");
+        assert_eq!(result.answer.turns, Some(2));
+        assert_eq!(result.answer.tool_use_count, 1);
+        assert_eq!(result.calls_used, 1);
+        assert!(result.budget_exhausted);
+        assert_eq!(result.trace, expected_trace());
+    }
 }

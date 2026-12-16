@@ -3,8 +3,11 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::project_fence::ProjectWriteFence;
 use gobby_core::route_family::BoxFut;
 use gobby_projects::projects::cwd_marker_checkout::{
     BlockReason, CheckoutInsert, CheckoutRegistrationError as Error, CwdMarkerCheckout,
@@ -416,6 +419,105 @@ async fn project_missing_after_upsert_is_refused() {
         *store.writes.lock().unwrap(),
         [format!("ensure:{NEW_PROJECT}:New project")]
     );
+}
+
+#[tokio::test]
+async fn registration_rechecks_project_after_waiting_for_purge() {
+    let (db, pool) = database().await.expect("isolated test hub required");
+    let project = Uuid::parse_str(PROJECT).unwrap();
+    let fixture = Arc::new(Fixture::new(PROJECT, "Stale marker name"));
+    let before = fixture.marker();
+    let budget = Duration::from_secs(5);
+    let purge_pool = Arc::new(
+        Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-projects-checkout-purge-test".into(),
+                acquire_timeout: budget,
+            },
+        )
+        .unwrap(),
+    );
+    let (registration, early_result) = ProjectWriteFence::new(Arc::clone(&purge_pool))
+        .exclusive(project, budget, async {
+            let registration_pool = Arc::clone(&pool);
+            let registration_fixture = Arc::clone(&fixture);
+            let mut registration = tokio::spawn(async move {
+                register_cwd_marker_checkout(
+                    &registration_pool,
+                    &registration_fixture.context(machine()),
+                    registration_fixture.request(PROJECT, Some("Stale marker name")),
+                    registration_fixture.as_ref(),
+                )
+                .await
+            });
+            let connection = purge_pool.get().await.unwrap();
+            let early_result = tokio::select! {
+                result = &mut registration => Some(result.expect("registration task completes")),
+                () = async {
+                    tokio::time::timeout(budget, async {
+                        loop {
+                            let waiting: bool = connection
+                                .query_one(
+                                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                      WHERE locktype = 'advisory' AND NOT granted
+                                        AND database = (SELECT oid FROM pg_database
+                                                        WHERE datname = current_database()))",
+                                    &[],
+                                )
+                                .await
+                                .unwrap()
+                                .get(0);
+                            if waiting {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("registration finishes or reaches the held fence");
+                } => None,
+            };
+            assert_eq!(
+                connection
+                    .execute(
+                        "UPDATE projects SET deleted_at = now() WHERE id = $1",
+                        &[&project]
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            (registration, early_result)
+        })
+        .await
+        .expect("purge acquires the project fence");
+
+    let result = match early_result {
+        Some(result) => result,
+        None => tokio::time::timeout(budget, registration)
+            .await
+            .expect("registration resumes after purge releases the fence")
+            .expect("registration task completes"),
+    };
+    assert_eq!(
+        result,
+        Err(Error::SoftDeleted(format!(
+            "project {PROJECT} is soft-deleted; hook ingress does not restore"
+        )))
+    );
+    let connection = pool.get().await.unwrap();
+    let checkouts: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM project_checkouts WHERE project_id = $1",
+            &[&project],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(checkouts, 0);
+    fixture.no_file_effects(&before);
+    assert!(fixture.warnings.lock().unwrap().is_empty());
 }
 
 // project_checkout_ingress.py:89-107; project_checkouts.py:138-141.

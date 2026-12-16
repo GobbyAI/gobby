@@ -13,7 +13,7 @@ use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope};
 use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
 use gobby_projects::projects::register_admitted_checkout;
 use gobby_test_support::database::RunDatabase;
@@ -289,6 +289,73 @@ async fn rebind_preserves_guards_and_resets_index() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"], "checkout_rebound");
     assert_eq!(events[0]["checkout"], checkout(&new));
+}
+
+#[tokio::test]
+async fn compare_verifies_checkout_mutations_without_replaying() {
+    let fixture = Checkouts::new().await.expect("isolated test hub required");
+    let original = fixture.root("compare-original");
+    let moved = fixture.root("compare-moved");
+    let register = format!("/api/projects/{PROJECT}/checkouts");
+    let rebind = format!("{register}/{MACHINE}/rebind");
+    let routes: &dyn RouteFamily<()> = &fixture.family;
+
+    for (path, payload, expected_status, root) in [
+        (
+            register.as_str(),
+            json!({"root_path": original}),
+            StatusCode::CREATED,
+            &original,
+        ),
+        (INIT, json!({"path": original}), StatusCode::OK, &original),
+        (
+            rebind.as_str(),
+            json!({"root_path": moved}),
+            StatusCode::OK,
+            &moved,
+        ),
+    ] {
+        let (status, response) = fixture.post(path, payload.clone()).await;
+        assert_eq!(status, expected_status, "POST {path}: {response}");
+        assert_eq!(response["checkout"], checkout(root));
+
+        let persisted = fixture.persisted_checkout().await;
+        drop(fixture.events());
+        let marker = root.join(".gobby/project.json");
+        let marker_before = fs::read(&marker).unwrap();
+        let mut request = request(Method::POST, path, Body::empty(), Caller::BreakGlass);
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let (parts, _) = request.into_parts();
+        let request_bytes = serde_json::to_vec(&payload).unwrap();
+        let response_bytes = serde_json::to_vec(&response).unwrap();
+        let result = routes
+            .check_proxied(&parts, &request_bytes, status, &response_bytes)
+            .await;
+        assert!(
+            matches!(result, ProxiedCheck::Verified),
+            "POST {path}: {result:?}"
+        );
+
+        let mut wrong = response;
+        wrong["checkout"]["root_path"] = json!(fixture.directory.path().join("unregistered"));
+        let wrong_bytes = serde_json::to_vec(&wrong).unwrap();
+        let result = routes
+            .check_proxied(&parts, &request_bytes, status, &wrong_bytes)
+            .await;
+        assert!(
+            matches!(result, ProxiedCheck::Mismatch(_)),
+            "POST {path}: {result:?}"
+        );
+        assert_eq!(fixture.persisted_checkout().await, persisted);
+        assert!(
+            fixture.events().is_empty(),
+            "Compare published an event for POST {path}"
+        );
+        assert_eq!(fs::read(marker).unwrap(), marker_before);
+    }
 }
 
 #[tokio::test]
