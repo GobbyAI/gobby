@@ -20,6 +20,7 @@ mod definition;
 pub mod envelope;
 mod envelope_git;
 mod inflight;
+pub(crate) mod repair;
 mod rules;
 mod version_receipts;
 
@@ -30,6 +31,8 @@ use serde_json::{Map, Value, json};
 
 use crate::closure::{ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot};
 use crate::policy::ProtectionRefusal;
+
+pub(crate) use definition::task_scope_refusal;
 
 /// Python's `validate_task_close_reason` limit, in characters.
 const MAX_REASON_CHARS: usize = 120;
@@ -90,6 +93,8 @@ pub enum CloseRefusal {
     Unevaluated,
     /// A caller bound by task protections reached a protected task.
     Protected(ProtectionRefusal),
+    /// The caller's installed definition excludes the task from its close scope.
+    ScopeForbidden(String),
     /// A caller bound by task protections could not read the project's policy (D63).
     ProtectionPolicyUnavailable(String),
     /// A task of another project; the coordinator path is not ported and refuses.
@@ -111,6 +116,7 @@ impl CloseRefusal {
             Self::Stale(_) => "close_state_changed",
             Self::SnapshotUnavailable(_) | Self::Unevaluated => "closure_snapshot_unavailable",
             Self::Protected(_) => "task_protected",
+            Self::ScopeForbidden(_) => "task_close_scope_forbidden",
             Self::ProtectionPolicyUnavailable(_) => "task_protection_policy_unavailable",
             Self::CrossProject => "cross_project_task_forbidden",
             Self::Transaction(_) => "close_failed",
@@ -143,6 +149,7 @@ impl fmt::Display for CloseRefusal {
                 f.write_str("Task closure could not be evaluated; retry the close")
             }
             Self::Protected(refusal) => write!(f, "Task mutation refused: {refusal}."),
+            Self::ScopeForbidden(cause) => f.write_str(cause),
             Self::ProtectionPolicyUnavailable(cause) => {
                 write!(f, "Task protection policy unavailable: {cause}")
             }
@@ -486,12 +493,16 @@ fn same(current: &PreparedClosure, evaluated: &PreparedClosure) -> bool {
 /// malformed id would otherwise abort the transaction at its first cast. Returns the canonical
 /// id, so every spelling of one task claims the same key.
 fn validate(request: &CloseRequest) -> Result<uuid::Uuid, CloseRefusal> {
-    let reason = &request.reason;
+    validate_reason(&request.reason)?;
+    uuid::Uuid::parse_str(&request.task_id)
+        .map_err(|_| CloseRefusal::NotFound(request.task_id.clone()))
+}
+
+pub(crate) fn validate_reason(reason: &str) -> Result<(), CloseRefusal> {
     if reason.trim().is_empty() || reason.chars().count() > MAX_REASON_CHARS {
         return Err(CloseRefusal::InvalidReason);
     }
-    uuid::Uuid::parse_str(&request.task_id)
-        .map_err(|_| CloseRefusal::NotFound(request.task_id.clone()))
+    Ok(())
 }
 
 /// The generic refusal for an evaluation with no decision. The boundary's cause text can
