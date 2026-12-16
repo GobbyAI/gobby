@@ -1,0 +1,32 @@
+//! Read-only checks of results from the proxied write leg.
+
+use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use gobby_core::admission::{Admission, Caller, of};
+use gobby_core::route_family::ProxiedCheck;
+
+use crate::{ProjectServices, attachments, files_owner::AttachmentRoute, user_document};
+
+pub(crate) async fn check_proxied(
+    services: Option<&ProjectServices>,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    let Admission::Admitted(caller) = of(parts) else {
+        return ProxiedCheck::Skipped;
+    };
+    let Some(services) = services.filter(|_| !matches!(caller, Caller::BrowserConfined(_))) else {
+        return ProxiedCheck::Skipped;
+    };
+    let path = parts.uri.path();
+    if parts.method == Method::PUT && matches!(path, user_document::PATH | user_document::HUB_PATH)
+    {
+        return user_document::check_put(services, &parts.headers, request, status, response).await;
+    }
+    if AttachmentRoute::of(&parts.method, path) == Some(AttachmentRoute::Delete) {
+        return attachments::check_delete(services, path, status, response).await;
+    }
+    ProxiedCheck::Skipped
+}

@@ -34,8 +34,23 @@ pub async fn serve(
     root: Option<PathBuf>,
     request: Request<Body>,
 ) -> Response<Body> {
+    let canonical_url = request.uri().path() == super::HUB_PATH;
     match store(services, root, request).await {
-        Ok(record) => reply(StatusCode::OK, &record),
+        Ok(mut record) => {
+            if canonical_url {
+                let Some(id) = record
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    return storage_unavailable().into_response();
+                };
+                let url =
+                    super::namespace::AttachmentNamespace::Canonical.canonical_content_path(id);
+                record["content_url"] = serde_json::json!(url);
+            }
+            reply(StatusCode::OK, &record)
+        }
         Err(refused) => refused.into_response(),
     }
 }
@@ -107,6 +122,7 @@ async fn store(
         size_bytes: i32::try_from(size)
             .map_err(|_| Refused::Internal("the attachment's size fits no row".into()))?,
         claim_token: Uuid::new_v4(),
+        namespace: services.attachment_layout(),
     };
     // A client that disconnects drops this future, and the publication must still finish.
     tokio::spawn(publish(pool, files, spool, new))

@@ -94,14 +94,8 @@ pub async fn remove_owned_attachment(
         Err(outcome) => return Ok(outcome),
     };
     let attachment = &row.attachment;
-    let mut locators = [attachment.locator(), attachment.temporary_locator()];
-    if owner.namespace == AttachmentNamespace::Canonical {
-        for locator in &mut locators {
-            if let Some(canonical) = locator.strip_prefix("_personal/") {
-                *locator = canonical.to_owned();
-            }
-        }
-    }
+    let locators = [attachment.locator(), attachment.temporary_locator()]
+        .map(|locator| owner.namespace.storage_path(locator));
     let root = root.to_path_buf();
     let removed = async {
         let files = tokio::task::spawn_blocking(move || OpenFiles::open(Some(&root), &locators))
