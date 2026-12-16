@@ -299,6 +299,8 @@ pub struct Event {
     pub project_path: Option<String>,
     pub data: Map<String, Value>,
     pub origin: Origin,
+    /// Whether the provider runs a rewritten input, as the pass normalizes for it.
+    pub can_rewrite_input: bool,
 }
 
 pub const PROJECT_ID: Uuid = Uuid::from_u128(0x0e11);
@@ -312,6 +314,7 @@ impl Event {
             project_path: Some(CHECKOUT.to_owned()),
             data: data.as_object().expect("object data").clone(),
             origin: Origin::Hub,
+            can_rewrite_input: false,
         }
     }
 }
@@ -367,7 +370,7 @@ pub async fn evaluate(
         tool_classes: &tool_classes,
         host: &host,
         path_host: None,
-        can_rewrite_input: false,
+        can_rewrite_input: event.can_rewrite_input,
     };
     driver
         .evaluate(&source, &input, &mut reads, None, None)
@@ -375,13 +378,15 @@ pub async fn evaluate(
         .expect("the pass runs")
 }
 
-/// The event data as the pass normalizes it for a hub delivery.
-pub fn normalized(data: &Map<String, Value>) -> Map<String, Value> {
+/// `data` through the normalizer of a hub delivery, as a provider that does or does not run a
+/// rewritten input.
+pub fn normalized(data: &Map<String, Value>, can_rewrite_input: bool) -> Map<String, Value> {
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let mut data = data.clone();
-    normalize_tool_fields(&mut reads, &mut data, false).expect("fixture data normalizes");
+    normalize_tool_fields(&mut reads, &mut data, can_rewrite_input)
+        .expect("fixture data normalizes");
     data
 }
 

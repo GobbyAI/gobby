@@ -90,7 +90,8 @@ async fn foreground_request_carries_the_exact_payload_and_bounds() {
     )
     .await;
 
-    let mut expected = normalized(&event.data);
+    // Python's path: the adapter's pass, then the payload's own.
+    let mut expected = normalized(&normalized(&event.data, false), false);
     expected.insert("cwd".to_owned(), json!(CHECKOUT));
     expected.insert("hook_event_name".to_owned(), json!("PostToolUse"));
     let stdin = dumps(&Json::from(&Value::Object(expected)), PYTHON)
@@ -111,7 +112,9 @@ async fn foreground_request_carries_the_exact_payload_and_bounds() {
         }
     );
     let text = String::from_utf8(request.stdin).expect("ASCII stdin");
-    assert!(text.contains(r#""note": "café ☕""#), "{text}");
+    // ensure_ascii: the non-ASCII characters travel as `\u` escapes.
+    let escaped = format!("\"note\": \"caf{0}u00e9 {0}u2615\"", '\\');
+    assert!(text.contains(&escaped), "{text}");
     assert_eq!((STDOUT_LIMIT_BYTES, STDERR_LIMIT_BYTES), (262_144, 65_536));
     assert_eq!(outcome.matched, vec![rule.id]);
     assert_eq!(
@@ -300,6 +303,55 @@ async fn invalid_scanner_output_injects_nothing_and_audits_invalid_output() {
     }
 }
 
+/// The declared difference: a reply Python's lenient reader would accept for its context is
+/// refused whole when it holds a non-finite constant, an out-of-range float, a lone surrogate
+/// escape or deep nesting.
+#[tokio::test]
+async fn non_strict_json_refuses_the_whole_reply_as_invalid_output() {
+    let deep = format!(
+        r#"{{"additionalContext": "kept", "x": {}{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let replies = [
+        br#"{"additionalContext": "kept", "x": NaN}"#.to_vec(),
+        br#"{"additionalContext": "kept", "x": Infinity}"#.to_vec(),
+        br#"{"additionalContext": "kept", "x": -Infinity}"#.to_vec(),
+        br#"{"additionalContext": "kept", "x": 1e999}"#.to_vec(),
+        br#"{"additionalContext": "kept", "x": "\ud800"}"#.to_vec(),
+        deep.into_bytes(),
+    ];
+    for stdout in replies {
+        let (host, background) = fresh();
+        host.runner.reply(Ok(exited(0, &stdout)));
+        let rule = command_rule(1, "alpha-check", "stop", json!({"inject_result": true}));
+        let outcome = evaluate(
+            std::slice::from_ref(&rule),
+            &stop_event(),
+            Some(scope(
+                &host,
+                &background,
+                SESSION,
+                Some(PLATFORM_SESSION),
+                None,
+            )),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&stdout);
+        assert!(outcome.response.context_parts.is_empty(), "{text}");
+        assert_eq!(outcome.matched, vec![rule.id], "{text}");
+        assert_eq!(
+            host.audits(),
+            vec![RunCommandAudit {
+                exit_code: Some(0),
+                stdout_bytes: stdout.len(),
+                ..audit(&rule, RunCommandStatus::InvalidOutput)
+            }],
+            "{text}"
+        );
+    }
+}
+
 /// A rule that sets a variable and runs a command, then a sibling rule that injects context.
 fn sibling_rows() -> (StoredRule, Vec<StoredRule>) {
     let checked = row(
@@ -402,6 +454,184 @@ async fn every_runner_failure_fails_open_with_one_metadata_audit() {
             assert_eq!(host.audits(), audits, "{:?}", expected.status);
         }
     }
+}
+
+#[tokio::test]
+async fn an_admitted_failed_command_is_applied_and_an_unavailable_runner_is_not() {
+    let applied = [
+        Err(CommandRunnerError::Failed {
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+        }),
+        Err(CommandRunnerError::TimedOut {
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+        }),
+        Err(CommandRunnerError::OutputLimit {
+            stream: Stream::Stdout,
+            stdout_bytes: STDOUT_LIMIT_BYTES + 1,
+            stderr_bytes: 0,
+        }),
+        Ok(exited(2, b"")),
+    ];
+    let rule = command_rule(1, "alpha-check", "stop", json!({}));
+    let lent = |host: &Arc<ScriptedHost>, background: &Arc<BackgroundCommands>| {
+        Some(scope(
+            host,
+            background,
+            SESSION,
+            Some(PLATFORM_SESSION),
+            None,
+        ))
+    };
+    for reply in applied {
+        let (host, background) = fresh();
+        host.runner.reply(reply.clone());
+        let outcome = evaluate(
+            std::slice::from_ref(&rule),
+            &stop_event(),
+            lent(&host, &background),
+        )
+        .await;
+        assert_eq!(host.runner.requests().len(), 1, "{reply:?}");
+        assert_eq!(outcome.matched, vec![rule.id], "{reply:?}");
+    }
+
+    let (host, background) = fresh();
+    host.runner.reply(Err(CommandRunnerError::SeamUnavailable));
+    let outcome = evaluate(
+        std::slice::from_ref(&rule),
+        &stop_event(),
+        lent(&host, &background),
+    )
+    .await;
+    assert_eq!(host.runner.requests().len(), 1);
+    assert!(outcome.matched.is_empty(), "nothing was dispatched");
+}
+
+/// A literal `git apply` of a patch inside a checkout, which a provider that runs rewritten
+/// input sees with a validated rewrite.
+struct ApplyCheckout(tempfile::TempDir);
+
+impl ApplyCheckout {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        std::fs::create_dir(temp.path().join(".git")).expect("git directory");
+        std::fs::write(
+            temp.path().join("change.patch"),
+            "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .expect("patch");
+        Self(temp)
+    }
+
+    fn root(&self) -> String {
+        std::fs::canonicalize(self.0.path())
+            .expect("canonical root")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn event(&self) -> Event {
+        let root = self.root();
+        let mut event = Event::new(
+            RuleTriggerEvent::BeforeTool,
+            json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "git apply change.patch"},
+                "cwd": root
+            }),
+        );
+        event.project_path = Some(root);
+        event.can_rewrite_input = true;
+        event
+    }
+}
+
+const REWRITE_KEY: &str = "_validated_apply_command";
+
+#[tokio::test]
+async fn the_payload_is_the_event_data_normalized_without_input_rewriting() {
+    let checkout = ApplyCheckout::new();
+    let event = checkout.event();
+    let rewritten = normalized(&event.data, true);
+    assert!(
+        rewritten.contains_key(REWRITE_KEY),
+        "the fixture yields a rewrite: {rewritten:?}"
+    );
+    let (host, background) = fresh();
+    let rule = command_rule(1, "alpha-check", "before_tool", json!({}));
+    evaluate(
+        std::slice::from_ref(&rule),
+        &event,
+        Some(scope(&host, &background, SESSION, None, None)),
+    )
+    .await;
+
+    // Python's double pass, as parsed values.
+    let mut expected = normalized(&rewritten, false);
+    expected.insert("cwd".to_owned(), json!(checkout.root()));
+    expected.insert("hook_event_name".to_owned(), json!("Stop"));
+    // Python's keys for this fixture (`build_run_command_payload` over the adapter's pass), in
+    // Python's order. Declared residual: the Rust shell metadata places
+    // `canonical_code_navigation_segments` after `canonical_repo_mutation`, so the keys are
+    // compared as a set and the values as parsed JSON.
+    let python_keys = [
+        "tool_name",
+        "tool_input",
+        "cwd",
+        "_raw_tool_input",
+        "command",
+        "canonical_tool_kind",
+        "canonical_tool_confidence",
+        "canonical_file_paths",
+        "canonical_file_path",
+        "canonical_repo_mutation",
+        "canonical_read_file_paths",
+        "canonical_git_mutation",
+        "canonical_git_mutation_cwds",
+        "canonical_read_only",
+        "canonical_code_navigation_segments",
+        "tool_outcome",
+        "canonical_repo_mutation_scope_unknown",
+        "hook_event_name",
+    ];
+    let sent = payload(&only_request(&host));
+    let mut keys: Vec<&str> = sent.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut python_keys = python_keys.to_vec();
+    python_keys.sort_unstable();
+    assert_eq!(keys, python_keys);
+    assert_eq!(sent, expected);
+}
+
+#[tokio::test]
+async fn rules_still_see_the_rewritten_event_data() {
+    let checkout = ApplyCheckout::new();
+    let rows = [
+        command_rule(1, "alpha-check", "before_tool", json!({})),
+        row(
+            2,
+            "rewrite-view",
+            20,
+            json!({
+                "event": "before_tool",
+                "when": format!("event.data.get('{REWRITE_KEY}')"),
+                "effects": [{"type": "inject_context", "template": "rewrite seen"}]
+            }),
+        ),
+    ];
+    let (host, background) = fresh();
+    let outcome = evaluate(
+        &rows,
+        &checkout.event(),
+        Some(scope(&host, &background, SESSION, None, None)),
+    )
+    .await;
+    assert_eq!(
+        outcome.response.context_parts,
+        vec![("rule:rewrite-view".to_owned(), "rewrite seen".to_owned())]
+    );
 }
 
 fn assert_same_effects(outcome: &PassOutcome, baseline: &PassOutcome) {
