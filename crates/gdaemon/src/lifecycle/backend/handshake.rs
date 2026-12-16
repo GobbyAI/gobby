@@ -8,10 +8,12 @@ use tokio::time::{Instant, sleep_until};
 
 use super::stop::{InFlight, StopEnd};
 use super::{
-    BackendChild, BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal,
+    BackNotices, BackendChild, BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse,
+    shutdown_signal,
 };
 use crate::admin_lifecycle::bindings::WorkerNotices;
 use crate::admin_lifecycle::ports::{Notice, NoticePort};
+use crate::agent_tools::daemon_notices::MailboxNotices;
 use crate::family_start::{Disposition, disposition};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
@@ -301,6 +303,8 @@ impl BackendSupervisor {
                     let driver = driver.clone();
                     // Pin the notice to this generation even if the hooks outlive it.
                     let ops = WorkerOps::new(watch::channel(Some(client)).1);
+                    let back_notices = self.back_notices.clone();
+                    let generation_started_at = backend.spawn_started_at;
                     tokio::spawn(async move {
                         if healthy
                             && !flag.is_set()
@@ -308,10 +312,19 @@ impl BackendSupervisor {
                         {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
-                        if open {
-                            WorkerNotices::new(ops)
-                                .send(Notice::Back, Instant::now() + NOTICE)
-                                .await;
+                        if open && !flag.is_set() {
+                            let deadline = Instant::now() + NOTICE;
+                            match back_notices {
+                                BackNotices::Worker => {
+                                    WorkerNotices::new(ops).send(Notice::Back, deadline).await
+                                }
+                                BackNotices::Mailbox { pool, machine_id } => {
+                                    MailboxNotices::new(pool, machine_id, ops)
+                                        .send_back(deadline, generation_started_at, &flag)
+                                        .await
+                                }
+                                BackNotices::Unavailable => {}
+                            }
                         }
                     });
                 }

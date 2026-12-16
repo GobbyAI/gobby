@@ -93,6 +93,24 @@ pub struct Mailbox {
     dispatcher: Arc<dyn WakeDispatcher>,
 }
 
+pub(crate) struct BackFence<'a> {
+    pub(crate) sender: Uuid,
+    pub(crate) generation_started_at: DateTime<Utc>,
+    pub(crate) hold_content: &'a str,
+    pub(crate) is_stopping: &'a (dyn Fn() -> bool + Sync),
+}
+
+enum PersistError {
+    Database(TransactionError),
+    BackSuperseded,
+}
+
+impl From<TransactionError> for PersistError {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
 impl Mailbox {
     pub fn new(pool: Arc<Pool>, dispatcher: Arc<dyn WakeDispatcher>) -> Self {
         Self { pool, dispatcher }
@@ -430,19 +448,69 @@ impl Mailbox {
         messages: &[Message],
         attachment: Option<&AttachmentDraft<'_>>,
     ) -> Result<Vec<WakeOutcome>, DomainError> {
-        self.pool
+        Ok(self
+            .persist_and_dispatch_inner(messages, attachment, None)
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub(crate) async fn persist_and_dispatch_inner(
+        &self,
+        messages: &[Message],
+        attachment: Option<&AttachmentDraft<'_>>,
+        back_fence: Option<BackFence<'_>>,
+    ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
+        let persisted = self
+            .pool
             .transaction(None, async |tx| {
+                if back_fence.is_some() {
+                    // Acquire the sender row once, near commit, without upgrading a
+                    // foreign-key key-share lock held by this BACK during fanout.
+                    tx.execute(
+                        "SET CONSTRAINTS inter_session_messages_from_session_fkey DEFERRED",
+                        &[],
+                    )
+                    .await?;
+                }
                 for message in messages {
                     insert_in(tx, message).await?;
                     if let Some(draft) = attachment {
                         attachments::insert_in(tx, message.id, draft).await?;
                     }
                 }
-                Ok::<_, TransactionError>(())
+                if let Some(fence) = back_fence {
+                    tx.query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                        &[&fence.sender],
+                    )
+                    .await?;
+                    // Python HOLD takes key-share on the same sender through its FK.
+                    // A HOLD that won that lock is visible to this fresh statement.
+                    let held = tx
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM inter_session_messages
+                         WHERE from_session = $1 AND message_type = 'daemon_notice'
+                           AND sent_at >= $2 AND content = $3)",
+                            &[
+                                &fence.sender,
+                                &fence.generation_started_at,
+                                &fence.hold_content,
+                            ],
+                        )
+                        .await?
+                        .get::<_, bool>(0);
+                    if held || (fence.is_stopping)() {
+                        return Err(PersistError::BackSuperseded);
+                    }
+                }
+                Ok::<_, PersistError>(())
             })
-            .await
-            .map_err(DomainError::internal)?;
-        self.dispatch_mailbox_wakes(messages).await
+            .await;
+        match persisted {
+            Ok(()) => self.dispatch_mailbox_wakes(messages).await.map(Some),
+            Err(PersistError::BackSuperseded) => Ok(None),
+            Err(PersistError::Database(error)) => Err(DomainError::internal(error)),
+        }
     }
 
     /// Re-read authoritative committed rows before dispatching owed wakes.

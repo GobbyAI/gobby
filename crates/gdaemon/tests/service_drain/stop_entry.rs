@@ -21,7 +21,6 @@ const NONE: Vec<String> = Vec::new();
 
 const WRITTEN: &str = "stop phase marker_written";
 const ENTRY: &str = "worker stop: shutdown entry";
-const BACK_ABORTED: &str = "BACK notice aborted";
 /// Python's frame wait, which bounds the entry after SIGTERM.
 const ENTRY_BOUND: Duration = Duration::from_secs(1);
 /// A worker that waits its whole frame wait enters just past it. This is the allowance
@@ -151,9 +150,9 @@ fn healthy_rust_daemon_delivers_back_through_the_native_mailbox() {
     assert_eq!(failures, NONE);
 }
 
-/// A `restart_notice` op is held in its send when an HTTP stop commits. The op gives its frame up
-/// on SIGTERM, its caller gets that reply, and the shutdown is entered within one second. A restart
-/// cannot commit here: its start proof waits for the frame the notice holds.
+/// The BACK notice wake op is held when an HTTP stop commits. The op gives its frame up on
+/// SIGTERM and shutdown enters within one second. A restart cannot commit here: its start
+/// proof waits for the frame the notice holds.
 #[test]
 fn r6_op_in_flight_at_sigterm_aborts_and_enters_within_one_second() {
     let Some(_url) = test_hub() else { return };
@@ -173,8 +172,12 @@ fn r6_op_in_flight_at_sigterm_aborts_and_enters_within_one_second() {
         if let Err(failure) = drain.wait_daemon_exit() {
             failures.push(failure);
         }
-        if !logs(&drain.home).contains(BACK_ABORTED) {
-            failures.push(format!("the notice's caller logs \"{BACK_ABORTED}\""));
+        if !drain
+            .drain_events()
+            .iter()
+            .any(|event| event["event"] == "back_wake_aborted")
+        {
+            failures.push("the BACK notice wake aborts on the shutdown request".into());
         }
     }
     failures.extend(drain.teardown());

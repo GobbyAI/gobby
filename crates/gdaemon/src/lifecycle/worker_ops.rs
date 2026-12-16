@@ -6,7 +6,7 @@
 //! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
-//! worker, except an unadmitted call, which the exchange alone bounds.
+//! worker. The exchange alone bounds unadmitted calls, read-only calls and notice wakes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -128,7 +128,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             NoticeWakeOp::Submit => "submit_notice_wakes",
             NoticeWakeOp::Poll => "poll_live_wakes",
         };
-        self.call(op, params, deadline, Admission::Admitted).await
+        self.call(op, params, deadline, Admission::NoticeWake).await
     }
 
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
@@ -191,10 +191,10 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                     perform_recovery_invoke(channel, session, &sent_op, params).await
                 })
             });
-            if admission == Admission::Admitted {
-                Request::Lend(sequence)
-            } else {
+            if admission == Admission::Unadmitted {
                 Request::Unadmitted(Unadmitted(sequence))
+            } else {
+                Request::Lend(sequence)
             }
         };
         let reply = self
@@ -209,7 +209,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 return Err(OpError::Unwritten);
             }
             // The frame was written and its outcome is unknown. An admitted caller's deadline
-            // replaces the worker. Read-only and unadmitted frames use the exchange's bound.
+            // replaces the worker for ordinary admitted calls. Notice wakes keep admission
+            // checks, and the exchange retains responsibility for transport failure and bounds.
             if admission == Admission::Admitted {
                 log_retire(self.generation, Some(op), "caller deadline");
                 let _ = self.retire.send(Retire {
@@ -237,6 +238,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Admitted,
+    NoticeWake,
     Unadmitted,
     ReadOnly,
 }
