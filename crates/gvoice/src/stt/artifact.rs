@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
+use reqwest::StatusCode;
+use reqwest::header::{AsHeaderName, HeaderMap, LOCATION};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -101,6 +103,37 @@ pub fn metadata_url(request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
         artifact.repository, artifact.revision, artifact.filename
     ))
     .ok()
+}
+
+/// Validate a pinned metadata redirect before admitting its byte locator.
+///
+/// Pass the response from the pinned HTTPS metadata URL with redirects disabled.
+/// Keep the returned locator's signed query out of logs.
+pub fn admit_metadata_redirect(
+    request: ArtifactRequest<'_>,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<reqwest::Url> {
+    if status != StatusCode::FOUND {
+        return None;
+    }
+
+    let artifact = lookup(request)?;
+    let revision = single_header(headers, "x-repo-commit")?;
+    let digest = single_header(headers, "x-linked-etag")?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    if revision != artifact.revision || digest != artifact.sha256 {
+        return None;
+    }
+
+    admit_byte_locator(single_header(headers, LOCATION)?)
+}
+
+fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Immutable upstream identity of a Whisper artifact.

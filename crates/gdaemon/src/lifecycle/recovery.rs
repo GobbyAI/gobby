@@ -191,6 +191,15 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
         true,
         false,
     ),
+    // No Python op: the native memory family registers the step, and it runs before
+    // readiness so memory admission can wait for it.
+    reserved(
+        RecoverySlot::MemoryProjectionRepair,
+        "R2",
+        &["task:memory-projection-scope-repair"],
+        false,
+        false,
+    ),
     r3(
         RecoverySlot::RecoveryReady,
         Some("recovery.restart_recovery_ready"),

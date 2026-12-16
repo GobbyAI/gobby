@@ -6,6 +6,7 @@ pub mod graph;
 mod http;
 pub mod mcp;
 mod model;
+mod projection_repair;
 pub mod rebuild_seam;
 pub mod search;
 pub mod session_reads;
@@ -26,18 +27,22 @@ use gobby_core::{
     },
     route_family::{BoxFut, RouteFamily},
 };
+use projection_repair::Gate;
 use store::MemoryStore;
 
 /// Memory's lifecycle supplies the store after the front door builds its router.
 pub struct MemoryFamily {
     state: OnceLock<Arc<OnceLock<MemoryStore>>>,
     records_bound: bool,
+    /// Set by the record fixture's first start. Without it the family admits nothing.
+    gate: OnceLock<Gate>,
 }
 
 /// The memory family registered with the front door.
 pub static MEMORY: MemoryFamily = MemoryFamily {
     state: OnceLock::new(),
     records_bound: false,
+    gate: OnceLock::new(),
 };
 
 /// Failure from the isolated restore fixture entry point.
@@ -71,6 +76,7 @@ impl MemoryFamily {
         Self {
             state: OnceLock::new(),
             records_bound: true,
+            gate: OnceLock::new(),
         }
     }
 
@@ -250,6 +256,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     fn claims(&self, parts: &Parts) -> bool {
         self.records_bound
             && self.state().get().is_some()
+            && self.gate.get().is_some_and(Gate::admits)
             && matches!(
                 parts.extensions.get::<Admission>(),
                 Some(Admission::Admitted(Caller::BreakGlass))
@@ -268,6 +275,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
     fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async {
+            // Only the record fixture registers recovery work; production memory stays dormant.
+            if self.records_bound && self.gate.get().is_none() {
+                let gate = Gate::start(RouteFamily::<S>::name(self), context)?;
+                // A concurrent first start that set the gate already decided it; keep that one.
+                let _ = self.gate.set(gate);
+            }
             if let Some(pool) = context.serve_pool() {
                 self.state()
                     .get_or_init(|| MemoryStore::new(pool, context.clone()));
