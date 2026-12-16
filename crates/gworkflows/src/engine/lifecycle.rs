@@ -115,6 +115,27 @@ pub trait ActiveStepRead: Send + Sync {
         session_id: Uuid,
         session_variables: Option<&'a Map<String, Value>>,
     ) -> BoxFut<'a, Result<Option<ActiveStepInstance>, DriverError>>;
+
+    fn complete<'a>(
+        &'a self,
+        _input: EnforcementInput<'a>,
+        _checkout: Option<&'a mut dyn CheckoutHelpers>,
+    ) -> BoxFut<'a, Result<StepCompletion, DriverError>> {
+        Box::pin(async { Ok(StepCompletion::default()) })
+    }
+
+    fn pending_notices(
+        self: Arc<Self>,
+        _session_id: Uuid,
+    ) -> crate::engine::native_driver::StepNoticeRead {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[derive(Default)]
+pub struct StepCompletion {
+    pub changes: Map<String, Value>,
+    pub notice: Option<String>,
 }
 
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
@@ -321,6 +342,15 @@ impl NativeLifecycle {
             }
         }
 
+        let step_notice = current_step::complete(
+            self.active_step.as_deref(),
+            &context,
+            &data,
+            &mut state,
+            pass,
+        )
+        .await?;
+
         // core.py:627-669, then evaluation.py:270-291 ahead of the pass (core.py:693-695).
         let decision = recovery::stop_override(&mut state, turn_end, subagent_stop, &token);
         if event.event_type == HookEventType::AfterTool {
@@ -389,7 +419,7 @@ impl NativeLifecycle {
             name if name.is_empty() => "-".to_owned(),
             name => name,
         };
-        let (response, result) = response::assemble(
+        let (mut response, result) = response::assemble(
             response,
             first.outcome,
             Assembly {
@@ -402,6 +432,13 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
+            && current_step::can_deliver_notice(&context)
+        {
+            pass.defer_step_notice(reader.clone().pending_notices(session_id), step_notice);
+        } else if let Some(notice) = step_notice {
+            response.add_context([("step_transition".into(), notice)], true);
+        }
         Ok(outcome(response, state, result))
     }
 }

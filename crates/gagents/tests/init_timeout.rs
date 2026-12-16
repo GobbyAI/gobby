@@ -64,7 +64,9 @@ fn fixture(test: impl AsyncFnOnce(&Pool)) {
     let pool = Pool::build(
         database.url(),
         PoolSettings {
-            max_size: 2,
+            // Three: a stop holding the run row, a rival write queued behind it, and the
+            // connection that sees the rival wait.
+            max_size: 3,
             application_name: "gobby-gdaemon-init-timeout-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },

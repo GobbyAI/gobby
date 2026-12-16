@@ -1,5 +1,5 @@
 //! Lifetime machine slots fence channel publication and bookkeeping.
-use crate::node_commands::{CommandFrame, ReplyFrame};
+use crate::node_commands::{CommandFrame, ReplyFrame, skills::encoded_fits};
 use std::{
     collections::HashMap,
     future::Future,
@@ -13,8 +13,9 @@ pub struct OutboundCommand {
     pub reply: oneshot::Sender<ReplyFrame>,
 }
 
-// None inside the map reserves a queued request. The outer None fences a closed
-// connection, including senders cloned before a replacement was published.
+// None inside the map reserves a request before its send or after its reply has
+// been resolved. The guard releases the ID when request() exits. The outer None
+// fences a closed connection, including senders cloned before a replacement.
 type ReplySender = Option<oneshot::Sender<ReplyFrame>>;
 type Pending = Arc<Mutex<Option<HashMap<Uuid, ReplySender>>>>;
 
@@ -22,6 +23,7 @@ type Pending = Arc<Mutex<Option<HashMap<Uuid, ReplySender>>>>;
 pub struct CommandSender {
     sender: mpsc::Sender<OutboundCommand>,
     pending: Pending,
+    skills_machine: Option<Uuid>,
 }
 
 pub struct CommandReceiver {
@@ -48,12 +50,32 @@ impl Drop for PendingGuard {
 }
 
 impl CommandSender {
+    pub(crate) fn admits_skills(&self, machine: Uuid) -> bool {
+        self.skills_machine == Some(machine)
+    }
+
     pub async fn request(&self, id: Uuid, frame: CommandFrame) -> Option<ReplyFrame> {
-        self.pending
+        let skills_scope = match &frame {
+            CommandFrame::SkillsLocal(frame) => Some((frame.request_id, &frame.payload.scope)),
+            CommandFrame::SkillsCancel(frame) => Some((frame.request_id, &frame.payload.scope)),
+            _ => None,
+        };
+        if skills_scope.is_some_and(|(request, scope)| {
+            request != id || !self.admits_skills(scope.machine_id) || !encoded_fits(&frame)
+        }) {
+            return None;
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self
+            .pending
             .lock()
             .expect("pending mutex poisoned")
             .as_mut()?
-            .insert(id, None);
+            .entry(id)
+        {
+            entry.insert(None);
+        } else {
+            return None;
+        }
         let _guard = PendingGuard {
             id,
             pending: self.pending.clone(),
@@ -77,15 +99,17 @@ impl CommandReceiver {
         loop {
             let command = self.receiver.recv().await?;
             let id = match &command.frame {
-                CommandFrame::Spawn(frame) => &frame.request_id,
-                CommandFrame::Cancel(frame) => &frame.request_id,
-                CommandFrame::Write(frame) => &frame.request_id,
-                CommandFrame::Merge(frame) => &frame.request_id,
-                CommandFrame::Remove(frame) => &frame.request_id,
-                CommandFrame::Status(frame) => &frame.request_id,
-                CommandFrame::Read(frame) => &frame.request_id,
+                CommandFrame::Spawn(frame) => frame.request_id.parse(),
+                CommandFrame::Cancel(frame) => frame.request_id.parse(),
+                CommandFrame::Write(frame) => frame.request_id.parse(),
+                CommandFrame::Merge(frame) => frame.request_id.parse(),
+                CommandFrame::Remove(frame) => frame.request_id.parse(),
+                CommandFrame::Status(frame) => frame.request_id.parse(),
+                CommandFrame::Read(frame) => frame.request_id.parse(),
+                CommandFrame::SkillsLocal(frame) => Ok(frame.request_id),
+                CommandFrame::SkillsCancel(frame) => Ok(frame.request_id),
             };
-            let Ok(id) = id.parse::<Uuid>() else {
+            let Ok(id) = id else {
                 continue;
             };
             let mut pending = self.pending.lock().expect("pending mutex poisoned");
@@ -110,8 +134,8 @@ impl CommandReceiver {
                 .lock()
                 .expect("pending mutex poisoned")
                 .as_mut()?
-                .remove(&id)
-                .flatten()
+                .get_mut(&id)
+                .and_then(Option::take)
         });
         match sender {
             Some(sender) => {
@@ -164,6 +188,18 @@ impl Registry {
         oneshot::Receiver<(u16, &'static str)>,
         CommandReceiver,
     ) {
+        self.register_with_capabilities(machine, false)
+    }
+
+    pub(crate) fn register_with_capabilities(
+        &self,
+        machine: Uuid,
+        skills_local: bool,
+    ) -> (
+        Uuid,
+        oneshot::Receiver<(u16, &'static str)>,
+        CommandReceiver,
+    ) {
         let connection_id = Uuid::new_v4();
         let (close, receiver) = oneshot::channel();
         let (sender, commands) = mpsc::channel(64);
@@ -180,6 +216,7 @@ impl Registry {
                 commands: CommandSender {
                     sender,
                     pending: pending.clone(),
+                    skills_machine: skills_local.then_some(machine),
                 },
             });
         if let Some(old) = old {

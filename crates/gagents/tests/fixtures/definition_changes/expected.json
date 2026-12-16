@@ -1942,7 +1942,7 @@
       },
       "cli_source": null,
       "provider": "claude",
-      "expect": "c62365851c26c6f3c2f1275e7eb57d41c700419630e39649752e31d4ffd18882"
+      "expect": "a48288a3567233304e99f424542c9298dd10034b9aad2365a8b78c9be4def1d1"
     },
     {
       "name": "steps-and-variables",
@@ -1979,7 +1979,7 @@
       },
       "cli_source": null,
       "provider": "codex",
-      "expect": "44e2084bd30672e862b0c8f57bbe4c10826e9e4c95e28650de14acf1672d3384"
+      "expect": "9c5368dda48045bdd0d7a4da0db3d355f6d2ce0f4204940509896748ba6c90c9"
     },
     {
       "name": "strings",
@@ -2004,7 +2004,7 @@
       },
       "cli_source": null,
       "provider": "codex",
-      "expect": "6873673596fbbdba4da5721ce711766898ceb830d3b174725b97619f5269dd49"
+      "expect": "6c74bba8faf5cad6ed1873da7d901956be6e774e97ec8811a4179fb0a42d8ad7"
     },
     {
       "name": "floats",
@@ -2032,7 +2032,7 @@
       },
       "cli_source": null,
       "provider": "codex",
-      "expect": "28c802d9927f91d0e720dcecd6e2ae760a8b53888a2ed9bc6f2842773311e379"
+      "expect": "78d6adec6b29d807bbb259c3149833ee74ebd7fc23510ab761f40f37629bf26e"
     },
     {
       "name": "integers",
@@ -2058,7 +2058,7 @@
       },
       "cli_source": null,
       "provider": "codex",
-      "expect": "5b647060c174e7949c5061c7182d3745864eebadb76f3d7c9c9dfff1be05b8a0"
+      "expect": "8adc3f93ee1c9b379f569c83621fb4d9f9988a286226a994559e73933fe24958"
     },
     {
       "name": "inherit-codex",
@@ -2077,7 +2077,7 @@
       },
       "cli_source": "codex",
       "provider": "codex",
-      "expect": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e"
+      "expect": "f03c220d25b39a68c028357e131303bdfc883aa7ea880b118d97f6a45bd2df4a"
     },
     {
       "name": "inherit-other",
@@ -2096,7 +2096,7 @@
       },
       "cli_source": "gemini",
       "provider": "gemini",
-      "expect": "24555effe375ad3f0ac28c89a2b345e0b3f0c3cc0cecc7d539c8254761584c08"
+      "expect": "1b6c6c149804422748c153217a71a0b7166a2c1d7ae0123a6edfb3270a38533e"
     },
     {
       "name": "inherit-missing",
@@ -2115,7 +2115,7 @@
       },
       "cli_source": null,
       "provider": "claude",
-      "expect": "118c7d6dd2b820410972cbefa6090a0ef1e792214edb9eaf9812755cc51e0264"
+      "expect": "ea571cbd6af0231f15cda313c6a8e43405c6c3c703f6d5cef432066afcde8f70"
     },
     {
       "name": "inherit-empty",
@@ -2134,7 +2134,7 @@
       },
       "cli_source": "",
       "provider": "claude",
-      "expect": "118c7d6dd2b820410972cbefa6090a0ef1e792214edb9eaf9812755cc51e0264"
+      "expect": "ea571cbd6af0231f15cda313c6a8e43405c6c3c703f6d5cef432066afcde8f70"
     },
     {
       "name": "fixed-provider",
@@ -2153,7 +2153,7 @@
       },
       "cli_source": "gemini",
       "provider": "codex",
-      "expect": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e"
+      "expect": "f03c220d25b39a68c028357e131303bdfc883aa7ea880b118d97f6a45bd2df4a"
     }
   ],
   "changes": [
@@ -2426,7 +2426,7 @@
           "_agent_blocked_mcp_tools": [
             "fixture-server:fixture-tool"
           ],
-          "_agent_definition_hash": "0d63e8a8a425d5e4e3d9dd051ddf71e5d0ad7f811d9fc213735aa80cd6565908",
+          "_agent_definition_hash": "d5fb89a2e75c27bac43757e8437c9cd460d40ced3ed1b564579d6b6ef09e5455",
           "_agent_definition_keys": [
             "_agent_blocked_tools",
             "_fixture_default",
@@ -2710,7 +2710,7 @@
             "fixture-server:fixture-tool"
           ],
           "step_workflow_complete": false,
-          "_agent_definition_hash": "4ee6eeda03c90d22d7e4285719eb311d5e91630c658873ac62133b7179562f80",
+          "_agent_definition_hash": "e72e8610557ea424b06034b198dde66f2c4695e293960e3265c629382906ce99",
           "_agent_definition_keys": [
             "_agent_blocked_tools",
             "_fixture_default",
@@ -2949,7 +2949,7 @@
           "fixture_remote": 34,
           "fixture_shared": 2,
           "_agent_blocked_mcp_tools": [],
-          "_agent_definition_hash": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e",
+          "_agent_definition_hash": "f03c220d25b39a68c028357e131303bdfc883aa7ea880b118d97f6a45bd2df4a",
           "_agent_definition_keys": [
             "_agent_blocked_tools",
             "_fixture_default",
@@ -3188,7 +3188,7 @@
           "_agent_definition_explicit_keys": [],
           "_agent_blocked_tools": [],
           "_agent_blocked_mcp_tools": [],
-          "_agent_definition_hash": "acab596823e72d91d5e13ab9b1cbcf715b684db4648e0a458a621e39329a975c",
+          "_agent_definition_hash": "95cd77880e2d4ad15d2a71ace622e702980b98e10ff1287d7feef685fcb92777",
           "_agent_definition_keys": []
         },
         "active_rules": [],
@@ -3417,7 +3417,7 @@
           "fixture_remote": 34,
           "fixture_shared": 2,
           "_agent_blocked_mcp_tools": [],
-          "_agent_definition_hash": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e",
+          "_agent_definition_hash": "f03c220d25b39a68c028357e131303bdfc883aa7ea880b118d97f6a45bd2df4a",
           "_agent_definition_keys": [
             "_agent_blocked_tools",
             "_fixture_default",
@@ -3668,7 +3668,7 @@
           "fixture_remote": 34,
           "fixture_shared": 2,
           "_agent_blocked_mcp_tools": [],
-          "_agent_definition_hash": "db33d6bd606b7c02eb585a66076dbb16c9d64dcd157567d7811fcf9a1fb420de",
+          "_agent_definition_hash": "a4972bac5fc008bd8503b73c0bf2399c62e59965152ab6471b58ee905dfaa2e4",
           "_agent_definition_keys": [
             "_agent_blocked_tools",
             "_fixture_default",

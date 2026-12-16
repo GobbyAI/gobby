@@ -159,7 +159,7 @@ pub(super) fn capture(
         frames_listener_fd: context.frames_fd,
         next_host_id: inner.next_host_id,
         next_attachment: inner.next_attachment,
-        events: state.events.carried(),
+        events: state.events.carried(state.generation + 1),
         panes,
     })
 }

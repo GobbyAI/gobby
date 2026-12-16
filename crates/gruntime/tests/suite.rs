@@ -8,6 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "activation.rs"]
+mod activation;
+
 #[path = "active_credentials.rs"]
 mod active_credentials;
 

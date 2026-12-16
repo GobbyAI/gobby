@@ -735,15 +735,7 @@ async fn host_options_use_configured_attachment_limits() -> anyhow::Result<()> {
     let options = HostOptions::from_pool(&pool, home.path(), "test-node".into())
         .await?
         .expect("host enabled by default");
-    assert_eq!(
-        options.spawn_args,
-        [
-            "--max-attachments-total",
-            "128",
-            "--max-attachments-per-terminal",
-            "8"
-        ]
-    );
+    assert!(options.spawn_args.is_empty());
     let url = fixture.admin_url.clone();
     let schema = fixture.schema.clone();
     tokio::task::spawn_blocking(move || {

@@ -566,8 +566,8 @@ fn excluded_cases_are_listed_with_their_reason() {
     let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     assert_eq!(
         excluded.len(),
-        26,
-        "29 v2 cases minus the two health cases and cron_list_missing_auth"
+        28,
+        "31 v2 cases minus the two health cases and cron_list_missing_auth"
     );
     let expected: BTreeMap<_, _> = cases
         .iter()
@@ -602,6 +602,7 @@ fn excluded_cases_are_listed_with_their_reason() {
     assert_eq!(waived, ["terminal_backend_down"]);
     assert_eq!(by_name["hooks_execute_ok"], REASON_NON_GET);
     assert_eq!(by_name["startup_progress_backend_down"], REASON_NON_GET);
+    assert_eq!(by_name["ai_embedding_switch_backend_down"], REASON_NON_GET);
 }
 
 #[test]

@@ -7,7 +7,7 @@
   "credential": "session:caller",
   "group": "consumer_replay",
   "tags": [
-    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+    "head:c2d6658e6c89016dc4d9dccd71c035b029c2dc0e"
   ],
   "ledger_key": "MCP gobby-skills:get_skill",
   "invocation": {
@@ -127,7 +127,7 @@
               "_agent_blocked_tools": [],
               "_agent_workspace_dir": "@mask@",
               "session_edited_files": [],
-              "_agent_definition_hash": "83a66a49a712e62e4427b7b574ccae3cdd828b3ddccca2d040e8cc61231255ab",
+              "_agent_definition_hash": "58ed625f4a47ffc5193ed758fac70fc19db9d891adcc3d7ff31ca0cff5e356a7",
               "_agent_definition_keys": [],
               "_agent_blocked_mcp_tools": [],
               "_agent_workspace_injected": false,

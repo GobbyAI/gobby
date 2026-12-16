@@ -17,6 +17,8 @@ pub enum AdmissionState {
     Sealed {
         complete: bool,
     },
+    /// A hold slot succeeded; public admission still waits for the supervisor's attachment.
+    ReadyToServe,
     Open,
 }
 
@@ -58,7 +60,7 @@ impl Admission {
         let state = match self.state {
             AdmissionState::Unbound => "unbound",
             AdmissionState::Pending => "pending",
-            AdmissionState::Sealed { .. } => "sealed",
+            AdmissionState::Sealed { .. } | AdmissionState::ReadyToServe => "sealed",
             AdmissionState::Open => "open",
         };
         json!({
@@ -170,7 +172,7 @@ impl AdmissionWriter {
         }
     }
 
-    /// Returns true only for the successful slot that opened the generation.
+    /// Returns true only for the first qualifying hold slot in this generation.
     pub(crate) fn slot_ok(&self, generation: u64, slot: RecoverySlot) -> bool {
         if !matches!(
             slot,
@@ -185,6 +187,17 @@ impl AdmissionWriter {
             if state.generation != generation
                 || state.state != (AdmissionState::Sealed { complete: true })
             {
+                return false;
+            }
+            state.state = AdmissionState::ReadyToServe;
+            true
+        })
+    }
+
+    /// Publish public admission after the worker can receive requests from the front door.
+    pub(crate) fn worker_serving(&self, generation: u64) -> bool {
+        self.0.send_if_modified(|state| {
+            if state.generation != generation || state.state != AdmissionState::ReadyToServe {
                 return false;
             }
             state.state = AdmissionState::Open;

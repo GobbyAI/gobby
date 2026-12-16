@@ -109,7 +109,7 @@ pub(crate) async fn check_proxied(
 }
 
 /// `pointer`, or its object's pointer when the last member is not native's.
-fn native_pointer(native: &Value, pointer: String) -> String {
+pub(crate) fn native_pointer(native: &Value, pointer: String) -> String {
     match pointer.rsplit_once('/') {
         Some((object, _))
             if native.pointer(&pointer).is_none()

@@ -3279,3 +3279,64 @@ async fn processor_mirror_hold_failure_stops_later_holds() {
         ]
     );
 }
+
+/// Ruling 1e3ff273's replay proof for the mirror's delivery rows: a first start mirrors
+/// nothing already written, a later message is mirrored once, and a restart mirrors it
+/// again neither from the processor's index nor without one.
+#[tokio::test]
+async fn first_start_replay_mirrors_each_message_once() {
+    let history = mirror_record("assistant", "history", &["Before the first start"])
+        + &mirror_record("user", "history-question", &["Question"]);
+    let fixture = MirrorFixture::new(&history, Some(FakeMirror::default()), false);
+    let passes = async |processor: &Processor, label: &str| {
+        // Two passes reach the end of every transcript here.
+        for _ in 0..2 {
+            assert!(observed(processor.process(SESSION, false).await, label));
+        }
+        fixture.take_trace()
+    };
+
+    let first = fixture.register().await;
+    let trace = passes(&first, "first start").await;
+    assert!(
+        mirror_block_calls(&trace).is_empty(),
+        "a first start mirrors nothing already written"
+    );
+
+    let id = assistant_id("live");
+    fixture.append(&mirror_record(
+        "assistant",
+        "live",
+        &["After the first start"],
+    ));
+    fixture.append(&mirror_record("user", "live-question", &["Next"]));
+    let trace = passes(&first, "live message").await;
+    assert_eq!(
+        mirror_block_calls(&trace),
+        [&block_call("mirror", &id, &id, 0, "After the first start")]
+    );
+    drop(first);
+
+    let restored = fixture.register().await;
+    let trace = passes(&restored, "restart from the index").await;
+    assert!(
+        mirror_block_calls(&trace).is_empty(),
+        "a restart from the index mirrors nothing again"
+    );
+    assert!(
+        !trace.iter().any(|call| call[0] == "broadcast"),
+        "a restart from the index announces nothing again"
+    );
+    drop(restored);
+
+    let unindexed = Processor::new(fixture.host.clone(), fixture.dir.path().join("lost-cache"));
+    observed(
+        unindexed.register(SESSION, &fixture.path, "claude").await,
+        "register without an index",
+    );
+    let trace = passes(&unindexed, "restart without an index").await;
+    assert!(
+        mirror_block_calls(&trace).is_empty(),
+        "a restart without an index mirrors nothing again"
+    );
+}

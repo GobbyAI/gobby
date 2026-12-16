@@ -764,6 +764,8 @@ class TerminalHostManager(HostShutdown):
         env.pop("GOBBY_PANE_ID", None)
         env.pop("GOBBY_PANE_REF", None)
         env["GTERM_LOG_FILE"] = str(log_path)
+        total = self.config.max_attachments_total
+        total_args = [] if total is None else ["--max-attachments-total", str(total)]
         with log_path.open("a", encoding="utf-8") as log_file:
             return __import__("subprocess").Popen(  # nosec B603
                 [
@@ -771,8 +773,7 @@ class TerminalHostManager(HostShutdown):
                     "host",
                     "--socket-dir",
                     str(self.socket_dir),
-                    "--max-attachments-total",
-                    str(self.config.max_attachments_total),
+                    *total_args,
                     "--max-attachments-per-terminal",
                     str(self.config.max_attachments_per_terminal),
                     "--native-scrollback-max-lines",

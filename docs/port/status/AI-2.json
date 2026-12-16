@@ -3,23 +3,23 @@
   "rows": [
     {
       "row": "HTTP GET /api/embeddings/switch/status",
-      "status": "partial",
-      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Daemon red 97e9d3577392f7e1bc9991dfd96e61994a64e051 covers the incumbent serving slot. Its status fixture selected Proxy. Explicit Native front-door and caller replay evidence is tracked separately."
+      "status": "done",
+      "evidence": "red 3a7511a9bc4494ec13e555cedd6d60656324205a green dfbab0cbc9bc4bea471eeb7f047378618fa7dd8c. Six status recordings cover Native front-door and caller outcomes. Order 3093 nextest 51ee862f-952e-43c2-bb36-13c8a1038362 passed the 31-case aggregate on hub 60892, zero selected skips. Activation is tracked at cutover."
     },
     {
       "row": "HTTP POST /api/embeddings/switch/start",
-      "status": "partial",
-      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Journal-admission red 21d867424307c607a8eec33c96b0257268eed6d0 covers conflicting pending cleanup. Recorded target preflight, startup and crash replay pending."
+      "status": "done",
+      "evidence": "red 3a7511a9bc4494ec13e555cedd6d60656324205a green dfbab0cbc9bc4bea471eeb7f047378618fa7dd8c. Ten start recordings cover provider discovery, startup and crash recovery, with paired partial-alias recovery. Order 3093 nextest 51ee862f-952e-43c2-bb36-13c8a1038362 passed the aggregate. See Pair 18 dispositions in docs/port/record.md."
     },
     {
       "row": "HTTP POST /api/embeddings/switch/resume",
-      "status": "partial",
-      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Recorded resume, crash and collection outcomes pending."
+      "status": "done",
+      "evidence": "red 3a7511a9bc4494ec13e555cedd6d60656324205a green dfbab0cbc9bc4bea471eeb7f047378618fa7dd8c. Thirteen resume recordings cover recovery, serving receipts, and collection and graph outcomes. Order 3093 nextest 51ee862f-952e-43c2-bb36-13c8a1038362 passed the aggregate."
     },
     {
       "row": "HTTP POST /api/embeddings/switch/abort",
-      "status": "partial",
-      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Recorded abort and refusal replay pending."
+      "status": "done",
+      "evidence": "red 3a7511a9bc4494ec13e555cedd6d60656324205a green dfbab0cbc9bc4bea471eeb7f047378618fa7dd8c. Two abort recordings cover abort and refusal. Order 3093 nextest 51ee862f-952e-43c2-bb36-13c8a1038362 passed the aggregate."
     }
   ]
 }

@@ -69,13 +69,12 @@ directed recovery, never to bypass validation, committing, or closing.
 
 ## Release a parked claim
 
-A locally owned root session with an enabled definition granting
-`manage_task_claims`, or the task's authorized team manager, can call
+A locally owned session whose enabled definition grants `manage_task_claims`
+for the task under its `task_claim_scope` can call
 `gobby-tasks:release_task_claim(task_id, holder_session_ref, reason)` to release
 a named seat's claim on an open task. Discover the schema first. The caller,
 holder, and task must belong to the same project, and the holder must be on the
-caller's machine. A spawned team manager may release only a seat of its own team or of the task's
-team, on a task that its team or a leaf team launched under it owns. A definition name alone grants no authority.
+caller's machine. A definition name alone grants no authority.
 A holder whose definition declares `release_own_claim` may release its own claim
 with the same call, which the reviewer's await step allows.
 
@@ -126,6 +125,6 @@ requested scope. Use closing guidance for no-work dispositions.
 
 Guide: [Create and Claim](../../../../../../../../docs/guides/tasks.md#create-and-claim).
 
-_Version: 4.0.0_
+_Version: 5.0.0_
 
 _Last verified: 2026-11-08_

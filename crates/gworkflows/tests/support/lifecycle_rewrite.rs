@@ -380,6 +380,7 @@ pub async fn run_event(
                 tool_classes: &ToolClassPolicy::default(),
                 variables,
                 can_rewrite_input: true,
+                supports_model_context: false,
                 is_spawned_agent: false,
                 deadline: Instant::now() + Duration::from_secs(5),
                 base_merge_write,

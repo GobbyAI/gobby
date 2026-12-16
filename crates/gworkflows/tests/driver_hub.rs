@@ -16,6 +16,8 @@ mod observer_writes;
 mod ownership_release;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
+#[path = "driver_hub/step_completion.rs"]
+mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;

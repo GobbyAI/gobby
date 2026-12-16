@@ -96,7 +96,7 @@ pub(super) async fn connect(options: &HostOptions) -> Result<Option<UnixStream>,
                         .trim()
                         .parse()
                         .map_err(|_| HostFailure::PidMismatch)?;
-                    if process_is_host(pid).await? {
+                    if process_is_host(pid, &options.socket_dir).await? {
                         return Err(HostFailure::PreAdoptionIo(
                             "live host is not listening".into(),
                         ));
@@ -177,7 +177,7 @@ pub(super) async fn read_pid(options: &HostOptions) -> Result<u32, HostFailure> 
 }
 
 pub(super) async fn verify_pid(options: &HostOptions, pid: u32) -> Result<(), HostFailure> {
-    if read_pid(options).await? != pid || !process_is_host(pid).await? {
+    if read_pid(options).await? != pid || !process_is_host(pid, &options.socket_dir).await? {
         return Err(HostFailure::PidMismatch);
     }
     Ok(())

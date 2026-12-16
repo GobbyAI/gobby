@@ -95,7 +95,7 @@ pub(crate) async fn update(
     };
     let (name, description) = (text("name").flatten(), text("description"));
     let step_workflow = fields.get("step_workflow").cloned();
-    let result = definition_store::edit(&services.pool, id, services.extract, move |row| {
+    let change = move |row: &StoredRow| {
         let mut body = row.body.clone();
         body.extend(fields);
         AgentDefinitionBody::validate_stored(&mut body)
@@ -115,14 +115,20 @@ pub(crate) async fn update(
         });
         let edit = Edit {
             body: Some(body),
-            name,
             description,
             enabled,
             tags,
             step_workflow,
         };
         Ok((edit, ()))
-    })
+    };
+    let result = definition_store::edit(
+        &services.pool,
+        id,
+        name.as_deref(),
+        services.extract,
+        change,
+    )
     .await;
     match result {
         Ok((row, ())) => success(&row),
@@ -272,7 +278,7 @@ pub(crate) async fn edit_body(
     extract: RegexExtractor,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
 ) -> Result<(StoredRow, Value), WriteFailed> {
-    definition_store::edit(pool, id, extract, move |row| {
+    definition_store::edit(pool, id, None, extract, move |row| {
         let mut body = row.body.clone();
         let answer = change(&mut body)?;
         let edit = Edit {

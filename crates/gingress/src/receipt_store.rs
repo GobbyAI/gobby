@@ -91,6 +91,10 @@ impl HubReceiptPreparation {
                         "UPDATE hook_receipt_effects
                          SET state = 'prepared', current_envelope_id = $1,
                              delivery_generation = delivery_generation + 1,
+                             staged_payload = CASE
+                                 WHEN jsonb_typeof(staged_payload) = 'object'
+                                 THEN staged_payload - 'step_transition_notice_ids'
+                                 ELSE staged_payload END,
                              transition_at = $2::text::timestamptz
                          WHERE receipt_id = $3::text::uuid AND state = 'released'
                          RETURNING staged_payload::text",
@@ -119,24 +123,41 @@ impl HubReceiptPreparation {
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
                 let existing = txn
                     .query_opt(
-                        "SELECT receipt_id::text, original_envelope_id, delivery_generation, state
+                        "SELECT receipt_id::text, original_envelope_id, delivery_generation, state,
+                                staged_payload -> 'step_transition_notice_ids' IS NOT NULL,
+                                (staged_payload -> 'step_transition_notice_ids') IS DISTINCT FROM
+                                    ($3::text::jsonb -> 'step_transition_notice_ids')
                          FROM hook_receipt_effects
-                         WHERE current_envelope_id = $1 AND state IN ('prepared', 'acknowledged')
-                         ORDER BY created_at ASC LIMIT 1",
-                        &[&envelope_id],
+                         WHERE current_envelope_id = $1 AND session_id = $2::text::uuid
+                           AND state IN ('prepared', 'acknowledged')
+                         ORDER BY created_at ASC LIMIT 1 FOR UPDATE",
+                        &[&envelope_id, &session_id, &payload],
                     )
                     .await?;
                 if let Some(existing) = existing {
                     let receipt_id: String = existing.try_get(0)?;
                     let state: String = existing.try_get(3)?;
-                    if let (Some(payload), "prepared") = (payload, state.as_str()) {
-                        txn.execute(
-                            "UPDATE hook_receipt_effects SET staged_payload = $1::text::jsonb
-                             WHERE receipt_id = $2::text::uuid AND state = 'prepared'",
-                            &[&payload, &receipt_id],
+                    let has_notice_ids: bool = existing.try_get(4)?;
+                    let changed_notice_ids: bool = existing.try_get(5)?;
+                    // A carrier generation can acknowledge only the notice IDs it represented.
+                    let generation = if state == "prepared" && (payload.is_some() || has_notice_ids)
+                    {
+                        txn.query_one(
+                            "UPDATE hook_receipt_effects
+                             SET staged_payload = COALESCE($1::text::jsonb,
+                                     staged_payload - 'step_transition_notice_ids'),
+                                 delivery_generation = delivery_generation + $3::boolean::int,
+                                 transition_at = CASE WHEN $3::boolean
+                                     THEN $4::text::timestamptz ELSE transition_at END
+                             WHERE receipt_id = $2::text::uuid
+                             RETURNING delivery_generation",
+                            &[&payload, &receipt_id, &changed_notice_ids, &at],
                         )
-                        .await?;
-                    }
+                        .await?
+                        .try_get(0)?
+                    } else {
+                        existing.try_get(2)?
+                    };
                     let count = match execution {
                         Some(execution) => txn
                             .query_opt(
@@ -149,12 +170,7 @@ impl HubReceiptPreparation {
                             .transpose()?,
                         None => None,
                     };
-                    return receipt(
-                        receipt_id,
-                        existing.try_get(1)?,
-                        existing.try_get(2)?,
-                        count,
-                    );
+                    return receipt(receipt_id, existing.try_get(1)?, generation, count);
                 }
                 let count = match execution {
                     Some(execution) => Some(
@@ -249,11 +265,23 @@ fn receipt_session_id(session_id: &str) -> Option<String> {
 /// keys, merge under the decision's (`_carry_forward_staged_effects`). With nothing carried,
 /// empty effects are Python's `staged_payload=None`, which leaves a prepared payload as is.
 fn staged_payload(stored: Option<&str>, staged: &StagedEffects) -> anyhow::Result<Option<String>> {
+    let mut unrendered;
+    let staged = if !staged.step_transition_notices_rendered
+        && !staged.step_transition_notice_ids.is_empty()
+    {
+        // The generic ingress pipeline can prepare receipts before adapter rendering.
+        unrendered = staged.clone();
+        unrendered.step_transition_notice_ids.clear();
+        &unrendered
+    } else {
+        staged
+    };
     let payload = match stored {
         Some(stored) => {
             let mut carried = stored_effects(stored)?;
             carried.pending_message_ids = None;
             carried.pending_message_session_id = None;
+            carried.step_transition_notice_ids.clear();
             serde_json::to_string(&carried.merge(staged))?
         }
         None if *staged == StagedEffects::default() => return Ok(None),
@@ -297,4 +325,35 @@ fn store_error(error: anyhow::Error) -> DispatchError {
 
 fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn carried_receipt_drops_notice_ids_without_rerender() -> anyhow::Result<()> {
+        let old = json!({
+            "step_transition_notice_ids": ["00000000-0000-0000-0000-000000000001"],
+            "session_variables": {"fixture": true}
+        });
+        let carried = staged_payload(Some(&old.to_string()), &StagedEffects::default())?
+            .expect("the receipt carries ordinary variable effects");
+        let carried: Value = serde_json::from_str(&carried)?;
+        assert_eq!(carried, json!({"session_variables": {"fixture": true}}));
+
+        let id = uuid::Uuid::from_u128(2);
+        let rendered = json!([id]);
+        let mut current: StagedEffects =
+            serde_json::from_value(json!({"step_transition_notice_ids": rendered}))?;
+        assert_eq!(staged_payload(None, &current)?, None);
+        current.retain_rendered_step_notices(&[id]);
+        let carried = staged_payload(Some(&old.to_string()), &current)?
+            .expect("the current render stages a notice");
+        let carried: Value = serde_json::from_str(&carried)?;
+        assert_eq!(carried["step_transition_notice_ids"], rendered);
+        assert_eq!(carried["session_variables"], old["session_variables"]);
+        Ok(())
+    }
 }

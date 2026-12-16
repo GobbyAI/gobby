@@ -37,6 +37,7 @@ fn context_delivery_matches_python() {
                 effects.push(match effect {
                     ContextEffect::Report(report) => json!({"report": report}),
                     ContextEffect::Stage(pieces) => json!({"stage": pieces}),
+                    ContextEffect::StepNoticesEmitted(ids) => json!({"step_notices_emitted": ids}),
                 });
                 Ok(())
             },

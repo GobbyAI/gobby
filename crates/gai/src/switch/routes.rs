@@ -375,6 +375,23 @@ mod tests {
     use axum::http::HeaderValue;
 
     #[tokio::test]
+    async fn provider_detection_failure_returns_bad_request_with_guidance() {
+        let response = reply(Err(CoordinatorError::Stage(
+            StageError::ProviderDetectionFailed("(unset api_base)".into()),
+        )));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), BODY_LIMIT)
+            .await
+            .expect("read provider detection failure");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("decode provider detection failure"),
+            json!({
+                "detail": "Cannot identify the embedding server at (unset api_base); pass --provider explicitly."
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn start_accepts_json_with_or_without_a_json_content_type() {
         for content_type in [
             None,

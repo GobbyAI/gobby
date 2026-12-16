@@ -1006,7 +1006,7 @@ fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> R
             )
             .await?
             .get(0);
-        let registry = registry(claim_candidate_fragments(pool(&url)?))?;
+        let registry = registry(claim_candidate_fragments(pool(&url)?, MACHINE.parse()?))?;
         let call = |caller: &str, target: Option<&str>, task_ref: &str| {
             let context = ToolContext {
                 session_id: Some(caller.to_owned()),
@@ -1127,7 +1127,10 @@ async fn call_guarded_link(registry: &ToolRegistry, caller: &str, args: Value) -
 fn guarded_task_links_default_to_worked_on_and_admit_pending_delegation() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
-        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(pool(&url)?))?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
         assert_eq!(
             call_guarded_link(&registry, LINK_OWNER, json!({"task_id": "#1"})).await?,
             json!({})
@@ -1213,7 +1216,10 @@ fn guarded_task_links_default_to_worked_on_and_admit_pending_delegation() -> Res
 fn reviewing_task_links_replace_only_the_target_sessions_current_review() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
-        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(pool(&url)?))?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
         let reviewing = |task| json!({"task_id": task, "action": "reviewing"});
         for (caller, task) in [(LINK_OWNER, "#1"), (LINK_CALLER, "#1"), (LINK_CALLER, "#2")] {
             assert_eq!(
@@ -1264,26 +1270,36 @@ fn reviewing_task_links_replace_only_the_target_sessions_current_review() -> Res
     })
 }
 
+async fn seed_link_claim_grant(client: &Client) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1::text::uuid, '{\"_agent_type\":\"claim-link-fixture\"}')",
+            &[&LINK_CALLER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'claim-link-fixture',
+                     '{\"name\":\"claim-link-fixture\",\"capabilities\":[\"manage_task_claims\"],
+                       \"prompts\":{\"agent\":\"claim link fixture\"},
+                       \"workflows\":{\"rule_selectors\":{}}}', true)",
+            &[&LINK_PROJECT],
+        )
+        .await?;
+    Ok(())
+}
+
 #[test]
 fn guarded_task_links_require_an_enabled_local_root_grant_for_claim_override() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
-        client
-            .execute(
-                "INSERT INTO session_variables (session_id, variables)
-                 VALUES ($1::text::uuid, '{\"_agent_type\":\"claim-link-fixture\"}')",
-                &[&LINK_CALLER],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
-                 VALUES (gen_random_uuid(), $1::text::uuid, 'claim-link-fixture',
-                         '{\"name\":\"claim-link-fixture\",\"capabilities\":[\"manage_task_claims\"]}', true)",
-                &[&LINK_PROJECT],
-            )
-            .await?;
-        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(pool(&url)?))?;
+        seed_link_claim_grant(&client).await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
         let link = |task| json!({"task_id": task, "action": "mentioned"});
         assert_eq!(
             call_guarded_link(&registry, LINK_CALLER, link("#1")).await?,
@@ -1354,6 +1370,163 @@ fn guarded_task_links_require_an_enabled_local_root_grant_for_claim_override() -
             .await?
             .get(0);
         assert_eq!(other_links, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn guarded_task_links_refuse_claim_conflict_before_invalid_target() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let args = json!({"task_id": "#1", "session_id": "#99"});
+        let denied = call_guarded_link(&registry, LINK_CALLER, args.clone()).await?;
+        assert_eq!(denied["error_code"], "TASK_CLAIM_CONFLICT", "{denied}");
+        assert_eq!(denied["claimed_by"], LINK_OWNER);
+        let invalid = call_guarded_link(&registry, LINK_OWNER, args).await?;
+        assert!(
+            invalid["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("Invalid session_id '#99':")),
+            "{invalid}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn guarded_task_links_refuse_during_installed_grant_revocation() -> Result<()> {
+    with_database_url(async |url, mut client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        // The installed grant authorizes before the revocation, so a refusal below is the
+        // revocation's and not an inert fixture's.
+        let granted = call_guarded_link(
+            &registry,
+            LINK_CALLER,
+            json!({"task_id": "#2", "action": "mentioned"}),
+        )
+        .await?;
+        assert_eq!(granted, json!({}), "{granted}");
+        let revoked = client.transaction().await?;
+        revoked
+            .execute(
+                "UPDATE agent_definitions SET enabled = false WHERE name = 'claim-link-fixture'",
+                &[],
+            )
+            .await?;
+        let args = json!({"task_id": "#1", "action": "mentioned"});
+        let during_revocation = tokio::time::timeout(
+            Duration::from_secs(5),
+            call_guarded_link(&registry, LINK_CALLER, args.clone()),
+        )
+        .await;
+        revoked.commit().await?;
+
+        let denied = during_revocation??;
+        assert_eq!(denied["error_code"], "TASK_CLAIM_CONFLICT", "{denied}");
+        assert_eq!(denied["claimed_by"], LINK_OWNER);
+        let after_revocation = call_guarded_link(&registry, LINK_CALLER, args).await?;
+        assert_eq!(after_revocation["error_code"], "TASK_CLAIM_CONFLICT");
+        let links: i64 = client
+            .query_one(
+                "SELECT count(*) FROM session_tasks WHERE task_id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?
+            .get(0);
+        assert_eq!(links, 0);
+        Ok(())
+    })
+}
+
+/// A claim override the installed grant admits is refused while `change` to the caller's role
+/// selection is uncommitted in another transaction, and admitted again once it rolls back.
+/// With `inherited` the caller has no stored row and takes its role from the project defaults.
+async fn assert_role_selection_held(
+    url: &str,
+    mut client: Client,
+    inherited: bool,
+    change: &str,
+) -> Result<()> {
+    seed_guarded_links(&client).await?;
+    seed_link_claim_grant(&client).await?;
+    if inherited {
+        client
+            .batch_execute(&format!(
+                "DELETE FROM session_variables WHERE session_id = '{LINK_CALLER}';
+                 INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+                 VALUES (gen_random_uuid(), '{LINK_PROJECT}', '_agent_type',
+                         '\"claim-link-fixture\"')"
+            ))
+            .await?;
+    }
+    let registry = &registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool(url)?,
+        MACHINE.parse()?,
+    ))?;
+    let args = json!({"task_id": "#1", "action": "mentioned"});
+    let granted = call_guarded_link(registry, LINK_CALLER, args.clone()).await?;
+    assert_eq!(granted, json!({}), "before {change}: {granted}");
+    let pending = client.transaction().await?;
+    pending.batch_execute(change).await?;
+    let during_change = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_guarded_link(registry, LINK_CALLER, args.clone()),
+    )
+    .await;
+    pending.rollback().await?;
+    let denied = during_change??;
+    assert_eq!(
+        denied["error_code"], "TASK_CLAIM_CONFLICT",
+        "during {change}: {denied}"
+    );
+    assert_eq!(
+        denied["claimed_by"], LINK_OWNER,
+        "during {change}: {denied}"
+    );
+    let restored = call_guarded_link(registry, LINK_CALLER, args).await?;
+    assert_eq!(restored, json!({}), "after {change}: {restored}");
+    Ok(())
+}
+
+#[test]
+fn guarded_task_links_hold_a_stored_role_through_the_link() -> Result<()> {
+    with_database_url(async |url, client| {
+        let change = format!(
+            "UPDATE session_variables SET variables = '{{\"_agent_type\":\"claim-link-other\"}}'
+             WHERE session_id = '{LINK_CALLER}'"
+        );
+        assert_role_selection_held(&url, client, false, &change).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn guarded_task_links_hold_an_inherited_role_through_the_link() -> Result<()> {
+    with_database_url(async |url, client| {
+        let change = "UPDATE session_variable_defaults SET default_value = '\"claim-link-other\"'
+                      WHERE name = '_agent_type'";
+        assert_role_selection_held(&url, client, true, change).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn guarded_task_links_hold_an_absent_stored_role_through_the_link() -> Result<()> {
+    with_database_url(async |url, client| {
+        let change = format!(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ('{LINK_CALLER}', '{{\"_agent_type\":\"claim-link-other\"}}')"
+        );
+        assert_role_selection_held(&url, client, true, &change).await?;
         Ok(())
     })
 }

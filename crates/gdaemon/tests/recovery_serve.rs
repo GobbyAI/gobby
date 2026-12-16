@@ -221,3 +221,95 @@ fn a_whole_start_drains_with_the_bind_instant() {
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
+
+#[cfg(unix)]
+#[test]
+fn startup_leaves_project_metadata_recovery_dormant() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let Some(_url) = test_hub() else { return };
+    const PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
+    const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
+    const CANDIDATE: &str = r#"{"id":"00000000-0000-0000-0000-000000000e2e","name":"Staged"}"#;
+    const CHECKOUT: &str = "recovery-checkout";
+    let record = serde_json::to_vec(&json!({
+        "operation_id": "f3722c1c-dd90-4f7b-a316-27663db20312",
+        "project_id": PROJECT,
+        "predecessor": null,
+        "candidate": {
+            "bytes": CANDIDATE,
+            "sha256": "80482dda19534228b6ea874571d7c2d50499bd30d163bda98da8646323fa64f4",
+        }
+    }))
+    .unwrap();
+    let seed_record = record.clone();
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script(FIXTURE_WORKER)
+        .ready_on_file(BOOTED)
+        .serve_binary(&rust_serve())
+        .seed(move |context| {
+            let operator_key = seed(json!({}))(context)?;
+            let checkout = context.project_dir.join(CHECKOUT);
+            let metadata = checkout.join(".gobby");
+            let journal = metadata.join(".project-update-recovery");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&journal)
+                .map_err(|error| format!("create the recovery fixture: {error}"))?;
+            for (path, bytes) in [
+                (metadata.join("project.json"), CANDIDATE.as_bytes()),
+                (journal.join("pending.json"), seed_record.as_slice()),
+            ] {
+                fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(bytes))
+                    .map_err(|error| format!("write the recovery fixture {path:?}: {error}"))?;
+            }
+            let root = checkout
+                .canonicalize()
+                .map_err(|error| format!("resolve the fixture checkout: {error}"))?;
+            let root = root.to_str().expect("fixture checkout path is UTF-8");
+            let mut connection =
+                gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+                    .map_err(|error| format!("open the isolated run database: {error}"))?;
+            let rebound = connection
+                .execute(
+                    "UPDATE project_checkouts SET root_path = $3
+                     WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
+                    &[&MACHINE, &PROJECT, &root],
+                )
+                .map_err(|error| format!("rebind the recovery fixture checkout: {error}"))?;
+            if rebound != 1 {
+                return Err(format!(
+                    "expected one recovery fixture binding, updated {rebound}"
+                ));
+            }
+            Ok(operator_key)
+        })
+        .start()
+        .expect("the daemon starts with pending project metadata");
+
+    assert!(wait_until(RECOVERY_WAIT, || {
+        recovery_pending(&daemon) == Some(false) && first_op(&daemon, DRAIN).is_some()
+    }));
+    let metadata = daemon
+        .run_root()
+        .join("project")
+        .join(CHECKOUT)
+        .join(".gobby");
+    assert_eq!(
+        fs::read(metadata.join("project.json")).unwrap(),
+        CANDIDATE.as_bytes(),
+    );
+    assert_eq!(
+        fs::read(metadata.join(".project-update-recovery/pending.json")).unwrap(),
+        record,
+    );
+    assert!(!daemon.teardown().expect("teardown").processes_alive_at_drop);
+}

@@ -1,0 +1,110 @@
+{
+  "chunk": "TERM-2",
+  "rows": [
+    {
+      "row": "MCP gobby-workspaces:close_pane",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:close_tab",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:close_workspace",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:create_tab",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:create_workspace",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:get_workspace",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:list_nodes",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:list_workspaces",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:move_pane",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:move_tab",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:read_pane",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:rebalance_tab",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:rename_workspace_item",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:send_pane_keys",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:send_text",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:split_pane",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:swap_panes",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "MCP gobby-workspaces:wait_for_pane_output",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "WS message workspace_attach",
+      "status": "partial",
+      "evidence": "S3 bound-only WebSocket claim. RED 9ecdb544c42b52527773e88d7bc2ef6df4e8fb9b (Order 3020), GREEN a40e9689fd13a06509b5846f92eab6135afb4e73 landed at ee68511ca3572d0970484fa3a5ba6b8d0712b39d (Orders 3064 and 3075). Production activation remains pending a joint WS and MCP sweeper handoff with coexistence proof after #25955 (S9 A5) and #26001 (S14) land."
+    },
+    {
+      "row": "WS message workspace_op",
+      "status": "pending",
+      "evidence": "Row completion is outside this S3 WebSocket read checkpoint."
+    },
+    {
+      "row": "WS message workspace_snapshot",
+      "status": "partial",
+      "evidence": "S3 bound-only WebSocket claim. RED 9ecdb544c42b52527773e88d7bc2ef6df4e8fb9b (Order 3020), GREEN a40e9689fd13a06509b5846f92eab6135afb4e73 landed at ee68511ca3572d0970484fa3a5ba6b8d0712b39d (Orders 3064 and 3075). Production activation remains pending a joint WS and MCP sweeper handoff with coexistence proof after #25955 (S9 A5) and #26001 (S14) land."
+    }
+  ]
+}

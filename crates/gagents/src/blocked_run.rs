@@ -86,8 +86,10 @@ impl Failure {
             Self::Stop(StopFailure::NotActive { .. }) => "not_active",
             Self::Stop(StopFailure::Storage(_)) => "storage",
             Self::Stop(StopFailure::CaptureConflict) => "capture_conflict",
+            Self::Stop(StopFailure::NotDispatched) => "not_dispatched",
             Self::Stop(StopFailure::Presence(_)) => "presence",
             Self::Stop(StopFailure::Stop(_)) => "stop",
+            Self::Stop(StopFailure::StopUncertain) => "stop_uncertain",
             Self::Stop(StopFailure::OtherAttempt) => "other_attempt",
             Self::Stop(StopFailure::Ending(_)) => "ending",
         }

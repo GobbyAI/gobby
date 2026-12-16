@@ -6,18 +6,19 @@
 //! binds the recipient to ([`CheckoutProbe::recipient_checkout`]) and every candidate path
 //! stays inside it; anything else is no observation. [`adopt`] runs under the transfer lock.
 //! It rereads those inputs through the session-variable mutation and refuses
-//! [`TransferRefusal::RecipientEditsChanged`] if any moved. With no observation, or an adopted
-//! record whose `edited_at` Python could not convert or persist, it writes nothing, so the
-//! shared claim body refuses the unadopted edits. Otherwise it attributes each root's
-//! unchanged candidates to the task (`attribute_paths_to_task`, :720-800) and settles every
-//! pending record.
+//! [`TransferRefusal::RecipientEditsChanged`] if any moved. With no observation, a ledger entry
+//! of a shape Python's adoption raises on, or an adopted record whose `edited_at` Python could
+//! not convert or persist, it writes nothing, so the shared claim body refuses the unadopted
+//! edits. Otherwise it attributes each root's unchanged candidates to the task
+//! (`attribute_paths_to_task`, :720-800) and settles every pending record.
 //!
 //! Fingerprints are snapshots: the recheck catches ledger drift, not a later change on disk,
 //! which Python's adoption cannot see either. Roots and paths are compared as the ledger
 //! stores them (`record_unclaimed_edits` normalized each root when it wrote it). Confinement
-//! here is lexical; the probe owns containment at the actual read, symlinks included. Ledger
-//! entries of a shape Python would raise on are skipped and left as stored. A non-finite
-//! `edited_at` always refuses, although Python persists one that `max` happens to drop.
+//! here is lexical; the probe owns containment at the actual read, symlinks included. Two
+//! refusals are deliberate differences: a non-finite `edited_at`, although Python persists one
+//! that `max` happens to drop, and a truthy non-string prior path, which Python rewrites as
+//! `str()` text (refusing keeps that attribution without imitating Python's repr).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -98,11 +99,10 @@ pub(super) async fn observe(
     let inputs = pool
         .transaction(None, async |tx| read_inputs(tx, recipient).await)
         .await?;
-    let chosen = candidates(&inputs, task_id);
-    let current = match probe {
-        _ if chosen.is_empty() => Some(BTreeMap::new()),
-        Some(probe) => fingerprints(probe, &recipient.to_string(), chosen).await,
-        None => None,
+    let current = match (candidates(&inputs, task_id), probe) {
+        (Some(chosen), _) if chosen.is_empty() => Some(BTreeMap::new()),
+        (Some(chosen), Some(probe)) => fingerprints(probe, &recipient.to_string(), chosen).await,
+        _ => None,
     };
     Ok(Observed { inputs, current })
 }
@@ -153,12 +153,17 @@ pub(super) async fn adopt(
         if inputs(variables) != observed.inputs {
             return (Err(TransferRefusal::RecipientEditsChanged), false);
         }
-        let adoptions = observed
-            .current
-            .as_ref()
-            .and_then(|current| plan(variables, task_id, current));
-        match adoptions {
-            Some(adoptions) => (Ok(()), settle(variables, task_id, adoptions, now)),
+        // Python raises before its mutation commits, so a refusal anywhere keeps every write out.
+        let settled = observed.current.as_ref().and_then(|current| {
+            let mut draft = variables.clone();
+            let changed = settle(&mut draft, task_id, plan(variables, task_id, current)?, now)?;
+            Some((draft, changed))
+        });
+        match settled {
+            Some((draft, changed)) => {
+                *variables = draft;
+                (Ok(()), changed)
+            }
             None => (Ok(()), false),
         }
     })
@@ -199,33 +204,37 @@ fn inputs(variables: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
-fn candidates(variables: &Map<String, Value>, task_id: &str) -> Candidates {
+/// Each root's candidates, or `None` where Python raises reading a root's dirty or held paths.
+fn candidates(variables: &Map<String, Value>, task_id: &str) -> Option<Candidates> {
     let Some(Value::Object(pending)) = variables.get(PENDING) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let dirty = object(variables.get(DIRTY));
     let live = object(variables.get(LIVE_STARTS));
-    pending
-        .iter()
-        .filter_map(|(root, records)| {
-            let Value::Object(records) = records else {
-                return None;
-            };
-            let still_dirty = members(dirty.get(root));
-            let held: BTreeSet<String> = live
-                .iter()
-                .filter(|(other, _)| *other != task_id)
-                .filter_map(|(_, checkouts)| checkouts.as_object())
-                .flat_map(|checkouts| members(checkouts.get(root)))
-                .collect();
-            let chosen: Vec<(String, Map<String, Value>)> = records
-                .iter()
-                .filter(|(path, _)| still_dirty.contains(*path) && !held.contains(*path))
-                .filter_map(|(path, record)| Some((path.clone(), record.as_object()?.clone())))
-                .collect();
-            (!chosen.is_empty()).then(|| (root.clone(), chosen))
-        })
-        .collect()
+    let mut chosen_roots = Vec::new();
+    for (root, records) in pending {
+        let Value::Object(records) = records else {
+            continue;
+        };
+        let still_dirty = members(dirty.get(root))?;
+        let mut held = BTreeSet::new();
+        for (other, checkouts) in &live {
+            if other != task_id
+                && let Value::Object(checkouts) = checkouts
+            {
+                held.extend(members(checkouts.get(root))?);
+            }
+        }
+        let chosen: Vec<(String, Map<String, Value>)> = records
+            .iter()
+            .filter(|(path, _)| still_dirty.contains(*path) && !held.contains(*path))
+            .filter_map(|(path, record)| Some((path.clone(), record.as_object()?.clone())))
+            .collect();
+        if !chosen.is_empty() {
+            chosen_roots.push((root.clone(), chosen));
+        }
+    }
+    Some(chosen_roots)
 }
 
 /// One root's unchanged candidates, sorted, with the digests and stamp to attribute.
@@ -236,15 +245,16 @@ struct Adoption {
     stamp: f64,
 }
 
-/// Every root's adoption, or `None` when an adopted record's `edited_at` is one Python cannot
-/// convert or persist: its adoption raises before any write.
+/// Every root's adoption, or `None` when a root's candidates cannot be read or an adopted
+/// record's `edited_at` is one Python cannot convert or persist: its adoption raises before
+/// any write.
 fn plan(
     variables: &Map<String, Value>,
     task_id: &str,
     current: &BTreeMap<String, BTreeMap<String, Fingerprint>>,
 ) -> Option<Vec<Adoption>> {
     let mut adoptions = Vec::new();
-    for (root, records) in candidates(variables, task_id) {
+    for (root, records) in candidates(variables, task_id)? {
         let answers = current.get(&root);
         let adopted: BTreeMap<String, Map<String, Value>> = records
             .into_iter()
@@ -278,13 +288,14 @@ fn plan(
     Some(adoptions)
 }
 
-/// Settle the pending ledger and attribute each adoption. Returns whether anything changed.
+/// Settle the pending ledger and attribute each adoption. Returns whether anything changed, or
+/// `None` where Python's attribution raises, with `variables` then partly written.
 fn settle(
     variables: &mut Map<String, Value>,
     task_id: &str,
     adoptions: Vec<Adoption>,
     now: f64,
-) -> bool {
+) -> Option<bool> {
     let previous = variables.insert(PENDING.to_owned(), Value::Null);
     let mut changed = previous != Some(Value::Null);
     for adoption in adoptions {
@@ -294,10 +305,10 @@ fn settle(
             digests,
             stamp,
         } = adoption;
-        attribute(variables, task_id, &paths, &root, digests, stamp, now);
+        attribute(variables, task_id, &paths, &root, digests, stamp, now)?;
         changed = true;
     }
-    changed
+    Some(changed)
 }
 
 /// `float(record.get("edited_at", 0.0))`, finite: `None` where Python raises, and where
@@ -342,6 +353,7 @@ fn unchanged(record: &Map<String, Value>, now: Option<&Fingerprint>) -> bool {
 }
 
 /// `attribute_paths_to_task` with a checkout (task_claim_state.py:720-800); `paths` sorted.
+/// `None` where Python raises.
 fn attribute(
     variables: &mut Map<String, Value>,
     task_id: &str,
@@ -350,18 +362,21 @@ fn attribute(
     digests: Map<String, Value>,
     stamp: f64,
     now: f64,
-) {
-    record_live_starts(variables, task_id, paths, root, stamp);
-    transfer_live_checkout_paths(variables, task_id, paths, root);
+) -> Option<()> {
+    record_live_starts(variables, task_id, paths, root, stamp)?;
+    transfer_live_checkout_paths(variables, task_id, paths, root)?;
 
     let mut files = object(variables.get("task_edited_files"));
     let stored = match files.get(task_id) {
         Some(Value::String(path)) if !path.is_empty() => vec![path.clone()],
-        other => path_list(other),
+        Some(Value::Array(items)) => stored_paths(items)?,
+        Some(other) if truthy(other) => return None,
+        _ => Vec::new(),
     };
     files.insert(task_id.to_owned(), extended(stored, paths));
     variables.insert("task_edited_files".to_owned(), Value::Object(files));
 
+    // Path times admit a boolean prior as a number; checkout times exclude it.
     raise_times(
         variables,
         "task_edited_file_times",
@@ -369,6 +384,7 @@ fn attribute(
         None,
         paths,
         stamp,
+        true,
     );
     raise_times(
         variables,
@@ -377,6 +393,7 @@ fn attribute(
         Some(root),
         paths,
         stamp,
+        false,
     );
 
     // record_task_content_hashes (:684-699).
@@ -397,44 +414,51 @@ fn attribute(
     for ledger in [LIVE_CHECKOUTS, HISTORY] {
         let mut checkouts = object(variables.get(ledger));
         let mut task_checkouts = object(checkouts.get(task_id));
-        let stored = path_list(task_checkouts.get(root));
+        let stored = match task_checkouts.get(root) {
+            Some(Value::Array(items)) => stored_paths(items)?,
+            _ => Vec::new(),
+        };
         task_checkouts.insert(root.to_owned(), extended(stored, paths));
         checkouts.insert(task_id.to_owned(), Value::Object(task_checkouts));
         variables.insert(ledger.to_owned(), Value::Object(checkouts));
     }
+    Some(())
 }
 
-/// `record_task_live_edit_starts` (:469-477): keep each path's earliest stamp.
+/// `record_task_live_edit_starts` (:469-477): keep each path's earliest stamp, a boolean prior
+/// compared as the number Python reads it as. `None` where a stored level is not a dict, which
+/// Python's `setdefault` chain raises on.
 fn record_live_starts(
     variables: &mut Map<String, Value>,
     task_id: &str,
     paths: &[String],
     root: &str,
     stamp: f64,
-) {
-    let mut starts = object(variables.get(LIVE_STARTS));
-    let mut task_starts = object(starts.get(task_id));
-    let mut checkout = object(task_starts.get(root));
+) -> Option<()> {
+    let mut starts = stored_object(variables.get(LIVE_STARTS))?;
+    let mut task_starts = stored_object(starts.get(task_id))?;
+    let mut checkout = stored_object(task_starts.get(root))?;
     for path in paths {
         let kept = checkout
             .get(path)
-            .filter(|prior| prior.as_f64().is_some_and(|prior| prior <= stamp))
+            .filter(|prior| number(prior, true).is_some_and(|prior| prior <= stamp))
             .cloned();
         checkout.insert(path.clone(), kept.unwrap_or_else(|| Value::from(stamp)));
     }
     task_starts.insert(root.to_owned(), Value::Object(checkout));
     starts.insert(task_id.to_owned(), Value::Object(task_starts));
     variables.insert(LIVE_STARTS.to_owned(), Value::Object(starts));
+    Some(())
 }
 
 /// `transfer_live_checkout_paths` (:497-524): every other task loses the paths in `root`
-/// from its live checkout ledger and its live starts.
+/// from its live checkout ledger and its live starts. `None` where Python raises.
 fn transfer_live_checkout_paths(
     variables: &mut Map<String, Value>,
     task_id: &str,
     paths: &[String],
     root: &str,
-) {
+) -> Option<()> {
     let moved = |value: &Value| {
         value
             .as_str()
@@ -451,6 +475,13 @@ fn transfer_live_checkout_paths(
             let Some(Value::Array(files)) = checkouts.get_mut(root) else {
                 continue;
             };
+            // `path not in moved` raises on an unhashable member.
+            if files
+                .iter()
+                .any(|path| matches!(path, Value::Array(_) | Value::Object(_)))
+            {
+                return None;
+            }
             let before = files.len();
             files.retain(|path| !moved(path));
             if files.is_empty() && files.len() != before {
@@ -458,14 +489,31 @@ fn transfer_live_checkout_paths(
             }
         }
     }
-    // release_task_live_edit_starts (:480-494) for each other task.
     if let Some(Value::Object(starts)) = variables.get_mut(LIVE_STARTS) {
         let others: Vec<String> = starts.keys().filter(|id| *id != task_id).cloned().collect();
         for other in others {
-            let Some(Value::Object(checkouts)) = starts.get_mut(&other) else {
+            let Some(checkouts) = starts.get_mut(&other) else {
                 continue;
             };
-            if let Some(Value::Object(root_starts)) = checkouts.get_mut(root) {
+            if !release_live_starts(checkouts, paths, root)? {
+                starts.remove(&other);
+            }
+        }
+    }
+    Some(())
+}
+
+/// `release_task_live_edit_starts` (:480-494) on another task's entry: drop the paths from its
+/// `root` starts. Returns whether the entry stays (Python drops a falsy one), or `None` where
+/// Python raises: `list()` of a scalar or null, a `root` member of a list or string (indexed by
+/// `root`), or a `root` entry that is not a dict.
+fn release_live_starts(checkouts: &mut Value, paths: &[String], root: &str) -> Option<bool> {
+    match checkouts {
+        Value::Object(checkouts) => {
+            if let Some(stored) = checkouts.get_mut(root) {
+                let Value::Object(root_starts) = stored else {
+                    return None;
+                };
                 for path in paths {
                     root_starts.remove(path);
                 }
@@ -473,15 +521,21 @@ fn transfer_live_checkout_paths(
                     checkouts.remove(root);
                 }
             }
-            if checkouts.is_empty() {
-                starts.remove(&other);
-            }
+            Some(!checkouts.is_empty())
         }
+        Value::Array(items) => {
+            (!items.iter().any(|item| item.as_str() == Some(root))).then_some(!items.is_empty())
+        }
+        Value::String(text) => (!text
+            .chars()
+            .any(|character| root.chars().eq(std::iter::once(character))))
+        .then_some(!text.is_empty()),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
     }
 }
 
 /// `max(previous, stamp)` per path under `[task_id]` (and `[root]`), or `stamp` when the
-/// previous value is not a number.
+/// previous value is not a number; a boolean counts as one only with `admit_bool`.
 fn raise_times(
     variables: &mut Map<String, Value>,
     key: &str,
@@ -489,6 +543,7 @@ fn raise_times(
     root: Option<&str>,
     paths: &[String],
     stamp: f64,
+    admit_bool: bool,
 ) {
     let mut all = object(variables.get(key));
     let mut task_times = object(all.get(task_id));
@@ -499,7 +554,7 @@ fn raise_times(
     for path in paths {
         let raised = times
             .get(path)
-            .and_then(Value::as_f64)
+            .and_then(|previous| number(previous, admit_bool))
             .map_or(stamp, |previous| previous.max(stamp));
         times.insert(path.clone(), Value::from(raised));
     }
@@ -520,29 +575,80 @@ fn object(value: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-/// A path collection: an array's strings or an object's keys.
-fn members(value: Option<&Value>) -> BTreeSet<String> {
+/// `mapping.setdefault(key, {})`, copied: `None` where the stored value is not a dict.
+fn stored_object(value: Option<&Value>) -> Option<Map<String, Value>> {
     match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_owned))
-            .collect(),
-        Some(Value::Object(map)) => map.keys().cloned().collect(),
-        _ => BTreeSet::new(),
+        None => Some(Map::new()),
+        Some(Value::Object(map)) => Some(map.clone()),
+        Some(_) => None,
     }
 }
 
-/// A stored path list's non-empty strings, first occurrence kept.
-fn path_list(value: Option<&Value>) -> Vec<String> {
-    let mut list = Vec::new();
-    if let Some(Value::Array(items)) = value {
-        for path in items.iter().filter_map(Value::as_str) {
-            if !path.is_empty() && !list.iter().any(|kept| kept == path) {
-                list.push(path.to_owned());
+/// A stored time as Python's `isinstance(value, (int, float))` reads it. `bool` subclasses
+/// `int`; `admit_bool` says whether the caller keeps that.
+fn number(value: &Value, admit_bool: bool) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::Bool(flag) if admit_bool => Some(f64::from(u8::from(*flag))),
+        _ => None,
+    }
+}
+
+/// The paths in `set(value or [])`: a string gives its characters, an array its strings and an
+/// object its keys. `None` where Python raises: a truthy scalar, or an array or object member.
+fn members(value: Option<&Value>) -> Option<BTreeSet<String>> {
+    match value {
+        None => Some(BTreeSet::new()),
+        Some(value) if !truthy(value) => Some(BTreeSet::new()),
+        Some(Value::Null | Value::Bool(_) | Value::Number(_)) => None,
+        Some(Value::String(text)) => Some(text.chars().map(String::from).collect()),
+        Some(Value::Object(map)) => Some(map.keys().cloned().collect()),
+        Some(Value::Array(items)) => {
+            let mut paths = BTreeSet::new();
+            for item in items {
+                match item {
+                    Value::String(path) => {
+                        paths.insert(path.clone());
+                    }
+                    Value::Array(_) | Value::Object(_) => return None,
+                    Value::Null | Value::Bool(_) | Value::Number(_) => {}
+                }
             }
+            Some(paths)
         }
     }
-    list
+}
+
+/// Python's truth value of a stored value.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// A stored path list as `str(file) for file in stored if file` reads it: non-empty strings,
+/// first occurrence kept, falsy members dropped. `None` for a truthy non-string, which Python
+/// rewrites as `str()` text; refusing keeps that attribution instead of imitating Python's
+/// repr (ruling 669b4ab5).
+fn stored_paths(items: &[Value]) -> Option<Vec<String>> {
+    let mut list: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            Value::String(path) if !path.is_empty() => {
+                if !list.contains(path) {
+                    list.push(path.clone());
+                }
+            }
+            item if truthy(item) => return None,
+            _ => {}
+        }
+    }
+    Some(list)
 }
 
 fn extended(mut list: Vec<String>, paths: &[String]) -> Value {

@@ -1,6 +1,6 @@
 name: developer
-version: "4.2.1"
-description: Implements and tests a task; the daemon hands its claim to independent review.
+version: "5.0.0"
+description: Implements and tests a task under its claim; an independent seat reviews it.
 tags:
 - gobby
 - seat
@@ -63,11 +63,12 @@ prompts:
     Run focused checks and required audits. Review and validation attestations come from
     an independent seat; a developer never records them for its own work.
 
-    The pipeline's claim_flow moves the claim transactionally to the reviewer when
-    implement evidence is complete. Send the reviewer the exact SHA, evidence and
-    worktree. When the candidate changes a file on project_policy.security_paths, send
-    them to the lead instead: security review runs first, and the lead forwards the SHA
-    to the reviewer after the security-auditor approves it. Wait durably. A rejected independent-review returns the claim to you.
+    Keep the claim while implement evidence is reviewed. Send the reviewer the exact SHA,
+    evidence and worktree. When the candidate changes a file on project_policy.security_paths,
+    send them to the lead instead: security review runs first, and the lead forwards the SHA
+    to the reviewer after the security-auditor approves it. Wait durably. After approval the
+    lead takes the claim with hand_off_task_claim, so leave your tree clean; a lead-side
+    rejection hands it back to you. A rejected independent-review leaves the claim with you.
     After rejection, record fresh stage evidence for the corrected candidate. Preserve
     old evidence; use supersedes_id for corrections. Never switch identities to approve work.
 
@@ -110,11 +111,12 @@ prompts:
     Run focused checks and required audits. Review and validation attestations come from
     an independent seat; a developer never records them for its own work.
 
-    The pipeline's claim_flow moves the claim transactionally to the reviewer when
-    implement evidence is complete. Send the reviewer the exact SHA, evidence and
-    worktree. When the candidate changes a file on project_policy.security_paths, send
-    them to the lead instead: security review runs first, and the lead forwards the SHA
-    to the reviewer after the security-auditor approves it. Wait durably. A rejected independent-review returns the claim to you.
+    Keep the claim while implement evidence is reviewed. Send the reviewer the exact SHA,
+    evidence and worktree. When the candidate changes a file on project_policy.security_paths,
+    send them to the lead instead: security review runs first, and the lead forwards the SHA
+    to the reviewer after the security-auditor approves it. Wait durably. After approval the
+    lead takes the claim with hand_off_task_claim, so leave your tree clean; a lead-side
+    rejection hands it back to you. A rejected independent-review leaves the claim with you.
     After rejection, record fresh stage evidence for the corrected candidate. Preserve
     old evidence; use supersedes_id for corrections. Never switch identities to approve work.
 
