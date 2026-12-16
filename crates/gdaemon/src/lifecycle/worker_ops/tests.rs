@@ -154,10 +154,19 @@ pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
 }
 
 fn rig_at(generation: u64, answers: impl IntoIterator<Item = Answer>) -> Rig {
+    rig_with_read_only_ops(generation, answers, &[])
+}
+
+fn rig_with_read_only_ops(
+    generation: u64,
+    answers: impl IntoIterator<Item = Answer>,
+    read_only_ops: &'static [&'static str],
+) -> Rig {
     let worker = FakeWorker::answering(answers);
     let (retire, retires) = mpsc::unbounded_channel();
     let session = WorkerSession::new(generation).expect("the generation is nonzero");
     let (driver, client) = ExchangeDriver::spawn(worker.clone(), session, retire.clone());
+    let client = client.with_test_read_only_ops(read_only_ops);
     let stop = StopFlag::new();
     let ops = WorkerOpClient::new(client, driver.generation(), stop.clone(), retire);
     Rig {
@@ -685,21 +694,13 @@ async fn an_unanswered_unadmitted_frame_retires_nothing_before_60_s() {
 
 const READ_ONLY_OP: &str = "probe.read_only";
 
-impl WorkerOpClient<FakeWorker> {
-    // Before the read-only class exists, exercise the current admitted behavior.
-    async fn invoke_read_only(
-        &self,
-        op: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> Result<Value, OpError> {
-        self.invoke(op, params, deadline).await
-    }
+fn read_only_rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
+    rig_with_read_only_ops(GENERATION, answers, &[READ_ONLY_OP])
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_only_deadline_keeps_the_link_until_the_reply() {
-    let mut rig = rig([Answer::Held(json!("late")), Answer::Reply(json!("next"))]);
+    let mut rig = read_only_rig([Answer::Held(json!("late")), Answer::Reply(json!("next"))]);
     let reply = rig
         .ops
         .invoke_read_only(READ_ONLY_OP, json!({"query": 1}), Instant::now() + NEAR)
@@ -732,7 +733,7 @@ async fn read_only_deadline_keeps_the_link_until_the_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn read_only_stall_retires_the_generation_at_60_s() {
-    let mut rig = rig([Answer::Wedged]);
+    let mut rig = read_only_rig([Answer::Wedged]);
     let dispatch = Instant::now();
     let reply = rig
         .ops
@@ -765,7 +766,7 @@ async fn read_only_stall_retires_the_generation_at_60_s() {
 
 #[tokio::test(start_paused = true)]
 async fn read_only_nonmember_is_refused_without_writing_a_frame() {
-    let mut rig = rig([Answer::Reply(json!("member"))]);
+    let mut rig = read_only_rig([Answer::Reply(json!("member"))]);
     let refused = rig
         .ops
         .invoke_read_only(PROBE_OP, json!({}), Instant::now() + FAR)
