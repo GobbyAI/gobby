@@ -7,7 +7,15 @@ use super::{
     },
     receipts,
 };
-use crate::{heartbeat::HeartbeatHost, state::NodeServices};
+#[cfg(test)]
+use crate::hook_spool::DrainClaim;
+use crate::{
+    heartbeat::HeartbeatHost,
+    hook_spool::{
+        self, SpoolIdentity, directory, hook_paths, prepare_drain, read_envelope, remove_if_present,
+    },
+    state::NodeServices,
+};
 use anyhow::{Context, Result, bail};
 use axum::{
     body::{Body, to_bytes},
@@ -17,19 +25,19 @@ use gobby_core::durable_file::FileLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
-    path::{Path, PathBuf},
+    fs, io,
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
 };
+#[cfg(test)]
+use std::{
+    fs::{File, OpenOptions},
+    os::fd::AsRawFd,
+    path::PathBuf,
+};
 
 const REPLAY: &str = "/api/nodes/hooks/replay";
-const MAX_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Receipts settle before any hub replay decision, including for live envelopes.
 pub async fn drain_once(node: &NodeServices, ledger: &Ledger) -> Result<()> {
@@ -103,85 +111,6 @@ pub fn register_jobs(host: &mut HeartbeatHost, node: Arc<NodeServices>) -> Resul
         async move { prune(&ledger).await }
     })?;
     Ok(())
-}
-
-fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
-    match fs::read_dir(path) {
-        Ok(entries) => Ok(Some(entries).into_iter().flatten()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None.into_iter().flatten()),
-        Err(error) => Err(error),
-    }
-}
-
-fn hook_paths(inbox: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for entry in directory(inbox)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext| ext == "json")
-        {
-            paths.push((entry.metadata()?.modified()?, entry.path()));
-        }
-    }
-    paths.sort();
-    Ok(paths.into_iter().map(|(_, path)| path).collect())
-}
-
-#[derive(Clone)]
-struct SpoolIdentity {
-    // Keep the inode alive so an atomic replacement cannot reuse its identity.
-    file: Arc<File>,
-    // A cancelled async pass must not let recovery steal a blocking worker's claim.
-    _drain_lock: Option<Arc<FileLock>>,
-}
-
-impl SpoolIdentity {
-    fn matches(&self, path: &Path) -> io::Result<bool> {
-        let original = self.file.metadata()?;
-        match fs::symlink_metadata(path) {
-            Ok(current) => Ok(current.is_file()
-                && current.dev() == original.dev()
-                && current.ino() == original.ino()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn is_current(&self, path: &Path) -> Result<bool> {
-        let identity = self.clone();
-        let path = path.to_owned();
-        Ok(tokio::task::spawn_blocking(move || identity.matches(&path)).await??)
-    }
-}
-
-fn read_envelope(path: &Path) -> Result<(Value, f64, SpoolIdentity)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_ENVELOPE_BYTES {
-        bail!("invalid spool file size/type");
-    }
-    let mut bytes = Vec::new();
-    (&file)
-        .take(MAX_ENVELOPE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ENVELOPE_BYTES {
-        bail!("spool envelope exceeds size limit");
-    }
-    let envelope = serde_json::from_slice(&bytes)?;
-    let age = SystemTime::now()
-        .duration_since(metadata.modified()?)
-        .unwrap_or_default()
-        .as_secs_f64();
-    Ok((
-        envelope,
-        age,
-        SpoolIdentity {
-            file: Arc::new(file),
-            _drain_lock: None,
-        },
-    ))
 }
 
 async fn drain_file(
@@ -379,212 +308,18 @@ async fn replay(
     .await?
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+/// The shared spool mechanics call this at each I/O boundary a test races.
+fn boundary(_path: &Path, _boundary: &'static str) {
+    #[cfg(test)]
+    tests::at_boundary(_path, _boundary);
 }
 
 async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
-    let path = path.to_owned();
-    let identity = identity.clone();
-    Ok(tokio::task::spawn_blocking(move || {
-        let Some(claim) = DrainClaim::take(&path, &identity)? else {
-            return Ok(false);
-        };
-        #[cfg(test)]
-        tests::at_boundary(&path, "unlink");
-        remove_if_present(&claim.path)?;
-        File::open(
-            claim
-                .path
-                .parent()
-                .ok_or_else(|| io::Error::other("claim has no parent"))?,
-        )?
-        .sync_all()?;
-        Ok::<_, io::Error>(true)
-    })
-    .await??)
+    hook_spool::unlink(path, identity, boundary).await
 }
 
 async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
-    let path = path.to_owned();
-    let identity = identity.clone();
-    tokio::task::spawn_blocking(move || {
-        let Some(claim) = DrainClaim::take(&path, &identity)? else {
-            return Ok(());
-        };
-        let directory = path
-            .parent()
-            .context("spool has no parent")?
-            .join("quarantine");
-        fs::create_dir_all(&directory)?;
-        let stem = format!(
-            "{}-{}",
-            path.file_stem().unwrap_or_default().to_string_lossy(),
-            uuid::Uuid::new_v4()
-        );
-        let meta = directory.join(format!("{stem}.meta.json"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&meta)?;
-        file.write_all(&serde_json::to_vec(&json!({"reason":reason}))?)?;
-        file.sync_all()?;
-        #[cfg(test)]
-        tests::at_boundary(&path, "quarantine");
-        fs::rename(&claim.path, directory.join(format!("{stem}.json")))?;
-        File::open(&directory)?.sync_all()?;
-        File::open(claim.path.parent().context("claim has no parent")?)?.sync_all()?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    Ok(())
-}
-
-const DRAIN_CLAIMS: &str = ".drain-claims";
-
-/// A private pathname that producers never replace. Drop retains unsent data.
-struct DrainClaim {
-    original: PathBuf,
-    path: PathBuf,
-}
-
-impl DrainClaim {
-    fn take(original: &Path, identity: &SpoolIdentity) -> io::Result<Option<Self>> {
-        let directory = original
-            .parent()
-            .ok_or_else(|| io::Error::other("spool has no parent"))?
-            .join(DRAIN_CLAIMS);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
-        let name = original
-            .file_name()
-            .ok_or_else(|| io::Error::other("spool has no filename"))?;
-        let path = directory.join(format!(
-            "{}.{}",
-            uuid::Uuid::new_v4(),
-            name.to_string_lossy()
-        ));
-        match fs::rename(original, &path) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let claim = Self {
-            original: original.to_owned(),
-            path,
-        };
-        File::open(&directory)?.sync_all()?;
-        File::open(
-            original
-                .parent()
-                .ok_or_else(|| io::Error::other("spool has no parent"))?,
-        )?
-        .sync_all()?;
-        // Open the renamed file, then compare both descriptors with fstat.
-        let claimed = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&claim.path)?;
-        let (captured, expected) = (claimed.metadata()?, identity.file.metadata()?);
-        if !captured.is_file()
-            || captured.dev() != expected.dev()
-            || captured.ino() != expected.ino()
-        {
-            claim.restore()?;
-            return Ok(None);
-        }
-        Ok(Some(claim))
-    }
-
-    fn restore(&self) -> io::Result<()> {
-        // link is an atomic no-replace publication. A newer producer wins.
-        match fs::hard_link(&self.path, &self.original) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (original, private) = (
-                    fs::symlink_metadata(&self.original)?,
-                    fs::symlink_metadata(&self.path)?,
-                );
-                if original.dev() != private.dev() || original.ino() != private.ino() {
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        File::open(
-            self.original
-                .parent()
-                .ok_or_else(|| io::Error::other("spool has no parent"))?,
-        )?
-        .sync_all()?;
-        fs::remove_file(&self.path)?;
-        File::open(
-            self.path
-                .parent()
-                .ok_or_else(|| io::Error::other("claim has no parent"))?,
-        )?
-        .sync_all()
-    }
-}
-
-impl Drop for DrainClaim {
-    fn drop(&mut self) {
-        if let Err(error) = self.restore() {
-            tracing::warn!(
-                target: "gobby.hooks",
-                "node hook drain retaining claim {}: {error}",
-                self.path.display()
-            );
-        }
-    }
-}
-
-fn prepare_drain(inbox: &Path) -> io::Result<Option<FileLock>> {
-    fs::create_dir_all(inbox)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(inbox.join(".drain.lock"))?;
-    // SAFETY: the owned descriptor remains open for the entire drain pass.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::WouldBlock {
-            Ok(None)
-        } else {
-            Err(error)
-        };
-    }
-    let lock = FileLock::from_locked(lock);
-    for entry in directory(&inbox.join(DRAIN_CLAIMS))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some((owner, original)) = name.to_str().and_then(|name| name.split_once('.')) else {
-            continue;
-        };
-        if uuid::Uuid::parse_str(owner).is_err() || !original.ends_with(".json") {
-            continue;
-        }
-        let claim = DrainClaim {
-            original: inbox.join(original),
-            path: entry.path(),
-        };
-        claim.restore()?;
-    }
-    Ok(Some(lock))
+    hook_spool::quarantine(path, reason, identity, boundary).await
 }
 
 #[cfg(test)]
