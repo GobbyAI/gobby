@@ -70,6 +70,7 @@ mod admission_wiring;
 mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
+mod ag4_checkouts_cleanup;
 
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
