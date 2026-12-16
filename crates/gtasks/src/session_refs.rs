@@ -200,6 +200,12 @@ pub async fn fetch_task_refs_by_session(
     task_refs_from_rows(session_ids, &rows)
 }
 
+/// RED stub for the session detail's closed-task count; it reads nothing.
+pub async fn closed_task_count(client: &impl GenericClient, session: Uuid) -> Result<i64, Error> {
+    let _ = (client, session);
+    Ok(-1)
+}
+
 /// Task IDs linked to the session, newest link first, for claimed-task context.
 ///
 /// Every link counts, whatever its action, so a task linked twice appears twice.
