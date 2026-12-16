@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::TimeDelta;
 use gobby_agents::turn::{
-    Cursor, TransitionReason, TurnEvidence, WaitKind, begin_turn, enter_wait,
+    Cursor, ResumedTool, TransitionReason, TurnEvidence, WaitKind, WaitResolution, begin_turn,
+    enter_wait, resolve_wait, resumed_work,
 };
 use gobby_core::json::Json;
 use gobby_sessions::mutate::StatusSink;
@@ -74,6 +75,338 @@ fn evidence(key: &str, seconds: u64) -> TurnEvidence {
 
 fn status_sink() -> StatusSink {
     Arc::new(|_| {})
+}
+
+#[tokio::test]
+async fn resolve_wait_protects_ambiguous_tokens_and_recomputes_the_remaining_wait() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    for (kind, token) in [(WaitKind::Approval, "approve"), (WaitKind::Input, "input")] {
+        enter_wait(
+            &pool,
+            session,
+            kind,
+            token,
+            evidence("turn", 11),
+            status_sink(),
+        )
+        .await?;
+    }
+
+    let ambiguous = resolve_wait(
+        &pool,
+        session,
+        "input",
+        WaitResolution::Ambiguous,
+        evidence("turn", 20),
+        status_sink(),
+    )
+    .await?;
+    assert!(
+        ambiguous.applied,
+        "ambiguous result must mark the exact wait as resolving"
+    );
+    assert_eq!(ambiguous.generation, 1);
+    assert_eq!(ambiguous.status.as_deref(), Some("awaiting_input"));
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "awaiting_input");
+    let payload = payload.expect("persisted turn lifecycle");
+    assert_eq!(
+        payload["turn_lifecycle"]["outstanding_wait_tokens"],
+        json!([
+            {"token": "approve", "kind": "approval", "state": "open", "request_id": "synthetic-request"},
+            {"token": "input", "kind": "input", "state": "resolving", "request_id": "synthetic-request"}
+        ])
+    );
+    let duplicate = resolve_wait(
+        &pool,
+        session,
+        "input",
+        WaitResolution::Ambiguous,
+        evidence("turn", 20),
+        status_sink(),
+    )
+    .await?;
+    assert!(!duplicate.applied);
+    assert_eq!(duplicate.reason, Some(TransitionReason::Duplicate));
+    assert_eq!(
+        stored_turn(&fixture, session).await?,
+        (status, Some(payload))
+    );
+
+    for (token, state, len) in [("input", "awaiting_approval", 1), ("approve", "active", 0)] {
+        let resumed = resolve_wait(
+            &pool,
+            session,
+            token,
+            WaitResolution::Resumed,
+            evidence("turn", 21),
+            status_sink(),
+        )
+        .await?;
+        assert!(resumed.applied);
+        let (status, payload) = stored_turn(&fixture, session).await?;
+        assert_eq!(status, state);
+        let payload = payload.expect("persisted turn lifecycle");
+        assert_eq!(
+            payload["turn_lifecycle"]["outstanding_wait_tokens"]
+                .as_array()
+                .unwrap()
+                .len(),
+            len
+        );
+    }
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_wait_ignores_unknown_tokens_and_stale_evidence_and_abandons_exact_waits()
+-> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Handoff,
+        "handoff-token",
+        evidence("turn", 11),
+        status_sink(),
+    )
+    .await?;
+    let before = stored_turn(&fixture, session).await?;
+    let mut stale_generation = evidence("turn", 20);
+    stale_generation.generation = Some(0);
+    for (token, event, reason) in [
+        ("missing", evidence("turn", 20), TransitionReason::Duplicate),
+        (
+            "handoff-token",
+            stale_generation,
+            TransitionReason::StaleGeneration,
+        ),
+        (
+            "handoff-token",
+            evidence("old", 20),
+            TransitionReason::StaleProviderTurn,
+        ),
+    ] {
+        let result = resolve_wait(
+            &pool,
+            session,
+            token,
+            WaitResolution::Abandoned,
+            event,
+            status_sink(),
+        )
+        .await?;
+        assert_eq!(result.reason, Some(reason));
+        assert!(!result.applied);
+        assert_eq!(stored_turn(&fixture, session).await?, before);
+    }
+
+    let abandoned = resolve_wait(
+        &pool,
+        session,
+        "handoff-token",
+        WaitResolution::Abandoned,
+        evidence("turn", 21),
+        status_sink(),
+    )
+    .await?;
+    assert!(abandoned.applied);
+    assert_eq!(abandoned.status.as_deref(), Some("idle"));
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "idle");
+    assert_eq!(
+        payload.unwrap()["turn_lifecycle"]["outstanding_wait_tokens"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_work_requires_current_evidence_or_all_waits_resolving() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("stored", 10), status_sink()).await?;
+    for (kind, token) in [(WaitKind::Approval, "approve"), (WaitKind::Input, "input")] {
+        enter_wait(
+            &pool,
+            session,
+            kind,
+            token,
+            evidence("stored", 11),
+            status_sink(),
+        )
+        .await?;
+    }
+    let before = stored_turn(&fixture, session).await?;
+    let refused =
+        resumed_work(&pool, session, evidence("new-key", 20), None, status_sink()).await?;
+    assert_eq!(refused.reason, Some(TransitionReason::StaleProviderTurn));
+    assert!(!refused.applied);
+    assert_eq!(stored_turn(&fixture, session).await?, before);
+
+    resolve_wait(
+        &pool,
+        session,
+        "approve",
+        WaitResolution::Ambiguous,
+        evidence("stored", 21),
+        status_sink(),
+    )
+    .await?;
+    let partially_resolving = stored_turn(&fixture, session).await?;
+    let refused =
+        resumed_work(&pool, session, evidence("new-key", 22), None, status_sink()).await?;
+    assert_eq!(refused.reason, Some(TransitionReason::StaleProviderTurn));
+    assert_eq!(stored_turn(&fixture, session).await?, partially_resolving);
+
+    resolve_wait(
+        &pool,
+        session,
+        "input",
+        WaitResolution::Ambiguous,
+        evidence("stored", 23),
+        status_sink(),
+    )
+    .await?;
+    let all_resolving = stored_turn(&fixture, session).await?;
+    let mut stale_generation = evidence("new-key", 24);
+    stale_generation.generation = Some(0);
+    let refused = resumed_work(&pool, session, stale_generation, None, status_sink()).await?;
+    assert_eq!(refused.reason, Some(TransitionReason::StaleGeneration));
+    assert_eq!(stored_turn(&fixture, session).await?, all_resolving);
+
+    let confirmed =
+        resumed_work(&pool, session, evidence("new-key", 25), None, status_sink()).await?;
+    assert!(confirmed.applied);
+    assert_eq!(confirmed.generation, 1);
+    assert!(!confirmed.queued_prompt_adopted);
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "active");
+    let payload = payload.expect("persisted turn lifecycle");
+    let lifecycle = &payload["turn_lifecycle"];
+    assert_eq!(lifecycle["outstanding_wait_tokens"], json!([]));
+    assert_eq!(lifecycle["provider_turn_key"], "stored");
+    assert_eq!(lifecycle["started_at"], wall_time(10).to_rfc3339());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_work_pairs_tools_by_request_and_counts_unkeyed_calls() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "ask",
+        evidence("turn", 11),
+        status_sink(),
+    )
+    .await?;
+    let t20 = wall_time(20).to_rfc3339();
+    let t21 = wall_time(21).to_rfc3339();
+    let t22 = wall_time(22).to_rfc3339();
+    let t23 = wall_time(23).to_rfc3339();
+    for (seconds, request, tool, expected) in [
+        (20, Some("tool"), ResumedTool::Start, json!([["tool", t20]])),
+        (21, Some("tool"), ResumedTool::Start, json!([["tool", t21]])),
+        (
+            22,
+            None,
+            ResumedTool::Start,
+            json!([["tool", t21], ["", t22]]),
+        ),
+        (
+            23,
+            None,
+            ResumedTool::Start,
+            json!([["tool", t21], ["", t22], ["", t23]]),
+        ),
+        (
+            24,
+            Some("tool"),
+            ResumedTool::Finish,
+            json!([["", t22], ["", t23]]),
+        ),
+        (25, None, ResumedTool::Finish, json!([["", t23]])),
+        (26, None, ResumedTool::Finish, json!([])),
+    ] {
+        let mut event = evidence("turn", seconds);
+        event.request_id = request.map(str::to_owned);
+        let result = resumed_work(&pool, session, event, Some(tool), status_sink()).await?;
+        assert!(
+            result.applied,
+            "the tool observation must update current work"
+        );
+        assert_eq!(result.generation, 1);
+        let (status, payload) = stored_turn(&fixture, session).await?;
+        assert_eq!(status, "active");
+        let payload = payload.expect("persisted turn lifecycle");
+        let lifecycle = &payload["turn_lifecycle"];
+        assert_eq!(lifecycle["open_tools"], expected);
+        assert_eq!(lifecycle["outstanding_wait_tokens"], json!([]));
+    }
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_and_resume_roll_back_the_waits_when_status_write_fails() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "ask",
+        evidence("turn", 11),
+        status_sink(),
+    )
+    .await?;
+    let before = stored_turn(&fixture, session).await?;
+    fixture
+        .client
+        .batch_execute(
+            "ALTER TABLE sessions ADD CONSTRAINT turn_test_no_resume CHECK (status <> 'active')",
+        )
+        .await?;
+    let resolved = resolve_wait(
+        &pool,
+        session,
+        "ask",
+        WaitResolution::Resumed,
+        evidence("turn", 20),
+        status_sink(),
+    )
+    .await;
+    assert!(
+        resolved.is_err(),
+        "the failed resolve status write must reach the caller"
+    );
+    assert_eq!(stored_turn(&fixture, session).await?, before);
+    let resumed = resumed_work(&pool, session, evidence("turn", 21), None, status_sink()).await;
+    assert!(
+        resumed.is_err(),
+        "the failed resume status write must reach the caller"
+    );
+    assert_eq!(stored_turn(&fixture, session).await?, before);
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
