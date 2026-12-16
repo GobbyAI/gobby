@@ -10,6 +10,7 @@ use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
+use gobby_ai::llm::TextGenerationService;
 use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -18,6 +19,8 @@ use gobby_runtime::secrets::SecretError;
 use tokio::sync::watch;
 
 use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
+
+mod generation_host;
 
 #[cfg(test)]
 #[path = "ai/generation_host/tests.rs"]
@@ -36,11 +39,12 @@ fn install_generation(
     pool: &Arc<Pool>,
     home: &Path,
 ) -> ServeConfigSource {
-    install_on_host(extensions, pool, home, Arc::new(DormantAiHost))
+    install_on_host(extensions, pool, home, |config| {
+        Arc::new(generation_host::GenerationHost::new(config))
+    })
 }
 
-/// Installs the shared AI state over `host`. The daemon passes the dormant host; secrets stay
-/// dormant whatever host is bound.
+/// Installs the shared AI state over a fixture host. Secrets stay dormant.
 #[cfg(test)]
 fn install_with(
     extensions: &mut Extensions,
@@ -48,17 +52,20 @@ fn install_with(
     home: &Path,
     host: Arc<dyn AiHost>,
 ) -> Arc<dyn ConfigEpochSource> {
-    Arc::new(install_on_host(extensions, pool, home, host))
+    Arc::new(install_on_host(extensions, pool, home, |_| host))
 }
 
 fn install_on_host(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
     home: &Path,
-    host: Arc<dyn AiHost>,
+    host: impl FnOnce(generation_host::SnapshotReceiver) -> Arc<dyn AiHost>,
 ) -> ServeConfigSource {
     let (snapshots, config) = watch::channel(None);
-    extensions.insert(AiState::new(config, Arc::new(DormantAiHost), host));
+    let host = host(config.clone());
+    let state = AiState::new(config, Arc::new(DormantAiHost), host);
+    extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
+    extensions.insert(state);
     ServeConfigSource {
         active: ActiveConfigSource {
             pool: Arc::clone(pool),
