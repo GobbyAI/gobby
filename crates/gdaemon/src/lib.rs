@@ -48,6 +48,8 @@ pub mod pane_detection;
 pub mod periodic;
 mod retention;
 pub mod serve;
+#[cfg(unix)]
+pub mod session_terminals;
 pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod sessions_windows;
