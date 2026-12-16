@@ -52,6 +52,11 @@ pub const UNADMITTED_OPS: &[&str] = &["admit_managed_activation"];
 /// its deadline and retire the worker.
 pub const MIN_WRITE_BUDGET: Duration = Duration::from_millis(100);
 
+pub(crate) enum NoticeWakeOp {
+    Submit,
+    Poll,
+}
+
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
     client: ExchangeClient<C>,
@@ -110,6 +115,19 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
+        self.call(op, params, deadline, Admission::Admitted).await
+    }
+
+    pub(crate) async fn invoke_notice_wake(
+        &self,
+        op: NoticeWakeOp,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        let op = match op {
+            NoticeWakeOp::Submit => "submit_notice_wakes",
+            NoticeWakeOp::Poll => "poll_live_wakes",
+        };
         self.call(op, params, deadline, Admission::Admitted).await
     }
 

@@ -91,7 +91,7 @@ impl WorkerWake {
             use std::time::Duration;
             use tokio::time::Instant;
 
-            use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, OpError};
+            use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, NoticeWakeOp, OpError};
 
             const RPC_BUDGET: Duration = Duration::from_secs(1);
             const COMPLETION_BUDGET: Duration = Duration::from_secs(5);
@@ -103,24 +103,21 @@ impl WorkerWake {
                 .current()
                 .ok_or("wake_dispatch_unavailable")?;
             let start = Instant::now();
-            let submit_op = if self.notice {
-                "submit_notice_wakes"
+            let params = json!({"session_ids": recipients});
+            let deadline = start + RPC_BUDGET;
+            let submission = if self.notice {
+                client
+                    .invoke_notice_wake(NoticeWakeOp::Submit, params, deadline)
+                    .await
             } else {
-                "submit_live_wakes"
+                client.invoke("submit_live_wakes", params, deadline).await
             };
-            let result = client
-                .invoke(
-                    submit_op,
-                    json!({"session_ids": recipients}),
-                    start + RPC_BUDGET,
-                )
-                .await
-                .map_err(|error| match error {
-                    OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
-                        "wake_dispatch_unavailable"
-                    }
-                    _ => UNKNOWN,
-                })?;
+            let result = submission.map_err(|error| match error {
+                OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
+                    "wake_dispatch_unavailable"
+                }
+                _ => UNKNOWN,
+            })?;
             let job_id =
                 match serde_json::from_value::<WakeSubmission>(result).map_err(|_| UNKNOWN)? {
                     WakeSubmission::Submitted { job_id } => job_id,
@@ -142,14 +139,18 @@ impl WorkerWake {
                 if deadline.saturating_duration_since(now) < MIN_WRITE_BUDGET {
                     return Err("wake_completion_pending");
                 }
-                let reply = client
-                    .invoke(
-                        "poll_live_wakes",
-                        json!({"job_id": job_id}),
-                        (now + RPC_BUDGET).min(deadline),
-                    )
-                    .await
-                    .map_err(|_| UNKNOWN)?;
+                let params = json!({"job_id": job_id});
+                let poll_deadline = (now + RPC_BUDGET).min(deadline);
+                let reply = if self.notice {
+                    client
+                        .invoke_notice_wake(NoticeWakeOp::Poll, params, poll_deadline)
+                        .await
+                } else {
+                    client
+                        .invoke("poll_live_wakes", params, poll_deadline)
+                        .await
+                }
+                .map_err(|_| UNKNOWN)?;
                 match serde_json::from_value::<WakePoll>(reply).map_err(|_| UNKNOWN)? {
                     WakePoll::Pending => {
                         tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline)).await;

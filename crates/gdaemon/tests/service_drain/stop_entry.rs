@@ -109,6 +109,48 @@ fn post(drain: &Drain, path: &str) -> Result<(), String> {
     }
 }
 
+#[test]
+fn healthy_rust_daemon_delivers_back_through_the_native_mailbox() {
+    let Some(_url) = test_hub() else { return };
+    let spec = case("native-back-notice", listener(), &[], json!({}));
+    let drain = start(&spec).expect("start");
+    let mut failures = Vec::new();
+    match drain.wait_served() {
+        Err(failure) => failures.push(failure),
+        Ok(()) => match connect_readwrite_without_grant(&drain.database_url) {
+            Err(error) => failures.push(format!("connect to the run database: {error:#}")),
+            Ok(mut client) => {
+                let delivered = wait_until(Duration::from_secs(10), || {
+                    let seen = drain.frames().iter().any(|frame| {
+                        frame["op"] == "submit_notice_wakes" || frame["op"] == "restart_notice"
+                    });
+                    seen && client
+                        .query_one(
+                            "SELECT count(*) FROM inter_session_messages
+                         WHERE message_type = 'daemon_notice' AND content LIKE 'DAEMON BACK:%'",
+                            &[],
+                        )
+                        .is_ok_and(|row| row.get::<_, i64>(0) == 1)
+                });
+                if !delivered {
+                    failures.push("exactly one BACK reaches the listener's mailbox".into());
+                }
+                let frames = drain.frames();
+                if !frames
+                    .iter()
+                    .any(|frame| frame["op"] == "submit_notice_wakes")
+                    || frames.iter().any(|frame| frame["op"] == "restart_notice")
+                {
+                    failures
+                        .push("BACK uses native mailbox delivery and the notice wake op".into());
+                }
+            }
+        },
+    }
+    failures.extend(drain.teardown());
+    assert_eq!(failures, NONE);
+}
+
 /// A `restart_notice` op is held in its send when an HTTP stop commits. The op gives its frame up
 /// on SIGTERM, its caller gets that reply, and the shutdown is entered within one second. A restart
 /// cannot commit here: its start proof waits for the frame the notice holds.
