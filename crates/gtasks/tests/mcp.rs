@@ -11,6 +11,9 @@
 //! (`B0-READ/evidence/compact_oracle.py`). Server descriptions have no recorded oracle and
 //! cite their Python declarations.
 
+#[path = "mcp/closure.rs"]
+mod closure;
+
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -29,6 +30,26 @@ pub struct CloseEnvelope<'a> {
     pub project_path: Option<&'a Path>,
     pub superseded_by: Option<&'a str>,
     pub expected_closure_revision: Option<&'a str>,
+}
+
+/// Read foreign-owned dirt in a validated checkout for the supplied task paths.
+pub trait ForeignClosePaths: Send + Sync {
+    fn foreign_dirty<'a>(
+        &'a self,
+        owner: &'a str,
+        project: &'a str,
+        checkout: &'a Path,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Option<BTreeSet<String>>>;
+}
+
+/// Capture the candidate's close inputs with the daemon's ownership read seam.
+pub async fn prepare_close_envelope_with_ownership(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    _ownership: &dyn ForeignClosePaths,
+) -> Result<PreparedClosure, CloseRefusal> {
+    prepare_close_envelope(pool, envelope).await
 }
 
 /// Capture the effective inputs of a close without mutating the task.

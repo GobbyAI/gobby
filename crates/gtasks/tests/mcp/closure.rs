@@ -1,0 +1,324 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::ensure;
+use gobby_core::route_family::BoxFut;
+use gobby_tasks::close::envelope::{
+    CloseEnvelope, ForeignClosePaths, prepare_close_envelope_with_ownership,
+};
+use gobby_tasks::mcp::close_candidate_fragments;
+
+use super::*;
+
+async fn call_close_tool(
+    registry: &ToolRegistry,
+    name: &str,
+    caller: &str,
+    args: Value,
+) -> Result<Value> {
+    let context = ToolContext {
+        session_id: Some(caller.into()),
+        project_id: Some(LINK_PROJECT.into()),
+        machine_id: Some(MACHINE.into()),
+        caller: Some(ToolCaller::Session {
+            session_id: caller.into(),
+            project_id: LINK_PROJECT.into(),
+            user_id: None,
+        }),
+        ..Default::default()
+    };
+    Ok(registry.call(TASKS, name, context, args).await?)
+}
+
+#[test]
+fn close_descriptors_are_dormant_and_match_python() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let pool = pool(&url)?;
+        let mut production = read_fragments(Arc::clone(&pool));
+        production.extend(write_fragments(Arc::clone(&pool)));
+        let active = registry(production)?;
+        let candidate = registry(close_candidate_fragments(pool))?;
+        let names = ["close_task", "repair_closed_candidate", "record_attestation"];
+        assert_eq!(super::names(&candidate, TASKS), names);
+        let listing = recorded_listing(TASKS);
+        for (name, recording) in names.into_iter().zip([
+            include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_close_task.json"),
+            include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_repair_closed_candidate.json"),
+            include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_record_attestation.json"),
+        ]) {
+            assert!(active.tool(TASKS, name).is_none());
+            let definition = candidate.tool(TASKS, name).expect(name);
+            let expected = &structured(recording)["tool"];
+            assert_eq!(definition.description(), expected["description"]);
+            assert_eq!(definition.input_schema(), &expected["inputSchema"]);
+            assert!(!definition.read_only());
+            let listed = listing.iter().find(|entry| entry["name"] == name).expect(name);
+            assert_eq!(definition.brief().map(Value::from), Some(listed["brief"].clone()));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn record_attestation_requires_a_writer_and_appends_one_correction() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client.execute(
+            "UPDATE sessions SET agent_depth = 1 WHERE id = $1::text::uuid",
+            &[&LINK_OWNER],
+        ).await?;
+        client.execute(
+            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+             WHERE name = 'claim-link-fixture'",
+            &[&json!({"task_attestation_writes": ["*"]})],
+        ).await?;
+        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        let submission = json!({
+            "task_id": LINK_TASK, "kind": "fixture-proof", "result": "verified",
+            "summary": "First proof", "idempotency_key": "fixture-first-proof"
+        });
+        let tool = "record_attestation";
+        let denied = call_close_tool(&registry, tool, LINK_OWNER, submission.clone()).await?;
+        assert_eq!(denied["error"], "attestation author requires an enabled installed definition");
+        let first = call_close_tool(&registry, tool, LINK_CALLER, submission.clone()).await?;
+        assert_eq!(first["created"], true, "{first}");
+        assert_eq!(first["record"]["sequence"], 1);
+        let replay = call_close_tool(&registry, tool, LINK_CALLER, submission).await?;
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["record"], first["record"]);
+        let correction = json!({
+            "task_id": LINK_TASK, "kind": "fixture-proof", "result": "verified",
+            "summary": "Corrected proof", "supersedes_id": first["record"]["id"]
+        });
+        let corrected = call_close_tool(&registry, tool, LINK_CALLER, correction.clone()).await?;
+        assert_eq!(corrected["record"]["sequence"], 2, "{corrected}");
+        assert_eq!(corrected["record"]["supersedes_id"], first["record"]["id"]);
+        let repeated = call_close_tool(&registry, tool, LINK_CALLER, correction).await?;
+        assert_eq!(repeated["error"], "attestation was already superseded");
+        Ok(())
+    })
+}
+
+#[test]
+fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client.execute(
+            "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+            &[&LINK_CALLER, &LINK_TASK],
+        ).await?;
+        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        let preview = call_close_tool(
+            &registry, "close_task", LINK_CALLER, json!({"task_id": "#1", "preview": true}),
+        ).await?;
+        assert_eq!(preview["preview"], true, "{preview}");
+        assert_eq!(preview["can_close"], true, "{preview}");
+        let revision = preview["snapshot_revision"].as_str().expect("close snapshot revision");
+        client.execute(
+            "UPDATE tasks SET title = 'Changed after preview', updated_at = clock_timestamp()
+             WHERE id = $1::text::uuid",
+            &[&LINK_TASK],
+        ).await?;
+        let stale = call_close_tool(
+            &registry, "close_task", LINK_CALLER,
+            json!({"task_id": LINK_TASK, "expected_closure_revision": revision}),
+        ).await?;
+        assert_eq!(stale["error"], "close_state_changed", "{stale}");
+        let open: bool = client.query_one(
+            "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid", &[&LINK_TASK],
+        ).await?.get(0);
+        assert!(open);
+        Ok(())
+    })
+}
+
+struct CloseCheckout(PathBuf);
+
+impl CloseCheckout {
+    fn create() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("gobby-close-mcp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let mut checkout = Self(root);
+        checkout.0 = checkout.0.canonicalize()?;
+        checkout.git(&["init", "--initial-branch=trunk"])?;
+        Ok(checkout)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new("/usr/bin/git")
+            .current_dir(&self.0)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()?;
+        ensure!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+    }
+}
+
+impl Drop for CloseCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Result<()> {
+    with_database_url(async |url, client| {
+        const PROJECT: &str = "c0540c27-cee3-5dc4-81a7-7d003895948f";
+        const REVIEW: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b8c11";
+        const TASK: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b8a11";
+        let checkout = CloseCheckout::create()?;
+        checkout.git(&["commit", "--allow-empty", "-m", "base"])?;
+        let base = checkout.git(&["rev-parse", "HEAD"])?;
+        checkout.git(&["commit", "--allow-empty", "-m", "reviewed candidate"])?;
+        let candidate = checkout.git(&["rev-parse", "HEAD"])?;
+        let linked = &candidate[..12];
+        seed_guarded_links(&client).await?;
+        let archive = include_str!("../../../../tests/contracts/v3/seeds/tasks_mcp_repair_closed_candidate_preview.sql")
+            .replace(PROJECT, LINK_PROJECT)
+            .replace("'active', 2, FALSE", "'active', 3, FALSE")
+            .replace(
+                "(SELECT machine_id FROM sessions WHERE external_id = 'tasks_mcp_repair_closed_candidate_preview/worker')",
+                &format!("'{MACHINE}'"),
+            )
+            .replace("370f771a3f7ab6bab858639c83ba753c408b9a05", &base)
+            .replace("427e27558468e475b080b5455c10a46e38c1733b", &candidate)
+            .replace("427e27558468", linked)
+            .replace("0, 1, '1'", "0, 3, '3'");
+        client.batch_execute(&archive).await?;
+        client.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().unwrap()],
+        ).await?;
+        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        let tool = "repair_closed_candidate";
+        let mut args = json!({
+            "task_id": TASK, "review_id": REVIEW, "expected_closed_commit_sha": base,
+            "reason": "Restore the exact candidate of the archived review"
+        });
+        let preview = call_close_tool(&registry, tool, LINK_CALLER, args.clone()).await?;
+        assert_eq!(preview["applied"], false, "{preview}");
+        assert_eq!(preview["candidate_commit_sha"], candidate);
+        assert_eq!(preview["commit_shas"], json!([linked]));
+        let before: Value = client.query_one(
+            "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid", &[&TASK],
+        ).await?.get(0);
+        assert_eq!(before["closed_commit_sha"], base);
+
+        args["preview"] = json!(false);
+        let mut wrong = args.clone();
+        wrong["expected_closed_commit_sha"] = json!("changed marker");
+        let refused = call_close_tool(&registry, tool, LINK_CALLER, wrong).await?;
+        assert_eq!(refused["error"], "closed_candidate_repair_refused");
+        assert_eq!(refused["message"], "The closed marker changed; inspect canonical state before retrying.");
+        client.execute(
+            "UPDATE task_close_review_history SET caller_session_id = $2::text::uuid
+             WHERE id = $1::text::uuid",
+            &[&REVIEW, &LINK_CALLER],
+        ).await?;
+        let refused = call_close_tool(&registry, tool, LINK_CALLER, args.clone()).await?;
+        assert_eq!(refused["error"], "closed_candidate_repair_refused");
+        assert_eq!(refused["message"], "The review does not prove this original closed state.");
+        client.execute(
+            "UPDATE task_close_review_history
+             SET caller_session_id = (SELECT closed_in_session_id FROM tasks WHERE id = $2::text::uuid)
+             WHERE id = $1::text::uuid",
+            &[&REVIEW, &TASK],
+        ).await?;
+        let applied = call_close_tool(&registry, tool, LINK_CALLER, args).await?;
+        assert_eq!(applied["applied"], true, "{applied}");
+        let after: Value = client.query_one(
+            "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid", &[&TASK],
+        ).await?.get(0);
+        let mut expected = before;
+        expected["closed_commit_sha"] = json!(candidate);
+        assert_eq!(after, expected);
+        let audit = client.query(
+            "SELECT reason, from_state, to_state FROM task_lifecycle_events WHERE task_id = $1::text::uuid",
+            &[&TASK],
+        ).await?;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].get::<_, String>("from_state"), "closed");
+        assert_eq!(audit[0].get::<_, String>("to_state"), "closed");
+        assert!(audit[0].get::<_, String>("reason").contains(REVIEW));
+        Ok(())
+    })
+}
+
+struct ForeignPathsFixture;
+
+impl ForeignClosePaths for ForeignPathsFixture {
+    fn foreign_dirty<'a>(
+        &'a self,
+        owner: &'a str,
+        project: &'a str,
+        checkout: &'a Path,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Option<BTreeSet<String>>> {
+        Box::pin(async move {
+            assert_eq!(owner, LINK_OWNER);
+            assert_eq!(project, LINK_PROJECT);
+            assert!(checkout.is_absolute());
+            assert_eq!(paths, &BTreeSet::from(["foreign.txt".into()]));
+            Some(paths.clone())
+        })
+    }
+}
+
+#[test]
+fn close_attribution_excludes_foreign_dirt_but_preserves_the_owners_edit() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        let checkout = CloseCheckout::create()?;
+        for path in ["foreign.txt", "mine.txt"] {
+            fs::write(checkout.0.join(path), "base\n")?;
+        }
+        checkout.git(&["add", "foreign.txt", "mine.txt"])?;
+        checkout.git(&["commit", "-m", "base"])?;
+        for path in ["foreign.txt", "mine.txt"] {
+            fs::write(checkout.0.join(path), "dirty\n")?;
+        }
+        let root = checkout.0.to_str().unwrap();
+        client.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &LINK_PROJECT, &root],
+        ).await?;
+        client.execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+            &[&LINK_OWNER, &json!({
+                "task_edited_files": { (LINK_TASK): ["foreign.txt", "mine.txt"] },
+                "task_edited_file_checkouts": { (LINK_TASK): { (root): ["foreign.txt", "mine.txt"] } },
+                "session_dirty_files": ["mine.txt"],
+                "session_dirty_file_checkouts": { (root): ["mine.txt"] }
+            })],
+        ).await?;
+        let request = CloseEnvelope {
+            task_id: LINK_TASK,
+            session_id: Some(LINK_CALLER),
+            machine_id: MACHINE,
+            reason: "done",
+            project_path: Some(&checkout.0),
+            commit_sha: None,
+            superseded_by: None,
+            expected_closure_revision: None,
+        };
+        let preview = prepare_close_envelope_with_ownership(
+            pool(&url)?.as_ref(), &request, &ForeignPathsFixture,
+        ).await?;
+        let facts = preview.snapshot.facts;
+        assert_eq!(facts["attribution_complete"], true);
+        assert_eq!(facts["dirty_checkouts"][root], json!(["mine.txt"]));
+        assert_eq!(facts["task_files_clean"], false);
+        Ok(())
+    })
+}

@@ -9,6 +9,7 @@
 //! Every handler returns the tool's bare result, as Python's internal registry hands it to both
 //! of its transports. The gateway shapes it for `/mcp`.
 
+mod closure;
 mod descriptors;
 mod evidence;
 mod isoformat;
@@ -259,6 +260,23 @@ pub fn observed_files_candidate_fragments(
     current_machine: String,
 ) -> Vec<Fragment> {
     vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// Dormant close and evidence writes for explicit candidate composition.
+pub fn close_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::TasksLifecycle, closure::lifecycle),
+        fragment(Slot::TasksAttestations, closure::attestations),
+    ]
 }
 
 /// Dormant task evidence reads for explicit composition.
