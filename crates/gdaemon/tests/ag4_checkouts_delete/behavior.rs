@@ -975,6 +975,54 @@ async fn local_worktree_is_deleting_until_held_removal_refuses() -> Result<()> {
 }
 
 #[tokio::test]
+async fn local_worktree_refusal_preserves_newer_deleting_reservation() -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Dirty, true);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let arguments = json!({"worktree_id": fixture.id});
+    let old_removal = fixture.mcp_delete(&arguments);
+    tokio::pin!(old_removal);
+    tokio::select! {
+        started = tokio::time::timeout(Duration::from_secs(10), effects.started.notified()) =>
+            started.context("local removal did not reach the paused effect")?,
+        result = &mut old_removal => anyhow::bail!("removal finished before the effect paused: {result}"),
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let writer = fixture.pool.get().await?;
+        let reactivated = writer
+            .execute(
+                "UPDATE worktrees SET status = 'active' WHERE id = $1 AND status = 'deleting'",
+                &[&fixture.id],
+            )
+            .await?;
+        assert_eq!(reactivated, 1, "the old reservation must exist");
+        let reserved = writer
+            .execute(
+                "UPDATE worktrees SET status = 'deleting', updated_at = now() \
+                 WHERE id = $1 AND status = 'active'",
+                &[&fixture.id],
+            )
+            .await?;
+        assert_eq!(reserved, 1, "the new reservation must replace the old one");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("worktree writer blocked while removal was paused")??;
+
+    effects.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), old_removal).await?;
+    assert_eq!(result["success"], false);
+    assert_eq!(result["uncommitted_changes"], true);
+    assert_eq!(
+        fixture.row_status().await?.as_deref(),
+        Some("deleting"),
+        "stale refusal restored the status of a newer reservation"
+    );
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_worktree_removal_preserves_references_after_reservation_changes() -> Result<()> {
     let effects = RemoteEffects::new(RemoveOutcome::Removed, true);
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
