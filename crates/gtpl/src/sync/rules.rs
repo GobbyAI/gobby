@@ -85,6 +85,7 @@ pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
             authoritative: true,
         },
         report,
+        |_| Vec::new(),
     )
     .await
 }
@@ -98,22 +99,32 @@ pub async fn sync_bundled_rules(pool: &Pool, scan: RuleScan<'_>) -> RuleSyncRepo
 pub async fn sync_bundled_rules_with_extractor(
     pool: &Pool,
     scan: RuleScan<'_>,
-    _extract: RegexExtractor,
+    extract: RegexExtractor,
 ) -> RuleSyncReport {
-    sync_scan(pool, scan, RuleSyncReport::default()).await
+    sync_scan(pool, scan, RuleSyncReport::default(), extract).await
 }
 
-async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, report: RuleSyncReport) -> RuleSyncReport {
+async fn sync_scan(
+    pool: &Pool,
+    scan: RuleScan<'_>,
+    report: RuleSyncReport,
+    extract: RegexExtractor,
+) -> RuleSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
-        .scope(sync_rules(pool, scan, report))
+        .scope(sync_rules(pool, scan, report, extract))
         .await
 }
 
-async fn sync_rules(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
+async fn sync_rules(
+    pool: &Pool,
+    scan: RuleScan<'_>,
+    mut report: RuleSyncReport,
+    extract: RegexExtractor,
+) -> RuleSyncReport {
     let mut on_disk = HashSet::new();
     for file in scan.files {
-        sync_file(pool, file, scan.tag, &mut report, &mut on_disk).await;
+        sync_file(pool, file, scan.tag, &mut report, &mut on_disk, extract).await;
     }
     if scan.authoritative
         && !scan.files.is_empty()
@@ -246,6 +257,7 @@ async fn sync_file(
     tag: &str,
     report: &mut RuleSyncReport,
     on_disk: &mut HashSet<(String, Option<String>)>,
+    extract: RegexExtractor,
 ) {
     let data = match yaml::decode(file.text) {
         Ok(data) => data,
@@ -337,7 +349,7 @@ async fn sync_file(
                 sync_tag: tag,
                 override_bundled: collision && requested_override,
             };
-            rule_store::publish(pool, rule)
+            rule_store::publish(pool, rule, extract)
                 .await
                 .map_err(PublishError::message)
         }
