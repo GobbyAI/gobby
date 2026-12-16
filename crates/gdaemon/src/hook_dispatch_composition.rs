@@ -84,12 +84,7 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         owners: DormantHookOwners<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        let _ = (
-            owners.processor,
-            owners.activity_pulse,
-            owners.native_bindings,
-        );
-        self.dispatch_with_activation(manager, delivery, owners.activation)
+        self.dispatch_inner(manager, delivery, Some(owners.activation), Some(owners))
     }
 
     #[cfg(test)]
@@ -99,7 +94,7 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(activation))
+        self.dispatch_inner(manager, delivery, Some(activation), None)
     }
 
     /// Restore transcript registrations for the dormant manager's processor.
@@ -123,7 +118,13 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, None)
+        self.dispatch_inner(
+            manager,
+            delivery,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn dispatch_inner<'a>(
@@ -131,6 +132,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
+        #[cfg(test)] owners: Option<DormantHookOwners<'a>>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -150,6 +152,15 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
+            #[cfg(test)]
+            let owner = match owners {
+                Some(owners) => owner
+                    .with_processor(owners.processor)
+                    .with_activity_pulse(owners.activity_pulse)
+                    .with_machine_ingress()
+                    .with_native_binding_reconciliation(owners.native_bindings),
+                None => owner,
+            };
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
             let sessions = CoordinatedPreparation {
                 coordinator: self.coordinator,
