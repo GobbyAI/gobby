@@ -26,6 +26,7 @@ pub struct ComposedPreparationOwner<'a> {
     sessions: HookPreparationOwner<'a>,
     remaining: &'a dyn PreparationOwner,
     receipt_inbox: Option<&'a Path>,
+    automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -34,6 +35,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             sessions,
             remaining,
             receipt_inbox: None,
+            automatic_terminal_repair: None,
         }
     }
 
@@ -49,7 +51,11 @@ impl<'a> ComposedPreparationOwner<'a> {
     }
 
     /// Supply the owner of automatic native terminal repair.
-    pub fn with_automatic_terminal_repair(self, _repair: &'a dyn AutomaticTerminalRepair) -> Self {
+    pub fn with_automatic_terminal_repair(
+        mut self,
+        repair: &'a dyn AutomaticTerminalRepair,
+    ) -> Self {
+        self.automatic_terminal_repair = Some(repair);
         self
     }
 }
@@ -114,6 +120,20 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
         self.remaining.reconcile(event)
+    }
+
+    fn repair_codex_seat<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        session: &'a BoundSession,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        let Some(repair) = self.automatic_terminal_repair else {
+            return self.remaining.repair_codex_seat(event, session);
+        };
+        Box::pin(async move {
+            self.sessions.repair_codex_seat(session, repair).await?;
+            Ok(None)
+        })
     }
 
     fn record_post_compact<'a>(
