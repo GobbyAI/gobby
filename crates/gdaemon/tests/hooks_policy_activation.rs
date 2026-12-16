@@ -11,10 +11,13 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::agent_workspaces::AgentWorkspaceBinding;
 use gobby_daemon::front_door::hook_runtime::policy::{
     PolicySeams, SessionActivation, adapter_execution, rule_pass,
 };
-use gobby_daemon::hook_preparation::SessionStartTranscriptActivation;
+use gobby_daemon::hook_preparation::{
+    SessionStartDefinitionActivation, SessionStartTranscriptActivation,
+};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
@@ -562,4 +565,91 @@ fn dormant_session_start_repairs_transcript_before_rules() -> Result<()> {
 #[test]
 fn dormant_session_start_leaves_foreign_project_transcript_unwritten() -> Result<()> {
     session_start_transcript_fixture(NODE_PROJECT, false)
+}
+
+#[test]
+fn dormant_session_start_persists_only_the_admitted_definition_binding() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let session_id = uuid(SESSION)?;
+    let project_id = uuid(PROJECT)?;
+    let definition_id = Uuid::new_v4();
+    let agent = "fixture-session-start-definition";
+    let definition = json!({
+        "provider": "inherit",
+        "surfaces": ["persona"],
+        "prompts": {"persona": "Fixture SessionStart persona."},
+    });
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET seq_num = 9 WHERE id = $1",
+        &[&session_id],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+         VALUES ($1, $2, true, $3, 'custom')",
+        &[&definition_id, &agent, &definition],
+    )?;
+    admin.execute(
+        "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[&json!(agent).to_string()],
+    )?;
+    let pass = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            activation: Arc::new(SessionStartDefinitionActivation::new(
+                Arc::clone(&hub.pool),
+                AgentWorkspaceBinding::new(hub.home.join("activation-workspaces")),
+                uuid(HUB)?,
+            )),
+            ..seams(&hub)
+        },
+    )
+    .hook;
+    let context = context(&hub, &Arc::new(Frames::default()), &Arc::default(), pass)?;
+    let port = adapter_execution(context);
+    let deliver = |project| -> Result<()> {
+        let input = hook(
+            &hub,
+            "SessionStart",
+            json!({"source": "startup", "project_id": project}),
+        );
+        run(
+            &port,
+            &Delivery::claude("session-start", EpochScope::Local, input).header(SESSION),
+        )?
+        .map_err(|error| anyhow!("the SessionStart delivery failed: {error:?}"))?;
+        Ok(())
+    };
+    let read_binding = |admin: &mut postgres::Client| -> Result<_> {
+        let row = admin.query_opt(
+            "SELECT definition_id, session_project_id, xmin::text
+             FROM session_agent_definition_bindings WHERE session_id = $1",
+            &[&session_id],
+        )?;
+        row.map(|row| {
+            Ok((
+                row.try_get::<_, Uuid>(0)?,
+                row.try_get::<_, Option<Uuid>>(1)?,
+                row.try_get::<_, String>(2)?,
+            ))
+        })
+        .transpose()
+    };
+
+    deliver(NODE_PROJECT)?;
+    assert_eq!(read_binding(&mut admin)?, None, "foreign project binding");
+
+    deliver(PROJECT)?;
+    let first = read_binding(&mut admin)?.expect("admitted SessionStart must write its binding");
+    assert_eq!((first.0, first.1), (definition_id, Some(project_id)));
+    deliver(PROJECT)?;
+    assert_eq!(
+        read_binding(&mut admin)?,
+        Some(first),
+        "same binding row version after replay"
+    );
+    Ok(())
 }

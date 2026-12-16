@@ -38,10 +38,32 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
+
+/// Dormant activation binding for verified local SessionStart definitions.
+pub struct SessionStartDefinitionActivation;
+
+impl SessionStartDefinitionActivation {
+    pub fn new(_pool: Arc<Pool>, _workspace: AgentWorkspaceBinding, _hub_machine: Uuid) -> Self {
+        Self
+    }
+}
+
+impl SessionActivation for SessionStartDefinitionActivation {
+    fn reconcile<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session_id: Uuid,
+        _project: Option<Uuid>,
+        _hook_scope: Option<EpochScope>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 /// Dormant activation binding for the SessionStart transcript recheck.
 pub struct SessionStartTranscriptActivation {
