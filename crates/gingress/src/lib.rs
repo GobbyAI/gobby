@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod project;
 pub mod project_checkouts;
 mod receipt_retirement;
+pub mod receipt_settlement;
 pub mod receipt_store;
 pub mod replay_decision;
 pub mod seams;

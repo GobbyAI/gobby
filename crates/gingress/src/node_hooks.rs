@@ -1,5 +1,5 @@
-//! The hub's answer to a node's hook replay question (`POST /api/nodes/hooks/replay`, Python
-//! `node_hooks.py:23-62,113-127`).
+//! The hub's answers to a node's hook replay question and receipt requests
+//! (`POST /api/nodes/hooks/replay` and `POST /api/nodes/receipts`, Python `node_hooks.py`).
 //!
 //! Dormant: no route family registers it until the flip, which also supplies the caller's
 //! machine from the API key the front door resolved and the hub's own machine. Both identity
@@ -13,6 +13,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::receipt_settlement::{acknowledge_node_receipt, release_node_receipt};
 use crate::replay_decision::{ReplayRequest, decide_replay};
 
 /// The largest request a node sends. Its drain (`nodes/hooks/drain.rs`) admits a spool file of
@@ -33,6 +34,11 @@ const FIELDS: [&str; 6] = [
     "processed",
     "live",
 ];
+/// A receipt request is four scalar fields, under 200 bytes from a node's sender
+/// (`nodes/hooks/receipts.rs`); 64 KiB allows any whitespace without letting a node's key make
+/// the hub buffer more.
+const MAX_RECEIPT_BODY_BYTES: usize = 64 * 1024;
+const RECEIPT_FIELDS: [&str; 4] = ["v", "op", "receipt_id", "delivery_generation"];
 
 /// Decide one replay request from `caller_machine`, the resolved key's machine (`None`
 /// without a resolved key), as `(status, JSON body)`.
@@ -70,14 +76,7 @@ pub async fn replay(
 
 /// Python's version check, then its strict `ReplayRequest`: no coercion and no extra field.
 fn parse(body: &Map<String, Value>) -> Result<ReplayRequest<'_>, &'static str> {
-    match body.get("v") {
-        Some(Value::Number(v)) if v.is_i64() || v.is_u64() => {
-            if v.as_u64() != Some(1) {
-                return Err("unsupported_version");
-            }
-        }
-        _ => return Err("invalid_body"),
-    }
+    version(body)?;
     if body.keys().any(|key| !FIELDS.contains(&key.as_str())) {
         return Err("invalid_body");
     }
@@ -112,13 +111,115 @@ fn parse(body: &Map<String, Value>) -> Result<ReplayRequest<'_>, &'static str> {
 
 /// Acknowledge or release one delivery receipt for `caller_machine` (`POST /api/nodes/receipts`,
 /// Python `node_hooks.py:33-38,65-108,130-134`), as `(status, JSON body)`.
+///
+/// Another machine's receipt, an absent one, and one the operation cannot move all get the
+/// operation's refusal body. A storage failure answers 500, as Python's raised error does.
 pub async fn receipts(
-    _pool: &Pool,
-    _hub_machine: Uuid,
-    _caller_machine: Option<Uuid>,
-    _body: Body,
+    pool: &Pool,
+    hub_machine: Uuid,
+    caller_machine: Option<Uuid>,
+    body: Body,
 ) -> (StatusCode, Value) {
-    (StatusCode::NOT_IMPLEMENTED, Value::Null)
+    let Some(machine) = caller_machine else {
+        return refusal(StatusCode::FORBIDDEN, "node_identity_required");
+    };
+    if machine == hub_machine {
+        return refusal(StatusCode::FORBIDDEN, "machine_is_local");
+    }
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_RECEIPT_BODY_BYTES)).await
+    else {
+        return invalid("invalid_body");
+    };
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&bytes) else {
+        return invalid("invalid_body");
+    };
+    let (acknowledge, receipt, generation) = match parse_receipt(&body) {
+        Ok(request) => request,
+        Err(detail) => return invalid(detail),
+    };
+    // The column is a 32-bit integer, so a larger generation names no receipt.
+    let generation = i32::try_from(generation).ok();
+    if acknowledge {
+        let carrying = match generation {
+            Some(generation) => acknowledge_node_receipt(pool, machine, receipt, generation).await,
+            None => Ok(None),
+        };
+        match carrying {
+            Ok(Some(ids)) => (
+                StatusCode::OK,
+                json!({"acknowledged": true, "carrying_envelope_ids": ids}),
+            ),
+            Ok(None) => (
+                StatusCode::OK,
+                json!({"acknowledged": false, "carrying_envelope_ids": []}),
+            ),
+            Err(error) => settlement_failed(error),
+        }
+    } else {
+        let released = match generation {
+            Some(generation) => release_node_receipt(pool, machine, receipt, generation).await,
+            None => Ok(false),
+        };
+        match released {
+            Ok(released) => (StatusCode::OK, json!({"released": released})),
+            Err(error) => settlement_failed(error),
+        }
+    }
+}
+
+/// Python's version check, then its strict `ReceiptRequest`: whether the operation is an
+/// acknowledgment, the receipt id and the delivery generation.
+fn parse_receipt(body: &Map<String, Value>) -> Result<(bool, Uuid, u64), &'static str> {
+    version(body)?;
+    if body
+        .keys()
+        .any(|key| !RECEIPT_FIELDS.contains(&key.as_str()))
+    {
+        return Err("invalid_body");
+    }
+    let acknowledge = match body.get("op") {
+        Some(Value::String(op)) if op == "ack" => true,
+        Some(Value::String(op)) if op == "release" => false,
+        _ => return Err("invalid_body"),
+    };
+    let receipt = body
+        .get("receipt_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or("invalid_body")?;
+    let generation = match body.get("delivery_generation") {
+        Some(Value::Number(generation)) => {
+            generation.as_u64().filter(|generation| *generation >= 1)
+        }
+        _ => None,
+    }
+    .ok_or("invalid_body")?;
+    Ok((acknowledge, receipt, generation))
+}
+
+/// Python's `_body` version gate: an integer other than 1 is unsupported; any other value, or
+/// none, is an invalid body.
+fn version(body: &Map<String, Value>) -> Result<(), &'static str> {
+    match body.get("v") {
+        Some(Value::Number(v)) if v.is_i64() || v.is_u64() => {
+            if v.as_u64() == Some(1) {
+                Ok(())
+            } else {
+                Err("unsupported_version")
+            }
+        }
+        _ => Err("invalid_body"),
+    }
+}
+
+/// Storage error text can carry row values, so the log line stays fixed.
+fn settlement_failed(_error: anyhow::Error) -> (StatusCode, Value) {
+    tracing::warn!("Could not settle a node delivery receipt");
+    refusal(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "receipt_settlement_failed",
+    )
 }
 
 fn refusal(status: StatusCode, detail: &str) -> (StatusCode, Value) {
