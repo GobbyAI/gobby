@@ -361,11 +361,13 @@ async fn clone_sync_owned(
         ))));
     }
     let conn = pool.get().await.map_err(DomainError::internal)?;
-    // One sync holds the row at a time. A mark older than the lease belongs to a sync that
-    // never finished, and is taken over; the old holder's finalization then matches nothing.
+    // One sync holds the row at a time: its mark is a lease that runs from the mark's time.
+    // Other writers (attribution, release) may touch the row meanwhile, so the lease is the
+    // mark time and no row version. A mark older than the lease belongs to a sync that never
+    // finished, and is taken over.
     let lease = conn
         .query_opt(
-            &format!("UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting' AND (status IS DISTINCT FROM 'syncing' OR updated_at < now() - interval '{SYNC_LEASE_SECONDS} seconds') RETURNING xmin::text"),
+            &format!("UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting' AND (status IS DISTINCT FROM 'syncing' OR updated_at < now() - interval '{SYNC_LEASE_SECONDS} seconds') RETURNING updated_at::text"),
             &[&id],
         )
         .await
@@ -391,17 +393,23 @@ async fn clone_sync_owned(
     })
     .await;
     let succeeded = matches!(&result, Ok(outcome) if outcome.success);
-    // Finalize only this sync's own mark: a deletion or a lease takeover since then wins.
-    const RESTORE: &str = "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing' AND xmin::text=$2";
+    // Finalize only while this sync's lease holds: a deletion since the mark wins, and past
+    // the lease another sync may hold the row. Git's timeouts end a sync well inside it.
+    let fence = format!(
+        "WHERE id=$1 AND status='syncing' AND $2::text::timestamptz > now() - interval '{SYNC_LEASE_SECONDS} seconds'"
+    );
+    let restore = format!("UPDATE clones SET status='active', updated_at=now() {fence}");
     let sql = if succeeded {
-        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1 AND status='syncing' AND xmin::text=$2"
+        format!(
+            "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() {fence}"
+        )
     } else {
-        RESTORE
+        restore.clone()
     };
-    if let Err(error) = finalize(&pool, sql, id, &lease).await {
+    if let Err(error) = finalize(&pool, &sql, id, &lease).await {
         // Python's `finally`: whatever failed, try once more to hand the row back. Should
         // that fail too, the lease lets the next sync take the row over.
-        let _ = finalize(&pool, RESTORE, id, &lease).await;
+        let _ = finalize(&pool, &restore, id, &lease).await;
         return Err(error);
     }
     let result = result?;
