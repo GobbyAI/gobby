@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_by_direction",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "direction": "inbound"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "body": {
+          "channel_name": "corpus-slack",
+          "content": "corpus list outbound"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/webhooks/corpus-slack",
+        "credential": "none",
+        "body": {
+          "type": "event_callback",
+          "event": {
+            "type": "message",
+            "user": "U0CORPUS0212",
+            "channel": "C0CORPUS0001",
+            "text": "corpus list inbound",
+            "ts": "1700000012.000500"
+          }
+        }
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/0/identity_id": "uuid_ordinal",
+    "/response/body/0/session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at"
+  ]
+}

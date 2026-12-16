@@ -14,16 +14,20 @@ use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
 };
+use gobby_core::route_family::RouteFamily;
+use gobby_memory::{MemoryFamily, mcp::descriptors::descriptors};
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_workflows::definitions::ToolScope;
+use gobby_workflows::event::SessionSource;
 use tokio::sync::{Notify, watch};
 
 use super::*;
-use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
+use crate::mcp::cancel::{CallEntry, EntryCall, Registry as CancelRegistry, Upstream};
 use crate::mcp::dispatch::ToolScopeEvaluation;
+use crate::mcp::in_process::memory::MemoryWriteFamily;
 use crate::mcp::in_process::{
-    DecisionsFamily, bind_native_dispatch, dispatch_memory_write, dispatch_tool_scope,
+    DecisionsFamily, bind_native_dispatch, dispatch, dispatch_memory_write, dispatch_tool_scope,
     memory_write_policy, shared_dispatch,
 };
 use crate::mcp::intercept::{self, Interception};
@@ -299,6 +303,7 @@ struct AgentScopePolicy {
     pending_scope: bool,
     relay_scope: ToolScopeEvaluation,
     classified_call: CanonicalCall,
+    rewrite: bool,
 }
 
 impl PreDispatch for AgentScopePolicy {
@@ -325,6 +330,13 @@ impl PreDispatch for AgentScopePolicy {
                     context.project_id.clone(),
                 ))
                 .map_err(|_| PolicyError::Refused)?;
+            if self.rewrite {
+                return Ok(PolicyOutcome::Rewrite {
+                    server: self.classified_call.server.clone(),
+                    tool: self.classified_call.tool.clone(),
+                    arguments: self.classified_call.arguments.clone(),
+                });
+            }
             Ok(PolicyOutcome::Allow)
         })
     }
@@ -909,6 +921,7 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::Restrict),
         classified_call: carrier_call("relay"),
+        rewrite: false,
     }))
     .await;
     assert_eq!(
@@ -959,6 +972,7 @@ async fn memory_write_policy_requires_a_live_supported_classification() {
             pending_scope: false,
             relay_scope,
             classified_call: carrier_call("relay"),
+            rewrite: false,
         }))
         .await;
         assert_eq!(
@@ -999,7 +1013,9 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
             ("tags".into(), json!(["fixture"])),
         ]),
     };
-    let (bound, tool_context) = bind_visible_global_fixture(&call).await;
+    let (bound, tool_context) = bind_visible_global_fixture(&call)
+        .await
+        .expect("bind exact write");
     let result = memory_write_policy(&tool_context, &call).map(|_| ());
     assert_eq!(result, Ok(()), "exact visible-global policy is accepted");
     assert!(matches!(
@@ -1040,6 +1056,495 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
 }
 
 #[tokio::test]
+async fn memory_registry_exposes_the_seven_canonical_write_descriptors() {
+    let registry = memory_registry(Arc::new(MemoryFamily::record_fixture()));
+    let names: Vec<_> = registry
+        .tools(MemoryWriteFamily::SERVER)
+        .map(|tool| tool.name())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "create_memory",
+            "update_memory",
+            "delete_memory",
+            "restore_memory",
+            "promote_memory_to_global",
+            "demote_memory_from_global",
+            "move_memory",
+        ],
+        "the dormant registry exposes the canonical Memory write inventory"
+    );
+    for descriptor in descriptors()
+        .into_iter()
+        .filter(|descriptor| MemoryFamily::is_write_tool(descriptor.name))
+    {
+        let tool = registry
+            .tool(MemoryWriteFamily::SERVER, descriptor.name)
+            .expect("registered write descriptor");
+        assert_eq!(tool.definition_hash(), descriptor.definition_hash());
+        assert_eq!(tool.input_schema(), &descriptor.input_schema);
+    }
+    let invalid = intercept::invoke(
+        &registry,
+        MemoryWriteFamily::SERVER,
+        "update_memory",
+        ToolContext::default(),
+        json!({"memory_id": 42}),
+        None,
+    )
+    .await;
+    assert!(matches!(invalid, intercept::Invoked::Refused(_)));
+}
+
+fn memory_registry(memory: Arc<MemoryFamily>) -> ToolRegistry {
+    ToolRegistry::new(vec![Box::new(MemoryWriteFamily::new(memory))])
+        .expect("construct the dormant Memory registry")
+}
+
+macro_rules! memory_recording {
+    ($name:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/v3/memory_mcp_",
+            $name,
+            ".json"
+        ))
+    };
+}
+
+macro_rules! memory_seed {
+    ($name:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/v3/seeds/memory_mcp_",
+            $name,
+            ".sql"
+        ))
+    };
+}
+
+fn recorded_memory_call(recording: &str) -> (CanonicalCall, Value) {
+    let fixture: Value = serde_json::from_str(recording).expect("recorded Python case");
+    let call = CanonicalCall {
+        server: MemoryWriteFamily::SERVER.into(),
+        tool: fixture["invocation"]["tool"].as_str().expect("tool").into(),
+        arguments: fixture["invocation"]["arguments"]
+            .as_object()
+            .expect("arguments")
+            .clone(),
+    };
+    (call, fixture["response"].clone())
+}
+
+async fn memory_gateway_store(hub: &Hub) -> (Arc<MemoryFamily>, Arc<Pool>) {
+    let project = PROJECT.parse::<Uuid>().expect("fixture project UUID");
+    hub.client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'memory-gateway')",
+            &[&project],
+        )
+        .await
+        .expect("caller project");
+    let pool = Arc::new(hub_pool(hub.url()));
+    let memory = Arc::new(MemoryFamily::record_fixture());
+    let family_context = context(Extensions::new(), None, Some(Arc::clone(&pool)));
+    RouteFamily::<()>::start(memory.as_ref(), &family_context)
+        .await
+        .expect("start the isolated Memory store");
+    (memory, pool)
+}
+
+async fn call_memory_entry(
+    memory: &Arc<MemoryFamily>,
+    call: CanonicalCall,
+    backend: Backend,
+    upstream: Arc<dyn Upstream>,
+) -> Value {
+    let policy = Arc::new(AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NoMatch,
+        classified_call: call.clone(),
+        rewrite: false,
+    });
+    let table = BackendTable::new(
+        [(ToolKey::new(&call.server, &call.tool), backend)],
+        Some(policy),
+    )
+    .expect("isolated Memory backend table");
+    let entry = CallEntry::new(
+        Arc::new(NativeTools::new(
+            memory_registry(Arc::clone(memory)),
+            table,
+            Arc::new(Verified(failing_pool())),
+        )),
+        Arc::new(CancelRegistry::new()),
+        upstream,
+    );
+    let inbound = admitted(&agent_bearer());
+    entry
+        .call(EntryCall {
+            inbound: &inbound,
+            scope: None,
+            call_id: None,
+            session_ref: SESSION,
+            project: Some(PROJECT),
+            call,
+        })
+        .await
+        .expect("gateway response")
+}
+
+async fn stored_memory(hub: &Hub, memory_id: &Value) -> Option<Value> {
+    let memory_id = memory_id
+        .as_str()
+        .expect("recorded memory ID")
+        .parse::<Uuid>()
+        .expect("recorded memory UUID");
+    hub.client
+        .query_opt(
+            "SELECT to_jsonb(memories) FROM memories WHERE id = $1",
+            &[&memory_id],
+        )
+        .await
+        .expect("read isolated memory row")
+        .map(|row| row.get(0))
+}
+
+#[tokio::test]
+async fn native_memory_gateway_replays_seven_recorded_write_tools() {
+    let hub = Hub::open().await.expect("isolated test hub");
+    let (memory, pool) = memory_gateway_store(&hub).await;
+    let (user, machine) = (Uuid::new_v4(), Uuid::new_v4());
+    let session = SESSION.parse::<Uuid>().expect("fixture session UUID");
+    let project = PROJECT.parse::<Uuid>().expect("fixture project UUID");
+    pool.transaction(None, async |tx| -> anyhow::Result<()> {
+        tx.execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'memory-gateway@example.test', 'Fixture', 'fixture')",
+            &[&user],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, 'memory-gateway', $2)",
+            &[&machine, &user],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+             VALUES ($1, 'memory-gateway', $2, $3, $4)",
+            &[
+                &session,
+                &machine,
+                &SessionSource::Claude.as_str(),
+                &project,
+            ],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect("seed the admitted session for create provenance");
+    // Create runs before importing the rows needed by the later recordings.
+    for (recording, seed) in [
+        (memory_recording!("create_memory_blank_rationale"), None),
+        (memory_recording!("create_memory_ok"), None),
+        (
+            memory_recording!("update_memory_ok"),
+            Some((
+                memory_seed!("update_memory_ok"),
+                "022fb328-aa03-5dcd-87e3-92ad7b370828",
+            )),
+        ),
+        (
+            memory_recording!("delete_memory_ok"),
+            Some((
+                memory_seed!("delete_memory_ok"),
+                "08f89d2a-9e0c-59af-bce7-adb8cf04f2e0",
+            )),
+        ),
+        (
+            memory_recording!("restore_memory_ok"),
+            Some((
+                memory_seed!("restore_memory_ok"),
+                "0f63619c-858f-5ad3-b6ae-363bf6a625ae",
+            )),
+        ),
+        (
+            memory_recording!("promote_memory_to_global_ok"),
+            Some((
+                memory_seed!("promote_memory_to_global_ok"),
+                "d65aec4a-09d8-5958-840d-e134805650e9",
+            )),
+        ),
+        (
+            memory_recording!("demote_memory_from_global_ok"),
+            Some((
+                memory_seed!("demote_memory_from_global_ok"),
+                "6a04c00a-e9d6-5916-889b-d9fad00351e6",
+            )),
+        ),
+        (memory_recording!("move_memory_absent"), None),
+    ] {
+        if let Some((seed, recorded_project)) = seed {
+            hub.client
+                .batch_execute(&seed.replace(recorded_project, PROJECT))
+                .await
+                .expect("seed a recorded Memory row under the admitted project");
+        }
+        let (call, expected) = recorded_memory_call(recording);
+        let actual = call_memory_entry(
+            &memory,
+            call.clone(),
+            Backend::Native,
+            Arc::new(UnusedUpstream),
+        )
+        .await;
+        let tool = call.tool.as_str();
+        if expected["success"] == false {
+            assert_eq!(actual, expected, "{tool}");
+            continue;
+        }
+        if let Some(recorded) = expected["result"].get("memory") {
+            let row = &actual["memory"];
+            for field in [
+                "is_global",
+                "rationale",
+                "source_task_id",
+                "created_by_agent",
+            ] {
+                if let Some(value) = recorded.get(field) {
+                    assert_eq!(row.get(field), Some(value), "{tool}: {field}");
+                }
+            }
+            assert_eq!(row["project_id"], PROJECT, "{tool}: admitted owner");
+            if tool != "create_memory" {
+                assert_eq!(row["id"], recorded["id"], "{tool}: Memory ID");
+            }
+        } else {
+            assert_eq!(actual, expected["result"], "{tool}");
+        }
+        let id = call
+            .arguments
+            .get("memory_id")
+            .unwrap_or(&actual["memory"]["id"]);
+        let row = stored_memory(&hub, id).await;
+        match tool {
+            "create_memory" => {
+                assert_eq!(
+                    actual["similar_existing"],
+                    expected["result"]["similar_existing"]
+                );
+                let row = row.expect("created row");
+                assert_eq!(row["source_session_id"], SESSION);
+                assert_eq!(row["content"], call.arguments["content"]);
+            }
+            "update_memory" => assert_eq!(row.expect("updated row")["tags"], json!(["synthetic"])),
+            "delete_memory" => assert!(row.is_none()),
+            "restore_memory" => assert_eq!(row.expect("restored row")["deleted_at"], Value::Null),
+            "promote_memory_to_global" => assert_eq!(row.expect("promoted row")["is_global"], true),
+            "demote_memory_from_global" => {
+                assert_eq!(row.expect("demoted row")["is_global"], false)
+            }
+            _ => unreachable!("the other recorded operations return a domain refusal"),
+        }
+    }
+}
+
+struct RecordedMemoryUpstream {
+    calls: Mutex<Vec<CanonicalCall>>,
+    result: Value,
+}
+
+impl Upstream for RecordedMemoryUpstream {
+    fn send<'a>(
+        &'a self,
+        _: &'a Parts,
+        _: &'a CallContext,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Value> {
+        self.calls
+            .lock()
+            .expect("upstream calls")
+            .push(call.clone());
+        Box::pin(async { self.result.clone() })
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_memory_write_uses_the_upstream_once_without_a_native_effect() {
+    let hub = Hub::open().await.expect("isolated test hub");
+    let (memory, _) = memory_gateway_store(&hub).await;
+    let (call, expected) = recorded_memory_call(memory_recording!("delete_memory_ok"));
+    hub.client
+        .batch_execute(
+            &memory_seed!("delete_memory_ok")
+                .replace("08f89d2a-9e0c-59af-bce7-adb8cf04f2e0", PROJECT),
+        )
+        .await
+        .expect("seed a live caller-owned Memory row");
+    let id = &call.arguments["memory_id"];
+    let before = stored_memory(&hub, id).await.expect("seeded row");
+    let upstream = Arc::new(RecordedMemoryUpstream {
+        calls: Mutex::new(Vec::new()),
+        result: expected.clone(),
+    });
+    let actual = call_memory_entry(&memory, call.clone(), Backend::Proxy, upstream.clone()).await;
+    assert_eq!(actual, expected);
+    assert_eq!(
+        upstream.calls.lock().expect("upstream calls").as_slice(),
+        std::slice::from_ref(&call)
+    );
+    assert_eq!(stored_memory(&hub, id).await, Some(before));
+}
+
+#[tokio::test]
+async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
+    let inbound = admitted(&agent_bearer());
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    let call = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(801))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    };
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NotEvaluated,
+        classified_call: call.clone(),
+        rewrite: false,
+    };
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        Err(PolicyError::Refused)
+    ));
+    assert_eq!(
+        policy.before(&context, &call).await,
+        Ok(PolicyOutcome::Allow)
+    );
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        Err(PolicyError::Refused)
+    ));
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+
+    let result = bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await;
+    assert_eq!(
+        result.map(|bound| bound.is_some()),
+        Err(PolicyError::Refused),
+        "an allowed native Memory write still needs a scope evaluation"
+    );
+    let pending = AgentScopePolicy {
+        pending_scope: true,
+        ..policy
+    };
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&pending)).await,
+        Err(PolicyError::Unavailable)
+    ));
+}
+
+#[tokio::test]
+async fn a_rewritten_memory_write_requires_its_own_scope() {
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let call_context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    let original = carrier_call("relay");
+    let canonical = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([("tags".into(), json!(["fixture"]))]),
+    };
+    let policy = Arc::new(AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NoMatch,
+        classified_call: canonical.clone(),
+        rewrite: true,
+    });
+    let table = BackendTable::new(
+        [(
+            ToolKey::new(&canonical.server, &canonical.tool),
+            Backend::Native,
+        )],
+        Some(policy.clone()),
+    )
+    .expect("the isolated Memory route");
+    let original = CanonicalCall {
+        arguments: Map::new(),
+        ..original
+    };
+    let rewritten =
+        intercept::policy_pass(&table, policy.as_ref(), &call_context, original.clone())
+            .await
+            .expect("policy rewrites to the native Memory route");
+    assert_eq!(rewritten, canonical);
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &call_context, &rewritten, None).await,
+        Err(PolicyError::Refused)
+    ));
+
+    let bound = bind_native_dispatch(&inbound, &call_context, &rewritten, Some(policy.as_ref()))
+        .await
+        .expect("evaluate the rewritten call")
+        .expect("bind the rewritten call");
+    let context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(expected_caller(&caller)),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    assert!(matches!(
+        memory_write_policy(&context, &rewritten),
+        Ok(gobby_memory::MemoryWritePolicy::Compiled)
+    ));
+    assert!(matches!(
+        memory_write_policy(&context, &original),
+        Err(PolicyError::Refused)
+    ));
+
+    let tools = Arc::new(NativeTools::new(
+        ToolRegistry::new(vec![]).expect("empty fixture registry"),
+        table,
+        Arc::new(Verified(failing_pool())),
+    ));
+    let try_nested = || {
+        dispatch(
+            Some(Arc::clone(&tools)),
+            None,
+            (&rewritten.server, &rewritten.tool),
+            rewritten.arguments.clone(),
+            context
+                .dispatch_authority
+                .as_ref()
+                .expect("fixture receipt"),
+        )
+    };
+    assert!(matches!(
+        try_nested().await,
+        Err(InProcessDispatchError::Unauthorized)
+    ));
+    drop(bound);
+    assert!(matches!(
+        memory_write_policy(&context, &rewritten),
+        Err(PolicyError::Refused)
+    ));
+    assert!(matches!(
+        try_nested().await,
+        Err(InProcessDispatchError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
 async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
     for (server, tool) in [
         ("gobby-memory", "create_memory"),
@@ -1052,18 +1557,29 @@ async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
             tool: tool.into(),
             arguments: Map::new(),
         };
-        let (_bound, context) = bind_visible_global_fixture(&call).await;
-        assert!(
-            matches!(
+        if server == "gobby-memory" {
+            assert!(
+                matches!(
+                    bind_visible_global_fixture(&call).await,
+                    Err(PolicyError::Refused)
+                ),
+                "{server}:{tool}"
+            );
+        } else {
+            let (_bound, context) = bind_visible_global_fixture(&call)
+                .await
+                .expect("bind unrelated call");
+            assert!(matches!(
                 memory_write_policy(&context, &call),
                 Err(PolicyError::Refused)
-            ),
-            "{server}:{tool}"
-        );
+            ));
+        }
     }
 }
 
-async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, ToolContext) {
+async fn bind_visible_global_fixture(
+    call: &CanonicalCall,
+) -> Result<(BoundDispatch, ToolContext), PolicyError> {
     let caller = agent_bearer();
     let inbound = admitted(&caller);
     let scope = scope_for(&inbound, &failing_pool()).await;
@@ -1077,14 +1593,14 @@ async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, To
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal),
         classified_call: call.clone(),
+        rewrite: false,
     };
     call_context
         .policy_not_after
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("set deadline once");
     let bound = bind_native_dispatch(&inbound, &call_context, call, Some(&policy))
-        .await
-        .expect("evaluate exact call")
+        .await?
         .expect("bind verified caller");
     let tool_context = ToolContext {
         session_id: Some(SESSION.into()),
@@ -1093,7 +1609,7 @@ async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, To
         dispatch_authority: Some(bound.authority().clone()),
         ..ToolContext::default()
     };
-    (bound, tool_context)
+    Ok((bound, tool_context))
 }
 
 #[tokio::test]
@@ -1144,6 +1660,7 @@ async fn the_memory_write_adapter_applies_the_bound_call_to_the_memory_family() 
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::Restrict),
         classified_call: call.clone(),
+        rewrite: false,
     };
     let bound = bind_native_dispatch(&inbound, &call_context, &call, Some(&policy))
         .await
@@ -1175,6 +1692,7 @@ async fn an_expired_tool_scope_evaluation_refuses_the_dispatch() {
         pending_scope: true,
         relay_scope: ToolScopeEvaluation::NotEvaluated,
         classified_call: carrier_call("relay"),
+        rewrite: false,
     }))
     .await;
     assert_eq!(

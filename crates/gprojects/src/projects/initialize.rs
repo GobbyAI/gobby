@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 use axum::http::request::Parts;
 use chrono::Utc;
+use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, Metadata, MetadataGuard, MetadataRefusal};
+use gobby_core::route_family::ProxiedCheck;
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -283,13 +285,56 @@ fn select_checkout(
     Ok((requested, directory, false))
 }
 
-pub(super) async fn selected_root(requested: String) -> Result<PathBuf, CheckoutMutationError> {
-    filesystem(move || {
-        let (requested, directory) = resolve_root(&requested)?;
-        let (root, _, _) = select_checkout(requested, directory)?;
-        Ok(root)
+pub(super) async fn check_proxied_marker(
+    requested: String,
+    root: String,
+    project: Uuid,
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    tokio::task::spawn_blocking(move || {
+        let same_root = requested == root;
+        let root = Path::new(&root);
+        // A successful init can select a marker above the requested directory.
+        let directory = if same_root {
+            open_checkout(root).ok()?
+        } else {
+            let (requested, directory) = resolve_root(&requested).ok()?;
+            let (selected, directory, _) = select_checkout(requested, directory).ok()?;
+            if selected != root {
+                return Some(Mismatch("/checkout/root_path".into()));
+            }
+            directory
+        };
+        let home = ReadOnlyFilesHome::hold_readable(root).ok()?;
+        let path = RelPath::new(".gobby/project.json").ok()?;
+        let file = home.open_read(&path).ok()?;
+        let len = file.len();
+        if len > super::MUTATION_BODY_LIMIT as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        home.read_range(&file, 0..len, &mut bytes).ok()?;
+        let current = home.open_read(&path).ok()?;
+        if current.identity() != file.identity()
+            || current.len() != len
+            || !checkout_is_current(root, &directory).ok()?
+        {
+            return None;
+        }
+        let id = serde_json::from_slice::<Metadata>(&bytes)
+            .ok()
+            .and_then(|marker| marker.get("id")?.as_str()?.parse::<Uuid>().ok());
+        Some(if id == Some(project) {
+            Verified
+        } else {
+            Mismatch("project marker ID".into())
+        })
     })
     .await
+    .ok()
+    .flatten()
+    .unwrap_or(Skipped)
 }
 
 struct MarkerBinding {

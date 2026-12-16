@@ -1,0 +1,1355 @@
+//! The hub's startup inbox drain, one pass, called directly while nothing registers it.
+//!
+//! Python runs this pass in `src/gobby/hooks/inbox.py:496-730` and classifies what is left in
+//! `:806-842`. The hub's machine comes from construction only. Hook envelopes reach a recorded
+//! [`ReplayDispatch`] and delivery receipts a recorded [`ReceiptAck`], so every row can count
+//! the calls that did not happen. The rows seed Python-shaped rows (D19) and skip when no test
+//! database URL is set.
+//!
+//! Native differences pinned here: a consumed receipt is not counted in `replayed` (Python
+//! adds one), and a session known on another machine, or one that leaves the hub after it
+//! matched, is retained before any dispatch.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use gobby_core::{
+    hook_ledger::Ledger,
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings, TransactionError},
+    recovery_step::DrainFields,
+    route_family::BoxFut,
+};
+use gobby_daemon::{
+    hook_inbox_drain::{
+        CheckedSession, DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
+    },
+    hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
+};
+use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const USER: &str = "00000000-0000-4000-8000-00000000f001";
+const HUB: &str = "00000000-0000-4000-8000-00000000f101";
+const FOREIGN: &str = "00000000-0000-4000-8000-00000000f102";
+const PROJECT: &str = "00000000-0000-4000-8000-00000000f201";
+/// An active session on the hub.
+const LOCAL: &str = "00000000-0000-4000-8000-00000000f301";
+/// A second active session on the hub.
+const LOCAL_TWO: &str = "00000000-0000-4000-8000-00000000f302";
+/// An active session on another machine.
+const AWAY: &str = "00000000-0000-4000-8000-00000000f303";
+/// An expired session on the hub.
+const ENDED: &str = "00000000-0000-4000-8000-00000000f304";
+/// A session id no row carries.
+const UNKNOWN: &str = "00000000-0000-4000-8000-00000000f3ff";
+/// A Grok session on the hub whose stored delivery carries `CARRIER`.
+const GROK: &str = "00000000-0000-4000-8000-00000000f305";
+/// A Grok session on the hub whose stored delivery cannot be decoded.
+const GROK_UNREADABLE: &str = "00000000-0000-4000-8000-00000000f306";
+/// A Grok session on the hub with no stored delivery.
+const GROK_EMPTY: &str = "00000000-0000-4000-8000-00000000f307";
+/// The residue envelope a stored Grok delivery carries.
+const CARRIER: &str = "n-1767225600000-grok-carrier";
+const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
+const CAPABILITY: &str = "hook-response.v1";
+/// Filenames at this timestamp predate the horizon: restart residue.
+const RESIDUE_MS: i64 = 1_767_225_600_000;
+const HORIZON_MS: i64 = RESIDUE_MS + 60_000;
+/// Filenames at this timestamp are at or after the horizon: live.
+const LIVE_MS: i64 = HORIZON_MS + 1;
+
+struct Hub {
+    pool: Arc<Pool>,
+    _client: postgres::Client,
+    _run: RunDatabase,
+}
+
+fn uuid(text: &str) -> Uuid {
+    Uuid::parse_str(text).expect("a fixture UUID")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+fn settings() -> PoolSettings {
+    PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-hook-inbox-drain-test".into(),
+        acquire_timeout: Duration::from_secs(5),
+    }
+}
+
+fn hub() -> Option<Hub> {
+    let run = crate::fixture_database::ready_database()?;
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let pool = Arc::new(Pool::build(run.url(), settings()).expect("a pool"));
+    let delivery = json!({
+        "envelope_id": CARRIER,
+        "components": [{"id": "synthetic-component", "text": "synthetic", "message_ids": []}],
+    })
+    .to_string();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+                 VALUES ('{USER}', 'inbox-drain@example.test', 'Synthetic', 'synthetic'); \
+             INSERT INTO machines (id, hostname, owner_user_id) VALUES \
+                 ('{HUB}', 'synthetic-hub', '{USER}'), \
+                 ('{FOREIGN}', 'synthetic-foreign', '{USER}'); \
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'inbox-drain-synthetic'); \
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, \
+                                   seq_num) VALUES \
+                 ('{LOCAL}', 'ext-local', '{HUB}', 'claude', '{PROJECT}', 'active', 1), \
+                 ('{LOCAL_TWO}', 'ext-local-two', '{HUB}', 'claude', '{PROJECT}', 'active', 2), \
+                 ('{AWAY}', 'ext-away', '{FOREIGN}', 'claude', '{PROJECT}', 'active', 3), \
+                 ('{ENDED}', 'ext-ended', '{HUB}', 'claude', '{PROJECT}', 'expired', 4), \
+                 ('{GROK}', 'ext-grok', '{HUB}', 'grok', '{PROJECT}', 'active', 5), \
+                 ('{GROK_UNREADABLE}', 'ext-grok-unreadable', '{HUB}', 'grok', '{PROJECT}', \
+                  'active', 6), \
+                 ('{GROK_EMPTY}', 'ext-grok-empty', '{HUB}', 'grok', '{PROJECT}', 'active', 7); \
+             INSERT INTO session_variables (session_id, variables) VALUES \
+                 ('{GROK}', jsonb_build_object('grok_pending_delivery', '{delivery}'::jsonb)), \
+                 ('{GROK_UNREADABLE}', \
+                  jsonb_build_object('grok_pending_delivery', 'synthetic-unreadable'));"
+        ))
+        .expect("seed the hub rows");
+    Some(Hub {
+        pool,
+        _client: client,
+        _run: run,
+    })
+}
+
+/// A capable hook envelope for `session`, enqueued before any turn start.
+fn hook(session: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "source": "claude",
+        "hook_type": "SessionStart",
+        "response_capability": CAPABILITY,
+        "headers": {"X-Gobby-Session-Id": session},
+        "enqueued_at": "2026-01-01T00:00:00+00:00",
+        "input_data": {"machine_id": HUB},
+    })
+}
+
+/// A capable Grok stop envelope for `session`.
+fn grok(session: &str) -> Value {
+    let mut envelope = hook(session);
+    envelope["source"] = json!("grok");
+    envelope["hook_type"] = json!("stop");
+    envelope
+}
+
+/// Sets a file's modification time `seconds` before now.
+fn age(path: &Path, seconds: u64) {
+    let time = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn receipt(original: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "kind": "delivery-receipt",
+        "receipt_id": RECEIPT,
+        "original_envelope_id": original,
+        "delivery_generation": 1,
+    })
+}
+
+fn residue_id(tag: &str) -> String {
+    format!("n-{RESIDUE_MS}-{tag}")
+}
+
+fn live_id(tag: &str) -> String {
+    format!("n-{LIVE_MS}-{tag}")
+}
+
+/// Answers each envelope from a script, `Settled` by default, and records every call.
+#[derive(Default)]
+struct Dispatches {
+    script: HashMap<String, DispatchOutcome>,
+    calls: Mutex<Vec<String>>,
+    /// Bytes written over the dispatched envelope's path during the dispatch.
+    replace_with: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl ReplayDispatch for Dispatches {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        _envelope: &'a Value,
+        _binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        self.calls.lock().unwrap().push(envelope_id.to_owned());
+        if let Some((path, bytes)) = &self.replace_with {
+            let staged = path.with_extension("replacement.tmp");
+            fs::write(&staged, bytes).unwrap();
+            fs::rename(staged, path).unwrap();
+        }
+        let outcome = self
+            .script
+            .get(envelope_id)
+            .copied()
+            .unwrap_or(DispatchOutcome::Settled);
+        Box::pin(async move { outcome })
+    }
+}
+
+type AckCall = (Uuid, Uuid, i32, String);
+
+struct Acks {
+    outcome: ReceiptAckOutcome,
+    calls: Mutex<Vec<AckCall>>,
+}
+
+impl Acks {
+    fn answering(outcome: ReceiptAckOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            calls: Mutex::default(),
+        })
+    }
+}
+
+impl ReceiptAck for Acks {
+    fn acknowledge<'a>(
+        &'a self,
+        hub_machine_id: Uuid,
+        receipt_id: Uuid,
+        delivery_generation: i32,
+        ack_envelope_id: &'a str,
+    ) -> BoxFut<'a, ReceiptAckOutcome> {
+        self.calls.lock().unwrap().push((
+            hub_machine_id,
+            receipt_id,
+            delivery_generation,
+            ack_envelope_id.to_owned(),
+        ));
+        let outcome = self.outcome.clone();
+        Box::pin(async move { outcome })
+    }
+}
+
+struct Inbox {
+    dir: tempfile::TempDir,
+}
+
+impl Inbox {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("an inbox"),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().to_owned()
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.dir.path().join(format!("{id}.json"))
+    }
+
+    fn put(&self, id: &str, envelope: &Value) -> PathBuf {
+        let path = self.file(id);
+        fs::write(&path, serde_json::to_vec(envelope).unwrap()).unwrap();
+        path
+    }
+
+    fn ledger(&self) -> Ledger {
+        Ledger::new(self.path())
+    }
+
+    /// Each quarantined envelope's recorded reason.
+    fn quarantined(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.dir.path().join("quarantine")) else {
+            return Vec::new();
+        };
+        let mut reasons: Vec<String> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.to_string_lossy().ends_with(".meta.json"))
+            .map(|path| {
+                let meta: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                meta["reason"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        reasons.sort();
+        reasons
+    }
+}
+
+fn inode(path: &Path) -> u64 {
+    fs::metadata(path).expect("the file is present").ino()
+}
+
+struct Pass {
+    fields: DrainFields,
+    dispatched: Vec<String>,
+    acks: Vec<AckCall>,
+}
+
+fn pass(
+    runtime: &tokio::runtime::Runtime,
+    pool: Arc<Pool>,
+    inbox: &Inbox,
+    dispatch: Dispatches,
+    acks: Arc<Acks>,
+) -> Pass {
+    let dispatch = Arc::new(dispatch);
+    let drain = HubInboxDrain::new(
+        pool,
+        uuid(HUB),
+        inbox.path(),
+        dispatch.clone(),
+        acks.clone(),
+    );
+    let fields = runtime
+        .block_on(drain.drain_once(HORIZON_MS))
+        .expect("the pass returns its fields");
+    let dispatched = dispatch.calls.lock().unwrap().clone();
+    let acks = acks.calls.lock().unwrap().clone();
+    Pass {
+        fields,
+        dispatched,
+        acks,
+    }
+}
+
+fn no_acks() -> Arc<Acks> {
+    Acks::answering(ReceiptAckOutcome::Failed)
+}
+
+fn fields(replayed: u64, residue: u64, live: u64, receipts: u64) -> DrainFields {
+    DrainFields {
+        replayed,
+        timed_out: false,
+        unresolved_run_ids: Vec::new(),
+        unresolved_session_ids: Vec::new(),
+        residue_hook_count: residue,
+        live_hook_count: live,
+        receipt_count: receipts,
+    }
+}
+
+fn processed(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> bool {
+    runtime
+        .block_on(inbox.ledger().is_processed(id))
+        .expect("read the ledger")
+}
+
+fn marker(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> Option<Value> {
+    runtime
+        .block_on(inbox.ledger().marker(id))
+        .expect("read the marker")
+}
+
+#[test]
+fn settled_residue_is_marked_processed_unlinked_and_counted() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("settled");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec![id.clone()]);
+    assert!(!path.exists(), "a settled envelope is unlinked");
+    assert!(processed(&runtime, &inbox, &id));
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+#[test]
+fn live_envelope_and_its_marker_stay_untouched_before_any_decision() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = live_id("live");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let before = inode(&path);
+    // A processed marker would make the decision unlink; the horizon must come first.
+    runtime
+        .block_on(
+            inbox
+                .ledger()
+                .mark_processed(&id, None, Some("SessionStart")),
+        )
+        .unwrap();
+    let marked = marker(&runtime, &inbox, &id);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(inode(&path), before, "the live file stays in place");
+    assert_eq!(
+        marker(&runtime, &inbox, &id),
+        marked,
+        "its marker is untouched"
+    );
+    assert!(pass.dispatched.is_empty());
+    assert_eq!(pass.fields, fields(0, 0, 1, 0));
+}
+
+#[test]
+fn processed_residue_is_unlinked_without_dispatch() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("processed");
+    let path = inbox.put(&id, &hook(LOCAL));
+    runtime
+        .block_on(
+            inbox
+                .ledger()
+                .mark_processed(&id, None, Some("SessionStart")),
+        )
+        .unwrap();
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(!path.exists());
+    assert!(pass.dispatched.is_empty());
+    assert_eq!(pass.fields, fields(0, 0, 0, 0));
+}
+
+/// The replay fence admits a session it finds on another machine, so the drain refuses it
+/// itself, before the seam and before any marker write.
+#[test]
+fn known_session_on_another_machine_is_retained_before_the_seam() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("away");
+    let path = inbox.put(&id, &hook(AWAY));
+    let before = inode(&path);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(
+        pass.dispatched.is_empty(),
+        "no dispatch for another machine's session"
+    );
+    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
+    assert_eq!(pass.fields, fields(0, 1, 0, 0));
+}
+
+/// Authorized absence is distinct from a foreign identity: the ordinary decisions apply.
+#[test]
+fn unknown_session_reaches_the_ordinary_dispatch() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("unknown");
+    let path = inbox.put(&id, &hook(UNKNOWN));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec![id.clone()]);
+    assert!(!path.exists());
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+/// A capable hook that names its session only through the terminal context, which the replay
+/// fence reads and the pending-delivery carrier lookup does not, so no read inside the replay
+/// decision waits on the session's row.
+fn hook_by_context(session: &str) -> Value {
+    let mut envelope = hook(session);
+    envelope["headers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("X-Gobby-Session-Id");
+    envelope["input_data"]["terminal_context"] = json!({"gobby_session_id": session});
+    envelope
+}
+
+/// A session that matched on the hub and then leaves it is refused by the drain's own
+/// admission recheck before the seam: the replay fence can still answer admissible. The move
+/// is held uncommitted until the pass waits on that session's row, then committed. A second
+/// hub session's envelope of the same shape, never moved, still dispatches.
+#[test]
+fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("moved");
+    let path = inbox.put(&id, &hook_by_context(LOCAL));
+    let control = residue_id("stays");
+    let control_path = inbox.put(&control, &hook_by_context(LOCAL_TWO));
+    let before = inode(&path);
+    let url = hub._run.url().to_owned();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (moving, moved) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            let mut holder = connect_readwrite_without_grant(&url).expect("connect the mover");
+            let mut watcher = connect_readwrite_without_grant(&url).expect("connect the watcher");
+            let mut transaction = holder.transaction().expect("begin");
+            transaction
+                .execute(
+                    "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                    &[&uuid(FOREIGN), &uuid(LOCAL)],
+                )
+                .expect("move the session off the hub");
+            moving.send(()).expect("the test waits for the move");
+            let mut waited = false;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                waited = watcher
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                           AND application_name = 'gobby-gdaemon-hook-inbox-drain-test'",
+                        &[],
+                    )
+                    .expect("read waiting statements")
+                    .get::<_, i64>(0)
+                    > 0;
+                // Each read is a round trip to the server, which paces the loop.
+                if waited {
+                    break;
+                }
+            }
+            transaction.commit().expect("commit the move");
+            waited
+        }
+    });
+    /// Stops the mover however the pass ends, a panic included.
+    struct Finished(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    moved.recv().expect("the move is held");
+    let finished = Finished(done);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    drop(finished);
+    let waited = holder.join().expect("the mover");
+    assert_eq!(
+        pass.dispatched,
+        vec![control],
+        "only the session that stayed is dispatched"
+    );
+    assert!(!control_path.exists(), "the settled control is unlinked");
+    assert!(waited, "the pass rechecked the session under its row lock");
+    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
+    assert_eq!(pass.fields, fields(1, 1, 0, 0));
+}
+
+/// Moves the bound session off the hub after the drain's recheck, then admits through the
+/// hook mutation fence with the binding it was handed, as the dispatch contract requires.
+struct MovesThenFences {
+    pool: Arc<Pool>,
+    bindings: Mutex<Vec<ReplayBinding>>,
+    effects: Mutex<Vec<String>>,
+}
+
+impl ReplayDispatch for MovesThenFences {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        _envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        Box::pin(async move {
+            self.bindings.lock().unwrap().push(binding);
+            let Some((session, scope)) = binding.mutation_scope() else {
+                return DispatchOutcome::Failed;
+            };
+            self.pool
+                .transaction::<_, TransactionError, _>(None, async |tx| {
+                    tx.execute(
+                        "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                        &[&uuid(FOREIGN), &session],
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .expect("move the session off the hub");
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&self.pool, &status, None, binding.hub_machine);
+            match rows
+                .backfill_terminal_context_in_scope(session, scope, None)
+                .await
+                .expect("the fence reads the session")
+            {
+                Some(_) => {
+                    self.effects.lock().unwrap().push(envelope_id.to_owned());
+                    DispatchOutcome::Settled
+                }
+                None => DispatchOutcome::BindingChanged,
+            }
+        })
+    }
+}
+
+/// A session that leaves the hub after the drain's recheck and before dispatch admission is
+/// refused by the hook mutation fence holding the binding the drain handed over: no effect,
+/// and the envelope stays in place, unmarked.
+#[test]
+fn session_leaving_the_hub_after_the_recheck_is_refused_at_dispatch_admission() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("moved-late");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let before = inode(&path);
+    let dispatch = Arc::new(MovesThenFences {
+        pool: hub.pool.clone(),
+        bindings: Mutex::default(),
+        effects: Mutex::default(),
+    });
+    let drain = HubInboxDrain::new(
+        hub.pool.clone(),
+        uuid(HUB),
+        inbox.path(),
+        dispatch.clone(),
+        no_acks(),
+    );
+    let drained = runtime
+        .block_on(drain.drain_once(HORIZON_MS))
+        .expect("the pass returns its fields");
+    assert_eq!(
+        *dispatch.bindings.lock().unwrap(),
+        vec![ReplayBinding {
+            hub_machine: uuid(HUB),
+            session: Some(CheckedSession {
+                id: uuid(LOCAL),
+                project_id: uuid(PROJECT),
+            }),
+        }],
+        "the drain hands over the session it checked"
+    );
+    assert!(
+        dispatch.effects.lock().unwrap().is_empty(),
+        "the fence refuses before any effect"
+    );
+    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
+    assert_eq!(drained, fields(0, 1, 0, 0));
+}
+
+/// A receipt id that is not a UUID is kept in place without an acknowledgment: it is not
+/// definitively settled, and Python's parser accepts any non-empty string.
+#[test]
+fn receipt_id_that_is_not_a_uuid_is_retained_without_an_ack() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    for id in [residue_id("ack"), live_id("ack")] {
+        let inbox = Inbox::new();
+        let mut envelope = receipt("n-1-original");
+        envelope["receipt_id"] = json!("synthetic-not-valid");
+        let path = inbox.put(&id, &envelope);
+        let before = inode(&path);
+        let pass = pass(
+            &runtime,
+            hub.pool.clone(),
+            &inbox,
+            Dispatches::default(),
+            Acks::answering(ReceiptAckOutcome::Committed {
+                carrying_envelope_ids: Vec::new(),
+            }),
+        );
+        assert!(pass.acks.is_empty(), "{id}");
+        assert!(pass.dispatched.is_empty(), "{id}");
+        assert_eq!(inode(&path), before, "{id}");
+        assert!(inbox.quarantined().is_empty(), "{id}");
+        assert!(!processed(&runtime, &inbox, &id), "{id}");
+        assert_eq!(pass.fields, fields(0, 0, 0, 1), "{id}");
+    }
+}
+
+#[test]
+fn terminal_session_envelope_is_quarantined_as_superseded() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put(&residue_id("ended"), &hook(ENDED));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert!(!path.exists());
+    assert_eq!(inbox.quarantined(), vec!["superseded_hook"]);
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+#[test]
+fn below_floor_envelope_releases_its_claim_and_is_quarantined() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("below");
+    let mut envelope = hook(LOCAL);
+    envelope
+        .as_object_mut()
+        .unwrap()
+        .remove("response_capability");
+    let path = inbox.put(&id, &envelope);
+    assert!(
+        runtime
+            .block_on(inbox.ledger().claim(&id))
+            .unwrap()
+            .is_some()
+    );
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert!(!path.exists());
+    assert_eq!(
+        marker(&runtime, &inbox, &id),
+        None,
+        "the processing claim is released"
+    );
+    assert_eq!(inbox.quarantined(), vec!["below_floor_response_capability"]);
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+/// Each dispatch answer and what the pass does with the file.
+#[test]
+fn dispatch_answers_retain_or_quarantine() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let cases = [
+        (DispatchOutcome::Duplicate, true, None, 0, 1),
+        (DispatchOutcome::Failed, true, None, 0, 1),
+        (
+            DispatchOutcome::AuthRejected,
+            false,
+            Some("replay_auth_rejected"),
+            1,
+            0,
+        ),
+        (
+            DispatchOutcome::MachineMismatch,
+            false,
+            Some("hook_machine_mismatch"),
+            1,
+            0,
+        ),
+    ];
+    for (outcome, kept, reason, replayed, residue) in cases {
+        let inbox = Inbox::new();
+        let id = residue_id("answer");
+        let path = inbox.put(&id, &hook(LOCAL));
+        let dispatch = Dispatches {
+            script: HashMap::from([(id.clone(), outcome)]),
+            ..Dispatches::default()
+        };
+        let pass = pass(&runtime, hub.pool.clone(), &inbox, dispatch, no_acks());
+        assert_eq!(pass.dispatched, vec![id.clone()], "{outcome:?}");
+        assert_eq!(path.exists(), kept, "{outcome:?}");
+        assert!(
+            !processed(&runtime, &inbox, &id),
+            "{outcome:?} marks nothing"
+        );
+        let expected: Vec<&str> = reason.into_iter().collect();
+        assert_eq!(inbox.quarantined(), expected, "{outcome:?}");
+        assert_eq!(pass.fields, fields(replayed, residue, 0, 0), "{outcome:?}");
+    }
+}
+
+#[test]
+fn auth_rejection_releases_the_processing_claim() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("auth");
+    inbox.put(&id, &hook(LOCAL));
+    let dispatch = Dispatches {
+        script: HashMap::from([(id.clone(), DispatchOutcome::AuthRejected)]),
+        ..Dispatches::default()
+    };
+    pass(&runtime, hub.pool.clone(), &inbox, dispatch, no_acks());
+    assert_eq!(marker(&runtime, &inbox, &id), None);
+}
+
+/// An admission timeout holds the session, so its later envelopes wait for the next pass,
+/// while another session's envelope still runs.
+#[test]
+fn adapter_timeout_skips_the_sessions_later_envelopes_this_pass() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (first, second, other) = (
+        residue_id("a-first"),
+        residue_id("b-second"),
+        residue_id("c-other"),
+    );
+    let first_path = inbox.put(&first, &hook(LOCAL));
+    let second_path = inbox.put(&second, &hook(LOCAL));
+    inbox.put(&other, &hook(LOCAL_TWO));
+    // Drain order is modification time, then name.
+    for (offset, path) in [&first_path, &second_path, &inbox.file(&other)]
+        .into_iter()
+        .enumerate()
+    {
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + offset as u64);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    let dispatch = Dispatches {
+        script: HashMap::from([(first.clone(), DispatchOutcome::AdapterTimeout)]),
+        ..Dispatches::default()
+    };
+    let pass = pass(&runtime, hub.pool.clone(), &inbox, dispatch, no_acks());
+    assert_eq!(pass.dispatched, vec![first, other]);
+    assert!(first_path.exists() && second_path.exists());
+    assert_eq!(pass.fields, fields(1, 2, 0, 0));
+}
+
+/// A producer that replaces the file after the decision keeps its replacement.
+#[test]
+fn replacement_during_dispatch_is_preserved() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("replaced");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let replacement = serde_json::to_vec(&receipt("n-1-original")).unwrap();
+    let dispatch = Dispatches {
+        replace_with: Some((path.clone(), replacement.clone())),
+        ..Dispatches::default()
+    };
+    let pass = pass(&runtime, hub.pool.clone(), &inbox, dispatch, no_acks());
+    assert_eq!(pass.dispatched, vec![id.clone()]);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        replacement,
+        "the replacement stays"
+    );
+    // As in Python (inbox.py:671-690): the hook ran, so its id is marked and counted; only the
+    // unlink is refused, by identity. The replacement is classified once, and no ack is called
+    // for it in this pass.
+    assert!(processed(&runtime, &inbox, &id));
+    assert!(pass.acks.is_empty());
+    assert_eq!(pass.fields, fields(1, 0, 0, 1));
+}
+
+/// A residue envelope whose processing claim is current belongs to its live owner.
+#[test]
+fn currently_claimed_residue_is_never_dispatched() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("claimed");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let before = inode(&path);
+    assert!(
+        runtime
+            .block_on(inbox.ledger().claim(&id))
+            .unwrap()
+            .is_some()
+    );
+    let claimed = marker(&runtime, &inbox, &id);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert_eq!(inode(&path), before);
+    assert_eq!(
+        marker(&runtime, &inbox, &id),
+        claimed,
+        "the owner's marker is untouched"
+    );
+    assert_eq!(pass.fields, fields(0, 1, 0, 0));
+}
+
+/// The envelope must name the hub's machine, as the hook route requires
+/// (`servers/routes/mcp/hooks.py:160-170`); the drain refuses it before any dispatch.
+#[test]
+fn envelope_naming_another_machine_or_none_is_quarantined_without_dispatch() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    for stamped in [json!({"machine_id": FOREIGN}), json!({})] {
+        let inbox = Inbox::new();
+        let id = residue_id("forged");
+        let mut envelope = hook(LOCAL);
+        envelope["input_data"] = stamped.clone();
+        let path = inbox.put(&id, &envelope);
+        let pass = pass(
+            &runtime,
+            hub.pool.clone(),
+            &inbox,
+            Dispatches::default(),
+            no_acks(),
+        );
+        assert!(pass.dispatched.is_empty(), "{stamped}");
+        assert!(!path.exists(), "{stamped}");
+        assert_eq!(
+            inbox.quarantined(),
+            vec!["hook_machine_mismatch"],
+            "{stamped}"
+        );
+        assert_eq!(marker(&runtime, &inbox, &id), None, "{stamped}");
+        assert_eq!(pass.fields, fields(1, 0, 0, 0), "{stamped}");
+    }
+}
+
+/// The local admission check gates dispatch only: a processed envelope of a session on
+/// another machine is still unlinked, with no dispatch.
+#[test]
+fn processed_envelope_of_another_machines_session_is_unlinked() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("away-processed");
+    let path = inbox.put(&id, &hook(AWAY));
+    runtime
+        .block_on(
+            inbox
+                .ledger()
+                .mark_processed(&id, None, Some("SessionStart")),
+        )
+        .unwrap();
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert!(!path.exists());
+    assert_eq!(pass.fields, fields(0, 0, 0, 0));
+}
+
+/// The carrier is read through the scoped pending-delivery decision.
+#[test]
+fn grok_carrier_decisions() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    // Under the retention window the carrier is retained.
+    let inbox = Inbox::new();
+    let path = inbox.put(CARRIER, &grok(GROK));
+    let pass_fresh = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass_fresh.dispatched.is_empty());
+    assert!(path.exists());
+    assert_eq!(marker(&runtime, &inbox, CARRIER), None);
+    assert_eq!(pass_fresh.fields, fields(0, 1, 0, 0));
+    // An undecodable carrier retains, with no fallback to the ordinary decisions.
+    let inbox = Inbox::new();
+    let path = inbox.put(CARRIER, &grok(GROK_UNREADABLE));
+    runtime
+        .block_on(inbox.ledger().mark_processed(CARRIER, None, Some("stop")))
+        .unwrap();
+    let pass_unreadable = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass_unreadable.dispatched.is_empty());
+    assert!(
+        path.exists(),
+        "a failed carrier lookup retains even a processed envelope"
+    );
+    assert_eq!(pass_unreadable.fields, fields(0, 1, 0, 0));
+    // A session with no carrier falls through to the ordinary decisions.
+    let inbox = Inbox::new();
+    let path = inbox.put(CARRIER, &grok(GROK_EMPTY));
+    let pass_missing = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass_missing.dispatched, vec![CARRIER.to_owned()]);
+    assert!(!path.exists());
+    assert_eq!(pass_missing.fields, fields(1, 0, 0, 0));
+    // Past the retention window the carrier is requeued: the file and its marker go.
+    let inbox = Inbox::new();
+    let path = inbox.put(CARRIER, &grok(GROK));
+    age(&path, 7_200);
+    runtime
+        .block_on(inbox.ledger().mark_processed(CARRIER, None, Some("stop")))
+        .unwrap();
+    let pass_requeued = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass_requeued.dispatched.is_empty());
+    assert!(!path.exists());
+    assert_eq!(
+        marker(&runtime, &inbox, CARRIER),
+        None,
+        "the marker is removed"
+    );
+    assert_eq!(pass_requeued.fields, fields(0, 0, 0, 0));
+}
+
+/// A filename without a timestamp is residue (inbox.py:790-803).
+#[test]
+fn filename_without_a_timestamp_is_residue() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put("hook-plain", &hook(LOCAL));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec!["hook-plain".to_owned()]);
+    assert!(!path.exists());
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+/// An envelope that cannot be read as a supported hook or receipt is quarantined, as Python's
+/// `load_envelope` does, before any decision or call, live or not.
+#[test]
+fn invalid_envelope_is_quarantined_without_a_call() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let mut wrong_version = hook(LOCAL);
+    wrong_version["schema_version"] = json!(2);
+    let mut no_hook_type = hook(LOCAL);
+    no_hook_type.as_object_mut().unwrap().remove("hook_type");
+    let mut no_source = hook(LOCAL);
+    no_source.as_object_mut().unwrap().remove("source");
+    let mut no_receipt_id = receipt("n-1-original");
+    no_receipt_id.as_object_mut().unwrap().remove("receipt_id");
+    let mut generation_zero = receipt("n-1-original");
+    generation_zero["delivery_generation"] = json!(0);
+    let mut generation_text = receipt("n-1-original");
+    generation_text["delivery_generation"] = json!("synthetic-not-valid");
+    let cases: Vec<(&str, Option<Value>, &str)> = vec![
+        ("bytes", None, "invalid_json"),
+        ("array", Some(json!([hook(LOCAL)])), "invalid_envelope"),
+        ("version", Some(wrong_version), "invalid_envelope"),
+        ("hook-type", Some(no_hook_type), "invalid_envelope"),
+        ("source", Some(no_source), "invalid_envelope"),
+        ("no-receipt-id", Some(no_receipt_id), "invalid_envelope"),
+        ("generation", Some(generation_zero), "invalid_envelope"),
+        ("generation-text", Some(generation_text), "invalid_envelope"),
+    ];
+    for (tag, envelope, reason) in cases {
+        for id in [residue_id(tag), live_id(tag)] {
+            let inbox = Inbox::new();
+            let path = match &envelope {
+                Some(envelope) => inbox.put(&id, envelope),
+                None => {
+                    let path = inbox.file(&id);
+                    fs::write(&path, b"{synthetic-not-json").unwrap();
+                    path
+                }
+            };
+            let pass = pass(
+                &runtime,
+                hub.pool.clone(),
+                &inbox,
+                Dispatches::default(),
+                Acks::answering(ReceiptAckOutcome::Committed {
+                    carrying_envelope_ids: Vec::new(),
+                }),
+            );
+            assert!(pass.dispatched.is_empty(), "{id}");
+            assert!(pass.acks.is_empty(), "{id}");
+            assert!(!path.exists(), "{id}");
+            assert_eq!(inbox.quarantined(), vec![reason.to_owned()], "{id}");
+            assert!(!processed(&runtime, &inbox, &id), "{id}");
+            assert_eq!(pass.fields, fields(0, 0, 0, 0), "{id}");
+        }
+    }
+}
+
+/// An ack an earlier daemon claimed (`<ack>.json.<owner>.claimed.tmp`, Python's form) and never
+/// acknowledged goes back to its public name and is consumed in the same pass. A newer file
+/// already at the public name is kept, and the stranded claim is dropped.
+#[test]
+fn stranded_receipt_claim_is_restored_and_consumed() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let owner = "0123456789abcdef0123456789abcdef";
+    let inbox = Inbox::new();
+    let public = inbox.file(&live_id("ack"));
+    let claimed = inbox
+        .path()
+        .join(format!("{}.json.{owner}.claimed.tmp", live_id("ack")));
+    fs::write(
+        &claimed,
+        serde_json::to_vec(&receipt("n-1-original")).unwrap(),
+    )
+    .unwrap();
+    let restored = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        Acks::answering(ReceiptAckOutcome::Committed {
+            carrying_envelope_ids: Vec::new(),
+        }),
+    );
+    assert_eq!(
+        restored.acks,
+        vec![(uuid(HUB), uuid(RECEIPT), 1, live_id("ack"))]
+    );
+    assert!(!claimed.exists());
+    assert!(!public.exists());
+    assert!(processed(&runtime, &inbox, &live_id("ack")));
+    assert_eq!(restored.fields, fields(0, 0, 0, 0));
+
+    let inbox = Inbox::new();
+    let newer = inbox.put(&live_id("ack"), &receipt("n-2-newer"));
+    let newer_inode = inode(&newer);
+    let claimed = inbox
+        .path()
+        .join(format!("{}.json.{owner}.claimed.tmp", live_id("ack")));
+    fs::write(
+        &claimed,
+        serde_json::to_vec(&receipt("n-1-original")).unwrap(),
+    )
+    .unwrap();
+    let kept = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(!claimed.exists());
+    assert_eq!(inode(&newer), newer_inode);
+    assert_eq!(kept.acks.len(), 1);
+    assert_eq!(kept.fields, fields(0, 0, 0, 1));
+}
+
+/// Another owner holding the inbox's drain lock (`.drain.lock`, the node drain's) makes this
+/// pass change nothing; it still reports what remains, so the barrier keeps waiting.
+#[test]
+fn held_drain_lock_changes_nothing_and_reports_what_remains() {
+    use std::os::fd::AsRawFd;
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let residue = inbox.put(&residue_id("held"), &hook(LOCAL));
+    let live = inbox.put(&live_id("held"), &hook(LOCAL_TWO));
+    let ack = inbox.put(&live_id("ack"), &receipt("n-1-original"));
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(inbox.path().join(".drain.lock"))
+        .unwrap();
+    // SAFETY: the descriptor stays open, and the lock held, until the pass returns.
+    let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0, "the test holds the drain lock");
+    let inodes = [inode(&residue), inode(&live), inode(&ack)];
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        Acks::answering(ReceiptAckOutcome::Committed {
+            carrying_envelope_ids: Vec::new(),
+        }),
+    );
+    drop(lock);
+    assert!(pass.dispatched.is_empty());
+    assert!(pass.acks.is_empty());
+    assert_eq!(inodes, [inode(&residue), inode(&live), inode(&ack)]);
+    assert!(!processed(&runtime, &inbox, &residue_id("held")));
+    assert!(inbox.quarantined().is_empty());
+    assert_eq!(pass.fields, fields(0, 1, 1, 1));
+}
+
+/// A failed session read proves nothing: the envelope stays, unmarked and undispatched.
+#[test]
+fn storage_failure_retains_without_dispatch_or_marker() {
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("storage");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let unreachable = Arc::new(
+        Pool::build(
+            "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+            PoolSettings {
+                acquire_timeout: Duration::from_secs(1),
+                ..settings()
+            },
+        )
+        .expect("a lazy pool"),
+    );
+    let pass = pass(
+        &runtime,
+        unreachable,
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert!(path.exists());
+    assert_eq!(marker(&runtime, &inbox, &id), None);
+    assert_eq!(pass.fields.replayed, 0);
+}
+
+/// Ruling 682211bb: what each acknowledgment outcome does with the receipt file.
+#[test]
+fn receipt_outcomes_settle_or_retain() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let carrier = residue_id("carrier");
+    let cases = [
+        (
+            ReceiptAckOutcome::Committed {
+                carrying_envelope_ids: vec![carrier.clone()],
+            },
+            false,
+            true,
+        ),
+        (ReceiptAckOutcome::Stale, false, false),
+        (ReceiptAckOutcome::Absent, false, false),
+        (ReceiptAckOutcome::Unknown, true, false),
+        (ReceiptAckOutcome::Refused, true, false),
+        (ReceiptAckOutcome::Failed, true, false),
+    ];
+    for (outcome, kept, carrier_marked) in cases {
+        let inbox = Inbox::new();
+        let ack = live_id("ack");
+        let path = inbox.put(&ack, &receipt(&carrier));
+        let before = inode(&path);
+        let acks = Acks::answering(outcome.clone());
+        let pass = pass(
+            &runtime,
+            hub.pool.clone(),
+            &inbox,
+            Dispatches::default(),
+            acks,
+        );
+        assert!(
+            pass.dispatched.is_empty(),
+            "{outcome:?}: a receipt never dispatches"
+        );
+        assert_eq!(
+            pass.acks,
+            vec![(uuid(HUB), uuid(RECEIPT), 1, ack.clone())],
+            "{outcome:?}"
+        );
+        assert_eq!(path.exists(), kept, "{outcome:?}");
+        if kept {
+            assert_eq!(
+                inode(&path),
+                before,
+                "{outcome:?}: the claim is restored in place"
+            );
+            assert!(!processed(&runtime, &inbox, &ack), "{outcome:?}");
+        } else {
+            assert!(
+                processed(&runtime, &inbox, &ack),
+                "{outcome:?}: the ack is marked"
+            );
+        }
+        assert_eq!(
+            processed(&runtime, &inbox, &carrier),
+            carrier_marked,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            pass.fields,
+            fields(0, 0, 0, u64::from(kept)),
+            "{outcome:?}: receipts are never replay progress"
+        );
+    }
+}
+
+/// Every retained file is classified once, after the pass.
+#[test]
+fn remaining_files_are_classified_once() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let away = residue_id("away");
+    inbox.put(&away, &hook(AWAY));
+    inbox.put(&live_id("live"), &hook(LOCAL));
+    inbox.put(&live_id("ack"), &receipt("n-1-original"));
+    inbox.put(&residue_id("settled"), &hook(LOCAL));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        Acks::answering(ReceiptAckOutcome::Unknown),
+    );
+    let dispatched: HashSet<String> = pass.dispatched.into_iter().collect();
+    assert_eq!(dispatched, HashSet::from([residue_id("settled")]));
+    assert_eq!(pass.fields, fields(1, 1, 1, 1));
+}
+
+#[path = "hook_inbox_drain_barrier.rs"]
+mod barrier;

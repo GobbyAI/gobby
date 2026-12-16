@@ -10,7 +10,7 @@ use time::UtcOffset;
 use super::FactReads;
 use crate::engine::observers::{Read, arm_time};
 
-pub(super) static USER_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
+pub(in crate::engine) static USER_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:do not|don't|dont|must not|without)\s+(?:fix|change|edit|modify|implement)|",
         r"\b(?:only|just)\s+(?:review|assess|audit|diagnose|explain|report|answer)|",
@@ -20,7 +20,7 @@ pub(super) static USER_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid user-deferral pattern")
 });
 
-pub(super) async fn unclaimed_found_work(
+pub(in crate::engine) async fn unclaimed_found_work(
     reads: &dyn FactReads,
     session_id: &str,
     armed_at: &Value,

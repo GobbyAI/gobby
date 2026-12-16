@@ -91,6 +91,11 @@ pub enum BackupFixtureError {
 }
 
 impl MemoryFamily {
+    /// Whether this canonical tool name identifies a Memory write operation.
+    pub fn is_write_tool(tool: &str) -> bool {
+        mcp::write_tools::WriteTool::from_name(tool).is_some()
+    }
+
     /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
     pub fn record_fixture() -> Self {

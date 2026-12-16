@@ -4,10 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use gobby_core::family::FamilyContext;
-use gobby_runtime::secrets::SecretStore;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::audio_config::{
+    AudioConfigError, CompatibleAudioConfig, bind_compatible_for_epoch, ensure_epoch_current,
+};
 use crate::stt::{SttEngine, SttError, TranscribeRequest, TranscriptionTask};
 
 use super::openai::{self, AudioOutput, AudioRequest};
@@ -73,7 +76,7 @@ struct Binding<'a> {
     timeout: Duration,
     transcribe: bool,
     translate: bool,
-    key: Option<String>,
+    key: Option<&'a str>,
 }
 
 impl Binding<'_> {
@@ -88,8 +91,8 @@ impl Binding<'_> {
 pub(super) fn remote_available(values: &Map<String, Value>, task: Task) -> bool {
     binding_values(values)
         .iter()
-        .filter_map(binding)
-        .any(|binding| binding.supports(task))
+        .filter_map(|value| CompatibleAudioConfig::deserialize(value).ok())
+        .any(|endpoint| binding(&endpoint, None).is_some_and(|binding| binding.supports(task)))
 }
 
 fn binding_values(values: &Map<String, Value>) -> &[Value] {
@@ -99,68 +102,44 @@ fn binding_values(values: &Map<String, Value>) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn binding(value: &Value) -> Option<Binding<'_>> {
-    let timeout = value["timeout_seconds"].as_f64().unwrap_or(120.0);
-    let timeout = Duration::try_from_secs_f64(timeout).ok()?;
+fn binding<'a>(endpoint: &'a CompatibleAudioConfig, key: Option<&'a str>) -> Option<Binding<'a>> {
+    let timeout = Duration::try_from_secs_f64(endpoint.timeout_seconds).ok()?;
+    if timeout.is_zero()
+        || endpoint.provider.trim().is_empty()
+        || endpoint.model.trim().is_empty()
+        || endpoint.url.trim().is_empty()
+    {
+        return None;
+    }
     Some(Binding {
-        provider: value["provider"]
-            .as_str()
-            .filter(|id| !id.trim().is_empty())?,
-        model: value["model"].as_str().filter(|id| !id.trim().is_empty())?,
-        url: value["url"].as_str().filter(|url| !url.trim().is_empty())?,
-        timeout: (!timeout.is_zero()).then_some(timeout)?,
-        transcribe: value["transcription_enabled"].as_bool().unwrap_or(true),
-        translate: value["translation_enabled"].as_bool().unwrap_or(true),
-        key: None,
+        provider: &endpoint.provider,
+        model: &endpoint.model,
+        url: &endpoint.url,
+        timeout,
+        transcribe: endpoint.transcription_enabled,
+        translate: endpoint.translation_enabled,
+        key,
     })
 }
 
-async fn resolve_bindings<'a>(
-    values: &'a Map<String, Value>,
-    context: &FamilyContext,
-) -> Result<Vec<Binding<'a>>, AudioError> {
-    let mut store = None;
-    let mut resolved = Vec::new();
-    for value in binding_values(values) {
-        let mut binding = binding(value).ok_or(AudioError::Unavailable)?;
-        if !value["api_key"].is_null() {
-            let Some(name) = value["api_key"].as_str().and_then(secret_name) else {
-                return Err(AudioError::SecretUnavailable);
-            };
-            if store.is_none() {
-                let pool = context.serve_pool().ok_or(AudioError::SecretUnavailable)?;
-                store = Some(SecretStore::new(pool, context.home().to_owned()));
-            }
-            let secrets = store.as_ref().ok_or(AudioError::SecretUnavailable)?;
-            let key = secrets
-                .secret(name)
-                .await
-                .map_err(|_| AudioError::SecretUnavailable)?
-                .filter(|key| !key.is_empty())
-                .ok_or(AudioError::SecretUnavailable)?;
-            binding.key = Some(key);
-        }
-        resolved.push(binding);
-    }
-    Ok(resolved)
-}
-
-fn secret_name(value: &str) -> Option<&str> {
-    let name = value.strip_prefix("$secret:")?;
-    let mut bytes = name.bytes();
-    let first = bytes.next()?;
-    ((first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
-    .then_some(name)
-}
-
 pub(super) async fn execute(
-    context: &FamilyContext,
-    values: &Map<String, Value>,
+    context: Arc<FamilyContext>,
+    epoch: ConfigEpoch,
     form: AudioForm,
     file: AudioFile,
 ) -> Result<Value, AudioError> {
-    let bindings = resolve_bindings(values, context).await?;
+    let bound = bind_compatible_for_epoch(&context, &epoch)
+        .await
+        .map_err(|error| match error {
+            AudioConfigError::CredentialUnavailable => AudioError::SecretUnavailable,
+            _ => AudioError::Unavailable,
+        })?;
+    let bindings = bound
+        .iter()
+        .map(|bound| binding(&bound.endpoint, bound.api_key()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(AudioError::Unavailable)?;
+    let values = &epoch.active_values;
     let task = Task::parse(form.capability.as_deref())?;
     let provider = form.provider.as_deref();
     let model = form.model.as_deref();
@@ -222,11 +201,16 @@ pub(super) async fn execute(
             local_failed,
         });
     };
+    if local_failed {
+        ensure_epoch_current(&context, &epoch)
+            .await
+            .map_err(|_| AudioError::Unavailable)?;
+    }
     let model = model.unwrap_or(binding.model);
     let output = openai::execute(AudioRequest {
         endpoint: binding.url,
         timeout: binding.timeout,
-        key: binding.key.as_deref(),
+        key: binding.key,
         task,
         model,
         language: form.language.as_deref(),

@@ -61,7 +61,7 @@ pub(crate) async fn transcribe(
         );
     };
 
-    let (status, body) = match audio::execute(&context, values, form, file).await {
+    let (status, body) = match audio::execute(context, epoch, form, file).await {
         Ok(body) => (StatusCode::OK, body),
         Err(error) => error.reply(),
     };

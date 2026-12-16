@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
 };
+use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::{InvalidateError, Maintenance};
-use crate::{graph::prompts::PromptError, store::StoreError};
+use crate::{graph::prompts::PromptError, http::admission::confined, store::StoreError};
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
@@ -138,9 +140,21 @@ async fn invalidate(
 
 async fn status(
     State(service): State<Arc<Maintenance>>,
+    admission: Option<Extension<Admission>>,
     Query(query): Query<StatusQuery>,
 ) -> Reply {
     let snapshot = service.jobs.snapshot();
+    // A confined caller sees the idle state and its own project's job, never another
+    // project's or an all-project job, whether or not it names the job.
+    let job_project = snapshot["project_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if let Some(project) = confined(admission)
+        && snapshot["status"] != "idle"
+        && job_project.is_none_or(|job| Uuid::parse_str(&project).ok() != Some(job))
+    {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))));
+    }
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {

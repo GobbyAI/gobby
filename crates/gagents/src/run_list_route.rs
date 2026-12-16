@@ -4,9 +4,14 @@
 //! The runs are the ones [`run_list_in`] selects, newest first; each is then projected from
 //! its stored row in the same snapshot, as Python's list query does
 //! (src/gobby/storage/agents/_selectors.py:30-165, 209-226), with the child session's usage
-//! merged in (`_batch_load_session_info`, agents.py:76-121).
+//! merged in (`_batch_load_session_info`, agents.py:76-121) and the liveness keys derived
+//! from its child, attention, coordination and subscription joins (`crate::run_liveness`).
 
-use std::{collections::HashMap, num::NonZeroUsize};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
 
 use axum::{
     body::Body,
@@ -21,7 +26,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    run_liveness::{LivenessInputs, insert_liveness},
     run_reads::run_list_in,
+    run_sandbox_record::{LISTING_READ_BUDGET_BYTES, sandbox_list_record},
     runs::{RunReadError, RunStatus, store::HubRuns},
 };
 
@@ -67,10 +74,39 @@ const LISTED: &str = "SELECT ar.id,
            'usage_output_tokens', child_s.usage_output_tokens,
            'usage_cache_creation_tokens', child_s.usage_cache_creation_tokens,
            'usage_cache_read_tokens', child_s.usage_cache_read_tokens,
-           'git_branch', child_s.git_branch) END AS usage
+           'git_branch', child_s.git_branch) END AS usage,
+       child_s.status,
+       child_s.last_activity,
+       child_attention.payload,
+       COALESCE(coordination.active, FALSE),
+       (COALESCE(coordination.parent_wait, FALSE)
+           OR COALESCE(agent_subscription.parent_wait, FALSE)),
+       COALESCE(agent_subscription.active, FALSE),
+       ar.resume_metadata_json -> 'sandbox'
 FROM agent_runs ar
 LEFT JOIN sessions child_s ON child_s.id = ar.child_session_id
 LEFT JOIN sessions parent_s ON parent_s.id = ar.parent_session_id
+LEFT JOIN attention_states child_attention
+    ON child_attention.entry_id = 'session:' || child_s.id
+LEFT JOIN LATERAL (
+    SELECT TRUE AS active,
+        bool_or(w.owner_session_id = ar.parent_session_id) AS parent_wait
+    FROM coordination_waits w
+    JOIN sessions owner ON owner.id = w.owner_session_id
+    WHERE w.waiter_session_id = child_s.id AND w.outcome = 'waiting'
+      AND w.expires_at > clock_timestamp()
+      AND owner.status NOT IN ('completed', 'cancelled', 'closed', 'expired', 'deleted')
+    HAVING count(*) > 0
+) coordination ON TRUE
+LEFT JOIN LATERAL (
+    SELECT TRUE AS active,
+        bool_or(awaited.child_session_id = ar.parent_session_id) AS parent_wait
+    FROM completion_subscribers subscribers
+    JOIN agent_runs awaited ON awaited.id = subscribers.completion_id
+    WHERE subscribers.session_id = child_s.id
+      AND awaited.status IN ('queued', 'pending', 'running')
+    HAVING count(*) > 0
+) agent_subscription ON TRUE
 WHERE ar.id = ANY($1)";
 
 /// The timestamp columns after `listed`, in `LISTED`'s order.
@@ -89,8 +125,9 @@ struct ListQuery {
     limit: NonZeroUsize,
 }
 
-/// Answers the run list for the request's query string.
-pub async fn list_runs(pool: &Pool, query: Option<&str>) -> Response<Body> {
+/// Answers the run list for the request's query string. `gobby_home` is the daemon's home
+/// directory, under which an active run's sandbox violation logs are trusted.
+pub async fn list_runs(pool: &Pool, gobby_home: &Path, query: Option<&str>) -> Response<Body> {
     let query = match ListQuery::parse(query) {
         Ok(query) => query,
         Err(error) => return respond(http::parts(&error)),
@@ -99,13 +136,17 @@ pub async fn list_runs(pool: &Pool, query: Option<&str>) -> Response<Body> {
         Some(None) => Ok(Vec::new()),
         status => listed(pool, status.flatten(), query.project, query.limit).await,
     };
+    let runs = match runs {
+        Ok(runs) => with_sandbox(runs, gobby_home.to_path_buf()).await,
+        Err(_) => None,
+    };
     match runs {
-        Ok(runs) => respond((
+        Some(runs) => respond((
             StatusCode::OK,
             json!({"status": "success", "count": runs.len(), "runs": runs}),
         )),
         // Python's `HTTPException(500, detail="Internal server error")` (agents.py:683-685).
-        Err(_) => respond(http::parts(&DomainError::new(
+        None => respond(http::parts(&DomainError::new(
             DomainErrorClass::Internal,
             "Internal server error",
         ))),
@@ -152,30 +193,79 @@ fn invalid(message: &str) -> DomainError {
     DomainError::new(DomainErrorClass::Validation, message)
 }
 
-/// The selected runs projected in list order. The limit is also the batch size.
+/// Each run with its `sandbox` summary (`crate::run_sandbox_record`). An active run's count
+/// reads its violation log, so the summaries are built on a blocking thread after the
+/// snapshot has ended, all within one listing's read budget.
+async fn with_sandbox(runs: Vec<(Value, Option<Value>)>, home: PathBuf) -> Option<Vec<Value>> {
+    tokio::task::spawn_blocking(move || {
+        let mut budget = LISTING_READ_BUDGET_BYTES;
+        runs.into_iter()
+            .map(|(mut run, sandbox)| {
+                if let Value::Object(listed) = &mut run {
+                    let active = listed
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .and_then(RunStatus::parse)
+                        .is_some_and(|status| {
+                            matches!(
+                                status,
+                                RunStatus::Queued | RunStatus::Pending | RunStatus::Running
+                            )
+                        });
+                    let record = sandbox_list_record(sandbox.as_ref(), active, &home, &mut budget);
+                    listed.insert("sandbox".into(), record);
+                }
+                run
+            })
+            .collect()
+    })
+    .await
+    .ok()
+}
+
+/// The selected runs projected in list order, each with its stored sandbox metadata. The
+/// limit is also the batch size.
 async fn listed(
     pool: &Pool,
     status: Option<RunStatus>,
     project: Option<Uuid>,
     limit: NonZeroUsize,
-) -> Result<Vec<Value>, RunReadError> {
+) -> Result<Vec<(Value, Option<Value>)>, RunReadError> {
     pool.read_snapshot(async |tx| {
         let selected = run_list_in(tx, &HubRuns, status, project, limit.get(), limit).await?;
         let ids: Vec<Uuid> = selected.iter().map(|joined| joined.run.id).collect();
         let mut rows = HashMap::new();
+        let now = Utc::now();
         for row in tx.query(LISTED, &[&ids]).await? {
             let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
-            rows.insert(id, projection(&row)?);
+            let sandbox: Option<Value> = row.try_get(15).map_err(TransactionError::from)?;
+            rows.insert(id, (projection(&row, now)?, sandbox));
         }
         Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
     })
     .await
 }
 
-fn projection(row: &tokio_postgres::Row) -> Result<Value, TransactionError> {
+fn projection(row: &tokio_postgres::Row, now: DateTime<Utc>) -> Result<Value, TransactionError> {
     let Value::Object(mut listed) = row.try_get::<_, Value>(1)? else {
         return Ok(Value::Null);
     };
+    let status = listed
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let inputs = LivenessInputs {
+        status: status.as_deref(),
+        child_status: row.try_get(9)?,
+        child_activity: row.try_get(10)?,
+        lifecycle: row.try_get(11)?,
+        coordination_wait: row.try_get(12)?,
+        parent_wait: row.try_get(13)?,
+        agent_wait: row.try_get(14)?,
+        started_at: row.try_get(3)?,
+        completed_at: row.try_get(4)?,
+    };
+    insert_liveness(&mut listed, inputs, now);
     // The REAL's shortest decimal text, as the run detail reads it (runs/store.rs:32), so a
     // stored 0.1 lists as 0.1 and never as its widened binary value.
     let timeout: Option<f64> = row.try_get(2)?;

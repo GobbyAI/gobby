@@ -345,20 +345,6 @@ def _lock_spawn_authority(fence: Transaction, session_id: str) -> _LockedAuthori
     )
 
 
-def _running_team_manager_definition(
-    session_manager: SessionManager, caller: Session, agent_name: str | None
-) -> AgentDefinitionBody | None:
-    """The caller's enabled team manager definition, if bound to its running run.
-
-    The definition must set the ``team_manager`` variable, so a session variable alone
-    never grants it. The caller's running run must be bound to the caller.
-    """
-    definition = _running_definition(session_manager, caller, agent_name)
-    if definition is None or definition.workflows.variables.get("team_manager") is not True:
-        return None
-    return definition
-
-
 def _running_definition(
     session_manager: SessionManager, caller: Session, agent_name: str | None
 ) -> AgentDefinitionBody | None:
@@ -383,7 +369,6 @@ def spawn_target_allowed(
     caller_ref: Any,
     tool_name: Any,
     agent: Any,
-    resume_session_id: Any = None,
     *,
     target_project_id: str | None = None,
 ) -> bool:
@@ -394,9 +379,8 @@ def spawn_target_allowed(
     Spawned callers are verified against their agent run. Every effective target must
     be allowed. Without a resolved target project, a before_tool rule checks
     only requested names. Admission passes the launch's target project to check
-    its fallback chain as well. ``resume_session_id`` is accepted and ignored: a
-    resume needs the same ``spawnable_agents`` grant as a fresh spawn. A pipeline
-    session spawns with its launcher's authority. Anything unresolvable raises and
+    its fallback chain as well. A resume needs the same ``spawnable_agents`` grant
+    as a fresh spawn. A pipeline session spawns with its launcher's authority. Anything unresolvable raises and
     fails closed.
     """
     if session_manager is None:
@@ -563,7 +547,6 @@ def session_condition_helpers(
     session_manager: SessionManager | None,
 ) -> dict[str, Callable[..., Any]]:
     """Bind the session-scope helpers to the evaluator's session manager."""
-    from gobby.workflows.condition_helpers_pods import dev_pod_launch_refusal
     from gobby.workflows.condition_helpers_spawn import spawn_capabilities_allowed, spawner_admitted
     from gobby.workflows.engine.idle_declaration import readiness_message_completed
 
@@ -597,9 +580,6 @@ def session_condition_helpers(
             and all(isinstance(path, str) for path in paths)
             and session_declared_paths_cover(session_manager.db, caller_id, paths)
         ),
-        "dev_pod_launch_refusal": lambda caller_id, tool_name, arguments, pod_pipelines: (
-            dev_pod_launch_refusal(session_manager, caller_id, tool_name, arguments, pod_pipelines)
-        ),
         "seat_readiness_completed": lambda caller_id, output: readiness_message_completed(
             session_manager, caller_id, output
         ),
@@ -615,11 +595,8 @@ def session_condition_helpers(
         "send_message_target_allowed": lambda caller_ref, agent_type, target: (
             send_message_target_allowed(session_manager, caller_ref, agent_type, target)
         ),
-        "spawn_target_allowed": lambda caller_ref,
-        tool_name,
-        agent,
-        resume_session_id=None: spawn_target_allowed(
-            session_manager, caller_ref, tool_name, agent, resume_session_id
+        "spawn_target_allowed": lambda caller_ref, tool_name, agent: spawn_target_allowed(
+            session_manager, caller_ref, tool_name, agent
         ),
         "network_override_allowed": lambda caller_ref: network_override_allowed(
             session_manager, caller_ref

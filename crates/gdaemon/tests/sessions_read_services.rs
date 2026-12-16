@@ -6,11 +6,12 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use gobby_chat::resume_read::ChatResumeReader;
+use gobby_chat::resume_read::ChatResumeObservations;
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_core::admission::{Admission, Caller, Confinement};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_daemon::front_door::sessions::read_services;
+use gobby_daemon::front_door::sessions::read_services_with_chat;
 use gobby_sessions::http::read_router;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::Value;
@@ -44,9 +45,9 @@ fn sessions_read_services_compose_the_detail_owners() -> anyhow::Result<()> {
 INSERT INTO users (id, email, name, password_hash) VALUES ('{USER}', 'sessions-compose@example.test', 'Synthetic', 'synthetic');
 INSERT INTO machines (id, hostname, owner_user_id) VALUES ('{MACHINE}', 'sessions-compose', '{USER}');
 INSERT INTO projects (id, name) VALUES ('{HOME}', 'compose-home'), ('{AWAY}', 'compose-away');
-INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, model) VALUES
-    ('{SESSION}', 'compose-session', '{MACHINE}', 'codex', '{HOME}', 1, 'synthetic-composed-model-v1'),
-    ('{OTHER}', 'compose-other', '{MACHINE}', 'codex', '{HOME}', 2, NULL);
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, model, session_type) VALUES
+    ('{SESSION}', 'compose-session', '{MACHINE}', 'codex', '{HOME}', 1, 'synthetic-composed-model-v1', 'web_chat'),
+    ('{OTHER}', 'compose-other', '{MACHINE}', 'codex', '{HOME}', 2, NULL, 'terminal');
 INSERT INTO tasks (id, project_id, title, seq_num) VALUES
     ('{HOME_TASK}', '{HOME}', 'Synthetic home task', 1),
     ('{AWAY_TASK}', '{AWAY}', 'Synthetic away task', 1),
@@ -67,7 +68,22 @@ INSERT INTO config_store (key, value) VALUES ('context_window_overrides.syntheti
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
-    let services = read_services(&pool, MACHINE, Arc::new(ChatResumeReader::new(None)));
+    let chat = Arc::new(ChatRuntime::default());
+    chat.register_conversation(
+        "compose-session".into(),
+        LiveConversation {
+            project_id: HOME.to_string(),
+            session_id: SESSION.to_string(),
+            last_activity: chrono::DateTime::UNIX_EPOCH,
+        },
+    );
+    let services = read_services_with_chat(
+        &pool,
+        MACHINE,
+        chat,
+        Arc::new(|| "current".into()),
+        Arc::new(|_| ChatResumeObservations::default()),
+    );
     assert!(Arc::ptr_eq(&services.pool, &pool), "the serve pool itself");
     assert_eq!(
         services.serving_machine, MACHINE,
@@ -98,6 +114,20 @@ INSERT INTO config_store (key, value) VALUES ('context_window_overrides.syntheti
     assert_eq!(
         second["session"]["tasks_closed"], 2,
         "closed links from both projects; not the claim, not another session's"
+    );
+
+    let (status, list) = runtime.block_on(get(&router, "/api/sessions?include_resumability=true"));
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let ids: Vec<_> = list["sessions"]
+        .as_array()
+        .expect("resume rows")
+        .iter()
+        .map(|row| row["id"].as_str().expect("session id"))
+        .collect();
+    assert_eq!(
+        ids,
+        [OTHER.to_string()],
+        "the runtime-held session is excluded"
     );
 
     drop(router);

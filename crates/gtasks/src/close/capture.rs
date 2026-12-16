@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::Transaction;
+use gobby_core::session_variables::SessionVariableTransfer;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -33,14 +34,23 @@ pub(super) struct Capture<'a> {
     pub request: &'a CloseRequest,
     pub facts: &'a Map<String, Value>,
     pub check_protections: bool,
+    pub evidence: Option<&'a super::envelope::GitEvidence>,
+    /// Hold an assigned-only close scope's assignment until the close commits: the final
+    /// replay of an explicit close only.
+    pub fence: bool,
 }
 
 impl<'a> Capture<'a> {
-    pub(super) fn preview(request: &'a CloseRequest) -> Self {
+    pub(super) fn preview(
+        request: &'a CloseRequest,
+        evidence: Option<&'a super::envelope::GitEvidence>,
+    ) -> Self {
         Self {
             request,
             facts: &request.facts,
-            check_protections: false,
+            check_protections: evidence.is_some(),
+            evidence,
+            fence: false,
         }
     }
 }
@@ -51,30 +61,44 @@ pub(super) async fn capture(
 ) -> Result<PreparedClosure, CloseRefusal> {
     let request = capture.request;
     let task_id = request.task_id.as_str();
-    let task_project: Uuid = tx
+    let task_row = tx
         .query_opt(
-            "SELECT project_id FROM tasks WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+            "SELECT project_id, claimed_by_session_id FROM tasks
+             WHERE id = $1::text::uuid FOR NO KEY UPDATE",
             &[&task_id],
         )
         .await?
-        .ok_or(CloseRefusal::SnapshotUnavailable(NO_TASK))?
-        .try_get(0)
-        .map_err(row_error)?;
-    let session_id = match request.session_id.as_deref() {
-        Some(id) => {
-            let id =
-                Uuid::parse_str(id).map_err(|_| CloseRefusal::SnapshotUnavailable(NO_SESSION))?;
-            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR SHARE", &[&id])
-                .await?;
-            tx.query_opt(
-                "SELECT session_id FROM session_variables WHERE session_id = $1 FOR SHARE",
-                &[&id],
-            )
-            .await?;
-            Some(id)
+        .ok_or(CloseRefusal::SnapshotUnavailable(NO_TASK))?;
+    let task_project: Uuid = task_row.try_get(0).map_err(row_error)?;
+    let claimant: Option<Uuid> = task_row.try_get(1).map_err(row_error)?;
+    let session_id = request
+        .session_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| CloseRefusal::SnapshotUnavailable(NO_SESSION))?;
+    let mut sessions: Vec<_> = session_id.into_iter().collect();
+    if capture.evidence.is_some() {
+        sessions.extend(claimant);
+        let ledger = SessionVariableTransfer::new(sessions.iter().copied());
+        // Claim transfers and ledger writers share these ordered keys, even before a row exists.
+        if !ledger.session_ids().is_empty() {
+            tx.acquire_lock(&ledger).await?;
         }
-        None => None,
-    };
+    }
+    if !sessions.is_empty() {
+        tx.query(
+            "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            &[&sessions],
+        )
+        .await?;
+        tx.query(
+            "SELECT session_id FROM session_variables WHERE session_id = ANY($1)
+             ORDER BY session_id FOR SHARE",
+            &[&sessions],
+        )
+        .await?;
+    }
     // A row lock cannot hold off a new project override; these shared table locks also
     // serialize enable, disable and overrides against the capture.
     tx.execute(
@@ -97,6 +121,19 @@ pub(super) async fn capture(
         return Err(CloseRefusal::CrossProject);
     }
     let resolved = definition::resolve(tx, session.as_ref(), task_project).await?;
+    if capture
+        .evidence
+        .is_some_and(|evidence| evidence.enforce_close_scope)
+        && let Some(message) = definition::close_scope_refusal(
+            tx,
+            Uuid::parse_str(task_id).map_err(|_| CloseRefusal::NotFound(task_id.into()))?,
+            session_id,
+            capture.fence,
+        )
+        .await?
+    {
+        return Err(CloseRefusal::ScopeForbidden(message));
+    }
     if capture.check_protections
         && resolved.respects_protections
         && let Some(session) = &session
@@ -105,6 +142,10 @@ pub(super) async fn capture(
     }
     let children = children(tx, task_id).await?;
     let mut task = task_json(tx, task_id).await.map_err(write_error)?;
+    let receipts = match capture.evidence {
+        Some(evidence) => evidence.check(tx, task_id).await?,
+        None => rules::landing_receipts(tx, task_id).await?,
+    };
     if let Some(commits) = &request.prospective_commits {
         task["commits"] = json!(commits);
     }
@@ -128,10 +169,7 @@ pub(super) async fn capture(
         "project_policy".to_owned(),
         Value::Object(project_policy.unwrap_or_default()),
     );
-    facts.insert(
-        "landing_receipts".to_owned(),
-        Value::Array(rules::landing_receipts(tx, task_id).await?),
-    );
+    facts.insert("landing_receipts".to_owned(), Value::Array(receipts));
     let caller = json!({
         "session_id": request.session_id,
         "definition": resolved.name,

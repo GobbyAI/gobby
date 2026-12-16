@@ -8,10 +8,10 @@ where production spells the code inline. Either way, editing the committed JSON 
 them. Every check that walks the corpus first asserts that each required case is present.
 
 A case must change outcome when the production path it exercises is broken. The path is
-derived here from the case's kind (and, for delivery and team cases, its final step), never
+derived here from the case's kind (and, for delivery cases, its final step), never
 read from the case: the mailbox persist or wake hand-off, the session read the wake
 dispatcher's state gate runs on, the hub's node pane store, the native batch send, the
-turn-end replay run, or the team tool's production call. ``replay_case`` builds fresh
+or the turn-end replay run. ``replay_case`` builds fresh
 mailbox, dispatcher, coordinator and tool objects on every call, so a patched attribute is the
 one the replay runs.
 """
@@ -40,18 +40,15 @@ from gobby.events.wake import WakeDispatcher
 from gobby.events.wake_recovery import WakeReplayCoordinator
 from gobby.events.wake_target import NODE_TERMINAL_WITHHELD
 from gobby.hub.remote_pane import RemotePaneStore
-from gobby.mcp_proxy.tools import runbook_seat_tools
-from gobby.mcp_proxy.tools.tasks import _team_progress
 from gobby.sessions import mailbox
 from gobby.sessions.mailbox import DELIVERABLE_SESSION_STATUSES, MESSAGE_TARGETS, MailboxService
 from gobby.storage.sessions import PROTECTED_SESSION_STATUSES, SessionManager
 from gobby.storage.sessions._constants import TURN_ENDED_SESSION_STATUSES
-from gobby.storage.team_records import ADMISSION_STEP
 from tests.contracts import agents_messaging_corpus
 
 CORPUS_DIR = Path(__file__).resolve().parent / "agents_messaging"
 SCHEMA_VERSION = 1
-CASE_KINDS = ("delivery", "wake", "composer", "node", "batch", "replay", "team")
+CASE_KINDS = ("delivery", "wake", "composer", "node", "batch", "replay")
 KIND_OPS: dict[str, tuple[str, ...]] = {
     "delivery": ("send", "send_message", "send_daemon_notice", "wake_committed"),
     "wake": ("dispatch_live_wake", "run_composer_retry"),
@@ -59,7 +56,6 @@ KIND_OPS: dict[str, tuple[str, ...]] = {
     "node": ("dispatch_live_wake",),
     "batch": ("dispatch_live_wakes",),
     "replay": ("on_status_transition", "open", "request_replay", "close"),
-    "team": ("admit_team", "get_team", "check_runbook_seats"),
 }
 SEED_OPS = (
     "seed_session",
@@ -74,8 +70,6 @@ SEED_OPS = (
     "set_focus",
     "set_foreground",
     "advance_clock",
-    "start_team_execution",
-    "close_task",
 )
 # The production attribute a case of each kind runs through.
 KIND_SEAMS: dict[str, tuple[object, str]] = {
@@ -85,18 +79,13 @@ KIND_SEAMS: dict[str, tuple[object, str]] = {
     "batch": (wake_batch, "_send_native"),
     "replay": (WakeReplayCoordinator, "_run_replay"),
 }
-# Delivery and team cases break the production call behind their final step.
+# Delivery cases break the production call behind their final step.
 OP_SEAMS: dict[str, dict[str, tuple[object, str]]] = {
     "delivery": {
         "send": (MailboxService, "persist"),
         "send_message": (MailboxService, "persist"),
         "send_daemon_notice": (MailboxService, "persist"),
         "wake_committed": (mailbox, "dispatch_mailbox_wakes"),
-    },
-    "team": {
-        "admit_team": (runbook_seat_tools, "admit_team"),
-        "check_runbook_seats": (runbook_seat_tools, "check_runbook_seats"),
-        "get_team": (_team_progress, "_resolve_team"),
     },
 }
 REQUIRED_CASES: dict[str, str] = {
@@ -136,10 +125,6 @@ REQUIRED_CASES: dict[str, str] = {
     "replay_on_turn_end_statuses_only": "replay",
     "replay_pending_before_open_and_close_keeps_intent": "replay",
     "replay_dispatches_once_per_session_including_fanout": "replay",
-    "team_admit_from_running_admit_step_and_readmit": "team",
-    "team_admit_refusals": "team",
-    "team_get_binding_and_its_errors": "team",
-    "team_check_runbook_seats_snapshot": "team",
 }
 DIVERGENCE_CASE = "delivery_status_for_one_and_two_declined_recipients"
 WAKE_OUTCOMES = frozenset(
@@ -168,16 +153,6 @@ NODE_OUTCOMES = frozenset({NODE_TERMINAL_WITHHELD, COMPOSER_OCCUPIED, COMPOSER_U
 BATCH_OUTCOMES = frozenset(
     {"native_wake_result_missing", "native_wake_batch_failed", NODE_TERMINAL_WITHHELD}
 )
-TEAM_OUTCOMES = frozenset(
-    {
-        "team_caller_invalid",
-        "team_tab_invalid",
-        "team_task_closed",
-        "team_not_found",
-        "session_required",
-        "team_required",
-    }
-)
 DELIVERY_STATUSES = frozenset(PROTECTED_SESSION_STATUSES | {"idle", "waiting", "expired"})
 WAIT_OP_PREFIX = "wait_for_"
 # What every non-seed step records besides its return or its raised error.
@@ -190,7 +165,6 @@ IDENTITY_KEYS = (
     "run_id",
     "project",
     "machine_id",
-    "team_id",
     "definition",
 )
 SYNTHETIC_PREFIX = "synthetic-"
@@ -203,7 +177,7 @@ class _PathBrokenError(BaseException):
     """Raised by a production path the reach checks have stubbed out.
 
     It derives from ``BaseException`` so no ``except Exception`` in the mailbox, the wake
-    dispatcher, the team tools or the recorder can swallow it and hide that the stubbed path
+    dispatcher or the recorder can swallow it and hide that the stubbed path
     ran.
     """
 
@@ -336,7 +310,7 @@ def _with_step(case: dict[str, Any], **changes: Any) -> dict[str, Any]:
 OFFENDERS: dict[str, tuple[Callable[[dict[str, Any]], list[dict[str, Any]]], str]] = {
     "unknown_kind": (lambda case: [{**case, "kind": "synthetic-kind"}], "unknown case kind"),
     "unknown_op": (lambda case: [_with_step(case, op="synthetic-op")], "unknown step op"),
-    "op_of_another_kind": (lambda case: [_with_step(case, op="admit_team")], "unknown step op"),
+    "op_of_another_kind": (lambda case: [_with_step(case, op="send")], "unknown step op"),
     "wait_op": (
         lambda case: [_with_step(case, op="wait_for_coordination")],
         "agents_completion",
@@ -368,15 +342,6 @@ def test_manifest_names_every_step_op_per_kind_and_every_seed() -> None:
     assert tuple(ops.get("seed", ())) == SEED_OPS, "every seed step"
     named = [op for values in ops.values() for op in values if op.startswith(WAIT_OP_PREFIX)]
     assert not named, f"wait ops this family must not record: {named}"
-
-
-def test_manifest_team_pipeline_is_synthetic_and_starts_at_admission() -> None:
-    pipeline = _manifest().get("team_pipeline", {})
-    assert str(pipeline.get("name", "")).startswith(SYNTHETIC_PREFIX), "a synthetic pipeline"
-    steps = list(pipeline.get("steps", []))
-    assert steps[:1] == [ADMISSION_STEP], "the team pipeline's first step admits the team"
-    seats = [step for step in steps[1:] if not step.startswith(SYNTHETIC_PREFIX)]
-    assert steps[1:] and not seats, f"team seat steps that are not synthetic: {seats}"
 
 
 def test_manifest_references_waits_and_turn_lifecycle_elsewhere() -> None:
@@ -631,18 +596,6 @@ def test_replay_cases_cover_turn_end_statuses_and_dispatch() -> None:
     assert sorted(TURN_ENDED_SESSION_STATUSES - statuses) == [], "each turn-end status"
     assert statuses - TURN_ENDED_SESSION_STATUSES, "a status that schedules no replay"
     assert any(_calls(case, "wake_dispatcher") for case in cases), "a replayed wake dispatch"
-
-
-def test_team_cases_record_admission_and_each_refusal() -> None:
-    cases = _required_cases("team")
-    assert sorted(TEAM_OUTCOMES - _outcome_codes(cases)) == [], "every team refusal"
-    admitted = [
-        entry.get("result", {})
-        for case in cases
-        for step, entry in _method_steps(case)
-        if step.get("op") == "admit_team" and entry.get("result", {}).get("success") is True
-    ]
-    assert admitted, "a team admitted from a running admit step"
 
 
 def _identities(value: object) -> Iterator[str]:

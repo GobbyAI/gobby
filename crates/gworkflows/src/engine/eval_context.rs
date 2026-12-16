@@ -69,6 +69,9 @@ struct TaskCommitAnswer {
 pub(super) struct TaskProjection {
     edits: bool,
     commits: Option<TaskCommitAnswer>,
+    /// Whether the selected task's ledger holds a path (hooks.py:742-745); None when
+    /// the target is unverified.
+    dirty: Option<bool>,
 }
 
 enum TaskTarget {
@@ -84,6 +87,10 @@ impl TaskProjection {
             self.commits.is_some_and(|answer| answer.linked).into(),
         );
     }
+
+    pub(super) fn target_dirty(self) -> Option<bool> {
+        self.dirty
+    }
 }
 
 /// Compute the two delivery-local task answers from the post-observer ledger.
@@ -98,9 +105,13 @@ pub(super) async fn project_target_task(
         return Ok(TaskProjection {
             edits: true,
             commits: None,
+            dirty: None,
         });
     };
     let edits = target_task_has_edits(variables, target.as_deref());
+    // task_edited_files already keeps only truthy paths, so bool(task_edited_file_set(...))
+    // (hooks.py:742-745) equals target_task_has_edits.
+    let dirty = Some(edits);
     let commits = if edits
         && context.event.event_type == HookEventType::BeforeTool
         && let PassProject::Project(project) = context.project
@@ -121,7 +132,11 @@ pub(super) async fn project_target_task(
     } else {
         None
     };
-    Ok(TaskProjection { edits, commits })
+    Ok(TaskProjection {
+        edits,
+        commits,
+        dirty,
+    })
 }
 
 fn is_task_lifecycle_tool(data: &Map<String, Value>) -> bool {

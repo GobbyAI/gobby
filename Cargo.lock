@@ -2622,6 +2622,7 @@ dependencies = [
  "axum",
  "chrono",
  "form_urlencoded",
+ "gobby-ai",
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
@@ -2635,7 +2636,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
- "unicode-properties",
  "uuid",
 ]
 
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.158"
+version = "0.1.160"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.135"
+version = "1.9.137"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2805,6 +2805,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-comms"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "form_urlencoded",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-core"
 version = "0.10.33"
 dependencies = [
@@ -2832,6 +2850,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "rustix",
  "schemars",
  "scrypt",
  "serde",
@@ -2881,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.187"
+version = "0.4.189"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2901,6 +2920,7 @@ dependencies = [
  "gobby-ai",
  "gobby-chat",
  "gobby-codeindex",
+ "gobby-comms",
  "gobby-core",
  "gobby-cron",
  "gobby-ingress",
@@ -2955,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.98"
+version = "0.9.100"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2999,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.62"
+version = "0.1.64"
 dependencies = [
  "anyhow",
  "clap",
@@ -3193,6 +3213,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-yaml",
@@ -3205,8 +3226,15 @@ dependencies = [
 name = "gobby-source"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
  "gobby-core",
+ "gobby-test-support",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
@@ -3229,6 +3257,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tower-service",
  "tracing",
  "uuid",
@@ -3263,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3298,12 +3327,12 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
- "fancy-regex",
  "futures-util",
  "gobby-core",
  "gobby-test-support",
  "libc",
  "regex",
+ "regex-syntax",
  "rustix",
  "schemars",
  "serde",

@@ -15,7 +15,7 @@ use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{AWAY, AWAY_TASK, HOME_TASK, PROJECT, SESSION, seeded};
+use super::{AWAY, AWAY_TASK, HOME_TASK, PROJECT, seeded};
 
 struct FixtureRule(StoredRule);
 
@@ -60,10 +60,6 @@ fn scoped_task_predicates_use_the_daemon_reader_in_the_dormant_pass() {
                 "foreign_type",
                 "task_type_in(variables.away, variables.kind)",
             ),
-            (
-                "label_grant",
-                "task_label_update_allowed(variables.caller, variables.update)",
-            ),
         ];
         let effects: Vec<_> = cases
             .iter()
@@ -86,11 +82,6 @@ fn scoped_task_predicates_use_the_daemon_reader_in_the_dormant_pass() {
             ("home".into(), json!(HOME_TASK)),
             ("away".into(), json!(AWAY_TASK)),
             ("kind".into(), json!("bug")),
-            ("caller".into(), json!(SESSION)),
-            (
-                "update".into(),
-                json!({"task_id": HOME_TASK, "labels": ["fixture"]}),
-            ),
         ]);
         let local = LocalCheckout::default();
         let mut node = ScriptedCheckout::default();
@@ -115,7 +106,7 @@ fn scoped_task_predicates_use_the_daemon_reader_in_the_dormant_pass() {
             .expect("task predicate pass completes");
         assert_eq!(
             cases.map(|(variable, _)| outcome.eager_changes.get(variable).cloned()),
-            [true, true, false, false].map(|answer| Some(Value::Bool(answer))),
+            [true, true, false].map(|answer| Some(Value::Bool(answer))),
         );
 
         let unscoped = PassInput {

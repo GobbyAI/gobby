@@ -17,8 +17,12 @@
 
 mod capture;
 mod definition;
+pub mod envelope;
+mod envelope_git;
 mod inflight;
+pub(crate) mod repair;
 mod rules;
+mod version_receipts;
 
 use std::fmt;
 
@@ -27,6 +31,8 @@ use serde_json::{Map, Value, json};
 
 use crate::closure::{ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot};
 use crate::policy::ProtectionRefusal;
+
+pub(crate) use definition::task_scope_refusal;
 
 /// Python's `validate_task_close_reason` limit, in characters.
 const MAX_REASON_CHARS: usize = 120;
@@ -69,6 +75,12 @@ pub enum CloseRefusal {
     Blocked(ClosureDecision),
     /// The reason is blank or longer than Python allows.
     InvalidReason,
+    /// The explicit close SHA did not resolve to a commit.
+    InvalidCommit,
+    /// The close could not prove the supplied checkout belongs to the task.
+    InvalidProjectPath(String),
+    /// This daemon cannot inspect Git state for a caller on another machine.
+    RemoteSession,
     /// The task does not exist.
     NotFound(String),
     /// The task or its subtree changed under the close, or the decision revision differs from
@@ -81,6 +93,8 @@ pub enum CloseRefusal {
     Unevaluated,
     /// A caller bound by task protections reached a protected task.
     Protected(ProtectionRefusal),
+    /// The caller's installed definition excludes the task from its close scope.
+    ScopeForbidden(String),
     /// A caller bound by task protections could not read the project's policy (D63).
     ProtectionPolicyUnavailable(String),
     /// A task of another project; the coordinator path is not ported and refuses.
@@ -95,10 +109,14 @@ impl CloseRefusal {
         match self {
             Self::Blocked(_) => "closure_policy",
             Self::InvalidReason => "invalid_close_reason",
+            Self::InvalidCommit => "invalid_commit_sha",
+            Self::InvalidProjectPath(_) => "invalid_project_path",
+            Self::RemoteSession => "remote_session_ownership",
             Self::NotFound(_) => "task_not_found",
             Self::Stale(_) => "close_state_changed",
             Self::SnapshotUnavailable(_) | Self::Unevaluated => "closure_snapshot_unavailable",
             Self::Protected(_) => "task_protected",
+            Self::ScopeForbidden(_) => "task_close_scope_forbidden",
             Self::ProtectionPolicyUnavailable(_) => "task_protection_policy_unavailable",
             Self::CrossProject => "cross_project_task_forbidden",
             Self::Transaction(_) => "close_failed",
@@ -117,6 +135,9 @@ impl fmt::Display for CloseRefusal {
             Self::InvalidReason => {
                 f.write_str("Task close reason must be nonblank text of at most 120 characters")
             }
+            Self::InvalidCommit => f.write_str("commit_sha must resolve to a commit."),
+            Self::InvalidProjectPath(cause) => f.write_str(cause),
+            Self::RemoteSession => f.write_str("The closing session belongs to another machine."),
             Self::NotFound(task_id) => write!(f, "Task {task_id} not found"),
             // src/gobby/storage/tasks/_models.py:80-87
             Self::Stale(task_id) => write!(
@@ -128,6 +149,7 @@ impl fmt::Display for CloseRefusal {
                 f.write_str("Task closure could not be evaluated; retry the close")
             }
             Self::Protected(refusal) => write!(f, "Task mutation refused: {refusal}."),
+            Self::ScopeForbidden(cause) => f.write_str(cause),
             Self::ProtectionPolicyUnavailable(cause) => {
                 write!(f, "Task protection policy unavailable: {cause}")
             }
@@ -151,9 +173,17 @@ pub async fn prepare_closure(
     pool: &Pool,
     request: &CloseRequest,
 ) -> Result<PreparedClosure, CloseRefusal> {
+    prepare_with_git(pool, request, None).await
+}
+
+async fn prepare_with_git(
+    pool: &Pool,
+    request: &CloseRequest,
+    evidence: Option<&envelope::GitEvidence>,
+) -> Result<PreparedClosure, CloseRefusal> {
     validate(request)?;
     pool.transaction(None, async |tx| {
-        capture::capture(tx, &capture::Capture::preview(request)).await
+        capture::capture(tx, &capture::Capture::preview(request, evidence)).await
     })
     .await
 }
@@ -176,6 +206,24 @@ pub async fn close_task(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
+    Ok(
+        commit_close(pool, request, evaluator, None, async || Ok(()))
+            .await?
+            .map(|(closed, _)| closed)
+            .unwrap_or_else(|| Closed {
+                task_id: request.task_id.clone(),
+                closed_ancestors: Vec::new(),
+            }),
+    )
+}
+
+async fn commit_close(
+    pool: &Pool,
+    request: &CloseRequest,
+    evaluator: &dyn ClosureEvaluator,
+    evidence: Option<&envelope::GitEvidence>,
+    recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let task = validate(request)?;
     let pool_identity = std::ptr::from_ref(pool).addr();
     let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
@@ -195,6 +243,8 @@ pub async fn close_task(
                 request,
                 facts: &facts,
                 check_protections: true,
+                evidence,
+                fence: false,
             };
             let prepared = capture::capture(tx, &capture).await?;
             let parent = parent_of(tx, &request.task_id).await?;
@@ -202,10 +252,7 @@ pub async fn close_task(
         })
         .await?;
     let Some((session, prepared, parent)) = first else {
-        return Ok(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: Vec::new(),
-        });
+        return Ok(None);
     };
     let decision = evaluator
         .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
@@ -226,20 +273,28 @@ pub async fn close_task(
             request: request.clone(),
             facts,
             explicit: true,
+            evidence: evidence.cloned(),
             prepared,
         }],
     };
     walk.collect_ancestors(pool, parent, &request.reason, evaluator)
         .await?;
+    recheck().await?;
     pool.fenced_transaction(None, async |tx| {
-        let held = walk.replay(tx).await?;
-        Ok(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: walk.levels[1..held]
-                .iter()
-                .map(|level| level.request.task_id.clone())
-                .collect(),
-        })
+        let held = walk.replay(tx, true).await?;
+        let stamp = walk.stamp.take().ok_or(CloseRefusal::SnapshotUnavailable(
+            "missing committed closure time",
+        ))?;
+        Ok(Some((
+            Closed {
+                task_id: request.task_id.clone(),
+                closed_ancestors: walk.levels[1..held]
+                    .iter()
+                    .map(|level| level.request.task_id.clone())
+                    .collect(),
+            },
+            stamp,
+        )))
     })
     .await
 }
@@ -261,7 +316,7 @@ pub(crate) async fn close_vacated_parent(
         return Ok(());
     }
     pool.fenced_transaction(None, async |tx| {
-        walk.replay(tx).await?;
+        walk.replay(tx, false).await?;
         Ok(())
     })
     .await
@@ -273,6 +328,7 @@ struct Level {
     request: CloseRequest,
     facts: Map<String, Value>,
     explicit: bool,
+    evidence: Option<envelope::GitEvidence>,
     prepared: PreparedClosure,
 }
 
@@ -282,6 +338,8 @@ impl Level {
             request: &self.request,
             facts: &self.facts,
             check_protections: self.explicit,
+            evidence: self.evidence.as_ref(),
+            fence: false,
         }
     }
 }
@@ -333,6 +391,7 @@ impl Walk {
                 request: ancestor,
                 facts,
                 explicit: false,
+                evidence: None,
                 prepared,
             });
             parent = next;
@@ -342,8 +401,9 @@ impl Walk {
 
     /// Relocks, recaptures and compares each evaluated level in order, closing each one that
     /// still matches. A changed leaf refuses `Stale`; a missing, closed or changed ancestor
-    /// ends the walk there. Returns how many levels it closed.
-    async fn replay(&mut self, tx: &Transaction<'_>) -> Result<usize, CloseRefusal> {
+    /// ends the walk there. Returns how many levels it closed. `fence` marks the final replay,
+    /// whose explicit level holds its scope's assignment until the close commits.
+    async fn replay(&mut self, tx: &Transaction<'_>, fence: bool) -> Result<usize, CloseRefusal> {
         if let Some(leaf) = self.levels.first().filter(|level| level.explicit)
             && persisted_session(tx, leaf.request.session_id.as_deref()).await? != self.session
         {
@@ -352,7 +412,15 @@ impl Walk {
         for (index, level) in self.levels.iter().enumerate() {
             let task_id = &level.request.task_id;
             let matches = is_open(tx, task_id).await? == Some(true)
-                && match capture::capture(tx, &level.capture()).await {
+                && match capture::capture(
+                    tx,
+                    &capture::Capture {
+                        fence: fence && level.explicit,
+                        ..level.capture()
+                    },
+                )
+                .await
+                {
                     Ok(current) => same(&current, &level.prepared),
                     Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) if !level.explicit => {
                         false
@@ -403,7 +471,7 @@ async fn prospective(
 ) -> Result<Option<(PreparedClosure, Option<String>)>, CloseRefusal> {
     let outcome = pool
         .fenced_transaction(None, async |tx| -> Result<std::convert::Infallible, Pass> {
-            if walk.replay(tx).await? < walk.levels.len()
+            if walk.replay(tx, false).await? < walk.levels.len()
                 || is_open(tx, &ancestor.task_id).await? != Some(true)
             {
                 return Err(Pass::Stop);
@@ -412,6 +480,8 @@ async fn prospective(
                 request: ancestor,
                 facts,
                 check_protections: false,
+                evidence: None,
+                fence: false,
             };
             let prepared = match capture::capture(tx, &capture).await {
                 Ok(prepared) => prepared,
@@ -442,12 +512,16 @@ fn same(current: &PreparedClosure, evaluated: &PreparedClosure) -> bool {
 /// malformed id would otherwise abort the transaction at its first cast. Returns the canonical
 /// id, so every spelling of one task claims the same key.
 fn validate(request: &CloseRequest) -> Result<uuid::Uuid, CloseRefusal> {
-    let reason = &request.reason;
+    validate_reason(&request.reason)?;
+    uuid::Uuid::parse_str(&request.task_id)
+        .map_err(|_| CloseRefusal::NotFound(request.task_id.clone()))
+}
+
+pub(crate) fn validate_reason(reason: &str) -> Result<(), CloseRefusal> {
     if reason.trim().is_empty() || reason.chars().count() > MAX_REASON_CHARS {
         return Err(CloseRefusal::InvalidReason);
     }
-    uuid::Uuid::parse_str(&request.task_id)
-        .map_err(|_| CloseRefusal::NotFound(request.task_id.clone()))
+    Ok(())
 }
 
 /// The generic refusal for an evaluation with no decision. The boundary's cause text can
@@ -483,17 +557,33 @@ async fn write_close(
     session: &Option<String>,
     stamp: &mut Option<String>,
 ) -> Result<(), CloseRefusal> {
+    let commits = request
+        .prospective_commits
+        .as_ref()
+        .map(|commits| json!(commits));
+    let candidate = request
+        .facts
+        .get("candidate_commit_sha")
+        .and_then(Value::as_str);
     let closed_at = tx
         .query_opt(
             "UPDATE tasks
                 SET closed_at = COALESCE($4::text::timestamptz, now()), closed_reason = $2,
-                    closed_in_session_id = $3::text::uuid, closed_commit_sha = NULL,
+                    closed_in_session_id = $3::text::uuid, closed_commit_sha = $6,
+                    commits = COALESCE($5::jsonb, commits),
                     escalated_at = NULL, escalation_reason = NULL, is_escalated = FALSE,
                     claimed_by_session_id = NULL,
                     updated_at = COALESCE($4::text::timestamptz, now())
               WHERE id = $1::text::uuid AND closed_at IS NULL
               RETURNING closed_at::text",
-            &[&request.task_id, &request.reason, session, &*stamp],
+            &[
+                &request.task_id,
+                &request.reason,
+                session,
+                &*stamp,
+                &commits,
+                &candidate,
+            ],
         )
         .await?
         .ok_or_else(|| CloseRefusal::Stale(request.task_id.clone()))?

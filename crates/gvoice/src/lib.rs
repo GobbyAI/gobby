@@ -16,6 +16,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
+pub mod audio_config;
 pub mod crane;
 pub mod engine;
 mod http;

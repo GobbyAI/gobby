@@ -243,6 +243,7 @@ fn dormant_native_receipt(
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -540,6 +541,7 @@ fn recorded_after_tool_receipt_round_trip(native: bool) -> Result<Value> {
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,

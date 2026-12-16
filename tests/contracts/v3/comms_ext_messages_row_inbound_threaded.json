@@ -1,0 +1,113 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_row_inbound_threaded",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-slack",
+    "query": {},
+    "headers": {},
+    "body": {
+      "type": "event_callback",
+      "event": {
+        "type": "message",
+        "user": "U0CORPUS0211",
+        "channel": "C0CORPUS0001",
+        "text": "corpus row capture inbound threaded",
+        "ts": "1700000011.000400",
+        "thread_ts": "1700000010.000300"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "ok",
+      "messages": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "identity_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "platform_thread_id",
+        "session_id",
+        "status",
+        "error",
+        "metadata_json",
+        "created_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "identity_id": "uuid_ordinal",
+        "session_id": "uuid_ordinal",
+        "created_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "identity_id": "@uuid:2@",
+            "direction": "inbound",
+            "content": "corpus row capture inbound threaded",
+            "content_type": "text",
+            "platform_message_id": "1700000011.000400",
+            "platform_thread_id": "1700000010.000300",
+            "session_id": "@uuid:3@",
+            "status": "sent",
+            "error": null,
+            "metadata_json": {
+              "ts": "1700000011.000400",
+              "text": "corpus row capture inbound threaded",
+              "type": "message",
+              "user": "U0CORPUS0211",
+              "channel": "C0CORPUS0001",
+              "thread_ts": "1700000010.000300",
+              "external_user_id": "U0CORPUS0211",
+              "external_username": "U0CORPUS0211",
+              "platform_channel_id": "C0CORPUS0001"
+            },
+            "created_at": "@ts:1@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

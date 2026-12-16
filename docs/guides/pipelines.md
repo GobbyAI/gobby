@@ -401,16 +401,9 @@ project_path=<path> -i report_to=<ref> -i seats=plan-adversary` hands the execut
 `plan-adversary` unchanged. Every project-specific value is an input, and each seat
 names a bundled agent definition (`plan-writer`, `plan-adversary`, `plan-advocate`).
 
-**Guard.** The first step calls `gobby-agents:check_runbook_seats(workspace,
-requested, catalogue)`. It refuses an empty, unknown, padded or repeated seat
-name; another `pending`, `running` or `waiting_approval` execution of the same
-runbook in the same project, workspace and machine; a seat whose agent
-definition is not installed or is disabled; and any failed or truncated lookup.
-It checks no slot capacity and no pane title. The same runbook may run at once
-on other machines, in other workspaces and for other projects, and a second
-launch in the same place starts once the first execution has ended. A runbook
-launched with a `task` input, such as `dev-team`, refuses only another launch
-for the same task, so teams for different tasks launch in parallel.
+**Guard.** No engine or tool guard runs before a runbook's seats. A runbook that
+must refuse a duplicate or invalid launch reads live state in its own steps (for
+example `get_task` and `get_workspace`) and computes the refusal in its YAML.
 
 **Seats.** Each seat is one `mcp` step that calls `gobby-agents:spawn_agent`
 with the seat's `agent`, a `prompt`, a `placement` and

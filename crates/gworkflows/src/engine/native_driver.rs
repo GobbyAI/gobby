@@ -17,7 +17,7 @@ use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleAuditRecord, RuleDriver, RuleResult,
+    RuleAuditRecord, RuleDriver, RuleResult, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
@@ -30,7 +30,7 @@ use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::helpers::{call_argument_helper, has_argument_helper};
+use crate::condition::helpers::{call_argument_helper, has_argument_helper, paths::PathHost};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
@@ -43,12 +43,15 @@ use crate::seams::{
 use crate::templates::Templates;
 
 mod base_merge;
+mod evaluation;
 mod hub_store;
 mod ownership;
+mod path_host;
 mod project;
 mod project_path;
 mod release_bounds;
 mod root_cache;
+mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
@@ -142,7 +145,18 @@ pub trait PassRunner: Send {
         Box::pin(async { None })
     }
 
-    /// Apply the clean-ledger releases the ownership facts found (commit_guard.py:731-754).
+    /// Lend the opt-in Stop analyzer for this delivery.
+    fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
+        None
+    }
+
+    /// Lend the delivery's fact reads and its admitted project path, None when empty, on any
+    /// event and without resolving a checkout path. None when the caller lent no reads.
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        None
+    }
+
+    /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
         _releases: &'a [CleanLedgerRelease],
@@ -343,7 +357,12 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         sessions.entry(session_id).or_default().clone()
     }
 
-    async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
+    async fn admitted(
+        &self,
+        input: DriverInput<'_>,
+        stop_analysis: Option<StopAnalysisHost<'_>>,
+        path_host: Option<&PathHost>,
+    ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
             supports_model_context,
@@ -423,6 +442,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             resolved_path,
         )?;
+        let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
+        let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
         let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
@@ -482,6 +503,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             refused_rule: None,
             step_notice: None,
             ownership,
+            stop_analysis,
+            path_host: paths,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
@@ -600,12 +623,7 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            let deadline = input.deadline;
-            tokio::time::timeout_at(deadline.into(), self.admitted(input))
-                .await
-                .unwrap_or(Err(DriverError::DeadlineExceeded))
-        })
+        self.evaluate_with_optional_stop_analysis(input, None)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
@@ -635,6 +653,8 @@ struct Runner<'d, S, T> {
     step_notice: Option<(StepNoticeRead, Option<String>)>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    stop_analysis: Option<StopAnalysisHost<'d>>,
+    path_host: Option<path_host::DeliveryPaths>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
@@ -642,6 +662,14 @@ struct Runner<'d, S, T> {
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
+        self.stop_analysis
+    }
+
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        self.ownership.as_ref().map(ownership::LentOwnership::reads)
+    }
+
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
         self.step_notice = Some((pending, immediate));
     }
@@ -709,90 +737,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         facts: &'a Map<String, Value>,
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
-        Box::pin(async move {
-            // The lifecycle allows an empty list before any pass (core.py:305).
-            if triggers.is_empty() {
-                return Err(DriverError::InputUnavailable);
-            }
-            let project_id = match self.project {
-                PassProject::GlobalOnly => None,
-                PassProject::Project(id) => Some(id),
-            };
-            // Keep the lifecycle's projected step for audit, including after replay.
-            if mode == PassMode::Full {
-                self.audit_step = variables.get("current_step").cloned();
-            }
-            // Resolve selection only when the lifecycle requests a pass, after its observers.
-            let driver = self.driver;
-            let definition = match variables.get("_agent_type").and_then(Value::as_str) {
-                Some(name) if !name.is_empty() => {
-                    let mut reader = (driver.definitions)();
-                    let definition_project = project_id.map(|id| id.to_string());
-                    match reader
-                        .named_definition(name, definition_project.as_deref())
-                        .await
-                    {
-                        Ok(Some(Ok(record))) if record.enabled => Some(record.rule_selection),
-                        Ok(Some(Err(_))) => return Err(DriverError::DefinitionsUnavailable),
-                        Ok(_) => None,
-                        Err(HelperError::Deadline | HelperError::Cancelled) => {
-                            return Err(DriverError::DeadlineExceeded);
-                        }
-                        Err(_) => return Err(DriverError::SeamUnavailable),
-                    }
-                }
-                _ => None,
-            };
-            let agent = definition.as_ref().map(|selection| Selection {
-                name: &selection.name,
-                explicit: selection.rules.iter().map(String::as_str).collect(),
-                include: selection.include.iter().map(String::as_str).collect(),
-                exclude: selection.exclude.iter().map(String::as_str).collect(),
-            });
-            let mut data = data.clone();
-            normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
-                .map_err(|_| DriverError::InputUnavailable)?;
-            let input = PassInput {
-                triggers,
-                event_type: self.hook_type,
-                project_id,
-                project_path: None,
-                data: &data,
-                metadata: self.metadata,
-                variables,
-                is_spawned_agent: self.is_spawned_agent,
-                agent: agent.as_ref(),
-                tool_classes: self.classes,
-                host: &RuleHelpers,
-                path_host: None,
-                can_rewrite_input: self.can_rewrite_input,
-            };
-            let outcome = driver
-                .pass
-                .evaluate_normalized(
-                    &driver.source,
-                    &input,
-                    facts,
-                    &mut self.checkout,
-                    LoopScope {
-                        mode,
-                        aggregate_blocks: self.aggregate_blocks,
-                        session_queries: self
-                            .session_queries
-                            .as_deref_mut()
-                            .map(|queries| queries as &mut (dyn HelperQueries + Send)),
-                        task_queries: None,
-                    },
-                    Some(&mut self.allow_evaluations),
-                )
-                .await
-                .map_err(pass_error)?;
-            if !outcome.gates.is_empty() {
-                self.blocked_tool = tool_identity(&data);
-                self.gates.extend(outcome.gates.iter().cloned());
-            }
-            Ok(outcome)
-        })
+        Box::pin(self.run_pass(triggers, data, variables, facts, mode))
     }
 }
 
@@ -880,14 +825,15 @@ fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<
             reason: &gate.reason,
         })
         .collect();
-    if let Some(reason) = reason
-        && let Some((name, _)) = reason
-            .strip_prefix(GATE_HEADER)
-            .and_then(|text| text.strip_prefix('['))
-            .and_then(|text| text.split_once(']'))
-        && !name.is_empty()
-        && !gates.iter().any(|gate| gate.rule_name == name)
-    {
+    let reason = reason.unwrap_or_default();
+    let name = reason
+        .strip_prefix(GATE_HEADER)
+        .and_then(|text| text.strip_prefix('['))
+        .and_then(|text| text.split_once(']'))
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("rule-engine-block");
+    if !gates.iter().any(|gate| gate.rule_name == name) {
         rows.push(BlockAuditRow {
             rule_name: name,
             condition: None,
