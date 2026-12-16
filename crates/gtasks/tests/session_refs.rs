@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use gobby_tasks::session_refs::{
-    FoundWorkTaskLink, SessionTaskSummary, TaskRefsByRole, UnclaimedFoundWorkCandidate,
-    claimed_tasks, closed_task_count, fetch_task_refs_by_session, found_work_task_links,
-    session_task_summaries, unclaimed_found_work_candidates,
+    ClaimedIsolation, FoundWorkTaskLink, IsolationKind, SessionTaskSummary, TaskRefsByRole,
+    UnclaimedFoundWorkCandidate, claimed_isolations, claimed_tasks, closed_task_count,
+    fetch_task_refs_by_session, found_work_task_links, latest_landed_tip, session_task_summaries,
+    unclaimed_found_work_candidates,
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -314,6 +315,242 @@ fn found_work_links_preserve_order_duplicates_and_nullable_fields() -> Result<()
             ]
         );
         assert!(found_work_task_links(&client, EMPTY).await?.is_empty());
+        Ok(())
+    })
+}
+
+const ROOT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ROOT_WORKTREE: Uuid = Uuid::from_u128(0x31000000000040008000000000000011);
+const CHILD_WORKTREE: Uuid = Uuid::from_u128(0x31000000000040008000000000000012);
+const BLOCKER_WORKTREE: Uuid = Uuid::from_u128(0x31000000000040008000000000000013);
+const FOREIGN_CLONE: Uuid = Uuid::from_u128(0x31000000000040008000000000000014);
+const BLOCKED_CLONE: Uuid = Uuid::from_u128(0x31000000000040008000000000000015);
+
+fn isolation(
+    task: &str,
+    project: &str,
+    kind: IsolationKind,
+    path: &str,
+    workspace: Uuid,
+    sha: Option<&str>,
+) -> Result<ClaimedIsolation> {
+    Ok(ClaimedIsolation {
+        task_id: Uuid::parse_str(task)?,
+        project_id: Uuid::parse_str(project)?,
+        kind,
+        path: path.into(),
+        workspace_id: Some(workspace),
+        base_commit_sha: sha.map(Into::into),
+    })
+}
+
+/// `_resolve_isolated_workspace` walks `list_tasks(claimed_by_session_id=...)`, whose
+/// default is hierarchy order: a parent before its child even when the child has the
+/// higher priority, and other projects included. Plain priority order would put CHILD
+/// before ROOT. Python's falsy empty strings count as absent.
+#[test]
+fn claimed_isolations_follow_list_tasks_hierarchy_order() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        let home = HOME.hyphenated();
+        let empty = EMPTY.hyphenated();
+        client
+            .batch_execute(&format!(
+                "UPDATE tasks SET claimed_by_session_id = '{home}'
+                 WHERE id IN ('{CHILD}', '{FOREIGN}');
+                 UPDATE tasks SET claimed_by_session_id = '{empty}' WHERE id = '{BLOCKED}';
+                 INSERT INTO task_artifacts
+                    (task_id, worktree_path, worktree_id, clone_path, clone_id, base_commit_sha)
+                 VALUES
+                    ('{ROOT}', 'synthetic/root', '{ROOT_WORKTREE}', NULL, NULL, '{ROOT_SHA}'),
+                    ('{CHILD}', 'synthetic/child', '{CHILD_WORKTREE}', NULL, NULL, ''),
+                    ('{BLOCKER}', '', '{BLOCKER_WORKTREE}', NULL, NULL, NULL),
+                    ('{FOREIGN}', NULL, NULL, 'synthetic/foreign', '{FOREIGN_CLONE}', NULL),
+                    ('{BLOCKED}', NULL, NULL, 'synthetic/blocked', '{BLOCKED_CLONE}', NULL);"
+            ))
+            .await?;
+        assert_eq!(
+            claimed_isolations(&client, HOME).await?,
+            vec![
+                isolation(
+                    FOREIGN,
+                    FOREIGN_PROJECT,
+                    IsolationKind::Clone,
+                    "synthetic/foreign",
+                    FOREIGN_CLONE,
+                    None
+                )?,
+                isolation(
+                    ROOT,
+                    PROJECT,
+                    IsolationKind::Worktree,
+                    "synthetic/root",
+                    ROOT_WORKTREE,
+                    Some(ROOT_SHA)
+                )?,
+                isolation(
+                    CHILD,
+                    PROJECT,
+                    IsolationKind::Worktree,
+                    "synthetic/child",
+                    CHILD_WORKTREE,
+                    None
+                )?,
+            ],
+            "hierarchy order; BLOCKER's empty path drops it; BLOCKED is another session's"
+        );
+        assert!(claimed_isolations(&client, AWAY).await?.is_empty());
+        assert!(claimed_isolations(&client, ABSENT).await?.is_empty());
+        Ok(())
+    })
+}
+
+/// `list_tasks` stops at 50 before any artifact is read, so claimed tasks without a
+/// checkout still spend the limit.
+#[test]
+fn claimed_isolations_spend_the_list_limit_before_artifacts() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        let empty = EMPTY.hyphenated();
+        client
+            .batch_execute(&format!(
+                "INSERT INTO tasks
+                    (id, project_id, title, priority, claimed_by_session_id, created_at)
+                 SELECT gen_random_uuid(), '{PROJECT}', 'limit filler ' || n, 0, '{empty}',
+                        TIMESTAMPTZ '2026-01-01 00:00:00+00' + n * INTERVAL '1 second'
+                 FROM generate_series(1, 50) AS n;
+                 UPDATE tasks SET claimed_by_session_id = '{empty}' WHERE id = '{BLOCKED}';
+                 INSERT INTO task_artifacts (task_id, clone_path, clone_id)
+                 VALUES ('{BLOCKED}', 'synthetic/blocked', '{BLOCKED_CLONE}');"
+            ))
+            .await?;
+        assert!(
+            claimed_isolations(&client, EMPTY).await?.is_empty(),
+            "fifty earlier claims without a checkout fill the page"
+        );
+        client
+            .batch_execute("DELETE FROM tasks WHERE title = 'limit filler 50'")
+            .await?;
+        assert_eq!(
+            claimed_isolations(&client, EMPTY)
+                .await?
+                .iter()
+                .map(|isolation| isolation.task_id)
+                .collect::<Vec<_>>(),
+            vec![Uuid::parse_str(BLOCKED)?],
+            "with forty-nine fillers the checkout is on the page"
+        );
+        Ok(())
+    })
+}
+
+async fn add_receipt(
+    client: &Client,
+    task: &str,
+    author_type: &str,
+    body: &str,
+    at: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO task_comments (id, task_id, author, author_type, body, created_at)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic', $2, $3,
+                     $4::text::timestamptz)",
+            &[&task, &author_type, &body, &at],
+        )
+        .await?;
+    Ok(())
+}
+
+fn landing(branch: &str, tip: &str) -> String {
+    json!({"kind": "landing", "facts": {"branch": branch, "landed_tip": tip}}).to_string()
+}
+
+/// `latest_landed_tip` (`tasks/close_receipts.py:136-164`): the project's close receipts
+/// newest first, prefiltered on `json.dumps(branch)` (ASCII-escaped), decided by the
+/// decoded `kind`, `facts.branch` and a lowercase 40-hex `facts.landed_tip`.
+#[test]
+fn latest_landed_tip_matches_close_receipts() -> Result<()> {
+    with_database(async |client| {
+        let old = "1111111111111111111111111111111111abcdef";
+        let tip = "2222222222222222222222222222222222222222";
+        let foreign = "3333333333333333333333333333333333333333";
+        let receipt = "close_receipt";
+        add_receipt(
+            &client,
+            ROOT,
+            receipt,
+            &landing("main", old),
+            "2026-02-01T00:00:00Z",
+        )
+        .await?;
+        add_receipt(
+            &client,
+            CHILD,
+            receipt,
+            &landing("main", tip),
+            "2026-02-02T00:00:00Z",
+        )
+        .await?;
+        let wrong_kind = json!({"kind": "close", "facts": {"branch": "main", "landed_tip": old}});
+        let wrong_branch = json!({"kind": "landing", "facts": {"branch": "other", "note": "main"}});
+        let newer_and_rejected = [
+            (receipt, wrong_kind.to_string()),
+            (receipt, wrong_branch.to_string()),
+            (receipt, landing("main", &old.to_uppercase())),
+            (receipt, landing("main", &old[..39])),
+            (receipt, "not json \"main\"".to_owned()),
+            (receipt, json!(["landing", "main", old]).to_string()),
+            ("session", landing("main", old)),
+        ];
+        for (index, (author_type, body)) in newer_and_rejected.iter().enumerate() {
+            let at = format!("2026-02-03T00:00:{index:02}Z");
+            add_receipt(&client, ROOT, author_type, body, &at).await?;
+        }
+        add_receipt(
+            &client,
+            FOREIGN,
+            receipt,
+            &landing("main", foreign),
+            "2026-02-04T00:00:00Z",
+        )
+        .await?;
+
+        let project = Uuid::parse_str(PROJECT)?;
+        let other = Uuid::parse_str(FOREIGN_PROJECT)?;
+        assert_eq!(
+            latest_landed_tip(&client, project, "main")
+                .await?
+                .as_deref(),
+            Some(tip)
+        );
+        assert_eq!(
+            latest_landed_tip(&client, other, "main").await?.as_deref(),
+            Some(foreign)
+        );
+        assert_eq!(latest_landed_tip(&client, project, "absent").await?, None);
+
+        // Python writes receipts with json.dumps' ASCII escapes and prefilters on the same
+        // escaped text, so a newer receipt whose body carries the raw UTF-8 is never seen.
+        let escaped = format!(
+            r#"{{"kind": "landing", "facts": {{"branch": "café", "landed_tip": "{old}"}}}}"#
+        );
+        add_receipt(&client, ROOT, receipt, &escaped, "2026-03-01T00:00:00Z").await?;
+        add_receipt(
+            &client,
+            ROOT,
+            receipt,
+            &landing("café", tip),
+            "2026-03-02T00:00:00Z",
+        )
+        .await?;
+        assert_eq!(
+            latest_landed_tip(&client, project, "café")
+                .await?
+                .as_deref(),
+            Some(old),
+            "the raw UTF-8 body misses json.dumps' prefilter"
+        );
         Ok(())
     })
 }

@@ -212,6 +212,47 @@ pub async fn closed_task_count(client: &impl GenericClient, session: Uuid) -> Re
         .try_get(0)
 }
 
+/// Which isolated checkout a task's artifacts name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationKind {
+    Worktree,
+    Clone,
+}
+
+/// One claimed task's isolated checkout, as `_resolve_isolated_workspace` reads it
+/// (`servers/session_changes.py:196-222`). Python's empty strings count as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedIsolation {
+    pub task_id: Uuid,
+    pub project_id: Uuid,
+    pub kind: IsolationKind,
+    pub path: String,
+    /// The worktree or clone row the path belongs to, by `kind`.
+    pub workspace_id: Option<Uuid>,
+    pub base_commit_sha: Option<String>,
+}
+
+/// The first 50 tasks the session has claimed, from any project, in `list_tasks`'
+/// default hierarchy order, each with the checkout its artifacts name. A task without a
+/// worktree or clone path is then left out, so it still spends one of the 50. Nothing
+/// here touches the filesystem.
+pub async fn claimed_isolations(
+    _client: &impl GenericClient,
+    _session: Uuid,
+) -> Result<Vec<ClaimedIsolation>, Error> {
+    Ok(Vec::new())
+}
+
+/// The tip the newest landing receipt on `branch` in `project` recorded, as
+/// `tasks/close_receipts.py::latest_landed_tip` returns it.
+pub async fn latest_landed_tip(
+    _client: &impl GenericClient,
+    _project: Uuid,
+    _branch: &str,
+) -> Result<Option<String>, Error> {
+    Ok(None)
+}
+
 /// Task IDs linked to the session, newest link first, for claimed-task context.
 ///
 /// Every link counts, whatever its action, so a task linked twice appears twice.

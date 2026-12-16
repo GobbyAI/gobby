@@ -217,7 +217,7 @@ impl CheckoutRead for PoolCheckoutRead {
         &self,
         _session: CheckoutSession,
         _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>> {
         unbound()
     }
 
