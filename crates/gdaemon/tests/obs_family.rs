@@ -15,6 +15,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::telemetry::Telemetry;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -636,8 +637,8 @@ const FOREIGN_SESSION_TRACE: &str = "0b5e0000000000000000000000002105";
 const SPAN_EPOCH_NS: i64 = 1_763_629_200_000_000_000;
 
 /// Own, foreign and global spans for the confined trace reads:
-/// - the own trace has an own root and a foreign child in the same session;
-/// - the foreign-root trace has a foreign root and an own child;
+/// - the own trace has an own root and a foreign child with the same start time and session;
+/// - the foreign-root trace has a foreign root whose own child starts earlier;
 /// - the orphan trace has no root span (each span names a parent) and no attributes;
 /// - the foreign-session trace is a foreign root in the own trace's session.
 async fn seed_confined_spans(db: &TestDb) -> Result<()> {
@@ -659,7 +660,7 @@ async fn seed_confined_spans(db: &TestDb) -> Result<()> {
             OWN_TRACE,
             Some("0b5e0000000021a1"),
             "synthetic.foreign.child",
-            100,
+            0,
             Some(&foreign),
         ),
         (
@@ -675,7 +676,7 @@ async fn seed_confined_spans(db: &TestDb) -> Result<()> {
             FOREIGN_ROOT_TRACE,
             Some("0b5e0000000021b1"),
             "synthetic.own.child",
-            1_100,
+            900,
             Some(&own_only),
         ),
         (
@@ -717,7 +718,7 @@ async fn seed_confined_spans(db: &TestDb) -> Result<()> {
                     &parent,
                     &name,
                     &start,
-                    &(start + 50_000_000),
+                    &(start + 15_000),
                     &attributes,
                 ],
             )
@@ -787,28 +788,37 @@ async fn metric_trace_reads_serve_confined_callers() -> Result<()> {
         door.get(snapshots, operator).await?.json()?,
         "obs_gap_snapshots: parity"
     );
+    let telemetry = Telemetry::global();
+    telemetry.inc_counter("synthetic_sample", &[("project_id", "own")], 1);
+    telemetry.inc_counter("synthetic_sample", &[("project_id", "foreign")], 3);
     let current = door.get("/api/metrics/current", confined).await?;
     assert_eq!(
         current.status,
         StatusCode::OK,
         "obs_gap_current: confined status"
     );
-    let keys = |body: Value| -> Vec<String> {
+    let keys = |body: &Value| -> Vec<String> {
         body.as_object()
             .map(|body| body.keys().cloned().collect())
             .unwrap_or_default()
     };
-    let current = keys(current.json()?);
+    let current = current.json()?;
     assert_eq!(
-        current,
+        keys(&current),
         ["counters", "gauges", "histograms", "uptime_seconds"],
         "obs_gap_current: Python's top-level shape"
     );
+    let operator_current = door.get("/api/metrics/current", operator).await?;
+    assert_eq!(operator_current.status, StatusCode::OK);
+    let operator_current = operator_current.json()?;
     assert_eq!(
-        current,
-        keys(door.get("/api/metrics/current", operator).await?.json()?),
+        keys(&current),
+        keys(&operator_current),
         "obs_gap_current: parity"
     );
+    let sample = json!({"value": 4, "labels": {}});
+    assert_eq!(current["counters"]["synthetic_sample"], sample);
+    assert_eq!(operator_current["counters"]["synthetic_sample"], sample);
 
     // A trace is the confined caller's when its root span is own or global; every span a
     // detail returns passes the same test, and totals count only those spans.
@@ -832,6 +842,7 @@ async fn metric_trace_reads_serve_confined_callers() -> Result<()> {
     let own_root = &list["traces"][1];
     assert_eq!(own_root["id"], json!("0b5e0000000021a1"));
     assert_eq!(own_root["project_id"], json!(db.project.to_string()));
+    assert_eq!(own_root["duration_ms"], json!(0.01));
     assert_eq!(
         list["traces"][0]["id"],
         json!("0b5e0000000021c1"),

@@ -1,13 +1,15 @@
-//! The native admin reads: `/api/admin/config`, `/api/admin/stats`,
-//! `/api/admin/tokens/timeseries` and `/api/admin/usage`.
+//! The native observability reads: `/api/admin/config`, `/api/admin/stats`,
+//! `/api/admin/tokens/timeseries`, `/api/admin/usage`, `/api/metrics/current`,
+//! `/api/metrics/snapshots`, `/api/traces` and `/api/traces/{trace_id}`.
 //!
-//! Each answers as Python's admin router does (`src/gobby/servers/routes/admin/`). A caller
-//! a class B cookie confines to one project reads only that project's rows and the rows
-//! that belong to no project.
+//! Project-confined callers see their own rows and rows without a project. Metric reads
+//! return process-wide data for every admitted caller.
 
+mod metrics;
 mod query;
 mod stats;
 mod tokens;
+mod traces;
 
 use std::sync::Arc;
 
@@ -28,11 +30,15 @@ const CONFIG: &str = "/api/admin/config";
 const STATS: &str = "/api/admin/stats";
 const TIMESERIES: &str = "/api/admin/tokens/timeseries";
 const USAGE: &str = "/api/admin/usage";
+const CURRENT: &str = "/api/metrics/current";
+const SNAPSHOTS: &str = "/api/metrics/snapshots";
+const TRACES: &str = "/api/traces";
+const TRACE: &str = "/api/traces/{}";
 
-const fn get(path: &'static str) -> RouteClaim {
+const fn get(path: PathMatch) -> RouteClaim {
     RouteClaim {
         method: Some(Method::GET),
-        path: PathMatch::Exact(path),
+        path,
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
@@ -40,16 +46,33 @@ const fn get(path: &'static str) -> RouteClaim {
     }
 }
 
-/// The admin reads OBS answers natively; every other OBS path stays with Python.
-pub(crate) const CLAIMS: &[RouteClaim] = &[get(CONFIG), get(STATS), get(TIMESERIES), get(USAGE)];
+/// The reads OBS answers natively; every other OBS path stays with Python.
+pub(crate) const CLAIMS: &[RouteClaim] = &[
+    get(PathMatch::Exact(CONFIG)),
+    get(PathMatch::Exact(STATS)),
+    get(PathMatch::Exact(TIMESERIES)),
+    get(PathMatch::Exact(USAGE)),
+    get(PathMatch::Exact(CURRENT)),
+    get(PathMatch::Exact(SNAPSHOTS)),
+    get(PathMatch::Exact(TRACES)),
+    get(PathMatch::Template(TRACE)),
+];
 
-/// Python serves every admin read to a confined browser, so each one is scoped by the
+/// The trace id of a `/api/traces/{trace_id}` path: one non-empty segment.
+fn trace_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/traces/")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// Python serves every claimed read to a confined browser, so each one is scoped by the
 /// project selectors the request carries.
 pub(crate) struct AdminScope;
 
 impl BrowserScope for AdminScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        (*method == Method::GET && [CONFIG, STATS, TIMESERIES, USAGE].contains(&path))
+        CLAIMS
+            .iter()
+            .any(|claim| claim.matches(method, path, false))
             .then_some(ObjectScope::ProjectSelector)
     }
 }
@@ -59,6 +82,8 @@ pub(crate) struct AdminState {
     ctx: FamilyContext,
     pool: Option<Arc<Pool>>,
     port: Option<u16>,
+    /// When the family started, which `uptime_seconds` counts from.
+    started: std::time::Instant,
 }
 
 impl AdminState {
@@ -67,6 +92,7 @@ impl AdminState {
             ctx: ctx.clone(),
             pool: ctx.serve_pool(),
             port: ctx.extension::<DaemonPort>().map(|port| port.0),
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -94,7 +120,13 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         STATS => stats::serve(state.pool.as_deref(), reach, &pairs).await,
         TIMESERIES => tokens::timeseries(state.pool.as_deref(), reach, &pairs).await,
         USAGE => tokens::usage(state.pool.as_deref(), reach, &pairs).await,
-        _ => Refusal::not_found().into_response(),
+        CURRENT => metrics::current(state.started),
+        SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
+        TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
+        path => match trace_id(path) {
+            Some(id) => traces::detail(state.pool.as_deref(), reach, id).await,
+            None => Refusal::not_found().into_response(),
+        },
     }
 }
 
