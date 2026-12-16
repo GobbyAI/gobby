@@ -1007,3 +1007,83 @@ async fn fallback_and_deadline_match_python() {
     assert_eq!(attempted, [0, 1]);
     assert_eq!(start.elapsed(), timeout);
 }
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_fallback_reaches_the_first_available_candidate() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], IO_TIMEOUT, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(if candidate == 0 {
+            Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: "fixture adapter unavailable".into(),
+            })
+        } else {
+            Ok(candidate)
+        })
+    })
+    .await;
+    assert_eq!(result, Ok(1));
+    assert_eq!(attempted, [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_preserves_definitive_failures_without_fallback() {
+    let failures = [
+        AiError::NotConfigured {
+            capability: Some("tool_chat".into()),
+            message: "fixture configuration error".into(),
+        },
+        AiError::TransportFailure {
+            status: None,
+            body: None,
+            source: "fixture transport timeout".into(),
+            timeout: true,
+        },
+    ];
+    for failure in failures {
+        let mut attempted = Vec::new();
+        let result: Result<(), AiError> =
+            run_tool_chat_candidates([0, 1], IO_TIMEOUT, |candidate| {
+                attempted.push(candidate);
+                std::future::ready(Err(failure.clone()))
+            })
+            .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!(attempted, [0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_reports_all_unavailable_candidates() {
+    let result: Result<(), AiError> =
+        run_tool_chat_candidates(["first", "second"], IO_TIMEOUT, |label| {
+            std::future::ready(Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: label.into(),
+            }))
+        })
+        .await;
+    assert_eq!(
+        result,
+        Err(AiError::CapabilityUnavailable {
+            capability: "tool_chat".into(),
+            message: "All tool_chat candidates unavailable: first; second".into(),
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_does_not_dispatch_after_deadline() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1], Duration::ZERO, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(Ok(candidate))
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert!(attempted.is_empty());
+}
