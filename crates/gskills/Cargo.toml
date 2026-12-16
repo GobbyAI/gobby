@@ -17,7 +17,7 @@ bzip2 = "=0.6.1"
 crc32fast = "=1.5.0"
 fancy-regex = "=0.11.0"
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
-gobby-core = { path = "../gcore", features = ["child-process", "route-family", "search"] }
+gobby-core = { path = "../gcore", features = ["child-process", "route-family", "search", "tar-reader"] }
 lzma-rust2 = { version = "=0.24.0", default-features = false, features = ["std"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 rawzip = "=0.5.3"
