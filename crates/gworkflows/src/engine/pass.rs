@@ -574,6 +574,19 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
     pub(super) fn data(&self) -> &Map<String, Json> {
         self.input.data
     }
+
+    pub(super) fn input(&self) -> &'p PassInput<'i> {
+        self.input
+    }
+
+    /// The delivery's checkout is a node's.
+    pub(super) fn node_origin(&self) -> bool {
+        self.reads.node_origin()
+    }
+
+    pub(super) fn reads(&mut self) -> &mut CheckoutReads<'c, B> {
+        self.reads
+    }
 }
 
 fn is_block(effect: &CompiledEffect) -> bool {

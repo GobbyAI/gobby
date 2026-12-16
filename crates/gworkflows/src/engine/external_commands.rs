@@ -203,7 +203,6 @@ pub enum BackgroundKey {
 /// The in-flight background commands, kept by the host across passes.
 #[derive(Debug, Default)]
 pub struct BackgroundCommands {
-    #[expect(dead_code, reason = "the run_command effect claims and releases keys")]
     pub(super) live: Mutex<HashSet<BackgroundKey>>,
 }
 
