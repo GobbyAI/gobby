@@ -78,7 +78,7 @@ class RunbookAgentsProxy:
                 "ambient_project_id": project.get("id"),
             }
         )
-        if tool == "check_runbook_seats":
+        if tool == "check_fixture_seats":
             return {
                 "success": True,
                 "launch": arguments["requested"].split(","),
@@ -136,8 +136,8 @@ async def _team_planning(temp_db: HubDatabase) -> PipelineDefinition:
                     {
                         "id": "admit",
                         "mcp": {
-                            "server": "gobby-agents",
-                            "tool": "check_runbook_seats",
+                            "server": "fixture-admission",
+                            "tool": "check_fixture_seats",
                             "arguments": {"requested": "${{ inputs.seats }}"},
                         },
                     },

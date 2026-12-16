@@ -16,6 +16,7 @@ mod recovery;
 mod response;
 mod rewrite;
 mod state;
+mod stop_analysis;
 mod triggers;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, Session
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
+use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
@@ -363,6 +365,17 @@ impl NativeLifecycle {
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
+        stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
+        let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
+            (Some(host), Some(session_id)) => Some(
+                stop_wait_facts(host.reads, turn_end, &session_id.to_string(), &state.vars).await,
+            ),
+            (Some(_), None) if !turn_end => Some(StopWaitFacts::default()),
+            _ => None,
+        };
+        if let Some(stop_wait) = &stop_wait {
+            stop_wait.write_facts(&mut facts);
+        }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;

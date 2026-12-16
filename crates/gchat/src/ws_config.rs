@@ -526,6 +526,7 @@ impl ChatRuntime {
                 },
             )
             .await?;
+            self.cancel_configured_turn(id, live).await;
             host.apply(
                 caller,
                 ConfigEffect::PersistIdle {

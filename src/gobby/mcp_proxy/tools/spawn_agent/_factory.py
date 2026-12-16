@@ -12,8 +12,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from gobby.agents.team_admission_records import SeatTarget
-
 # A module reference: remote_spawn imports this package, so its names may not exist yet.
 from gobby.hub import remote_spawn
 from gobby.hub.machine_routing import RoutedMachine
@@ -448,7 +446,6 @@ def create_spawn_agent_registry(
                 agent,
                 project_id,
                 network=network,
-                resume_session_id=resume_session_id,
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
@@ -485,17 +482,6 @@ def create_spawn_agent_registry(
                 parent_session_id=resolved_parent_session_id,
                 project_id=project_id,
                 reserved_run_id=reserved_run_id,
-                target=SeatTarget(
-                    main_checkout=agent_body is not None
-                    and agent_body.declares("team_main_checkout"),
-                    task_id=task_id,
-                    checkout_mode=checkout_mode,
-                    branch_name=branch_name,
-                    base_branch=base_branch,
-                    clone_id=clone_id,
-                    worktree_id=worktree_id,
-                    project_path=project_path,
-                ),
             )
             if invocation_reply is not None:
                 return invocation_reply

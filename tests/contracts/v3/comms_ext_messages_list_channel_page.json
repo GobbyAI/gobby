@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_channel_page",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+      "limit": "2",
+      "offset": "2"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "body": {
+          "channel_name": "corpus-slack",
+          "content": "corpus channel page slack"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus channel page telegram 1"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus channel page telegram 2"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus channel page telegram 3"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus channel page telegram 4"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "id": "@uuid:1@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus channel page telegram 2",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "System (gobby)"
+        }
+      },
+      {
+        "id": "@uuid:2@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus channel page telegram 1",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "System (gobby)"
+        }
+      }
+    ]
+  },
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/1/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/1/created_at"
+  ]
+}

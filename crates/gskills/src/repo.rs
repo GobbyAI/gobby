@@ -193,6 +193,79 @@ pub async fn update(
     Ok(updated == 1)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct RefreshRevision {
+    skill: String,
+    files: Vec<(Uuid, String)>,
+}
+
+/// Compare the live skill and all companions, including soft-deleted files a
+/// refresh may restore. Lock the parent first to fence foreign-key inserts,
+/// then lock existing files in stable order for the publish transaction.
+pub(crate) async fn refresh_revision(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    lock: bool,
+) -> Result<Option<RefreshRevision>, TransactionError> {
+    let suffix = if lock { " FOR UPDATE" } else { "" };
+    let skill =
+        format!("SELECT xmin::text FROM skills WHERE id = $1 AND deleted_at IS NULL{suffix}");
+    let Some(skill) = tx.query_opt(&skill, &[&id]).await? else {
+        return Ok(None);
+    };
+    let files =
+        format!("SELECT id, xmin::text FROM skill_files WHERE skill_id = $1 ORDER BY id{suffix}");
+    let files = tx
+        .query(&files, &[&id])
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<_, TransactionError>>()?;
+    Ok(Some(RefreshRevision {
+        skill: skill.try_get(0)?,
+        files,
+    }))
+}
+
+pub(crate) struct RefreshFile<'a> {
+    pub path: &'a str,
+    pub content: &'a str,
+    pub kind: &'static str,
+    pub hash: String,
+    pub size: i32,
+}
+
+pub(crate) async fn replace_refresh_files(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    files: &[RefreshFile<'_>],
+) -> Result<(), TransactionError> {
+    for file in files {
+        tx.execute(
+            "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (skill_id, path) DO UPDATE SET file_type = EXCLUDED.file_type,
+                 content = EXCLUDED.content, content_hash = EXCLUDED.content_hash,
+                 size_bytes = EXCLUDED.size_bytes, deleted_at = NULL, updated_at = now()
+             WHERE (skill_files.file_type, skill_files.content, skill_files.content_hash,
+                    skill_files.size_bytes)
+                IS DISTINCT FROM (EXCLUDED.file_type, EXCLUDED.content, EXCLUDED.content_hash,
+                                  EXCLUDED.size_bytes)
+                OR skill_files.deleted_at IS NOT NULL",
+            &[&Uuid::new_v4(), &id, &file.path, &file.kind, &file.content, &file.hash, &file.size],
+        )
+        .await?;
+    }
+    let paths: Vec<_> = files.iter().map(|file| file.path).collect();
+    tx.execute(
+        "UPDATE skill_files SET deleted_at = now(), updated_at = now()
+          WHERE skill_id = $1 AND deleted_at IS NULL AND path <> ALL($2::text[])",
+        &[&id, &paths],
+    )
+    .await?;
+    Ok(())
+}
+
 /// A live row's description and metadata text, as Python's `get_skill` serves them.
 pub async fn details(
     tx: &Transaction<'_>,

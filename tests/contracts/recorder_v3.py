@@ -198,7 +198,7 @@ def open_run_database(
 
 # Seeds: ordered, applied before the before-snapshot, results not asserted.
 # The seed kinds a case's preparation applies, besides git, which these steps pass over.
-PER_CASE_SEED_KINDS = ("project", "principal", "team", "file", "symlink", "files")
+PER_CASE_SEED_KINDS = ("project", "principal", "file", "symlink", "files")
 
 
 def apply_seed(

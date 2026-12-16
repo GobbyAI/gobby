@@ -377,6 +377,14 @@ pub trait MachineEffects: Send + Sync {
         Box::pin(async { Err("checkout_adoption_not_bound".into()) })
     }
 
+    /// Returns each canonical directory checked by this daemon's sandbox policy.
+    fn local_external_write_roots(
+        &self,
+        _requested: Vec<String>,
+    ) -> BoxFut<'_, Result<Vec<String>, String>> {
+        Box::pin(async { Err("external_write_validation_not_bound".into()) })
+    }
+
     /// Removes a checkout this machine owns under the shared per-tree removal lock.
     fn local_workspace_remove(
         &self,
