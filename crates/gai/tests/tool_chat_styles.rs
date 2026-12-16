@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
+use gobby_ai::llm::tool_chat::droid::{
+    DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
+};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
     StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
@@ -289,6 +292,94 @@ async fn codex_style_interrupts_before_dispatching_over_budget() {
         }})
     );
     assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn droid_style_matches_python() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(8);
+    let (responses, inbound) = tokio::sync::mpsc::channel(8);
+    let (connection, mcp) = tokio::sync::oneshot::channel::<DroidToolChatSession>();
+    let request = DroidToolChatRequest {
+        prompt: "Read catalog entry A".into(),
+        system_prompt: Some("Use the catalog".into()),
+        limits: ToolLoopLimits {
+            max_turns: None,
+            ..ToolLoopLimits::default()
+        },
+    };
+    let exchange = |session| {
+        assert!(connection.send(session).is_ok());
+        DroidToolChatStream { outbound, inbound }
+    };
+    let peer = async {
+        let session = mcp.await.ok()?;
+        let line = requests.recv().await?;
+        let request: Value = serde_json::from_str(&line).expect("valid JSON-RPC request");
+        let notification = |notification| {
+            json!({
+                "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+                "type":"notification", "method":"droid.session_notification", "params":{"notification":notification}
+            })
+        };
+        responses
+            .send(format!(
+                "{}\n",
+                notification(json!({
+                    "type":"droid_working_state_changed", "newState":"executing_tool"
+                }))
+            ))
+            .await
+            .ok()?;
+        let mut tool_request = lookup(1);
+        tool_request["params"]["arguments"]["entry"] = json!("A");
+        let (status, body) = post(
+            session.address,
+            Some(session.authorization_header()),
+            serde_json::to_vec(&tool_request).unwrap(),
+        )
+        .await;
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+                "type":"response", "id":request["id"], "result":{"messageId":"fixture-message"}}),
+            notification(json!({"type":"create_message", "message":{
+                "role":"assistant", "content":[{"type":"text", "text":"Found "}, {"type":"text", "text":"A."}]
+            }})),
+            notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        Some((session.address, line, request, status, body))
+    };
+    let (outcome, transcript) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_droid_tool_chat(catalog.clone(), request, exchange),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    assert!(outcome.is_ok(), "Droid exchange failed: {outcome:?}");
+    let outcome = outcome.unwrap();
+    let (address, line, request, status, body) = transcript.expect("complete fixture exchange");
+    assert!(line.ends_with('\n'));
+    assert_eq!(
+        request,
+        json!({
+            "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+            "type":"request", "id":"1", "method":"droid.add_user_message",
+            "params":{"text":"Use the catalog\n\nRead catalog entry A"}
+        })
+    );
+    assert_eq!(status, 200);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["result"]["content"][0]["text"], "catalog entry: A");
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 1);
+    assert_eq!(outcome.text, "Found A.");
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(outcome.calls_used, 1);
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert!(TcpStream::connect_timeout(&address, IO_TIMEOUT).is_err());
 }
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
