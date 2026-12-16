@@ -84,11 +84,24 @@ pub async fn run_rows(
 }
 
 /// Count this machine's active agent runs for cooperative lease handoff.
+///
+/// The count stops at 100, as Python's does: it measures a machine listing whose
+/// default limit is 100.
 pub async fn active_run_count(
-    _client: &tokio_postgres::Client,
-    _machine_id: Uuid,
+    client: &tokio_postgres::Client,
+    machine_id: Uuid,
 ) -> Result<i64, tokio_postgres::Error> {
-    Ok(0)
+    Ok(client
+        .query_one(
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM agent_runs
+                 WHERE machine_id = $1 AND status IN ('queued', 'running', 'pending')
+                 LIMIT 100
+             ) active",
+            &[&machine_id],
+        )
+        .await?
+        .get(0))
 }
 
 /// Return the deepest resolved worktree containing the workspace on the caller's
