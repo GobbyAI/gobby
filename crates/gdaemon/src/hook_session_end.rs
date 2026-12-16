@@ -65,18 +65,20 @@ pub trait SessionEndReleases: Send + Sync {
     fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>>;
 }
 
-/// Terminate the run admitted for this delivery, with the owner's locked binding recheck.
+/// Settle the admitted run and attempt its post-commit releases in order.
 pub async fn terminate_admitted_session_end(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
     sessions: StatusSink,
     admission: AdmittedSessionEndRun,
     termination: SessionEndTermination<'_>,
-    _releases: &dyn SessionEndReleases,
+    releases: &dyn SessionEndReleases,
 ) -> Result<EndedRunOutcome, RunReadError> {
+    let run_id = admission.run_id();
+    let session_id = admission.session_id();
     let request = EndedSessionRun {
-        run_id: admission.run_id(),
-        session_id: admission.session_id(),
+        run_id,
+        session_id,
         action: termination.action,
         result: termination.result,
         tool_calls_count: termination.tool_calls_count,
@@ -84,5 +86,29 @@ pub async fn terminate_admitted_session_end(
         sandbox_violations: termination.sandbox_violations,
         held_terminals: termination.held_terminals,
     };
-    terminate_session_end(pool, delivery, sessions, &request).await
+    let outcome = terminate_session_end(pool, delivery, sessions, &request).await?;
+    let worktrees = SessionEndRelease::Worktrees { session_id };
+    let sandbox = SessionEndRelease::Sandbox { run_id };
+    let terminated = [
+        worktrees,
+        SessionEndRelease::RunClone { run_id },
+        SessionEndRelease::DispatchMutex { run_id },
+        SessionEndRelease::SpawnLeaseMarker { run_id },
+        SessionEndRelease::StepInstances { session_id },
+        sandbox,
+    ];
+    let already_terminal = [worktrees, sandbox];
+    let requests = match outcome {
+        EndedRunOutcome::Terminated { .. } => terminated.as_slice(),
+        EndedRunOutcome::AlreadyTerminal { .. } => already_terminal.as_slice(),
+        EndedRunOutcome::OwnedByTerminator
+        | EndedRunOutcome::SessionNotBound
+        | EndedRunOutcome::NotFound => return Ok(outcome),
+    };
+    for &release in requests {
+        if let Err(error) = releases.release(release).await {
+            tracing::warn!(?release, %error, "SessionEnd resource release failed");
+        }
+    }
+    Ok(outcome)
 }
