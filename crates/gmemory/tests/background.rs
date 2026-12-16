@@ -26,7 +26,7 @@ use gobby_core::{
     config::{EmbeddingConfig, FalkorConfig},
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
-        EmbeddingServingSlot, serving_binding,
+        EmbeddingServingSlot, ProjectionSourceKind, serving_binding,
     },
     falkor::{GraphClient, Row},
     family::{
@@ -99,7 +99,7 @@ async fn context(
     registry: RecoveryRegistry,
     progress: RecoveryProgress,
     lease: watch::Receiver<LeaseState>,
-    graph: Option<&GraphFixture>,
+    graph: &GraphFixture,
     vectors: &VectorFixture,
 ) -> FamilyContext {
     let pool = Arc::new(
@@ -120,18 +120,16 @@ async fn context(
         .await
         .expect("read isolated generation");
     let api_base = format!("{}/v1", vectors.base);
-    let mut settings = json!({
+    let settings = json!({
+        "databases.falkordb.host": graph.config.host,
+        "databases.falkordb.port": graph.config.port,
+        "databases.falkordb.password": graph.config.password,
+        "databases.falkordb.graph_name": graph.name,
         "databases.qdrant.url": vectors.base,
         "ai.embeddings.api_base": api_base,
         "ai.embeddings.model": "scope-fixture",
         "ai.embeddings.dim": 3,
     });
-    if let Some(graph) = graph {
-        settings["databases.falkordb.host"] = json!(graph.config.host);
-        settings["databases.falkordb.port"] = json!(graph.config.port);
-        settings["databases.falkordb.password"] = json!(graph.config.password);
-        settings["databases.falkordb.graph_name"] = json!(graph.name);
-    }
     let epoch = ConfigEpoch {
         revision: snapshot.revision,
         active_values: Arc::new(settings.as_object().expect("fixture settings").clone()),
@@ -244,6 +242,7 @@ struct VectorFixture {
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
     fail_scroll: Arc<AtomicBool>,
+    scrolls: Arc<Mutex<Vec<String>>>,
     upserts: Arc<Mutex<Vec<(String, Value)>>>,
     server: JoinHandle<()>,
 }
@@ -260,11 +259,13 @@ impl VectorFixture {
         let entered = Arc::new(Semaphore::new(0));
         let release = Arc::new(Semaphore::new(0));
         let fail_scroll = Arc::new(AtomicBool::new(false));
+        let scrolls = Arc::new(Mutex::new(Vec::new()));
         let upserts = Arc::new(Mutex::new(Vec::new()));
         let handler_entered = Arc::clone(&entered);
         let handler_release = Arc::clone(&release);
         let recorded = Arc::clone(&upserts);
         let scroll_failure = Arc::clone(&fail_scroll);
+        let scroll_requests = Arc::clone(&scrolls);
         let app = Router::new()
             .route("/v1/embeddings", post(move || {
                 let entered = Arc::clone(&handler_entered);
@@ -278,8 +279,9 @@ impl VectorFixture {
             .route("/collections/{collection}", get(|| async {
                 Json(json!({"result": {"config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}}}}))
             }))
-            .route("/collections/{collection}/points/scroll", post(move || {
+            .route("/collections/{collection}/points/scroll", post(move |Path(collection): Path<String>| {
                 let unavailable = scroll_failure.load(Ordering::Relaxed);
+                scroll_requests.lock().expect("scroll request recorder").push(collection);
                 async move {
                     if unavailable {
                         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
@@ -304,6 +306,7 @@ impl VectorFixture {
             entered,
             release,
             fail_scroll,
+            scrolls,
             upserts,
             server,
         }
@@ -391,7 +394,7 @@ async fn startup_jobs_finish_before_serving() {
         registry.clone(),
         progress.clone(),
         lease_state,
-        Some(&graph),
+        &graph,
         &vectors,
     )
     .await;
@@ -589,7 +592,7 @@ async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
         registry.clone(),
         progress.clone(),
         lease_state,
-        Some(&graph),
+        &graph,
         &vectors,
     )
     .await;
@@ -674,9 +677,27 @@ async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
     );
 }
 
+async fn reconcile_fixture_ddl(db: &RunDatabase, sql: &'static str) {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("connect as the isolated schema owner")
+            .batch_execute(sql)
+            .expect("change the isolated memory table")
+    })
+    .await
+    .expect("join isolated memory table change");
+}
+
 #[tokio::test]
 async fn reconcile_job_matches_python() {
     let db = database().await;
+    let mut graph = GraphFixture::new(&db);
+    graph.query(
+        "CREATE (e:_Entity {entity_key: 'stale', name: 'Stale entity', embedding_dim: 2}),
+                (m:Memory {memory_id: '00000000-0000-4000-8000-000000000003'}),
+                (e)-[:MENTIONED_IN]->(m)",
+    );
     let vectors = VectorFixture::start().await;
     let progress = RecoveryProgress::new();
     let (lease, lease_state) = watch::channel(LeaseState::Active);
@@ -685,7 +706,7 @@ async fn reconcile_job_matches_python() {
         RecoveryRegistry::default(),
         progress.clone(),
         lease_state,
-        None,
+        &graph,
         &vectors,
     )
     .await;
@@ -711,9 +732,11 @@ async fn reconcile_job_matches_python() {
     progress.succeed(1, RecoverySlot::CoreServices);
     assert_eq!(run_reconcile_fixture(&context, None).await, None);
     assert!(vectors.writes().is_empty());
+    let entity_dimension = "MATCH (e:_Entity {entity_key: 'stale'}) RETURN e.embedding_dim AS dim";
+    assert_eq!(graph.query(entity_dimension)[0]["dim"], json!(2));
 
     progress.succeed(1, SLOT);
-    vectors.release.add_permits(1);
+    vectors.release.add_permits(2);
     let delay = timeout(BUDGET, run_reconcile_fixture(&context, None))
         .await
         .expect("reconcile pass completes");
@@ -729,6 +752,60 @@ async fn reconcile_job_matches_python() {
         "00000000-0000-4000-8000-000000000003"
     );
     assert_eq!(delay, Some(Duration::from_secs(24 * 60 * 60)));
+    assert_eq!(graph.query(entity_dimension)[0]["dim"], json!(3));
+
+    let slot = context
+        .extension::<Arc<EmbeddingServingSlot>>()
+        .expect("isolated serving slot");
+    let current = slot.current().expect("initial serving generation");
+    let mut successor = current.binding.clone();
+    successor.revision += 1;
+    successor.generation = "fixture-successor".into();
+    successor.physical_names =
+        Some([(ProjectionSourceKind::Memory, "memories_successor".into())].into());
+    let successor_lease = Arc::new(
+        EmbeddingGenerationState::new(context.serve_pool().expect("isolated pool"))
+            .prepare_serving_lease(
+                "a157de7b-a63a-4aa4-bbff-4e5c68434868"
+                    .parse()
+                    .expect("fixture instance ID"),
+                &successor,
+                BUDGET * 4,
+                0,
+            ),
+    );
+    let capture = slot
+        .begin_retarget(&successor)
+        .expect("begin successor retarget");
+    successor_lease
+        .activate()
+        .await
+        .expect("activate successor lease");
+    slot.publish_retarget(capture, successor, successor_lease)
+        .expect("publish successor generation");
+    assert!(current.lease.assert_serving().is_err());
+    vectors.release.add_permits(1);
+    assert_eq!(
+        timeout(BUDGET, run_reconcile_fixture(&context, None))
+            .await
+            .expect("successor pass completes"),
+        delay
+    );
+    let successor_writes = vectors.writes();
+    let destinations: Vec<_> = successor_writes
+        .iter()
+        .map(|(collection, _)| collection.as_str())
+        .collect();
+    assert_eq!(destinations, ["memories", "memories", "memories_successor"]);
+    assert_eq!(successor_writes[0], writes[0]);
+    assert_eq!(
+        *vectors.scrolls.lock().expect("scroll request recorder"),
+        ["memories", "memories_successor"],
+        "each pass reads the current serving collection"
+    );
+    for (_, body) in &successor_writes[1..] {
+        assert_eq!(body["points"][0]["id"], writes[0].1["points"][0]["id"]);
+    }
 
     vectors.fail_scroll.store(true, Ordering::Relaxed);
     assert_eq!(
@@ -740,7 +817,16 @@ async fn reconcile_job_matches_python() {
         run_reconcile_fixture(&context, Some(shorter_interval)).await,
         Some(shorter_interval)
     );
-    assert_eq!(vectors.writes(), writes);
+    assert_eq!(vectors.writes(), successor_writes);
+
+    reconcile_fixture_ddl(&db, "ALTER TABLE memories RENAME TO unavailable_memories").await;
+    vectors.fail_scroll.store(false, Ordering::Relaxed);
+    let storage_retry = timeout(BUDGET, run_reconcile_fixture(&context, None)).await;
+    reconcile_fixture_ddl(&db, "ALTER TABLE unavailable_memories RENAME TO memories").await;
+    assert_eq!(
+        storage_retry.expect("storage failure returns"),
+        Some(Duration::from_secs(5 * 60))
+    );
 
     progress.begin_attempt(2);
     progress.succeed(1, SLOT);
@@ -748,7 +834,7 @@ async fn reconcile_job_matches_python() {
     progress.succeed(2, SLOT);
     lease.send_replace(LeaseState::Lost);
     assert_eq!(run_reconcile_fixture(&context, None).await, None);
-    assert_eq!(vectors.writes(), writes);
+    assert_eq!(vectors.writes(), successor_writes);
 }
 
 enum QueueReply {
