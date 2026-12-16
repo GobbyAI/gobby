@@ -17,7 +17,7 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
     PublishRefused, config_channel,
 };
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -233,6 +233,41 @@ async fn a_root_open_to_others_is_refused() {
         (StatusCode::CONFLICT, detail)
     );
     assert_eq!(fs::read_to_string(&profile).unwrap(), "saved profile");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn compare_verifies_user_document_put_from_disk_without_replaying() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let family: &dyn RouteFamily<()> = &family;
+    let profile = fixture.files.join(PROFILE);
+    let payload = br#"{"content":"expected profile"}"#;
+    let mut put = request(Method::PUT, Body::empty());
+    *put.uri_mut() = "/api/hub/user".parse().unwrap();
+    let (parts, _) = put.into_parts();
+
+    fs::write(&profile, "expected profile").unwrap();
+    let inode = fs::metadata(&profile).unwrap().ino();
+    assert!(matches!(
+        family
+            .check_proxied(&parts, payload, StatusCode::OK, payload)
+            .await,
+        ProxiedCheck::Verified
+    ));
+    assert_eq!(fs::metadata(&profile).unwrap().ino(), inode);
+
+    fs::write(&profile, "different profile").unwrap();
+    assert!(matches!(
+        family
+            .check_proxied(&parts, payload, StatusCode::OK, payload)
+            .await,
+        ProxiedCheck::Mismatch(_)
+    ));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "different profile");
+    assert_eq!(fs::metadata(&profile).unwrap().ino(), inode);
 }
 
 #[tokio::test]
@@ -483,19 +518,24 @@ async fn confined_user_document_get_is_served() {
     let routes: &dyn RouteFamily<()> = &family;
     let profile = "visible to the confined browser";
     fs::write(fixture.files.join(PROFILE), profile).unwrap();
-    assert_eq!(
-        routes
-            .browser_scope()
-            .unwrap()
-            .object_scope(&Method::GET, USER_PATH),
-        Some(ObjectScope::ProjectSelector)
-    );
-    let mut request = request(Method::GET, Body::empty());
-    confine(&mut request);
-    assert_eq!(
-        reply(routes, request).await,
-        (StatusCode::OK, json!({ "content": profile }))
-    );
+    for path in [USER_PATH, "/api/hub/user"] {
+        assert_eq!(
+            routes
+                .browser_scope()
+                .unwrap()
+                .object_scope(&Method::GET, path),
+            Some(ObjectScope::ProjectSelector),
+            "confined GET {path} must retain the project selector"
+        );
+        let mut get = request(Method::GET, Body::empty());
+        *get.uri_mut() = path.parse().unwrap();
+        confine(&mut get);
+        assert_eq!(
+            reply(routes, get).await,
+            (StatusCode::OK, json!({ "content": profile })),
+            "confined GET {path} must serve the same document"
+        );
+    }
 }
 
 #[tokio::test]

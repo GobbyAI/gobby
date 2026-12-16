@@ -1,13 +1,12 @@
-//! Task-tool binding cleanup at a turn or session boundary
-//! (workflows/task_tool_bindings.py:185-208).
+//! Task-tool binding cleanup at lifecycle boundaries and on proven native failures.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{ObserverRead, ObserverReads, ObserverResult};
-use crate::event::{HookEvent, HookEventType};
+use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::normalize::segments::truthy;
 
 const BINDINGS: &str = "task_tool_bindings";
@@ -17,6 +16,145 @@ const OPERATIONS: &str = "git_operation_ownership";
 const SNAPSHOTS: [&str; 2] = ["claimed_shell_snapshots", "worktree_shell_calls"];
 /// The keys `clear_pending` declares, in its order (task_tool_bindings.py:422-431).
 const KEYS: [&str; 5] = [BINDINGS, TURN, OPERATIONS, SNAPSHOTS[0], SNAPSHOTS[1]];
+const NATIVE_FAILURE_KEYS: [&str; 4] = [BINDINGS, SNAPSHOTS[0], SNAPSHOTS[1], OPERATIONS];
+
+/// Return the outer call IDs eligible for transcript failure verification.
+///
+/// The caller supplies a locally admitted hook and its canonical session ID.
+pub async fn pending_native_failure_candidates(
+    reads: &dyn ObserverReads,
+    session_id: Uuid,
+    event: &HookEvent,
+) -> ObserverRead<BTreeSet<String>> {
+    if !is_native_tool_hook(event) {
+        return ObserverRead::Available(BTreeSet::new());
+    }
+    match reads.variable_subset(session_id, &[BINDINGS]).await {
+        ObserverRead::Available(variables) => ObserverRead::Available(
+            eligible_native_bindings(&variables, event)
+                .map(|(outer, _, _)| outer.to_owned())
+                .collect(),
+        ),
+        ObserverRead::Missing => ObserverRead::Missing,
+        ObserverRead::Unavailable => ObserverRead::Unavailable,
+        ObserverRead::Deadline => ObserverRead::Deadline,
+    }
+}
+
+/// Retire transcript-proven native calls and their pending verification state.
+///
+/// Recheck each call under the session lock since eligibility may have changed
+/// while the caller read the transcript.
+pub async fn retire_native_failures(
+    reads: &dyn ObserverReads,
+    session_id: Uuid,
+    event: &HookEvent,
+    failed: &BTreeSet<String>,
+) -> ObserverRead<()> {
+    if failed.is_empty() || !is_native_tool_hook(event) {
+        return ObserverRead::Available(());
+    }
+    reads
+        .mutate_variables(
+            session_id,
+            &NATIVE_FAILURE_KEYS,
+            Box::new(|variables| retire_proven_bindings(variables, event, failed)),
+        )
+        .await
+}
+
+fn is_native_tool_hook(event: &HookEvent) -> bool {
+    event.source == SessionSource::Codex
+        && matches!(
+            (
+                event.event_type,
+                event
+                    .metadata
+                    .get("_native_hook_type")
+                    .and_then(Value::as_str)
+            ),
+            (HookEventType::BeforeTool, Some("PreToolUse"))
+                | (HookEventType::AfterTool, Some("PostToolUse"))
+        )
+        && event
+            .data
+            .get("transcript_path")
+            .is_some_and(Value::is_string)
+}
+
+fn eligible_native_bindings<'a>(
+    variables: &'a Map<String, Value>,
+    event: &'a HookEvent,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
+    let current_id = event
+        .data
+        .get("verification_execution_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or(event.lifecycle.request_id.as_deref());
+    let current_outer = event
+        .metadata
+        .get("_native_shell_outer_call_id")
+        .and_then(Value::as_str);
+    let mut unique = HashMap::new();
+    if let Some(Value::Object(bindings)) = variables.get(BINDINGS) {
+        for (key, call) in bindings {
+            if let Some(outer) = call
+                .get("native_outer_call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                // Count settled and otherwise ineligible rows too.
+                unique
+                    .entry(outer)
+                    .and_modify(|binding| *binding = None)
+                    .or_insert(Some((key.as_str(), call)));
+            }
+        }
+    }
+    unique.into_iter().filter_map(move |(outer, binding)| {
+        let (key, call) = binding?;
+        let id = key.strip_prefix("codex:").filter(|id| !id.is_empty())?;
+        (Some(outer) != current_outer
+            && Some(id) != current_id
+            && is_true(call, "pending")
+            && !call.get("background").is_some_and(truthy)
+            && !call.get("aliases").is_some_and(truthy))
+        .then_some((outer, key, id))
+    })
+}
+
+fn retire_proven_bindings(
+    variables: &mut Map<String, Value>,
+    event: &HookEvent,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let selected: Vec<_> = eligible_native_bindings(variables, event)
+        .filter(|(outer, _, _)| failed.contains(*outer))
+        .map(|(_, key, id)| (key.to_owned(), id.to_owned()))
+        .collect();
+    let Some(Value::Object(bindings)) = variables.get_mut(BINDINGS) else {
+        return false;
+    };
+    let mut retired = HashSet::new();
+    for (key, id) in selected {
+        if let Some(Value::Object(call)) = bindings.get_mut(&key) {
+            call.insert("pending".into(), Value::Bool(false));
+            call.insert("abandoned".into(), Value::Bool(true));
+            retired.insert(id);
+        }
+    }
+    if retired.is_empty() {
+        return false;
+    }
+    for name in SNAPSHOTS {
+        if let Some(Value::Object(snapshots)) = variables.get_mut(name) {
+            snapshots.retain(|key, _| !retired.contains(key));
+        }
+    }
+    cancel_pending_operations(variables, &retired);
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -164,7 +302,16 @@ fn retire_operation_calls(
             }
         }
     }
-    let mut entries = entries.clone();
+    Ok(cancel_pending_operations(variables, &abandoned))
+}
+
+fn cancel_pending_operations(
+    variables: &mut Map<String, Value>,
+    cancelled_calls: &HashSet<String>,
+) -> bool {
+    let Some(Value::Object(entries)) = variables.get_mut(OPERATIONS) else {
+        return false;
+    };
     let mut changed = false;
     entries.retain(|_, entry| {
         let Value::Object(fields) = entry else {
@@ -173,7 +320,7 @@ fn retire_operation_calls(
         let cancelled = fields
             .get("call_id")
             .and_then(Value::as_str)
-            .is_some_and(|id| abandoned.contains(id))
+            .is_some_and(|id| cancelled_calls.contains(id))
             && fields.get("pending").is_some_and(truthy);
         if !cancelled {
             return true;
@@ -192,10 +339,7 @@ fn retire_operation_calls(
             None => false,
         }
     });
-    if changed {
-        variables.insert(OPERATIONS.into(), Value::Object(entries));
-    }
-    Ok(changed)
+    changed
 }
 
 /// Python's `str()` of a hashable JSON scalar. A float takes serde's text, which differs from

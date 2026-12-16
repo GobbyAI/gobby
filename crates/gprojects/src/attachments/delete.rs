@@ -31,7 +31,7 @@ pub async fn serve(
         Err(refused) => return refused.into_response(),
     };
     // A client that disconnects drops this future, and the claim must still be settled.
-    let deleted = tokio::spawn(delete(pool, root, id))
+    let deleted = tokio::spawn(delete(pool, root, id, services.attachment_layout()))
         .await
         .unwrap_or_else(|error| Err(Refused::Internal(error.to_string())));
     match deleted {
@@ -42,7 +42,12 @@ pub async fn serve(
 
 /// Claims the row, removes its files and deletes it. A claim whose files were not all removed is
 /// released, and the row stays.
-async fn delete(pool: Arc<Pool>, root: Option<PathBuf>, id: Uuid) -> Result<bool, Refused> {
+async fn delete(
+    pool: Arc<Pool>,
+    root: Option<PathBuf>,
+    id: Uuid,
+    namespace: super::namespace::AttachmentNamespace,
+) -> Result<bool, Refused> {
     let token = Uuid::new_v4();
     let claimed = match repository::claim(&pool, id, token)
         .await
@@ -57,7 +62,7 @@ async fn delete(pool: Arc<Pool>, root: Option<PathBuf>, id: Uuid) -> Result<bool
         }
         Claimed::Missing => return Err(not_found()),
     };
-    let removed = remove(&pool, root, &claimed, token).await;
+    let removed = remove(&pool, root, &claimed, token, namespace).await;
     if matches!(removed, Ok(true)) {
         return repository::delete_claimed(&pool, &claimed, token)
             .await
@@ -75,8 +80,10 @@ async fn remove(
     root: Option<PathBuf>,
     claimed: &StoredAttachment,
     token: Uuid,
+    namespace: super::namespace::AttachmentNamespace,
 ) -> Result<bool, Refused> {
-    let locators = [claimed.locator(), claimed.temporary_locator()];
+    let locators = [claimed.locator(), claimed.temporary_locator()]
+        .map(|locator| namespace.storage_path(locator));
     let opened = blocking(move || Ok(OpenFiles::open(root.as_deref(), &locators))).await?;
     let files = match opened {
         Ok(files) => files,

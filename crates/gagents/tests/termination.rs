@@ -41,6 +41,8 @@ use uuid::Uuid;
 mod blocked_run;
 #[path = "termination/host_binding.rs"]
 mod host_binding;
+#[path = "termination/release.rs"]
+mod release;
 #[path = "termination/retry_selection.rs"]
 mod retry_selection;
 #[path = "termination/stop_lock.rs"]
