@@ -6,6 +6,7 @@ use gobby_agents::termination::{
     terminate_ended_session_run,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
 use gobby_sessions::{mutate::StatusSink, processor::Processor};
 use uuid::Uuid;
@@ -35,6 +36,35 @@ pub struct SessionEndTermination<'a> {
     pub held_terminals: &'a [Uuid],
 }
 
+/// An owner operation selected after an admitted run has settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndRelease {
+    Worktrees {
+        session_id: Uuid,
+    },
+    /// The owner looks up the run's clone and releases it if present.
+    RunClone {
+        run_id: Uuid,
+    },
+    DispatchMutex {
+        run_id: Uuid,
+    },
+    SpawnLeaseMarker {
+        run_id: Uuid,
+    },
+    StepInstances {
+        session_id: Uuid,
+    },
+    Sandbox {
+        run_id: Uuid,
+    },
+}
+
+/// Dispatches release requests to the owners of their resources.
+pub trait SessionEndReleases: Send + Sync {
+    fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>>;
+}
+
 /// Terminate the run admitted for this delivery, with the owner's locked binding recheck.
 pub async fn terminate_admitted_session_end(
     pool: &Pool,
@@ -42,6 +72,7 @@ pub async fn terminate_admitted_session_end(
     sessions: StatusSink,
     admission: AdmittedSessionEndRun,
     termination: SessionEndTermination<'_>,
+    _releases: &dyn SessionEndReleases,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let request = EndedSessionRun {
         run_id: admission.run_id(),
