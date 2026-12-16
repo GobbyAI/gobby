@@ -11,6 +11,7 @@ use gobby_agents::attention::{
     AttentionEpisodeResult, AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
     turn_started_at, turn_started_at_in,
 };
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -413,6 +414,73 @@ fn blocked(entry: &str) -> AttentionTransition<'_> {
         kind: Some("actionable"),
         fingerprint: Some("fixture-prompt"),
         ..AttentionTransition::default()
+    }
+}
+
+#[tokio::test]
+async fn attention_frame_publisher_preserves_order_after_a_refused_frame() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let publisher = Arc::new(RecordingFramePublisher::default());
+    let frame_publisher: Arc<dyn FramePublisher> = publisher.clone();
+    let start = Instant::now();
+    let store = AttentionStore::with_frame_publisher(
+        fixture_pool(fixture.database.url())?,
+        move || (wall_time(0), start),
+        frame_publisher,
+    );
+
+    let transition = store.transition(blocked(FIRST_ENTRY)).await?;
+    assert!(transition.applied);
+    assert!(!store.transition(blocked(FIRST_ENTRY)).await?.applied);
+    store
+        .set_metadata(FIRST_ENTRY, &json!("working"), &json!(1000))
+        .await?;
+    assert!(store.clear_metadata(FIRST_ENTRY).await?);
+    assert!(!store.clear_metadata(FIRST_ENTRY).await?);
+    let snapshot = store.snapshot().await?;
+    assert_eq!(snapshot.seq, 3);
+    assert_eq!(snapshot.states.len(), 1);
+    assert_eq!(snapshot.states[0].entry_id, FIRST_ENTRY);
+    assert_eq!(snapshot.states[0].state.as_deref(), Some("blocked"));
+
+    let attempts = publisher.attempts.lock().unwrap();
+    assert_eq!(
+        attempts.len(),
+        3,
+        "one frame attempt for each committed change"
+    );
+    let names = [
+        "attention_changed",
+        "attention_metadata_changed",
+        "attention_metadata_changed",
+    ];
+    for (index, ((filter, frames), name)) in attempts.iter().zip(names).enumerate() {
+        let [frame] = frames.as_slice() else {
+            anyhow::bail!("attention publication must contain exactly one frame");
+        };
+        assert_eq!(serde_json::from_str::<Value>(frame)?, *filter);
+        assert_eq!(filter["event"], name);
+        assert_eq!(filter["entry_id"], FIRST_ENTRY);
+        assert_eq!(filter["epoch"], json!(snapshot.epoch));
+        assert_eq!(filter["seq"], json!(index + 1));
+    }
+    assert_eq!(attempts[1].0["metadata"]["text"], "working");
+    assert_eq!(attempts[2].0["metadata"], Value::Null);
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecordingFramePublisher {
+    attempts: Mutex<Vec<(Value, Vec<String>)>>,
+}
+
+impl FramePublisher for RecordingFramePublisher {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        self.attempts.lock().unwrap().push((filter.clone(), frames));
+        if filter["seq"] == 1 {
+            return Err(PublishRefused);
+        }
+        Ok(())
     }
 }
 

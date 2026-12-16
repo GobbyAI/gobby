@@ -1,5 +1,9 @@
+#[path = "driver_hub/base_merge_authority.rs"]
+mod base_merge_authority;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
+#[path = "driver_hub/claim_merge_parity.rs"]
+mod claim_merge_parity;
 #[path = "driver_hub/dirty_facts.rs"]
 mod dirty_facts;
 #[path = "support/driver_cases.rs"]
@@ -324,6 +328,10 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
             "task_claimed": false,
             "active_task_id": null,
             "task_has_commits": false,
+            "claimed_task_extra_skills": [],
+            "unresolvable_claimed_task_extra_skills": [],
+            "claimed_task_requires_tdd": false,
+            "claimed_task_is_source_work": false,
         })
     );
 }
@@ -828,7 +836,7 @@ fn isolated_lifted_block_writes_no_audit_row() {
 }
 
 /// The claim keys task_claim_projection.py:84-95 writes, plus the change-set note; the
-/// extra-skill keys (:96) stay unpinned.
+/// extra-skill keys (:96) are pinned in `claim_merge_parity`.
 const CLAIM_KEYS: [&str; 5] = [
     "fixture_claim_note",
     "claimed_tasks",
@@ -938,8 +946,8 @@ fn short(id: Uuid) -> String {
 // task_claim_projection.py:29-113 via state_manager.py:563-568: a merge that reconciles or
 // carries an observed claim rewrites the claim keys from the task rows the session owns
 // (claimed by it, not closed): `#seq`, else the id's first 8 characters (:60-62).
-// Unpinned: the UUID order of the row locks (:55), the inherited active task (:77-83) and the
-// extra-skill refresh (:96).
+// Unpinned: the UUID order of the row locks (:55). The inherited active task (:77-83) and the
+// extra-skill refresh (:96) are pinned in `claim_merge_parity`.
 #[test]
 fn isolated_claim_merge_projects_the_owned_claims() {
     let s1 = 132;
@@ -959,6 +967,7 @@ fn isolated_claim_merge_projects_the_owned_claims() {
     let reconcile = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: None,
+        ..Default::default()
     };
     let note = json!({"fixture_claim_note": "set"});
     let cases = vec![
@@ -989,6 +998,7 @@ fn isolated_claim_merge_projects_the_owned_claims() {
             claims: ClaimMerge {
                 reconcile: false,
                 observed_claim_task_id: Some(t5.to_string()),
+                ..Default::default()
             },
         },
         ClaimCase {
@@ -1148,6 +1158,7 @@ fn merge_across_a_gap(writes: &[(&str, Uuid)]) -> Option<ClaimGap> {
     let claims = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: Some(observed.to_string()),
+        ..Default::default()
     };
     let gap = fixture_runtime().block_on(async {
         let writer = pool.get().await.expect("fixture writer");
@@ -1319,6 +1330,7 @@ fn isolated_malformed_observed_claim_fails_the_merge() {
     let claims = ClaimMerge {
         reconcile: false,
         observed_claim_task_id: Some("fixture-not-a-uuid".to_owned()),
+        ..Default::default()
     };
     let stored = json!({"fixture_claim_note": "original"});
     let (merged, after) = fixture_runtime().block_on(async {
@@ -1369,6 +1381,7 @@ fn isolated_canceled_merges_are_deadlines() {
     let reconcile = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: None,
+        ..Default::default()
     };
     let owned = task(15).to_string();
     let variable_lock = format!("SELECT pg_advisory_xact_lock(hashtext('{key}'))");

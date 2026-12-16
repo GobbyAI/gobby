@@ -167,6 +167,9 @@ fn production_families_with_broker(
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    families.push(Box::new(gobby_comms::mcp::CommsTools::new(Arc::clone(
+        &deps.pool,
+    ))));
     families
 }
 

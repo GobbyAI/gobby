@@ -550,6 +550,7 @@ pub struct AttentionPayload {
     pub kind: String,
     pub excerpt: String,
     pub options: Vec<AttentionOption>,
+    #[serde(deserialize_with = "attention_fingerprint")]
     pub fingerprint: String,
 }
 
@@ -558,9 +559,22 @@ pub struct AttentionPayload {
 pub struct PaneAttention {
     pub reason: String,
     pub kind: String,
+    #[serde(deserialize_with = "attention_fingerprint")]
     pub fingerprint: String,
     pub payload: AttentionPayload,
     pub dismissed: bool,
+}
+
+fn attention_fingerprint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(de::Error::custom("must be a lowercase SHA-256 hex digest"));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,7 +615,20 @@ pub struct ReportPane {
     pub composer: PaneComposer,
     #[serde(deserialize_with = "Option::deserialize")]
     pub idle: Option<PaneIdle>,
+    #[serde(deserialize_with = "pane_tail")]
     pub tail: String,
+}
+
+fn pane_tail<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    const MAX_TAIL_CHARACTERS: usize = 2_000;
+
+    let value = String::deserialize(deserializer)?;
+    if value.chars().nth(MAX_TAIL_CHARACTERS).is_some() {
+        return Err(de::Error::custom(
+            "pane tail must be at most 2,000 characters",
+        ));
+    }
+    Ok(value)
 }
 
 /// One decoded violation-log event, kept as its JSON text so re-encoding
