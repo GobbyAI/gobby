@@ -19,7 +19,9 @@ mod response;
 mod review_facts;
 mod rewrite;
 mod state;
+mod stop_accounting;
 mod stop_analysis;
+mod stop_refusal;
 mod triggers;
 mod unclaimed_work;
 
@@ -252,6 +254,7 @@ impl NativeLifecycle {
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
         // deadline ends the event before the pass.
+        let mut reconcile_failed = false;
         for kind in triggers::observation_kinds(event.event_type) {
             // observer_terminal_hosting.py:10 pops the key before anything can fail, so it is
             // absent for the rest of the evaluation unless the observer writes it; the pop is
@@ -278,10 +281,18 @@ impl NativeLifecycle {
                 }
                 // Writes made in place before a raise are kept (observer_dispatch.py:71-89;
                 // hooks.py:687-700 persists the post-observer diff).
-                ObserverResult::FailedAfter(delta) => state.absorb(delta),
-                ObserverResult::Unchanged | ObserverResult::Failed => {}
+                ObserverResult::FailedAfter(delta) => {
+                    reconcile_failed |= kind == ObservationKind::ClaimedTasks;
+                    state.absorb(delta);
+                }
+                ObserverResult::Failed => reconcile_failed |= kind == ObservationKind::ClaimedTasks,
+                ObserverResult::Unchanged => {}
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
+        }
+        // hooks.py:696-712.
+        if reconcile_failed && event.event_type == HookEventType::Stop {
+            return Ok(stop_refusal::refuse(pass, &data, state));
         }
         // hooks.py:714-737 releases clean ledger paths after git activity, before any fact.
         ledger_reconcile::reconcile(&context, pass, &mut state).await?;
@@ -389,6 +400,9 @@ impl NativeLifecycle {
             stop_wait.write_facts(&mut facts);
         }
         unclaimed_work::write_facts(unclaimed, &mut facts);
+        if turn_end && let Some(stop_wait) = &stop_wait {
+            stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
+        }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;

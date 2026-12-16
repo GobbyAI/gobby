@@ -185,6 +185,9 @@ mod http_contracts;
 #[cfg(unix)]
 mod session_terminals;
 
+#[cfg(unix)]
+mod transcript_mirror_ops;
+
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
 
@@ -409,6 +412,7 @@ mod service_drain;
 mod service_lifecycle;
 
 mod skills_family;
+mod skills_http;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;

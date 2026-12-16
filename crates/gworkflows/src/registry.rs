@@ -14,7 +14,7 @@ use gobby_templates::sync::rules::bundled_rule_template_hash;
 
 mod agent_evaluation;
 mod exports;
-mod rule_store;
+pub(crate) mod rule_store;
 pub(crate) mod rules;
 mod session_tools;
 mod tools;

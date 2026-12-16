@@ -111,7 +111,7 @@ impl<H: SessionCreateHost> SessionCreateRoute<H> {
     }
 }
 
-fn admit(admission: &Admission) -> Result<(), Refusal> {
+pub(crate) fn admit(admission: &Admission) -> Result<(), Refusal> {
     let refused = |status, code| Err(Refusal::new(status, Some(code)));
     match admission {
         Admission::Rejected(refusal) => Err(refusal.clone()),
