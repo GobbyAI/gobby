@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::request::Parts;
-use axum::http::{Request, Response};
+use axum::http::{Method, Request, Response};
 use bytes::Bytes;
 use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
@@ -414,19 +414,38 @@ async fn mismatches(cases: &[Case], door: impl Fn(&Case) -> Door) -> BTreeMap<St
 }
 
 #[test]
-fn the_compiled_mount_registers_no_family_of_its_own() {
+fn the_compiled_mount_registers_the_gateway_claims() {
     let compiled: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
     let mounted: Vec<&str> = GatewayMount::Proxy
         .families(FAMILIES)
         .iter()
         .map(|family| family.name())
         .collect();
-    assert_eq!(mounted, compiled, "the compiled default adds no family");
-    assert_eq!(
-        GatewayMount::default(),
-        GatewayMount::Proxy,
-        "the compiled default is the proxy mount"
-    );
+    assert_eq!(mounted, compiled, "the explicit proxy mount adds no family");
+
+    let families = GatewayMount::default().families(FAMILIES);
+    let gateway = families
+        .iter()
+        .find(|family| family.name() == "mcp_gateway")
+        .expect("the compiled default must register the gateway family");
+
+    let claims = [
+        (Method::POST, "/mcp"),
+        (Method::GET, "/api/mcp/tools"),
+        (Method::POST, "/api/mcp/tools/call"),
+        (Method::POST, "/api/mcp/tools/schema"),
+        (Method::GET, "/api/mcp/fixture-replay/tools"),
+        (Method::POST, "/api/mcp/fixture-replay/tools/fixture_echo"),
+    ];
+    for (method, path) in claims {
+        assert!(
+            gateway
+                .route_claims()
+                .iter()
+                .any(|claim| claim.matches(&method, path, false)),
+            "the compiled gateway must claim {method} {path}"
+        );
+    }
 }
 
 #[tokio::test]
