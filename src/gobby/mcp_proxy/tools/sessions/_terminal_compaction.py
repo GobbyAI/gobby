@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from gobby.agents.detection.registry import DetectionManifestRegistry
 from gobby.agents.idle_detector import IdleDetector
+from gobby.sessions.handoff import handoff_compact_text
 from gobby.terminals.composer_ledger import read_composer, record_composer_submit
 from gobby.terminals.composer_lock import composer_action_lock
 from gobby.terminals.pane_io import (
@@ -472,6 +473,7 @@ async def _send_terminal_compaction_command(
     session_id: str,
     *,
     cli_source: str | None,
+    staged_handoff: bool = False,
     mark_continuation_pending: Callable[[], bool],
     clear_continuation_pending: Callable[[], bool],
     schedule_continuation_readiness: Callable[[str | None], bool] | None = None,
@@ -498,6 +500,7 @@ async def _send_terminal_compaction_command(
             command,
             session_id,
             cli_source=cli_source,
+            staged_handoff=staged_handoff,
             mark_continuation_pending=mark_continuation_pending,
             clear_continuation_pending=clear_continuation_pending,
             schedule_continuation_readiness=schedule_continuation_readiness,
@@ -519,6 +522,7 @@ async def _send_terminal_compaction_command_locked(
     session_id: str,
     *,
     cli_source: str | None,
+    staged_handoff: bool,
     mark_continuation_pending: Callable[[], bool],
     clear_continuation_pending: Callable[[], bool],
     schedule_continuation_readiness: Callable[[str | None], bool] | None = None,
@@ -568,12 +572,14 @@ async def _send_terminal_compaction_command_locked(
             False,
             {"error_code": "unsupported_compaction_command"},
         )
+    # Modal and rejection checks use the verb. The composer tracks the whole submitted line.
+    submission = handoff_compact_text(cli_source, command) if staged_handoff else command
     continuation_pending = False
     if seat_left is not None:
         pane = _SeatGuardedPane(pane, seat_left)
     try:
         settle_wait_seconds, settle_poll_seconds = _turn_settle_wait_budget(settle_seconds)
-        held_command = _holds_command(pane, command)
+        held_command = _holds_command(pane, submission)
         interrupt_key = _compact_interrupt_key(cli_source)
         interrupt_seconds = interrupt_settle_seconds if settle_seconds is None else settle_seconds
         rejection_seconds = rejection_settle_seconds if settle_seconds is None else settle_seconds
@@ -649,7 +655,7 @@ async def _send_terminal_compaction_command_locked(
 
         # Text may have arrived during the settle wait and interrupt, so read
         # again: only an exact held command skips the wipe.
-        wiped = not _holds_command(pane, command)
+        wiped = not _holds_command(pane, submission)
         if wiped:
             drain = await wipe_composer(pane)
         else:
@@ -669,7 +675,7 @@ async def _send_terminal_compaction_command_locked(
             on_command_submitting()
         ok, reason, submit_detail = await _submit_command(
             pane,
-            command,
+            submission,
             session_id,
             cli_source=cli_source,
             composer_read=composer_read,

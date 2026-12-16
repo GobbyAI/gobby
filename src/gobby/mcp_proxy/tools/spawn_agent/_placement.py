@@ -21,7 +21,7 @@ from gobby.terminals.workspace_agent_panes import (
     ResolvedPlacement,
 )
 from gobby.utils.git import run_to_completion
-from gobby.workflows.condition_helpers_sessions import own_seat_resume, spawner_tab
+from gobby.workflows.condition_helpers_sessions import spawner_tab
 
 logger = logging.getLogger(__name__)
 
@@ -91,19 +91,8 @@ async def preflight_placement(
     try:
         # Activate one deadline before any session read or placement resolution.
         async with asyncio.timeout(wait):
-            # An autonomous caller places only a team manager's own-seat resume, or a fresh
-            # seat its installed definition may spawn, beside its own pane.
-            own_seat = (
-                resume_session_id is not None
-                and session_manager is not None
-                and await asyncio.to_thread(
-                    own_seat_resume,
-                    session_manager,
-                    parent_session_id,
-                    agent_name,
-                    resume_session_id,
-                )
-            )
+            # An autonomous caller places only a fresh seat its installed definition may
+            # spawn, beside its own pane.
             admission = (
                 functools.partial(
                     spawner_tab,
@@ -121,7 +110,6 @@ async def preflight_placement(
                 f"session:{parent_session_id}",
                 project_id,
                 parsed,
-                own_seat_resume=own_seat,
                 spawner_admission=admission,
             )
     except AgentPlacementError as exc:

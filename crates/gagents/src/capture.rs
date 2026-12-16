@@ -8,11 +8,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{Terminal, get_for_update};
 use tokio::time::{Instant, timeout_at};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
@@ -310,10 +311,12 @@ pub(crate) async fn stop_recorded(
 
 /// Stops an admitted run's present terminal while its run row is held, so no run write
 /// lands between the last check and the stop. The hold, the stop and the release together
-/// stay inside [`STOP_CEILING`]: the row lock waits only until the time the host needs is
-/// all that is left, the stop is not dispatched after that, the host's answer is awaited
-/// within the ceiling less [`RELEASE_MARGIN`], and past the ceiling the transaction is
-/// dropped: its driver queues the rollback, or mid-commit the pool discards its connection.
+/// stay inside [`STOP_CEILING`]: the write fence and the row lock wait only until the time
+/// the host needs is all that is left, the stop is not dispatched after that, the host's
+/// answer is awaited within the ceiling less [`RELEASE_MARGIN`], and past the ceiling the
+/// transaction is dropped. The ceiling bounds this call's wait. The release reaches the
+/// server afterwards, asynchronously: the dropped transaction's driver queues its rollback,
+/// or mid-commit the pool discards the connection.
 async fn fenced_stop(
     pool: &Pool,
     terminal: &dyn RunTerminal,
@@ -325,7 +328,11 @@ async fn fenced_stop(
     let release_by = ceiling - RELEASE_MARGIN;
     let dispatch_by = release_by - (HOST_DEADLINE + HOST_GRACE);
     let dispatched = AtomicBool::new(false);
-    let fenced = pool.fenced_transaction(None, async |tx| {
+    let entered = AtomicBool::new(false);
+    // The write fence's wait ends at the same time, so a fence wait ended there leaves
+    // nothing waiting in the server and is not dispatched.
+    let fenced = pool.fenced_transaction_until(dispatch_by, None, async |tx| {
+        entered.store(true, Ordering::Relaxed);
         let wait = dispatch_by.saturating_duration_since(Instant::now());
         if wait.is_zero() {
             return Ok(Err(StopFailure::NotDispatched));
@@ -370,9 +377,24 @@ async fn fenced_stop(
     });
     match timeout_at(ceiling, fenced).await {
         Ok(Ok(settled)) => settled,
+        Ok(Err(failure)) if !entered.load(Ordering::Relaxed) && missed_dispatch(&failure) => {
+            Err(StopFailure::NotDispatched)
+        }
         Ok(Err(failure)) => Err(StopFailure::Storage(failure)),
         Err(_) if dispatched.load(Ordering::Relaxed) => Err(StopFailure::StopUncertain),
         Err(_) => Err(StopFailure::NotDispatched),
+    }
+}
+
+/// The transaction began with no time left, or its fence wait reached the deadline
+/// (SQLSTATE 55P03). Any other failure keeps its identity.
+fn missed_dispatch(failure: &RunReadError) -> bool {
+    match failure {
+        RunReadError::Transaction(TransactionError::DeadlinePassed) => true,
+        RunReadError::Transaction(TransactionError::Server(error)) => {
+            error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
+        }
+        _ => false,
     }
 }
 

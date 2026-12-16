@@ -231,9 +231,6 @@ class AgentDefinitionBody(BaseModel):
     # [SPAWN_ANY_AGENT] for any, named definitions, or
     # empty (the default) for none.
     spawnable_agents: list[str] = Field(default_factory=list)
-    # Existing seats this definition may resume within its admitted team. Fresh
-    # spawns still require spawnable_agents; team membership and stored type are checked.
-    resumable_team_agents: list[str] = Field(default_factory=list)
     # Author seats this reviewer checks. The reviewer's provider must differ from each
     # author's, and its model tier must be at least the author's.
     reviews: list[StrictStr] = Field(

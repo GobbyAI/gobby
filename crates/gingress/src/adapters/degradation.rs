@@ -6,9 +6,10 @@ use std::{
     fmt,
 };
 
-use gobby_workflows::event::HookResponse;
+use gobby_workflows::{engine::receipt_effects::StepTransitionNotice, event::HookResponse};
 use serde::{Serialize, Serializer, ser::SerializeTuple};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::capabilities::{ContextChannel, present_unsupported_response_fields};
 use super::context_delivery::deliver_context;
@@ -41,6 +42,8 @@ pub enum ContextEffect {
     Report(String),
     /// Replace the carried queue. An empty list clears the session variable.
     Stage(Vec<ContextPiece>),
+    /// Whole transition notices included in this rendered page.
+    StepNoticesEmitted(Vec<Uuid>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -176,6 +179,14 @@ pub fn page_context(
     }
     if queue_available && (had_pending || !delivery.waiting.is_empty()) {
         effect(ContextEffect::Stage(delivery.waiting)).map_err(ContextError::Effect)?;
+    }
+    let emitted: Vec<_> = delivery
+        .shipped
+        .iter()
+        .filter_map(|label| StepTransitionNotice::contributor_id(label))
+        .collect();
+    if !emitted.is_empty() {
+        effect(ContextEffect::StepNoticesEmitted(emitted)).map_err(ContextError::Effect)?;
     }
     Ok(delivery.text)
 }

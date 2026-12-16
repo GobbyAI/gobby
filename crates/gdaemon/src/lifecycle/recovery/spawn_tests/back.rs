@@ -55,6 +55,80 @@ async fn back_arrived(home: &Path, spawn: u64) -> bool {
     wait_until(NOTICE, || !backs(home, spawn).is_empty()).await
 }
 
+#[derive(Default)]
+struct HeldAgentReconciliation {
+    entered: Notify,
+    release: Notify,
+}
+
+impl NativeRecoveryStep for HeldAgentReconciliation {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(StepOutput::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn open_admission_can_dispatch_a_native_terminal_create() -> Result<()> {
+    let gate = Arc::new(HeldAgentReconciliation::default());
+    let recovery = RecoveryRegistry::default();
+    recovery
+        .register(
+            FAMILY,
+            RecoverySlot::AgentRunReconciliation,
+            StepTiming::EveryStart,
+            gate.clone(),
+        )
+        .expect("the synthetic reconciliation slot is available");
+    let (mut rig, admission) = admitted(json!({}), recovery.freeze());
+    let ops = rig.supervisor.worker_ops();
+    let reply = supervise(&mut rig.supervisor, async {
+        timeout(SPAWN_WAIT, gate.entered.notified())
+            .await
+            .context("the supervisor reaches the held recovery step")?;
+        // If admission is already open, test dispatch while recovery is still held.
+        // Otherwise, let the generation finish and dispatch as soon as it opens.
+        if !admission.is_open() {
+            gate.release.notify_one();
+        }
+        let generation = admission.snapshot().generation;
+        timeout(SPAWN_WAIT, admission.wait_open(generation))
+            .await
+            .context("the generation opens admission")?
+            .map_err(|_| anyhow::anyhow!("the generation ended before opening admission"))?;
+        let result = ops
+            .invoke(
+                "spawn_web_terminal",
+                json!({
+                    "project_id": "00000000-0000-4000-8000-000000000001",
+                    "rows": 24,
+                    "cols": 80,
+                    "cwd": null,
+                    "command": ["/bin/sh"],
+                    "terminal_theme": null
+                }),
+                tokio::time::Instant::now() + NOTICE,
+            )
+            .await;
+        gate.release.notify_one();
+        result.map_err(|error| {
+            anyhow::anyhow!(
+                "an admitted Native terminal create could not reach the worker: {error:?}"
+            )
+        })
+    })
+    .await?;
+    assert_eq!(reply["success"], true);
+    Ok(())
+}
+
 #[tokio::test]
 async fn back_exactly_once_after_healthy_respawn() {
     let (mut rig, _admission) = admitted(

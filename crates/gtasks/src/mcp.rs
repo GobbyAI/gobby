@@ -30,6 +30,7 @@ use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::write::WriteError;
 
@@ -196,16 +197,29 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 }
 
 /// The dormant claim candidate, separate from the production registry until activation.
-pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+pub fn claim_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
     vec![Fragment {
         slot: Slot::TasksLifecycle,
-        family: Box::new(Reads {
-            server: TASKS_SERVER,
-            description: TASKS_DESCRIPTION,
+        family: Box::new(ClaimCandidate {
             pool,
-            build: write::claim_candidate,
+            current_machine,
         }),
     }]
+}
+
+struct ClaimCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+}
+
+impl ToolFamily for ClaimCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            write::claim_candidate(&self.pool, self.current_machine),
+        )
+    }
 }
 
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no

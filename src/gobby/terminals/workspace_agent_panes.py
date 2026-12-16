@@ -250,18 +250,16 @@ class AgentPaneReserver:
         project_id: str,
         placement: AgentPlacement,
         *,
-        own_seat_resume: bool = False,
         spawner_admission: SpawnerAdmission | None = None,
     ) -> ResolvedPlacement:
         """Resolve and authorize ``placement`` read-only.
 
-        ``own_seat_resume`` admits an autonomous caller only for its own team's seat resume.
         ``spawner_admission`` answers the tab holding an autonomous caller's own pane when
         it may spawn the seat, or None; such a seat is admitted only beside a pane of that
         tab, and the insert asks again under the tab lock.
         """
         return await asyncio.to_thread(
-            self._preflight, actor, project_id, placement, own_seat_resume, spawner_admission
+            self._preflight, actor, project_id, placement, spawner_admission
         )
 
     def _preflight(
@@ -269,13 +267,12 @@ class AgentPaneReserver:
         actor: str,
         project_id: str,
         placement: AgentPlacement,
-        own_seat_resume: bool,
         spawner_admission: SpawnerAdmission | None,
     ) -> ResolvedPlacement:
         with _placement_errors():
             target = self._workspaces.resolve_reference(placement.ref)
             spawner_tab_id = spawner_admission(None) if spawner_admission is not None else None
-            allow_autonomous = own_seat_resume or spawner_tab_id is not None
+            allow_autonomous = spawner_tab_id is not None
             try:
                 scope = resolve_actor_scope(
                     self._sessions, actor, allow_autonomous=allow_autonomous

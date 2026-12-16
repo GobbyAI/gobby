@@ -87,7 +87,8 @@ impl MetadataGuard {
     /// Checks that this guard still holds the checkout's current metadata directory.
     #[cfg(unix)]
     pub fn is_current_in(&self, checkout: &File) -> Result<bool, MetadataRefusal> {
-        platform::is_current_gobby(checkout, &self.dir)
+        Ok(platform::is_current_gobby(checkout, &self.dir)?
+            && platform::is_current_sidecar(&self.dir, &self.sidecar)?)
     }
 
     /// Reads project.json under the held lock: `Ok(None)` when it is absent.
@@ -197,16 +198,142 @@ fn lock_opened(
     dir: platform::Dir,
     deadline: Instant,
 ) -> Result<MetadataGuard, MetadataRefusal> {
+    let guard = hold_opened(gobby_dir, dir, deadline)?;
+    platform::check_recovery(&guard.dir)?;
+    Ok(guard)
+}
+
+fn hold_opened(
+    gobby_dir: PathBuf,
+    dir: platform::Dir,
+    deadline: Instant,
+) -> Result<MetadataGuard, MetadataRefusal> {
     let sidecar = platform::open_sidecar(&dir)?;
+    hold_sidecar(gobby_dir, dir, sidecar, deadline)
+}
+
+fn hold_sidecar(
+    gobby_dir: PathBuf,
+    dir: platform::Dir,
+    sidecar: File,
+    deadline: Instant,
+) -> Result<MetadataGuard, MetadataRefusal> {
     poll_lock(deadline, &SystemClock, || try_exclusive_lock(&sidecar))?;
-    let guard = MetadataGuard {
+    Ok(MetadataGuard {
         sidecar,
         dir,
         metadata_path: gobby_dir.join("project.json"),
         gobby_dir,
+    })
+}
+
+/// The sidecar and any validated pending record, held while the caller resolves its witness.
+#[cfg(unix)]
+pub struct RecoveryGuard {
+    guard: MetadataGuard,
+    journal: Option<platform::RecoveryJournal>,
+}
+
+/// Open the sidecar while the caller holds the checkout binding. This never waits for flock.
+#[cfg(unix)]
+pub fn prepare_recovery_in(
+    checkout: &File,
+    root: &Path,
+    create: bool,
+) -> Result<Option<RecoverySidecar>, MetadataRefusal> {
+    let dir = if create {
+        platform::create_or_open_gobby(checkout)?
+    } else {
+        match platform::open_writable_gobby_in(checkout) {
+            Ok(dir) => dir,
+            Err(MetadataRefusal::Unreadable(io::ErrorKind::NotFound)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
-    platform::check_recovery(&guard.dir)?;
-    Ok(guard)
+    let sidecar = platform::open_sidecar(&dir)?;
+    Ok(Some(RecoverySidecar {
+        gobby_dir: root.join(".gobby"),
+        dir,
+        sidecar,
+    }))
+}
+
+/// Existing descriptors for a recovery attempt. Wait on this sidecar after releasing DB locks.
+#[cfg(unix)]
+pub struct RecoverySidecar {
+    gobby_dir: PathBuf,
+    dir: platform::Dir,
+    sidecar: File,
+}
+
+#[cfg(unix)]
+impl RecoverySidecar {
+    /// Acquire the held inode, checking it still names the checkout's metadata sidecar.
+    pub fn lock(
+        self,
+        checkout: &File,
+        remaining: Duration,
+    ) -> Result<RecoveryGuard, MetadataRefusal> {
+        let deadline = lock_deadline(Instant::now(), remaining);
+        let guard = hold_sidecar(self.gobby_dir, self.dir, self.sidecar, deadline)?;
+        if !guard.is_current_in(checkout)? {
+            return Err(MetadataRefusal::LockInvalid);
+        }
+        let journal = platform::RecoveryJournal::open(&guard.dir, None)?;
+        Ok(RecoveryGuard { guard, journal })
+    }
+}
+
+#[cfg(unix)]
+impl RecoveryGuard {
+    /// Returns the exact pending record bytes, if present.
+    pub fn record(&self) -> Option<&[u8]> {
+        self.journal.as_ref().map(|journal| journal.bytes())
+    }
+
+    /// Revalidates the held metadata directory against the checkout.
+    pub fn is_current_in(&self, checkout: &File) -> Result<bool, MetadataRefusal> {
+        self.guard.is_current_in(checkout)
+    }
+
+    /// Apply a resolved revision if the marker still matches either recorded version.
+    pub fn finish(
+        &mut self,
+        predecessor: Option<&[u8]>,
+        candidate: &[u8],
+        committed: bool,
+    ) -> Result<(), MetadataRefusal> {
+        let journal = self
+            .journal
+            .as_ref()
+            .ok_or(MetadataRefusal::RecoveryInvalid)?;
+        journal.finish(&self.guard.dir, predecessor, candidate, committed)?;
+        self.journal = None;
+        Ok(())
+    }
+
+    /// Convert to the ordinary guard only after recovery is complete.
+    pub fn into_metadata(self) -> Result<MetadataGuard, MetadataRefusal> {
+        platform::check_recovery(&self.guard.dir)?;
+        Ok(self.guard)
+    }
+}
+
+/// Validate the JSON object and return the SHA-256 of its original bytes.
+#[cfg(unix)]
+pub fn recovery_marker_digest(
+    bytes: &[u8],
+    project: uuid::Uuid,
+) -> Result<[u8; 32], MetadataRefusal> {
+    use sha2::{Digest as _, Sha256};
+
+    let marker = classify_bytes(bytes)?;
+    if let Some(id) = marker.get("id")
+        && id.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(project)
+    {
+        return Err(MetadataRefusal::RecoveryInvalid);
+    }
+    Ok(Sha256::digest(bytes).into())
 }
 
 /// project.json's bytes as an object, or the parse refusal.

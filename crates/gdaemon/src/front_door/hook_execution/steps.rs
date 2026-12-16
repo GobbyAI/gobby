@@ -12,7 +12,8 @@ use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::CodexAdapter;
-use gobby_ingress::adapters::degradation::ContextError;
+use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
+use gobby_ingress::adapters::degradation::{ContextEffect, ContextError};
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
@@ -30,6 +31,13 @@ use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow, read_held};
 
 type NativeError = Box<dyn Error + Send + Sync>;
+type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
+
+pub(super) struct RenderedDecision {
+    pub(super) response: Map<String, Value>,
+    pub(super) context_shown: bool,
+    pub(super) step_notice_ids: Vec<Uuid>,
+}
 
 /// What a Codex step reads its session's rollout with.
 pub(super) struct CodexReads {
@@ -173,7 +181,7 @@ impl Translator {
     pub(super) async fn render_decision(
         self: &Arc<Self>,
         response: HookResponse,
-    ) -> Result<(Map<String, Value>, bool), AdapterExecutionError> {
+    ) -> Result<RenderedDecision, AdapterExecutionError> {
         let bare = HookResponse {
             decision: response.decision,
             reason: response.reason.clone(),
@@ -183,15 +191,31 @@ impl Translator {
         let agy = self.kind == AdapterKind::Agy;
         let permit = self.codex_permit().await?;
         self.step(permit, move |native, _| {
-            let error = match native.to_native(response) {
+            let mut step_notice_ids = Vec::new();
+            let error = match native.to_native(response, &mut |effect| {
+                if let ContextEffect::StepNoticesEmitted(ids) = effect {
+                    step_notice_ids.extend(ids);
+                }
+                Ok(())
+            }) {
                 Err(error) if error.is::<ContextError>() => error,
-                rendered => return rendered.map(|rendered| (rendered, true)),
+                rendered => {
+                    return rendered.map(|response| RenderedDecision {
+                        response,
+                        context_shown: true,
+                        step_notice_ids,
+                    });
+                }
             };
-            match native.to_native(bare) {
+            match native.to_native(bare, &mut |_| Ok(())) {
                 Ok(denial) if encodes_denial(&denial) || agy && forces_continue(&denial) => {
                     // hooks.py:868-872. The error names context parts, never their text.
                     tracing::warn!("hook execution failed: {error}");
-                    Ok((denial, false))
+                    Ok(RenderedDecision {
+                        response: denial,
+                        context_shown: false,
+                        step_notice_ids: Vec::new(),
+                    })
                 }
                 _ => Err(error),
             }
@@ -301,19 +325,38 @@ impl Translator {
 /// The two adapter steps the binding runs, over any adapter.
 trait Native {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError>;
-    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError>;
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError>;
 }
 
-impl<A> Native for A
-where
-    A: Adapter<Event = HookEvent, Response = HookResponse, Error = NativeError>,
-{
+impl Native for ClaudeAdapter<'_, '_, UnboundCheckoutBackend> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         self.translate_to_hook_event(delivery)
     }
 
-    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
-        self.translate_from_hook_response(response)
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError> {
+        self.render_with_context(response, None, ADDITIONAL_CONTEXT_LIMIT, effects)
+    }
+}
+
+impl Native for CodexAdapter<'_, '_, UnboundCheckoutBackend> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        self.translate_to_hook_event(delivery)
+    }
+
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError> {
+        self.render_with_context(response, None, ADDITIONAL_CONTEXT_LIMIT, effects)
     }
 }
 
@@ -334,8 +377,18 @@ impl Native for GrokStep<'_, '_> {
         Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, reader.as_ref())?)
     }
 
-    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
-        Ok(GrokAdapter::new(self.scope).translate_response(self.hook_type, response)?)
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError> {
+        Ok(GrokAdapter::new(self.scope).render_with_context(
+            self.hook_type,
+            &response,
+            None,
+            ADDITIONAL_CONTEXT_LIMIT,
+            effects,
+        )?)
     }
 }
 
@@ -373,9 +426,20 @@ impl Native for DroidStep<'_, '_> {
         Ok(event)
     }
 
-    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
-        Ok(DroidAdapter::new(self.scope, &UnboundHelp)
-            .translate_response(self.hook_type, response)?)
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError> {
+        Ok(
+            DroidAdapter::new(self.scope, &UnboundHelp).render_with_context(
+                self.hook_type,
+                &response,
+                None,
+                ADDITIONAL_CONTEXT_LIMIT,
+                effects,
+            )?,
+        )
     }
 }
 
@@ -401,10 +465,20 @@ impl Native for AgyStep<'_, '_> {
         )
     }
 
-    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+    fn to_native(
+        &self,
+        response: HookResponse,
+        effects: &mut ContextEffects<'_>,
+    ) -> Result<Map<String, Value>, NativeError> {
         Ok(
             AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
-                .translate_response(self.hook, response)?,
+                .render_with_context(
+                    self.hook,
+                    &response,
+                    None,
+                    ADDITIONAL_CONTEXT_LIMIT,
+                    effects,
+                )?,
         )
     }
 }

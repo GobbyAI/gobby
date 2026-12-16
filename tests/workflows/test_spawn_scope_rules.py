@@ -6,13 +6,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
 from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.hooks.normalization import normalize_tool_fields
-from gobby.mcp_proxy.tools.spawn_agent import _spawn_guards
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.definitions.rules import RuleDefinitionManager
@@ -119,14 +117,12 @@ def _define_agent(
     *,
     variables: dict[str, Any] | None = None,
     capabilities: tuple[str, ...] = (),
-    resumable: tuple[str, ...] = (),
 ) -> None:
     body: dict[str, Any] = {
         "name": name,
         "prompts": {"agent": "Work."},
         "workflows": {"rule_selectors": {"include": ["tag:default"]}, "variables": variables or {}},
         "capabilities": list(capabilities),
-        "resumable_team_agents": list(resumable),
     }
     if spawnable is not None:
         body["spawnable_agents"] = spawnable
@@ -932,60 +928,9 @@ async def test_dev_pod_refusal_names_the_reason_it_refuses(
     assert other is not None and "team manager" in other
 
 
-# Refused resumes: (target seat, resume, requested agent, the manager's team_manager value).
-_REFUSED_RESUMES = pytest.mark.parametrize(
-    ("target", "resume", "agent", "team_manager"),
-    [
-        ("outsider", True, "fixture-worker", True),
-        ("fixture-coordinator", True, "fixture-coordinator", True),
-        ("fixture-worker", False, "fixture-worker", True),
-        ("fixture-worker", True, "fixture-definition-0b38809e", True),
-        ("fixture-worker", True, "fixture-definition-f0ad0fd9", True),
-        ("fixture-worker", True, "fixture-worker", False),
-    ],
-    ids=[
-        "other-team-seat",
-        "coordinator-seat",
-        "fresh-spawn",
-        "retyped-to-another-definition",
-        "retyped-to-a-third-definition",
-        "not-a-team-manager",
-    ],
-)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("seat_type", TEAM_SEAT_TYPES)
-async def test_team_manager_resumes_a_seat_of_its_own_team(
-    teams: _Teams, session_manager: SessionManager, seat_type: str
-) -> None:
-    _only_rules_enabled(teams.db, LIMIT_SPAWNABLE_AGENTS)
-    _define_agent(
-        teams.db,
-        "fixture-definition-f0ad0fd9",
-        None,
-        variables={"team_manager": True},
-        resumable=TEAM_SEAT_TYPES,
-    )
-    engine = RuleEngine(teams.db, session_manager=session_manager)
-
-    resumed = await engine.evaluate(
-        _spawn_event(
-            teams.manager.id,
-            "spawn_agent",
-            seat_type,
-            resume_session_id=teams.seats[seat_type].id,
-        ),
-        session_id=teams.manager.id,
-        variables={},
-    )
-
-    assert resumed.decision == "allow"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seat_type", ["fixture-worker", "custom-maker"])
-async def test_team_resume_requires_a_declared_target(
+async def test_resume_needs_a_spawnable_agents_grant(
     teams: _Teams, session_manager: SessionManager, seat_type: str
 ) -> None:
     _only_rules_enabled(teams.db, LIMIT_SPAWNABLE_AGENTS)
@@ -998,101 +943,3 @@ async def test_team_resume_requires_a_declared_target(
         variables={},
     )
     assert response.decision == "block"
-
-
-@pytest.mark.asyncio
-@_REFUSED_RESUMES
-async def test_team_manager_refuses_another_teams_seat_a_retype_or_a_fresh_spawn(
-    teams: _Teams,
-    session_manager: SessionManager,
-    target: str,
-    resume: bool,
-    agent: str,
-    team_manager: bool,
-) -> None:
-    _only_rules_enabled(teams.db, LIMIT_SPAWNABLE_AGENTS)
-    _define_agent(
-        teams.db,
-        "fixture-definition-f0ad0fd9",
-        None,
-        variables={"team_manager": team_manager},
-        resumable=TEAM_SEAT_TYPES,
-    )
-    engine = RuleEngine(teams.db, session_manager=session_manager)
-
-    refused = await engine.evaluate(
-        _spawn_event(
-            teams.manager.id,
-            "spawn_agent",
-            agent,
-            resume_session_id=teams.target(target).id if resume else None,
-        ),
-        session_id=teams.manager.id,
-        variables={},
-    )
-
-    assert refused.decision == "block"
-
-
-def _admit_as(monkeypatch: pytest.MonkeyPatch, caller: Session) -> None:
-    """Make ``caller`` the verified spawn caller, with no request principal."""
-    monkeypatch.setattr(
-        _spawn_guards, "get_request_principal", AsyncMock(return_value=None), raising=False
-    )
-    monkeypatch.setattr(_spawn_guards, "get_current_session_id", lambda: caller.id)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("seat_type", TEAM_SEAT_TYPES)
-async def test_team_manager_admission_resumes_its_own_teams_seat(
-    monkeypatch: pytest.MonkeyPatch,
-    teams: _Teams,
-    session_manager: SessionManager,
-    seat_type: str,
-) -> None:
-    _define_agent(
-        teams.db,
-        "fixture-definition-f0ad0fd9",
-        None,
-        variables={"team_manager": True},
-        resumable=TEAM_SEAT_TYPES,
-    )
-    _admit_as(monkeypatch, teams.manager)
-
-    caller = await _spawn_guards.enforce_spawn_caller(
-        session_manager,
-        seat_type,
-        teams.manager.project_id,
-        resume_session_id=teams.seats[seat_type].id,
-    )
-
-    assert caller == teams.manager.id
-
-
-@pytest.mark.asyncio
-@_REFUSED_RESUMES
-async def test_team_manager_admission_refuses_other_teams_retypes_and_fresh_spawns(
-    monkeypatch: pytest.MonkeyPatch,
-    teams: _Teams,
-    session_manager: SessionManager,
-    target: str,
-    resume: bool,
-    agent: str,
-    team_manager: bool,
-) -> None:
-    _define_agent(
-        teams.db,
-        "fixture-definition-f0ad0fd9",
-        None,
-        variables={"team_manager": team_manager},
-        resumable=TEAM_SEAT_TYPES,
-    )
-    _admit_as(monkeypatch, teams.manager)
-
-    with pytest.raises(ValueError, match="caller may not spawn"):
-        await _spawn_guards.enforce_spawn_caller(
-            session_manager,
-            agent,
-            teams.manager.project_id,
-            resume_session_id=teams.target(target).id if resume else None,
-        )

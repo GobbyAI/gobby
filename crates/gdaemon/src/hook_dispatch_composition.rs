@@ -113,8 +113,12 @@ impl HookDispatchComposition<'_> {
                 refs: self.refs,
             };
             let grok = GrokPendingOwner::new(self.pool);
+            let project_reads = crate::hook_preparation_reads::PreparationProjectReads {
+                rows: self.rows,
+                remaining: self.project_reads,
+            };
             let ports = DispatchPorts {
-                project_reads: self.project_reads,
+                project_reads: &project_reads,
                 hub_machine: &hub_machine,
                 health: self.health,
                 transcript: self.transcript,

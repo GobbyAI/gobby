@@ -2,12 +2,15 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use gobby_core::admission::py_strip;
 use gobby_core::json::python_float_repr;
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 
 use super::repository::ProjectRow;
+use crate::user_document::Refused;
 
 /// How a route writes `last_activity_at`. Python's routes differ by their return annotation;
 /// every other time carries the offset.
@@ -33,6 +36,89 @@ pub fn payload(row: &ProjectRow, times: Times, read_files: bool) -> Value {
         .filter(|checkout| read_files && !checkout.root_path.is_empty())
         .and_then(|checkout| policy(Path::new(&checkout.root_path)))
         .unwrap_or_default();
+    payload_with_policy(row, times, &policy)
+}
+
+pub(super) async fn materialize(
+    pool: &Arc<Pool>,
+    row: &ProjectRow,
+    times: Times,
+    read_files: bool,
+) -> Result<Value, Refused> {
+    #[cfg(not(unix))]
+    {
+        let _ = pool;
+        Ok(payload(row, times, read_files))
+    }
+    #[cfg(unix)]
+    {
+        use super::repository::{CheckoutMachine, Selection, projects_in};
+        use super::update_recovery::{
+            RecoveryRequired, lock_checkout, pin_checkout, set_lock_budget,
+        };
+        use uuid::Uuid;
+
+        let Some(checkout) = row
+            .checkout
+            .as_ref()
+            .filter(|c| read_files && !c.root_path.is_empty())
+        else {
+            return Ok(payload_with_policy(row, times, &Map::new()));
+        };
+        let project = Uuid::parse_str(&row.id).map_err(|_| RecoveryRequired)?;
+        let machine = Uuid::parse_str(&checkout.machine_id).map_err(|_| RecoveryRequired)?;
+        let root = std::path::PathBuf::from(&checkout.root_path);
+        let pool = Arc::clone(pool);
+        let selection = if row.deleted_at.is_some() {
+            Selection::OneIncludingPersonal(project)
+        } else {
+            Selection::One(project)
+        };
+        // Keep the witness and policy-read transactions alive through their blocking I/O even
+        // if the client abandons its request.
+        let (fresh, policy, _locked) = tokio::spawn(async move {
+            let locked = lock_checkout(&pool, project, machine, root.clone(), false).await?;
+            pool.transaction(None, async |tx| {
+                set_lock_budget(tx).await?;
+                tx.query_one(
+                    "SELECT 1 FROM public.projects WHERE id = $1 FOR SHARE",
+                    &[&project],
+                )
+                .await?;
+                pin_checkout(tx, project, machine, &root).await?;
+                let fresh = projects_in(
+                    tx,
+                    selection,
+                    CheckoutMachine {
+                        id: Some(machine),
+                        required: true,
+                    },
+                )
+                .await?
+                .pop()
+                .ok_or(RecoveryRequired)?;
+                let (policy, locked) = crate::user_document::blocking(move || {
+                    let policy = locked
+                        .as_ref()
+                        .map_or(Ok(None), |locked| locked.read_policy())?;
+                    Ok((policy, locked))
+                })
+                .await?;
+                Ok::<_, Refused>((fresh, policy, locked))
+            })
+            .await
+        })
+        .await
+        .map_err(|_| RecoveryRequired)??;
+        Ok(payload_with_policy(
+            &fresh,
+            times,
+            &policy.unwrap_or_default(),
+        ))
+    }
+}
+
+fn payload_with_policy(row: &ProjectRow, times: Times, policy: &Map<String, Value>) -> Value {
     let display_name = match row.name.as_str() {
         "_personal" => "Personal",
         name => name,
@@ -51,7 +137,7 @@ pub fn payload(row: &ProjectRow, times: Times, read_files: bool) -> Value {
         "open_task_count": row.open_task_count,
         "last_activity_at": last_activity_at,
         "checkout": checkout(row),
-        "approval_rules": approval_rules(&policy),
+        "approval_rules": approval_rules(policy),
         "validation_detection": policy.get("validation_detection").filter(|value| value.is_object()),
     });
     if let Some(deleted_at) = &row.deleted_at {

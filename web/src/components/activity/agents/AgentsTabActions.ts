@@ -126,7 +126,6 @@ const CREATE_REFUSED_KEYS = new Set([
   "monitor_report_recipients",
   "required_review_capabilities",
   "respect_task_protections",
-  "resumable_team_agents",
   "reviews",
   "supplemental_review",
   "task_close_reasons",

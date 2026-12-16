@@ -493,11 +493,11 @@ impl RecoveryDriver {
             return Err(WorkerStartError::from_fence(slot.name(), fence));
         }
         self.record_slot_success(generation, slot, session);
-        let opened = self
+        let first_hold_succeeded = self
             .admission
             .as_ref()
             .is_some_and(|writer| writer.slot_ok(generation, slot));
-        if opened
+        if first_hold_succeeded
             && self.mode != RunMode::Node
             && let Err(error) = perform_recovery_invoke(
                 channel,

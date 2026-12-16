@@ -230,7 +230,7 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     )]
 }
 
-pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+pub(super) fn claim_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<ToolDefinition> {
     vec![
         tool::<ClaimTask, _, _>(
             pool,
@@ -244,7 +244,7 @@ pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
             "link_task_to_session",
             LINK_TASK_TO_SESSION_DESCRIPTION,
             LINK_TASK_TO_SESSION_BRIEF,
-            link_task_to_session,
+            move |pool, context, args| link_task_to_session(pool, current_machine, context, args),
         ),
     ]
 }
@@ -391,6 +391,7 @@ async fn remove_dependency(
 
 async fn link_task_to_session(
     pool: Arc<Pool>,
+    current_machine: Uuid,
     context: ToolContext,
     arguments: Arguments<LinkTaskToSession>,
 ) -> Result<Value, ToolError> {
@@ -419,11 +420,7 @@ async fn link_task_to_session(
             "link_task_to_session requires the verified session and project",
         ));
     }
-    if arguments.str("action") != Some("discovered") {
-        return Ok(failure(
-            "The dormant link candidate accepts only discovered links",
-        ));
-    }
+    let action = arguments.str("action").unwrap_or("worked_on");
     let caller = Uuid::parse_str(session_id).map_err(raised)?;
     let project = Uuid::parse_str(project_id).map_err(raised)?;
     let reference = arguments
@@ -435,23 +432,31 @@ async fn link_task_to_session(
             Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
             Err(error) => return Ok(failure(error)),
         };
-        let target = if let Some(reference) = target_ref {
-            match scope::session_id(&client, &context, reference).await? {
-                Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
-                Err(error) => {
-                    return Ok(failure(format!(
-                        "Invalid session_id '{reference}': {error}"
-                    )));
-                }
-            }
-        } else {
-            caller
+        // An unresolved session is refused only after the claim check, as Python refuses it.
+        let target = match target_ref {
+            Some(reference) => match scope::session_id(&client, &context, reference).await? {
+                Ok(id) => Ok(Uuid::parse_str(&id).map_err(raised)?),
+                Err(error) => Err(format!("Invalid session_id '{reference}': {error}")),
+            },
+            None => Ok(caller),
         };
         (task, target)
     };
-    match claims::link_discovered_task(&pool, project, task, caller, target).await {
-        Ok(true) => Ok(json!({})),
-        Ok(false) => {
+    let link = claims::TaskSessionLink {
+        project_id: project,
+        task_id: task,
+        caller,
+        target: target.as_ref().ok().copied(),
+        action,
+        current_machine,
+    };
+    match claims::link_task(&pool, &link).await {
+        Ok(claims::LinkOutcome::Linked) => Ok(json!({})),
+        Ok(claims::LinkOutcome::InvalidTarget) => match target {
+            Err(message) => Ok(failure(message)),
+            Ok(_) => Err(raised("link_task_to_session refused a resolved session")),
+        },
+        Ok(claims::LinkOutcome::TargetConflict { target }) => {
             let reference = target_ref.unwrap_or(session_id);
             Ok(json!({
                 "success": false,
@@ -461,7 +466,19 @@ async fn link_task_to_session(
                 "target_session": target.to_string(),
             }))
         }
+        Ok(claims::LinkOutcome::ClaimConflict { owner, seq }) => {
+            let task_ref = seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
+            Ok(json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot link_task_to_session: task {task_ref} is claimed by session '{owner}'."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "claimed_by": owner.to_string(),
+                "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+            }))
+        }
         Err(WriteError::NotFound(_)) => Ok(failure(format!("Task {reference} not found"))),
+        Err(WriteError::Invalid(message)) => Ok(failure(message)),
         Err(error) => Err(write_failure(error)),
     }
 }

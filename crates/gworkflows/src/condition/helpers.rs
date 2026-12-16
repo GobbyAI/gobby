@@ -377,7 +377,8 @@ async fn call_authority_helper(
                 Err(error) => Err(error),
             }
         }
-        // `resume_session_id` serves only the unported manager resume, which admits more.
+        // `resume_session_id` is accepted and ignored: a resume needs the same grant as a
+        // fresh spawn.
         "spawn_target_allowed" => match bind_with(
             args,
             &["caller_ref", "tool_name", "agent", "resume_session_id"],

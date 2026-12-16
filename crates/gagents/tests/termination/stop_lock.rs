@@ -77,8 +77,14 @@ fn parks(url: &str, writer: &JoinHandle<Written>) -> bool {
 
 /// A running run with a live terminal and a recorded fail intent.
 fn seeded() -> (Fixture, TerminationCandidate) {
+    seeded_with("fail", TerminalAction::Fail)
+}
+
+/// A running run with a live terminal and a recorded `action` intent. A completion's result
+/// is already stored, so it takes no capture before the stop.
+fn seeded_with(stored: &str, action: TerminalAction) -> (Fixture, TerminationCandidate) {
     let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", Some("fail"));
+    fixture.seed_run(RUN, "running", Some(stored));
     fixture.seed_terminal(RUN, "live");
     fixture.change_binding(&format!(
         "UPDATE agent_runs
@@ -88,9 +94,164 @@ fn seeded() -> (Fixture, TerminationCandidate) {
     ));
     let candidate = TerminationCandidate {
         requested_at: stamped(20),
-        ..interrupted(RUN, Some(TerminalAction::Fail), Some(TERMINATE_REASON))
+        ..interrupted(RUN, Some(action), Some(TERMINATE_REASON))
     };
     (fixture, candidate)
+}
+
+/// Takes `lock` in a transaction on its own connection, and returns once it is held. The
+/// transaction commits after `held`.
+fn hold(url: String, lock: String, held: Duration) -> JoinHandle<()> {
+    let (locked, taken) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let mut client = connect_readwrite_without_grant(&url).expect("holder connection");
+        let mut tx = client.transaction().expect("holder transaction");
+        tx.batch_execute(&lock).expect("holder lock");
+        locked.send(()).expect("holder signal");
+        std::thread::sleep(held);
+        tx.commit().expect("holder release");
+    });
+    taken.recv().expect("the holder took its lock");
+    holder
+}
+
+/// Retries a completion whose `lock` another transaction takes at the presence check before
+/// the stop and keeps for `held`. Returns the outcome, how long the retry took, the host
+/// effects and the stored run.
+fn retry_while_held(
+    lock: String,
+    held: Duration,
+) -> (
+    Result<Option<EndedRun>, StopFailure>,
+    Duration,
+    Vec<&'static str>,
+    Value,
+) {
+    let (fixture, candidate) = seeded_with("complete", TerminalAction::Complete);
+    let url = fixture.database.url().to_owned();
+    let holder = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&holder);
+    // The first presence check is the stop's own: a completion with its result stored
+    // writes nothing between it and the stop's transaction.
+    let terminal = FakeTerminal::live().hooked("present", move || {
+        let mut slot = slot.lock().expect("holder slot");
+        if slot.is_none() {
+            *slot = Some(hold(url.clone(), lock.clone(), held));
+        }
+    });
+    let started = Instant::now();
+    let outcome = retried(&fixture, &terminal, &candidate);
+    let elapsed = started.elapsed();
+    holder
+        .lock()
+        .expect("holder slot")
+        .take()
+        .expect("the holder started at the presence check")
+        .join()
+        .expect("holder");
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    (outcome, elapsed, terminal.effects(), run)
+}
+
+/// How long the rivals below keep their locks: well past the stop's own lock wait.
+const ROW_HELD: Duration = Duration::from_secs(2);
+
+/// Born passing: the stop's own lock deadline ends its wait for a held run row before any
+/// host call, and the pool rolls back with the intent kept.
+#[test]
+fn an_admitted_stop_that_cannot_lock_the_run_row_dispatches_nothing() {
+    let (outcome, elapsed, effects, run) = retry_while_held(
+        format!("SELECT 1 FROM agent_runs WHERE id = '{RUN}' FOR UPDATE"),
+        ROW_HELD,
+    );
+    let code = match &outcome {
+        Err(StopFailure::Storage(RunReadError::Transaction(TransactionError::Server(error)))) => {
+            error.code().map(|code| code.code().to_owned())
+        }
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("55P03"), "{outcome:?}");
+    assert!(elapsed < ROW_HELD, "{elapsed:?}");
+    assert!(!effects.contains(&"stop"), "{effects:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], json!("complete"));
+}
+
+/// Born passing: a stop whose transaction gets the write fence only after the time the host
+/// needs has run out is not dispatched, and the intent stays.
+#[test]
+fn an_admitted_stop_that_reaches_the_fence_too_late_is_not_dispatched() {
+    let fence = WriteFence::new(DEPLOYMENT, 1).key();
+    let (outcome, _, effects, run) = retry_while_held(
+        format!("SELECT pg_advisory_xact_lock({fence})"),
+        Duration::from_millis(1500),
+    );
+    assert!(
+        matches!(outcome, Err(StopFailure::NotDispatched)),
+        "{outcome:?}"
+    );
+    assert!(!effects.contains(&"stop"), "{effects:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], json!("complete"));
+}
+
+/// How long the fence holder below keeps the fence: past the ceiling, so a wait the stop
+/// left behind is still waiting when the test looks for it.
+const FENCE_HELD: Duration = Duration::from_secs(6);
+
+/// The advisory-lock requests in `url`'s database that are still waiting.
+fn advisory_waits(url: &str) -> i64 {
+    let mut client = connect_readwrite_without_grant(url).expect("observer connection");
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .expect("advisory waits")
+        .get(0)
+}
+
+#[test]
+fn an_admitted_stop_that_cannot_get_the_fence_leaves_no_wait_behind() {
+    let (fixture, candidate) = seeded_with("complete", TerminalAction::Complete);
+    let url = fixture.database.url().to_owned();
+    let lock = format!(
+        "SELECT pg_advisory_xact_lock({})",
+        WriteFence::new(DEPLOYMENT, 1).key()
+    );
+    let holder = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&holder);
+    let terminal = FakeTerminal::live().hooked("present", move || {
+        let mut slot = slot.lock().expect("holder slot");
+        if slot.is_none() {
+            *slot = Some(hold(url.clone(), lock.clone(), FENCE_HELD));
+        }
+    });
+    let started = Instant::now();
+    let outcome = retried(&fixture, &terminal, &candidate);
+    let elapsed = started.elapsed();
+    let left_waiting = advisory_waits(fixture.database.url());
+    holder
+        .lock()
+        .expect("holder slot")
+        .take()
+        .expect("the holder started at the presence check")
+        .join()
+        .expect("holder");
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Err(StopFailure::NotDispatched)),
+        "{outcome:?}"
+    );
+    assert!(
+        elapsed <= STOP_CEILING + Duration::from_millis(500),
+        "{elapsed:?}"
+    );
+    assert!(!terminal.effects().contains(&"stop"));
+    assert_eq!(left_waiting, 0, "the stop's fence wait outlived the call");
 }
 
 fn retried(

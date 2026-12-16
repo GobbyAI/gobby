@@ -269,8 +269,8 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
             .batch_execute(&format!(
                 r#"INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
                                                      step_entered_at, total_action_count,
-                                                     variables, snapshot_json)
-                   VALUES ('{INSTANCE}', '{SESSION}', 'fixture-step-seat', 'wait', '{ENTERED}', 9,
+                                                     updated_at, variables, snapshot_json)
+                   VALUES ('{INSTANCE}', '{SESSION}', 'fixture-step-seat', 'wait', '{ENTERED}', 9, '{ENTERED}',
                        '{{"count":2}}', '{{"steps":[{{"allowed_tools":7}}]}}');
                    INSERT INTO agent_definitions (id, project_id, name, definition_json)
                    VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat',
@@ -308,6 +308,7 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
         let policy = |definition: Option<Value>, installed: Option<Value>| {
             Some(StoredStepPolicy {
                 id: INSTANCE,
+                updated_at: entered,
                 agent_name: "fixture-step-seat".into(),
                 current_step: Some("wait".into()),
                 step_entered_at: Some(entered),

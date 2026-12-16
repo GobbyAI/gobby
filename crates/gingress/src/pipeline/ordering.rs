@@ -32,7 +32,10 @@ use super::{
 use crate::{
     adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
     seams::{GrokPendingContext, HandlerError, HookHandlers},
-    sessions::activation::{DeferredMaterialization, flush_deferred_session_materialization},
+    sessions::{
+        activation::{DeferredMaterialization, flush_deferred_session_materialization},
+        preparation::CachedProjectSession,
+    },
 };
 
 /// The later session-binding pair supplies this ordered preparation port.
@@ -41,6 +44,7 @@ pub trait SessionPreparation: Send + Sync {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        cached_session: Option<&'a CachedProjectSession>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn post_activation<'a>(
@@ -317,13 +321,14 @@ async fn dispatch_routed(
         return Ok((HookResponse::default(), None));
     }
     let start = event.event_type == HookEventType::SessionStart;
-    if start && let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
+    if start && let Some(response) = ports.sessions.prepare(event, scope, None, deadline).await? {
         return Ok((response, None));
     }
     let project = match admitted_project {
         Some(project) => ProjectResolution {
             project: pin_project(event, project),
             source: ProjectSource::Explicit,
+            cached_session: None,
         },
         None => resolve_project(event, scope, ports.hub_machine, ports.project_reads).await?,
     };
@@ -331,7 +336,11 @@ async fn dispatch_routed(
         return Ok((HookResponse::default(), None));
     }
     if !start {
-        if let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
+        if let Some(response) = ports
+            .sessions
+            .prepare(event, scope, project.cached_session.as_ref(), deadline)
+            .await?
+        {
             return Ok((response, None));
         }
         if let Some(response) =

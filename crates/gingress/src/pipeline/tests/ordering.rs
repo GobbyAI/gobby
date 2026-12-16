@@ -30,7 +30,7 @@ use crate::{
         project::{ProjectCheckout, ProjectReads, ProjectSession},
     },
     seams::{GrokPendingContext, HandlerError, HookHandlers, PendingContextError},
-    sessions::activation::DeferredMaterialization,
+    sessions::{activation::DeferredMaterialization, preparation::CachedProjectSession},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,6 +199,7 @@ impl SessionPreparation for Script {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        _: Option<&'a CachedProjectSession>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
