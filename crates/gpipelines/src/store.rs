@@ -1,5 +1,9 @@
 //! Pipeline definition rows and storage operations.
 
+mod mutations;
+
+pub use mutations::DefinitionPatch;
+
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, TransactionError};
