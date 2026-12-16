@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::post;
 use gobby_ai::AiState;
 use gobby_ai::host::{HostRequest, HostTimeouts, TransportError};
-use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
+use gobby_ai::llm::{GenerationError, TextGenerationRequest, TextGenerationService};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_runtime::config::ActiveState;
 use serde_json::{Value, json};
@@ -136,14 +136,37 @@ async fn production_generation_refuses_ungranted_origin() {
         .await
         .expect("the ungranted origin is refused within the fixture budget");
     assert!(
-        result.is_err(),
-        "TLS authority has no grant in this binding"
+        matches!(&result, Err(GenerationError::Unavailable(_))),
+        "TLS authority has no grant in this binding: {result:?}"
     );
     assert!(
         poll_fn(|cx| Poll::Ready(listener.poll_accept(cx)))
             .await
             .is_pending(),
         "the ungranted origin received no connection"
+    );
+}
+
+#[tokio::test]
+async fn production_generation_keeps_http_failure_classification() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (service, _, _source) = installed_service(&format!("http://{local}/v1"));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(async || StatusCode::BAD_GATEWAY),
+    );
+    let result = timeout(FIXTURE_TIMEOUT, async {
+        tokio::select! {
+            result = service.generate_result(request()) => result,
+            _ = axum::serve(listener, app) => panic!("the loopback fixture stopped early"),
+        }
+    })
+    .await
+    .expect("the HTTP failure returned within the fixture budget");
+    assert_eq!(
+        result,
+        Err(GenerationError::Failed("endpoint returned HTTP 502".into()))
     );
 }
 
