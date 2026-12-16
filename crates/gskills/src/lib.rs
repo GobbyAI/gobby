@@ -3,9 +3,12 @@
 pub mod delivery;
 pub mod files;
 pub mod local;
+pub mod materialize;
 pub mod model;
 pub mod parser;
 pub mod registry;
 mod repo;
+pub mod runtime;
 pub mod scanner;
+pub mod script_cache;
 pub mod search;

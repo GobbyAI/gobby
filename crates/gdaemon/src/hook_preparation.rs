@@ -3,7 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    hook_ledger::EpochScope,
+    postgres_pool::Pool,
+    route_family::BoxFut,
+    session_variables::{SessionVariableMutation, mutate_in},
+};
 use gobby_ingress::{
     pipeline::DispatchError,
     sessions::{
@@ -27,6 +32,7 @@ use gobby_workflows::{
     event::{HookEvent, HookEventType, HookResponse},
 };
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::front_door::hook_runtime::policy::SessionActivation;
@@ -148,6 +154,54 @@ impl<'a> HookPreparationOwner<'a> {
         };
         settle_session_receipts(self.pool, inbox, session, admitted).await?;
         Ok(None)
+    }
+
+    pub(crate) async fn record_post_compact(
+        &self,
+        event: &HookEvent,
+        parent_id: Uuid,
+        received_at: OffsetDateTime,
+    ) -> Result<(), DispatchError> {
+        const MARKER: &str = "compact_notification_started_at";
+        let PassProject::Project(project_id) = self.project else {
+            return Ok(());
+        };
+        let value = Value::String(received_at.format(&Rfc3339).map_err(storage_unavailable)?);
+        let lock = SessionVariableMutation {
+            session_id: parent_id,
+        };
+        let source = event.source.as_str();
+        self.pool
+            .transaction(Some(&lock), async |tx| {
+                let parent = tx
+                    .query_opt(
+                        "SELECT id FROM sessions
+                         WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                           AND source = $4 AND external_id = $5
+                         FOR SHARE",
+                        &[
+                            &parent_id,
+                            &self.hub_machine,
+                            &project_id,
+                            &source,
+                            &event.session_id,
+                        ],
+                    )
+                    .await?;
+                if parent.is_some() {
+                    mutate_in(tx, parent_id, &[MARKER], false, |variables| {
+                        let changed = variables.get(MARKER) != Some(&value);
+                        if changed {
+                            variables.insert(MARKER.to_owned(), value);
+                        }
+                        ((), changed)
+                    })
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .map_err(storage_unavailable)
     }
 
     async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::attention::{
     AttentionEpisodeResult, AttentionMetadata, AttentionState, AttentionStore, AttentionTransition,
-    turn_started_at,
+    turn_started_at, turn_started_at_in,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -216,6 +216,51 @@ async fn turn_start_reads_the_current_exact_session_row() -> Result<()> {
         .try_get(0)?;
     assert_eq!(stored, replacement);
     assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_start_uses_the_callers_snapshot() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = Uuid::new_v4();
+    let entry = format!("session:{session}");
+    let original = "2026-01-02T03:04:05Z";
+    let replacement = "2026-01-02T03:06:07Z";
+    fixture
+        .seed(&json!({
+            "entry": entry,
+            "payload": {"turn_lifecycle": {"started_at": original}}
+        }))
+        .await?;
+    let observed = pool
+        .read_snapshot(async |tx| -> Result<_> {
+            let updated = fixture
+                .client
+                .execute(
+                    "UPDATE attention_states SET payload = $1 WHERE entry_id = $2",
+                    &[
+                        &json!({"turn_lifecycle": {"started_at": replacement}}),
+                        &entry,
+                    ],
+                )
+                .await?;
+            assert_eq!(
+                updated, 1,
+                "the independent update must reach the session row"
+            );
+            Ok(turn_started_at_in(tx, session).await?)
+        })
+        .await?;
+    assert_eq!(
+        observed,
+        Some(original.parse::<DateTime<Utc>>()?),
+        "the transaction-scoped reader must see the caller's original snapshot"
+    );
+    assert_eq!(
+        turn_started_at(&pool, session).await?,
+        Some(replacement.parse::<DateTime<Utc>>()?)
+    );
     Ok(())
 }
 

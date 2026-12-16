@@ -68,6 +68,7 @@ use crate::{
     lifecycle::worker_ops::WorkerOps,
 };
 
+mod post_compact;
 mod recorded_receipt;
 mod summary;
 

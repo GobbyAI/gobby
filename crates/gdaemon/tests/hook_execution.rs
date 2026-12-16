@@ -4093,7 +4093,8 @@ fn a_soft_deleted_project_is_an_invalid_request() -> Result<()> {
     refused(
         || Err(CheckoutRegistrationError::SoftDeleted("soft".to_owned())),
         invalid("soft"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4105,7 +4106,8 @@ fn a_missing_machine_context_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("none"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4117,7 +4119,8 @@ fn an_invalid_checkout_root_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("root"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4129,7 +4132,8 @@ fn a_marker_mismatch_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("marker"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4141,7 +4145,8 @@ fn an_isolated_agent_project_path_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("iso"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4153,7 +4158,8 @@ fn a_rejected_overlay_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("overlay"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4165,7 +4171,8 @@ fn a_machine_ownership_mismatch_fails() -> Result<()> {
             ))
         },
         failure("owner"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4177,7 +4184,8 @@ fn a_project_missing_after_its_upsert_fails() -> Result<()> {
             ))
         },
         failure("gone"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]

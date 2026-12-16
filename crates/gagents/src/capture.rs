@@ -2,16 +2,17 @@
 //! in `src/gobby/agents/capture.py`.
 //!
 //! Dormant. No host binds [`RunTerminal`] yet.
-//! The stop runs outside the write fence. The last fenced write before it is the capture, or
-//! the intent when nothing is captured; an admitted stop with no capture stored then reads
-//! the run once more before the stop.
+//! The capture runs outside the write fence. An admitted stop runs inside it, holding the run
+//! row from its last check through the host stop; any other stop runs outside it.
 
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{Terminal, get_for_update};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
@@ -20,7 +21,7 @@ use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, RunEnding, SandboxViolations, TerminalCapture,
     TerminationIntent, record_termination_intent, status_from_stored, store_capture_as,
-    store_ending, superseded,
+    store_ending, superseded, superseded_in,
 };
 
 /// A terminal's full text, and how much of it the host dropped.
@@ -77,12 +78,42 @@ pub trait RunTerminal: Send + Sync {
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>>;
 
-    /// Stops the terminal. `false` means the host did not confirm that it stopped.
+    /// Stops the terminal, settling the stop within `deadline` at the effect boundary. One
+    /// stop per bound attempt runs at a time: while an earlier one can still take effect, the
+    /// call dispatches nothing and answers that stop's outcome.
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>>;
+        deadline: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>>;
 }
+
+/// How a host settled a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The terminal stopped.
+    Confirmed,
+    /// The stop was withdrawn, and the host guarantees it can have no later effect.
+    Cancelled,
+    /// The stop was dispatched, and whether it took effect or still can is unknown.
+    Uncertain,
+}
+
+/// The longest an admitted stop holds the run row, through its release.
+pub const STOP_CEILING: Duration = Duration::from_secs(4);
+
+/// The deadline a host is given to settle a stop, leaving the rest of [`STOP_CEILING`] for
+/// the row lock, the presence checks and the release.
+pub const HOST_DEADLINE: Duration = Duration::from_millis(2_500);
+
+/// How long past [`HOST_DEADLINE`] the host's answer is still awaited: the host enforces
+/// the deadline at its effect boundary, and the grace covers the answer's trip back, so an
+/// answer given in time is not taken as lost.
+const HOST_GRACE: Duration = Duration::from_millis(250);
+
+/// The part of [`STOP_CEILING`] kept back before the stop is dispatched, for the commit
+/// that releases the run row, so the release still lands inside the ceiling.
+const RELEASE_MARGIN: Duration = Duration::from_millis(500);
 
 /// The terminal of a run that has none: absent, with no output, and no call reaches a host.
 pub(crate) struct NoTerminal;
@@ -105,8 +136,11 @@ impl RunTerminal for NoTerminal {
     fn stop<'a>(
         &'a self,
         _: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
-        Box::pin(std::future::ready(Ok(Held::Attempt(false))))
+        _: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
+        Box::pin(std::future::ready(Ok(Held::Attempt(
+            StopOutcome::Cancelled,
+        ))))
     }
 }
 
@@ -134,13 +168,19 @@ pub enum StopFailure {
     },
     /// The intent or the capture could not be stored, so nothing was stopped.
     Storage(RunReadError),
-    /// Another capture took the slot, or with no capture stored the admitted run changed
-    /// before the stop, so nothing was stopped.
+    /// Another capture took the slot, or the admitted run changed before the stop, so
+    /// nothing was stopped.
     CaptureConflict,
+    /// The run row was not held with time left to dispatch the stop inside
+    /// [`STOP_CEILING`], so nothing was stopped and the intent stays.
+    NotDispatched,
     /// The host could not say whether the terminal is there.
     Presence(EffectFailure),
     /// The host failed to stop the terminal, or it outlived the stop.
     Stop(Option<EffectFailure>),
+    /// The terminal is still there and the stop's outcome is unknown, so no other stop is
+    /// dispatched until the host settles it.
+    StopUncertain,
     /// A bound call found the host holding another attempt, so nothing more was stored or
     /// stopped.
     OtherAttempt,
@@ -202,7 +242,8 @@ pub async fn capture_then_stop(
 /// The rest of [`capture_then_stop`], once the intent is recorded with `state`. With
 /// `admitted`, a capture made after the run became another instance is not stored, so
 /// nothing is stopped and the call fails with [`StopFailure::CaptureConflict`]; so does a
-/// stop with no capture stored once the admitted run has changed. With
+/// stop once the admitted run has changed, which [`fenced_stop`] checks with the run row
+/// held through the stop. With
 /// `bound`, every host call names that attempt, and the first that finds another one fails
 /// the call with [`StopFailure::OtherAttempt`].
 pub(crate) async fn stop_recorded(
@@ -245,18 +286,94 @@ pub(crate) async fn stop_recorded(
         }
         captured = Some(output.text);
     }
-    // With no capture stored, the intent was the last fenced write, so the admitted run is
-    // checked once more before its terminal is stopped.
-    if !stored
-        && let Some(admitted) = admitted
+    let Some(admitted) = admitted else {
+        let effect = stop_if_present(terminal, bound).await?;
+        return Ok(StoppedTerminal { effect, captured });
+    };
+    // Presence is read before the run row is held, so a host that writes the run while it
+    // answers cannot wait on this call's own lock; only an unconfirmed stop reads it again
+    // inside the hold.
+    let effect = if is_present(terminal, bound).await? {
+        fenced_stop(pool, terminal, intent.run_id, admitted, bound).await?
+    } else if !stored
         && superseded(pool, intent.run_id, admitted)
             .await
             .map_err(StopFailure::Storage)?
     {
+        // With no capture stored, the intent was the last fenced write.
         return Err(StopFailure::CaptureConflict);
-    }
-    let effect = stop_if_present(terminal, bound).await?;
+    } else {
+        StopEffect::AlreadyAbsent
+    };
     Ok(StoppedTerminal { effect, captured })
+}
+
+/// Stops an admitted run's present terminal while its run row is held, so no run write
+/// lands between the last check and the stop. The hold, the stop and the release together
+/// stay inside [`STOP_CEILING`]: the row lock waits only until the time the host needs is
+/// all that is left, the stop is not dispatched after that, the host's answer is awaited
+/// within the ceiling less [`RELEASE_MARGIN`], and past the ceiling the transaction is
+/// dropped: its driver queues the rollback, or mid-commit the pool discards its connection.
+async fn fenced_stop(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    run_id: Uuid,
+    admitted: &Admitted,
+    bound: Option<&TerminalIncarnation>,
+) -> Result<StopEffect, StopFailure> {
+    let ceiling = Instant::now() + STOP_CEILING;
+    let release_by = ceiling - RELEASE_MARGIN;
+    let dispatch_by = release_by - (HOST_DEADLINE + HOST_GRACE);
+    let dispatched = AtomicBool::new(false);
+    let fenced = pool.fenced_transaction(None, async |tx| {
+        let wait = dispatch_by.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Ok(Err(StopFailure::NotDispatched));
+        }
+        // Our own lock deadline ends the wait with 55P03, so the pool rolls back and the
+        // intent stays, with no host call. At least 1ms, since 0 turns the deadline off.
+        let lock_timeout = format!("{}ms", wait.as_millis().max(1));
+        tx.execute(
+            "SELECT set_config('lock_timeout', $1, true)",
+            &[&lock_timeout],
+        )
+        .await?;
+        if superseded_in(tx, run_id, admitted, true).await? {
+            return Ok(Err(StopFailure::CaptureConflict));
+        }
+        let now = Instant::now();
+        if now >= dispatch_by {
+            return Ok(Err(StopFailure::NotDispatched));
+        }
+        dispatched.store(true, Ordering::Relaxed);
+        let answer_by = release_by.min(now + HOST_DEADLINE + HOST_GRACE);
+        let outcome = match timeout_at(answer_by, terminal.stop(bound, HOST_DEADLINE)).await {
+            Err(_) => return Ok(Err(StopFailure::StopUncertain)),
+            Ok(Err(failure)) => return Ok(Err(StopFailure::Stop(Some(failure)))),
+            Ok(Ok(Held::OtherAttempt)) => return Ok(Err(StopFailure::OtherAttempt)),
+            Ok(Ok(Held::Attempt(outcome))) => outcome,
+        };
+        if outcome == StopOutcome::Confirmed {
+            return Ok(Ok(StopEffect::Killed));
+        }
+        let unsettled = if outcome == StopOutcome::Uncertain {
+            StopFailure::StopUncertain
+        } else {
+            StopFailure::Stop(None)
+        };
+        let settled = match timeout_at(release_by, is_present(terminal, bound)).await {
+            Ok(Ok(false)) => Ok(StopEffect::AlreadyAbsent),
+            Ok(Ok(true)) | Err(_) => Err(unsettled),
+            Ok(Err(failure)) => Err(failure),
+        };
+        Ok(settled)
+    });
+    match timeout_at(ceiling, fenced).await {
+        Ok(Ok(settled)) => settled,
+        Ok(Err(failure)) => Err(StopFailure::Storage(failure)),
+        Err(_) if dispatched.load(Ordering::Relaxed) => Err(StopFailure::StopUncertain),
+        Err(_) => Err(StopFailure::NotDispatched),
+    }
 }
 
 async fn stop_if_present(
@@ -266,13 +383,13 @@ async fn stop_if_present(
     if !is_present(terminal, bound).await? {
         return Ok(StopEffect::AlreadyAbsent);
     }
-    let confirmed = held(
+    let outcome = held(
         terminal
-            .stop(bound)
+            .stop(bound, HOST_DEADLINE)
             .await
             .map_err(|failure| StopFailure::Stop(Some(failure)))?,
     )?;
-    if confirmed {
+    if outcome == StopOutcome::Confirmed {
         Ok(StopEffect::Killed)
     } else if is_present(terminal, bound).await? {
         Err(StopFailure::Stop(None))
