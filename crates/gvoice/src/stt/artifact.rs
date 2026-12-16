@@ -18,8 +18,22 @@ pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result
 }
 
 /// Verify an installed artifact and return the same open file at its start.
-pub fn verify_installed_artifact(_file: File, _expected_sha256: &str) -> io::Result<File> {
-    Err(io::ErrorKind::Unsupported.into())
+pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::Result<File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "installed Whisper artifact must be a regular file",
+        ));
+    }
+    file.rewind()?;
+    if !verify_sha256(&mut file, expected_sha256)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper artifact digest mismatch",
+        ));
+    }
+    file.rewind()?;
+    Ok(file)
 }
 
 /// Verify and atomically publish bytes in a trusted destination directory.
