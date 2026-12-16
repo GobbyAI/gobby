@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use gobby_agents::messaging::admission::{MessagingService, SendMessage, Target};
 use gobby_agents::messaging::mailbox::Mailbox;
@@ -13,6 +14,7 @@ use super::attachment_facts::MailboxFacts;
 use super::attachment_wakes::WorkerWake;
 use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::lifecycle::stop::budget::NOTICE;
+use crate::lifecycle::worker_exchange::StopFlag;
 use crate::lifecycle::worker_ops::WorkerOps;
 
 #[cfg(test)]
@@ -87,39 +89,68 @@ impl MailboxNotices {
     }
 }
 
+impl MailboxNotices {
+    pub(crate) async fn send_back(
+        &self,
+        deadline: Instant,
+        generation_started_at: DateTime<Utc>,
+        stop: &StopFlag,
+    ) {
+        self.send_notice(Notice::Back, deadline, Some((generation_started_at, stop)))
+            .await;
+    }
+
+    async fn send_notice(
+        &self,
+        notice: Notice,
+        deadline: Instant,
+        back_fence: Option<(DateTime<Utc>, &StopFlag)>,
+    ) {
+        let content = match notice {
+            Notice::Hold => HOLD,
+            Notice::Back => BACK,
+        };
+        let deadline = deadline.min(Instant::now() + NOTICE);
+        let request = SendMessage {
+            caller: ToolCaller::DaemonOwned {
+                launcher: LauncherScope::unbound(),
+            },
+            from_session: self.sender,
+            target: Target::Global,
+            content: content.into(),
+            wake: Some(true),
+            priority: "normal".into(),
+            message_type: "daemon_notice".into(),
+            metadata: None,
+            project_id: None,
+        };
+        let send = async {
+            match back_fence {
+                Some((generation_started_at, stop)) => {
+                    self.messaging
+                        .send_daemon_back(request, generation_started_at, HOLD, &|| stop.is_set())
+                        .await
+                }
+                None => self.messaging.send(request).await,
+            }
+        };
+        match timeout_at(deadline, send).await {
+            Ok(Ok(result)) if result.error.is_none() => {}
+            Ok(Ok(result)) => {
+                tracing::warn!(target: "gobby.lifecycle", ?notice, error_code = ?result.error_code, "Daemon notice refused");
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(target: "gobby.lifecycle", ?notice, %error, "Daemon notice failed");
+            }
+            Err(_) => {
+                tracing::warn!(target: "gobby.lifecycle", ?notice, "Daemon notice reached its deadline");
+            }
+        }
+    }
+}
+
 impl NoticePort for MailboxNotices {
     fn send(&self, notice: Notice, deadline: Instant) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let content = match notice {
-                Notice::Hold => HOLD,
-                Notice::Back => BACK,
-            };
-            let deadline = deadline.min(Instant::now() + NOTICE);
-            let send = self.messaging.send(SendMessage {
-                caller: ToolCaller::DaemonOwned {
-                    launcher: LauncherScope::unbound(),
-                },
-                from_session: self.sender,
-                target: Target::Global,
-                content: content.into(),
-                wake: Some(true),
-                priority: "normal".into(),
-                message_type: "daemon_notice".into(),
-                metadata: None,
-                project_id: None,
-            });
-            match timeout_at(deadline, send).await {
-                Ok(Ok(result)) if result.error.is_none() => {}
-                Ok(Ok(result)) => {
-                    tracing::warn!(target: "gobby.lifecycle", ?notice, error_code = ?result.error_code, "Daemon notice refused");
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(target: "gobby.lifecycle", ?notice, %error, "Daemon notice failed");
-                }
-                Err(_) => {
-                    tracing::warn!(target: "gobby.lifecycle", ?notice, "Daemon notice reached its deadline");
-                }
-            }
-        })
+        Box::pin(self.send_notice(notice, deadline, None))
     }
 }

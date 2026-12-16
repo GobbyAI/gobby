@@ -12,9 +12,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
 use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project_metadata;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ struct Updates {
     root: PathBuf,
     _checkout: tempfile::TempDir,
     _home: Fixture,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Updates {
@@ -71,7 +72,7 @@ impl Updates {
             root,
             _checkout: checkout,
             _home: home,
-            _database: database,
+            database,
         })
     }
 
@@ -191,6 +192,73 @@ async fn patch_matches_python() {
 }
 
 #[tokio::test]
+async fn compare_verifies_project_updates_without_replaying() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let path = format!("/api/projects/{PROJECT}");
+    let routes: &dyn RouteFamily<()> = &project.routes;
+
+    for (method, payload, changed, incorrect) in [
+        (
+            Method::PUT,
+            json!({"approval_rules": []}),
+            "approval_rules",
+            json!(["mcp__fixture__read"]),
+        ),
+        (
+            Method::PATCH,
+            json!({"name": "Compare fixture", "validation_detection": {"enabled": false}}),
+            "name",
+            json!("Different fixture"),
+        ),
+    ] {
+        let (status, answer) = project.send(method.clone(), payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+        assert_eq!(answer["id"], PROJECT);
+        assert_eq!(answer[changed], payload[changed]);
+        let snapshot = project.snapshot().await;
+        let marker: Value = serde_json::from_slice(&snapshot.1).unwrap();
+        if method == Method::PUT {
+            assert!(marker.get("tool_approvals").is_none());
+        } else {
+            assert_eq!(snapshot.0["name"], payload["name"]);
+            assert_eq!(
+                marker["validation_detection"],
+                answer["validation_detection"]
+            );
+            assert_eq!(marker["validation_detection"]["enabled"], false);
+        }
+
+        let mut request = request(method.clone(), &path, Body::empty(), Caller::BreakGlass);
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let (parts, _) = request.into_parts();
+        let request_bytes = serde_json::to_vec(&payload).unwrap();
+        let good_bytes = serde_json::to_vec(&answer).unwrap();
+        let check = routes
+            .check_proxied(&parts, &request_bytes, status, &good_bytes)
+            .await;
+        assert!(
+            matches!(check, ProxiedCheck::Verified),
+            "{method} {path}: {check:?}"
+        );
+
+        let mut wrong = answer;
+        wrong[changed] = incorrect;
+        let wrong_bytes = serde_json::to_vec(&wrong).unwrap();
+        let check = routes
+            .check_proxied(&parts, &request_bytes, status, &wrong_bytes)
+            .await;
+        assert!(
+            matches!(check, ProxiedCheck::Mismatch(_)),
+            "{method} {path}: {check:?}"
+        );
+        assert_eq!(project.snapshot().await, snapshot);
+    }
+}
+
+#[tokio::test]
 async fn soft_delete_matches_python() {
     let Some(project) = Updates::new().await else {
         return;
@@ -219,6 +287,109 @@ async fn soft_delete_matches_python() {
             StatusCode::NOT_FOUND,
             json!({"detail": "Project not found"})
         )
+    );
+}
+
+#[tokio::test]
+async fn compare_verifies_soft_delete_without_replaying() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let path = format!("/api/projects/{PROJECT}");
+    let marker = fs::read(project.marker()).unwrap();
+    assert_eq!(project.checkout_count().await, 1);
+    let recovery = project.root.join(".gobby/.project-update-recovery");
+    fs::create_dir(&recovery).unwrap();
+    let pending = recovery.join("pending.json");
+    let evidence = br#"{"fixture":"pending recovery"}"#;
+    fs::write(&pending, evidence).unwrap();
+
+    let (status, answer) = project.send(Method::DELETE, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({"status": "deleted", "id": PROJECT}));
+    let snapshot = project.snapshot().await;
+    assert!(snapshot.0["deleted_at"].is_string());
+    assert_eq!(snapshot.1, marker);
+    assert_eq!(project.checkout_count().await, 0);
+
+    let (parts, _) = request(Method::DELETE, &path, Body::empty(), Caller::BreakGlass).into_parts();
+    let routes: &dyn RouteFamily<()> = &project.routes;
+    let answer = serde_json::to_vec(&answer).unwrap();
+    let check = routes.check_proxied(&parts, b"", status, &answer).await;
+    assert!(
+        matches!(check, ProxiedCheck::Verified),
+        "DELETE {path}: {check:?}"
+    );
+
+    let wrong = serde_json::to_vec(&json!({"status": "active", "id": PROJECT})).unwrap();
+    let check = routes.check_proxied(&parts, b"", status, &wrong).await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "DELETE {path}: {check:?}"
+    );
+    let check = routes
+        .check_proxied(
+            &parts,
+            b"",
+            StatusCode::NOT_FOUND,
+            br#"{"detail":"Project not found"}"#,
+        )
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "DELETE {path}: {check:?}"
+    );
+    assert_eq!(project.snapshot().await, snapshot);
+    assert_eq!(project.checkout_count().await, 0);
+    assert_eq!(fs::read(pending).unwrap(), evidence);
+}
+
+#[tokio::test]
+async fn compare_distinguishes_missing_tombstone_from_unavailable_state() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let missing = uuid::Uuid::new_v4().to_string();
+    let path = format!("/api/projects/{missing}");
+    let answer = serde_json::to_vec(&json!({"status": "deleted", "id": missing})).unwrap();
+    let routes: &dyn RouteFamily<()> = &project.routes;
+    let (admitted, _) =
+        request(Method::DELETE, &path, Body::empty(), Caller::BreakGlass).into_parts();
+    let check = routes
+        .check_proxied(&admitted, b"", StatusCode::OK, &answer)
+        .await;
+    assert_eq!(
+        check,
+        ProxiedCheck::Mismatch("project tombstone missing".into())
+    );
+
+    let (confined, _) =
+        request(Method::DELETE, &path, Body::empty(), confined_caller()).into_parts();
+    let check = routes
+        .check_proxied(&confined, b"", StatusCode::OK, &answer)
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "confined DELETE {path}: {check:?}"
+    );
+
+    // Make the read fail in this fixture's private database, then restore the
+    // table before asserting the verifier's outcome.
+    let execute_fixture_ddl = |statement: &'static str| {
+        let url = project.database.url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut owner = connect_readwrite_without_grant(&url).unwrap();
+            owner.batch_execute(statement).unwrap();
+        })
+    };
+    execute_fixture_ddl("ALTER TABLE public.project_checkouts RENAME TO unavailable_checkouts")
+        .await
+        .unwrap();
+    let check = routes
+        .check_proxied(&admitted, b"", StatusCode::OK, &answer)
+        .await;
+    execute_fixture_ddl("ALTER TABLE public.unavailable_checkouts RENAME TO project_checkouts")
+        .await
+        .unwrap();
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "unavailable archive read: {check:?}"
     );
 }
 

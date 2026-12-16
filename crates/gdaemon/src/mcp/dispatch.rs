@@ -3,17 +3,20 @@
 //! caller context is seeded and before the tool is dispatched. No production
 //! implementation is bound yet; the preflight client is the intended one.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::ToolScope;
+use gobby_workflows::engine::pass::PassDriver;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::completion::CompletionInput;
+use super::in_process::VerifiedScopeCaller;
 
-#[cfg(test)]
 mod installed_scope;
 
 /// The caller context seeded before the policy pass: the resolved caller
@@ -135,9 +138,10 @@ pub trait PreDispatch: Send + Sync {
     fn evaluate_tool_scope<'a>(
         &'a self,
         _context: &'a CallContext,
+        _caller: &'a VerifiedScopeCaller<'_>,
         _call: &'a CanonicalCall,
-    ) -> BoxFut<'a, Option<ToolScope>> {
-        Box::pin(async { None })
+    ) -> BoxFut<'a, Result<Option<ToolScope>, PolicyError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Whether a decision made under `stamp` still authorizes an effect. A policy that
@@ -145,6 +149,199 @@ pub trait PreDispatch: Send + Sync {
     fn admits_effect(&self, _stamp: &PolicyStamp) -> bool {
         true
     }
+}
+
+/// Evaluate installed scope for a verified caller under the gateway's policy deadline.
+pub fn evaluate_verified_installed_scope<'a>(
+    driver: &'a PassDriver,
+    pool: &'a Arc<Pool>,
+    caller: &VerifiedScopeCaller<'_>,
+    call: &'a CanonicalCall,
+) -> impl Future<Output = Result<Option<ToolScope>, PolicyError>> + Send + use<'a> {
+    let (session, project, machine) = caller.ids();
+    let verified = parse_scope_session(session, project, machine, caller.run_id());
+    async move { evaluate_scope_for_session(driver, pool, verified?, call).await }
+}
+
+fn parse_scope_session(
+    session: &str,
+    project: &str,
+    machine: &str,
+    run: Option<&str>,
+) -> Result<ScopeSessionIdentity, PolicyError> {
+    Ok(ScopeSessionIdentity {
+        session: session.parse().map_err(|_| PolicyError::Refused)?,
+        project: project.parse().map_err(|_| PolicyError::Refused)?,
+        machine: machine.parse().map_err(|_| PolicyError::Refused)?,
+        required_run: run
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| PolicyError::Refused)?,
+    })
+}
+
+async fn evaluate_scope_for_session(
+    driver: &PassDriver,
+    pool: &Arc<Pool>,
+    verified: ScopeSessionIdentity,
+    call: &CanonicalCall,
+) -> Result<Option<ToolScope>, PolicyError> {
+    let owner = read_scope_owner(pool, verified).await?;
+    let session = installed_scope::AdmittedScopeSession {
+        session_id: owner.identity.session,
+        project_id: owner.identity.project,
+        is_spawned_agent: owner.run.is_some(),
+    };
+    let decision = installed_scope::evaluate_installed_scope_from_hub(
+        driver,
+        Arc::clone(pool),
+        session,
+        call.clone(),
+        owner.run.as_ref().map(|run| run.definition_name.as_str()),
+    )
+    .await?;
+    owner.verify_current(read_scope_owner(pool, verified).await?)?;
+    Ok(decision.map(|decision| decision.decision.scope))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopeSessionIdentity {
+    session: Uuid,
+    project: Uuid,
+    machine: Uuid,
+    required_run: Option<Uuid>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScopeOwner {
+    identity: ScopeSessionIdentity,
+    depth: Option<i32>,
+    run: Option<ScopeRun>,
+}
+
+impl ScopeOwner {
+    fn verify_current(&self, current: Self) -> Result<(), PolicyError> {
+        if *self != current {
+            return Err(PolicyError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScopeRun {
+    id: Uuid,
+    definition_name: String,
+}
+
+#[cfg(test)]
+struct FixtureEffectPolicy<'a> {
+    driver: &'a PassDriver,
+    pool: &'a Arc<Pool>,
+}
+
+#[cfg(test)]
+impl PreDispatch for FixtureEffectPolicy<'_> {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async { Ok(PolicyOutcome::Allow) })
+    }
+
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        caller: &'a VerifiedScopeCaller<'_>,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<Option<ToolScope>, PolicyError>> {
+        Box::pin(evaluate_verified_installed_scope(
+            self.driver,
+            self.pool,
+            caller,
+            call,
+        ))
+    }
+}
+
+async fn read_scope_owner(
+    pool: &Pool,
+    verified: ScopeSessionIdentity,
+) -> Result<ScopeOwner, PolicyError> {
+    let row = pool
+        .read_snapshot(async |tx| {
+            tx.query_opt(
+                "SELECT s.project_id, s.machine_id, s.agent_depth, s.agent_run_id, r.agent_name
+                     FROM sessions AS s
+                     LEFT JOIN agent_runs AS r ON r.id = s.agent_run_id
+                         AND r.machine_id = s.machine_id AND r.child_session_id = s.id
+                     WHERE s.id = $1",
+                &[&verified.session],
+            )
+            .await
+        })
+        .await
+        .map_err(|_| PolicyError::Unavailable)?
+        .ok_or(PolicyError::Unavailable)?;
+    let project: Option<Uuid> = row.try_get(0).map_err(|_| PolicyError::Unavailable)?;
+    let machine: Option<Uuid> = row.try_get(1).map_err(|_| PolicyError::Unavailable)?;
+    if project != Some(verified.project) || machine != Some(verified.machine) {
+        return Err(PolicyError::Refused);
+    }
+    let depth: Option<i32> = row.try_get(2).map_err(|_| PolicyError::Unavailable)?;
+    let run_id: Option<Uuid> = row.try_get(3).map_err(|_| PolicyError::Unavailable)?;
+    // A run-owned credential constrains persisted ownership. Session credentials
+    // carry no run, so the owner is resolved from the stored child relation alone.
+    if verified.required_run.is_some() && verified.required_run != run_id {
+        return Err(PolicyError::Refused);
+    }
+    let run = match run_id {
+        Some(id) => {
+            let name: Option<String> = row.try_get(4).map_err(|_| PolicyError::Unavailable)?;
+            let definition_name = name
+                .filter(|name| !name.is_empty())
+                .ok_or(PolicyError::Refused)?;
+            Some(ScopeRun {
+                id,
+                definition_name,
+            })
+        }
+        None if depth.unwrap_or_default() == 0 => None,
+        None => return Err(PolicyError::Refused),
+    };
+    Ok(ScopeOwner {
+        identity: verified,
+        depth,
+        run,
+    })
+}
+
+#[test]
+fn installed_scope_refuses_owner_drift_after_evaluation() {
+    let identity = ScopeSessionIdentity {
+        session: Uuid::from_u128(1),
+        project: Uuid::from_u128(2),
+        machine: Uuid::from_u128(3),
+        required_run: None,
+    };
+    let owner = |run_id| ScopeOwner {
+        identity,
+        depth: Some(1),
+        run: Some(ScopeRun {
+            id: Uuid::from_u128(run_id),
+            definition_name: "fixture-definition".into(),
+        }),
+    };
+    assert_eq!(owner(4).verify_current(owner(4)), Ok(()));
+    assert_eq!(
+        owner(4).verify_current(owner(5)),
+        Err(PolicyError::Unavailable)
+    );
 }
 
 /// The hook point after a native dispatch: called once per dispatched call with the call

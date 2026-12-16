@@ -201,7 +201,7 @@ pub async fn close_task(
             Ok(Some((session, prepared, parent)))
         })
         .await?;
-    let Some((session, prepared, mut parent)) = first else {
+    let Some((session, prepared, parent)) = first else {
         return Ok(Closed {
             task_id: request.task_id.clone(),
             closed_ancestors: Vec::new(),
@@ -229,41 +229,8 @@ pub async fn close_task(
             prepared,
         }],
     };
-    while let Some(parent_id) = parent.take() {
-        let ancestor = CloseRequest {
-            task_id: parent_id,
-            session_id: walk.session.clone(),
-            reason: request.reason.clone(),
-            facts: Map::new(),
-            prospective_commits: None,
-            expected_closure_revision: None,
-        };
-        let mut facts = Map::new();
-        facts.insert("closure_intent".to_owned(), json!("ancestor"));
-        let Some((prepared, next)) = prospective(pool, &mut walk, &ancestor, &facts).await? else {
-            break;
-        };
-        let allowed = match evaluator
-            .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
-            .await
-        {
-            Ok(decision) => decision.allowed,
-            Err(error) => {
-                unevaluated(&ancestor.task_id, "ancestor", &error);
-                false
-            }
-        };
-        if !allowed {
-            break;
-        }
-        walk.levels.push(Level {
-            request: ancestor,
-            facts,
-            explicit: false,
-            prepared,
-        });
-        parent = next;
-    }
+    walk.collect_ancestors(pool, parent, &request.reason, evaluator)
+        .await?;
     pool.fenced_transaction(None, async |tx| {
         let held = walk.replay(tx).await?;
         Ok(Closed {
@@ -273,6 +240,29 @@ pub async fn close_task(
                 .map(|level| level.request.task_id.clone())
                 .collect(),
         })
+    })
+    .await
+}
+
+/// Applies the implicit close walk after a CRUD mutation has committed.
+pub(crate) async fn close_vacated_parent(
+    pool: &Pool,
+    parent_id: &str,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<(), CloseRefusal> {
+    let mut walk = Walk {
+        session: None,
+        stamp: None,
+        levels: Vec::new(),
+    };
+    walk.collect_ancestors(pool, Some(parent_id.to_owned()), "done", evaluator)
+        .await?;
+    if walk.levels.is_empty() {
+        return Ok(());
+    }
+    pool.fenced_transaction(None, async |tx| {
+        walk.replay(tx).await?;
+        Ok(())
     })
     .await
 }
@@ -305,24 +295,72 @@ struct Walk {
 }
 
 impl Walk {
+    async fn collect_ancestors(
+        &mut self,
+        pool: &Pool,
+        mut parent: Option<String>,
+        reason: &str,
+        evaluator: &dyn ClosureEvaluator,
+    ) -> Result<(), CloseRefusal> {
+        while let Some(parent_id) = parent.take() {
+            let ancestor = CloseRequest {
+                task_id: parent_id,
+                session_id: self.session.clone(),
+                reason: reason.to_owned(),
+                facts: Map::new(),
+                prospective_commits: None,
+                expected_closure_revision: None,
+            };
+            let mut facts = Map::new();
+            facts.insert("closure_intent".to_owned(), json!("ancestor"));
+            let Some((prepared, next)) = prospective(pool, self, &ancestor, &facts).await? else {
+                break;
+            };
+            let allowed = match evaluator
+                .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
+                .await
+            {
+                Ok(decision) => decision.allowed,
+                Err(error) => {
+                    unevaluated(&ancestor.task_id, "ancestor", &error);
+                    false
+                }
+            };
+            if !allowed {
+                break;
+            }
+            self.levels.push(Level {
+                request: ancestor,
+                facts,
+                explicit: false,
+                prepared,
+            });
+            parent = next;
+        }
+        Ok(())
+    }
+
     /// Relocks, recaptures and compares each evaluated level in order, closing each one that
     /// still matches. A changed leaf refuses `Stale`; a missing, closed or changed ancestor
     /// ends the walk there. Returns how many levels it closed.
     async fn replay(&mut self, tx: &Transaction<'_>) -> Result<usize, CloseRefusal> {
-        let leaf = &self.levels[0].request;
-        if persisted_session(tx, leaf.session_id.as_deref()).await? != self.session {
-            return Err(CloseRefusal::Stale(leaf.task_id.clone()));
+        if let Some(leaf) = self.levels.first().filter(|level| level.explicit)
+            && persisted_session(tx, leaf.request.session_id.as_deref()).await? != self.session
+        {
+            return Err(CloseRefusal::Stale(leaf.request.task_id.clone()));
         }
         for (index, level) in self.levels.iter().enumerate() {
             let task_id = &level.request.task_id;
             let matches = is_open(tx, task_id).await? == Some(true)
                 && match capture::capture(tx, &level.capture()).await {
                     Ok(current) => same(&current, &level.prepared),
-                    Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) if index > 0 => false,
+                    Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) if !level.explicit => {
+                        false
+                    }
                     Err(other) => return Err(other),
                 };
             if !matches {
-                if index == 0 {
+                if level.explicit {
                     return Err(CloseRefusal::Stale(task_id.clone()));
                 }
                 return Ok(index);

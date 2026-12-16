@@ -765,6 +765,10 @@ fn slot_names_are_snake_case_slot_names() {
             RecoverySlot::SystemAutomationStart,
             "system_automation_start",
         ),
+        (
+            RecoverySlot::MemoryProjectionRepair,
+            "memory_projection_repair",
+        ),
         (RecoverySlot::RecoveryReady, "recovery_ready"),
     ];
 
@@ -776,4 +780,13 @@ fn slot_names_are_snake_case_slot_names() {
             "the wire name of {slot:?} must match its name"
         );
     }
+}
+
+#[test]
+fn memory_projection_repair_follows_core_services_and_precedes_readiness() {
+    let slot = RecoverySlot::MemoryProjectionRepair;
+    assert!(RecoverySlot::CoreServices < slot);
+    assert!(slot < RecoverySlot::RecoveryReady);
+    assert!(!slot.pre_spawn());
+    assert!(!slot.worker_owned());
 }

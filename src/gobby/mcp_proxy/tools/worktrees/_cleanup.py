@@ -12,6 +12,7 @@ from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.worktrees._context import RegistryContext
 from gobby.mcp_proxy.tools.worktrees._helpers import resolve_project_context
 from gobby.mcp_proxy.tools.worktrees._merge_state import is_worktree_git_merged
+from gobby.utils.git import run_thread_to_completion
 from gobby.worktrees.occupancy import refuse_occupied_worktree
 
 logger = logging.getLogger(__name__)
@@ -252,7 +253,7 @@ def create_cleanup_registry(ctx: RegistryContext) -> InternalToolRegistry:
                         wt.project_id,
                     )
                     if cargo_error is None:
-                        ctx.worktree_storage.delete(wt.id)
+                        await run_thread_to_completion(ctx.worktree_storage.delete, wt.id)
                     else:
                         cleanup_succeeded = False
                         result["error_code"] = "cargo_target_cleanup_failed"

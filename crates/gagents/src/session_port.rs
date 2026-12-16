@@ -2,7 +2,7 @@
 
 use gobby_core::{
     deployment::resolve_user_path,
-    postgres_pool::{RowError, Transaction, TransactionError},
+    postgres_pool::{Pool, RowError, Transaction, TransactionError},
 };
 use std::{collections::HashMap, path::Path, time::SystemTime};
 use uuid::Uuid;
@@ -155,4 +155,79 @@ pub async fn containing_worktree_id(
             Err(_) => unreachable!("worktree resolution worker cancelled"),
         },
     })
+}
+
+/// Why an agent-run lookup could not answer. Carries no storage text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupFailure {
+    Storage,
+    Pool,
+}
+
+/// The agent run recovered for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredAgentRun {
+    pub id: Uuid,
+    pub workflow_name: Option<String>,
+    pub agent_name: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// The answer of an agent-run lookup. Only `ConfirmedAbsent` clears a stored spawned flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRunLookup {
+    Found(RecoveredAgentRun),
+    ConfirmedAbsent,
+    Unavailable(LookupFailure),
+}
+
+/// The hinted run, only when it is bound to the session on this machine.
+const HINTED_RUN: &str = "SELECT id, workflow_name, agent_name, prompt FROM agent_runs
+     WHERE id = $1 AND machine_id = $2 AND (child_session_id = $3 OR claimed_session_id = $3)";
+
+/// Python's session-link read (`hooks/session_activation.py:422-431`), confined to this machine.
+const LINKED_RUN: &str = "SELECT id, workflow_name, agent_name, prompt FROM agent_runs
+     WHERE machine_id = $1 AND (child_session_id = $2 OR claimed_session_id = $2)
+     ORDER BY updated_at DESC, created_at DESC LIMIT 1";
+
+fn recovered(row: &tokio_postgres::Row) -> Result<RecoveredAgentRun, TransactionError> {
+    Ok(RecoveredAgentRun {
+        id: row.try_get(0)?,
+        workflow_name: row.try_get(1)?,
+        agent_name: row.try_get(2)?,
+        prompt: row.try_get(3)?,
+    })
+}
+
+/// Finds the agent run of `session_id` on `machine_id`, as its child or claimed session.
+///
+/// A hint names a candidate run; a hint with no such run bound to the session on that machine
+/// falls through to the session-link read. `ConfirmedAbsent` means that read succeeded and
+/// found no run. A failed read is `Unavailable`, never a miss.
+pub async fn recover_agent_run(
+    pool: &Pool,
+    machine_id: Uuid,
+    session_id: Uuid,
+    run_id_hint: Option<Uuid>,
+) -> AgentRunLookup {
+    let found = pool
+        .transaction(None, async |tx| {
+            if let Some(hint) = run_id_hint {
+                let rows = tx
+                    .query(HINTED_RUN, &[&hint, &machine_id, &session_id])
+                    .await?;
+                if let Some(row) = rows.first() {
+                    return recovered(row).map(Some);
+                }
+            }
+            let rows = tx.query(LINKED_RUN, &[&machine_id, &session_id]).await?;
+            rows.first().map(recovered).transpose()
+        })
+        .await;
+    match found {
+        Ok(Some(run)) => AgentRunLookup::Found(run),
+        Ok(None) => AgentRunLookup::ConfirmedAbsent,
+        Err(TransactionError::Pool(_)) => AgentRunLookup::Unavailable(LookupFailure::Pool),
+        Err(_) => AgentRunLookup::Unavailable(LookupFailure::Storage),
+    }
 }

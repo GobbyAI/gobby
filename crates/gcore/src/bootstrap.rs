@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 mod front_door;
+mod lease_heartbeat;
 pub(crate) mod run_mode;
 
 pub use front_door::{
@@ -26,6 +27,7 @@ pub use front_door::{
     TlsBootstrap, TlsMode, is_loopback_address, is_loopback_host,
 };
 use front_door::{parse_front_door, stored_bind_host};
+pub use lease_heartbeat::DEFAULT_LEASE_HEARTBEAT_TIMEOUT;
 use run_mode::parse_hub_origin;
 
 /// Default daemon port when bootstrap.yaml is missing or malformed.
@@ -57,6 +59,8 @@ pub struct HubDatabaseBootstrap {
     pub daemon_port: u16,
     pub websocket_port: u16,
     pub ui_port: u16,
+    /// Answer deadline for a supervised daemon lease heartbeat.
+    pub lease_heartbeat_timeout: std::time::Duration,
     pub front_door: FrontDoorBootstrap,
 }
 
@@ -87,6 +91,10 @@ impl std::fmt::Debug for HubDatabaseBootstrap {
             .finish()
     }
 }
+
+/// The front door's configured listening port, available in a family context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonPort(pub u16);
 
 /// Return the loopback `(http, ws)` ports Python binds behind the front door.
 pub fn backend_ports(daemon_port: u16, websocket_port: u16) -> anyhow::Result<(u16, u16)> {
@@ -264,6 +272,7 @@ pub fn parse_hub_database_bootstrap(
         daemon_port,
         websocket_port: port_field(&yaml, "websocket_port", DEFAULT_WEBSOCKET_PORT),
         ui_port: port_field(&yaml, "ui_port", DEFAULT_UI_PORT),
+        lease_heartbeat_timeout: lease_heartbeat::parse_timeout(map)?,
         front_door,
     }))
 }

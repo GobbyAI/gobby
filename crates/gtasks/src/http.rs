@@ -38,7 +38,7 @@ mod write;
 type Reads = Option<Arc<Pool>>;
 
 /// What the start hook took from the context: the serve pool, and the frame publisher
-/// the comment create broadcasts through.
+/// the task and comment writes broadcast through.
 #[derive(Clone)]
 pub(crate) struct Handles {
     pub(crate) pool: Reads,

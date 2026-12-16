@@ -41,6 +41,7 @@ pub enum RecoverySlot {
     CronScheduler,
     PipelineRecovery,
     SystemAutomationStart,
+    MemoryProjectionRepair,
     RecoveryReady,
 }
 
@@ -67,6 +68,7 @@ impl RecoverySlot {
             Self::CronScheduler => "cron_scheduler",
             Self::PipelineRecovery => "pipeline_recovery",
             Self::SystemAutomationStart => "system_automation_start",
+            Self::MemoryProjectionRepair => "memory_projection_repair",
             Self::RecoveryReady => "recovery_ready",
         }
     }

@@ -777,6 +777,10 @@ async fn call(
         })
         .await;
     let shaped = match answer.form {
+        RestForm::BackendUnavailable => {
+            rest_shapes::count(&state.context, Counter::Failed);
+            return Outcome::Answer(state.backend_unavailable());
+        }
         RestForm::RequestTooLarge => return Outcome::Answer(too_large(state, &answer.result)),
         RestForm::InternalError => {
             rest_shapes::count(&state.context, Counter::Failed);

@@ -14,6 +14,9 @@ mod support;
 #[path = "close_decision/await_window.rs"]
 mod await_window;
 
+#[path = "close_decision/vacated_parent.rs"]
+mod vacated_parent;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
