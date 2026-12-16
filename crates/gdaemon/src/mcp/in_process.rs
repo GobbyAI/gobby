@@ -60,10 +60,13 @@ enum Outbound {
 struct Lease(Weak<Receipt>, Option<ToolScope>);
 
 #[cfg(test)]
-fn dispatch_tool_scope(authority: &DispatchAuthority) -> Option<ToolScope> {
-    let lease = authority.receipt::<Lease>()?;
-    let receipt = lease.0.upgrade()?;
-    lease.1.filter(|_| !receipt.ended.load(Ordering::Acquire))
+fn dispatch_tool_scope(
+    _authority: &DispatchAuthority,
+    _session_id: &str,
+    _project_id: &str,
+    _call: &CanonicalCall,
+) -> Option<ToolScope> {
+    None
 }
 
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
