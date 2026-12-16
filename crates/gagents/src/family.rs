@@ -166,19 +166,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
             if let Err(refusal) = agent_http_admission_class(&parts) {
                 return Err(refusal.into_response());
             }
-            let pool = self
+            let served = self
                 .context
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .and_then(FamilyContext::serve_pool);
-            let Some(pool) = pool else {
+                .and_then(|ctx| Some((ctx.serve_pool()?, ctx.home().to_path_buf())));
+            let Some((pool, home)) = served else {
                 return Err(response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            Err(list_runs(&pool, parts.uri.query()).await)
+            Err(list_runs(&pool, &home, parts.uri.query()).await)
         })
     }
 }

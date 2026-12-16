@@ -40,6 +40,8 @@ pub(in crate::attestations) struct FixturePolicy {
     pub(in crate::attestations) waived: bool,
     pub(in crate::attestations) declares: bool,
     pub(in crate::attestations) erring: bool,
+    /// The task scope every evidence grant declares; null declares none.
+    pub(in crate::attestations) scope: Value,
     pub(in crate::attestations) requests: Mutex<Vec<(Value, Vec<Value>)>>,
     pub(in crate::attestations) judged: Mutex<Vec<Value>>,
 }
@@ -94,7 +96,7 @@ impl AdmissionPolicy for FixturePolicy {
         _kind: &str,
         _result: &str,
     ) -> Result<Value, String> {
-        Ok(json!({}))
+        Ok(self.scope.clone())
     }
 
     fn shape_refusal(
