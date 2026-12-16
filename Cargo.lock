@@ -3077,6 +3077,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-pipelines"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-templates",
+ "gobby-test-support",
+ "gobby-workflows",
+ "postgres",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-plans"
 version = "0.5.0"
 dependencies = [
