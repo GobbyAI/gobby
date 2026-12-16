@@ -896,6 +896,118 @@ fn python_loss_never_weakens_cookie_admission() {
 }
 
 #[test]
+#[cfg(unix)]
+fn projects_compare_user_put_proxies_once_and_verifies_stored_bytes() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    use gobby_daemon::front_door::compare::{CompareLog, log_path};
+
+    runtime().block_on(async {
+        let (hub, backend) = proxied_backend().await;
+        let path = "/api/hub/user";
+        let content = "  prepared profile\n";
+        let payload = json!({"content": content});
+        hub.script(path, vec![(StatusCode::OK, payload.clone())]);
+
+        let home = machine_home(None);
+        let home = home.path().canonicalize().unwrap();
+        let files = home.join("files");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&files)
+            .unwrap();
+        std::fs::write(
+            home.join("bootstrap.yaml"),
+            format!(
+                "datastore_mode: local\nfiles_home: {}\n",
+                serde_json::to_string(files.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let profile = files.join("USER.md");
+        std::fs::write(&profile, content).unwrap();
+        let inode = std::fs::metadata(&profile).unwrap().ino();
+        let family: &'static ProjectsFamily = Box::leak(Box::new(ProjectsFamily::new()));
+        <ProjectsFamily as RouteFamily<FrontDoorState>>::start(family, &context(None, &home))
+            .await
+            .unwrap();
+
+        let key = api_key_format::generate();
+        let keys = Keys::arc(&[(&key, NODE)], false);
+        let auth =
+            Arc::new(AuthState::new("boot-secret".into(), Some(keys), Default::default()).unwrap());
+        let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
+        state.compare_log = Some(Arc::new(CompareLog::open(&home).unwrap()));
+        let routes = BTreeMap::from([("projects".to_owned(), RouteBackend::Compare)]);
+        let table = RouteTable::new(&[family], &routes, &state);
+        let door = FrontDoor::new(state, table);
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+
+        let answer = send(&door, request).await;
+        assert_eq!((answer.status, answer.body), (StatusCode::OK, payload));
+        assert_eq!(hub.requests().len(), 1, "Compare replayed the request");
+        assert_eq!(std::fs::read(&profile).unwrap(), content.as_bytes());
+        assert_eq!(std::fs::metadata(&profile).unwrap().ino(), inode);
+        let log = std::fs::read_to_string(log_path(&home)).unwrap();
+        let record: Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(record["outcome"], "verified");
+        assert_eq!(record["path"], path);
+        assert!(!log.contains(content.trim()));
+    });
+}
+
+#[test]
+fn projects_hub_mutations_refuse_browser_before_polling_the_body() {
+    runtime().block_on(async {
+        let (hub, backend) = proxied_backend().await;
+        let registry = registry(&fresh_clock());
+        let live = registry.mint(USER, &claims(SESSION, PROJECT));
+        let cookie = format!("gobby_session={live}");
+        let keys = Keys::arc(&[], false);
+        let door = build_door(backend, keys, None, true, move |state| {
+            state.with_browser_testing(BrowserTestingOwner::Native, registry, Arc::new(Live(true)))
+        })
+        .await;
+
+        for (method, uri) in [
+            (Method::PUT, "/api/hub/user"),
+            (Method::POST, "/api/hub/chat/attachments"),
+            (
+                Method::DELETE,
+                "/api/hub/chat/attachments/51000000-0000-4000-8000-000000000019",
+            ),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let body_polls = Arc::clone(&polls);
+            let body = Body::from_stream(stream::once(async move {
+                body_polls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                    br#"{"content":"replacement"}"#,
+                ))
+            }));
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("cookie", &cookie)
+                .header("host", PEER)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let answer = send(&door, request).await;
+            assert_refusal(&answer, 403, "browser_authority_refused");
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "polled body for {uri}");
+        }
+        assert!(hub.requests().is_empty(), "refused requests reached Python");
+    });
+}
+
+#[test]
 fn browser_confinement_is_native() {
     let rt = runtime();
     rt.block_on(async {

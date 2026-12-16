@@ -49,4 +49,10 @@ pub static ROUTES: &[RouteRow] = &[
     read("/api/chat/attachments/{attachment_id}/content"),
     write("POST", "/api/chat/attachments"),
     write("DELETE", "/api/chat/attachments/{attachment_id}"),
+    read("/api/hub/user"),
+    write("PUT", "/api/hub/user"),
+    read("/api/hub/chat/attachments/limits"),
+    read("/api/hub/chat/attachments/{attachment_id}/content"),
+    write("POST", "/api/hub/chat/attachments"),
+    write("DELETE", "/api/hub/chat/attachments/{attachment_id}"),
 ];

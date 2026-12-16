@@ -188,6 +188,9 @@ enum Call {
         #[serde(default)]
         lease: Option<LeaseClaim>,
     },
+    RenewAction {
+        hold: WireHold,
+    },
     ReleaseAction {
         hold: WireHold,
     },
@@ -386,6 +389,7 @@ impl Route {
             Call::AcquireAction { terminal_id, lease } => {
                 self.acquire(terminal_id, lease, token).await
             }
+            Call::RenewAction { hold } => self.renew(hold.id, token).await,
             Call::ReleaseAction { hold } => self.release(hold.id).await,
             Call::RetainUnresolved {
                 terminal_id,
@@ -467,19 +471,10 @@ impl Route {
         {
             return stale_hold();
         }
+        if let Err(reply) = self.validate_held(&held).await {
+            return reply;
+        }
         let terminal = request.terminal_id;
-        let row = match self.shared.coordinator.require(terminal).await {
-            Ok(row) => row,
-            Err(error) => return encode_refusal(&error),
-        };
-        if row.attempt_generation != held.attempt_generation || row.host_epoch != held.host_epoch {
-            return stale_hold();
-        }
-        // Every held operation re-reads the control state the hold bound, for
-        // any origin, so control moving under a hold refuses its writes.
-        if self.shared.coordinator.control(terminal).await != held.control {
-            return encode_refusal(&Refusal::StaleLease);
-        }
         let begun = lock(&self.shared.gates)
             .entry(terminal)
             .or_default()
@@ -499,6 +494,64 @@ impl Route {
                 stale_hold()
             }
             Err(error) => hold_refusal(error),
+        }
+    }
+
+    async fn validate_held(&self, held: &HeldAction) -> Result<(), Value> {
+        let coordinator = &self.shared.coordinator;
+        let row = coordinator
+            .require(held.terminal_id)
+            .await
+            .map_err(|error| encode_refusal(&error))?;
+        if row.attempt_generation != held.attempt_generation || row.host_epoch != held.host_epoch {
+            return Err(stale_hold());
+        }
+        // A held operation stays bound to the control state at acquisition.
+        if coordinator.control(held.terminal_id).await != held.control {
+            return Err(encode_refusal(&Refusal::StaleLease));
+        }
+        Ok(())
+    }
+
+    async fn renew(&self, id: Uuid, token: &Arc<str>) -> Value {
+        let held = lock(&self.shared.holds).get(&id).cloned();
+        let Some(held) = held else {
+            return stale_hold();
+        };
+        if !Arc::ptr_eq(token, &held.token) || !self.token_is(token) {
+            return stale_hold();
+        }
+        if let Err(reply) = self.validate_held(&held).await {
+            return reply;
+        }
+        if held.lease.is_some()
+            && let Err(error) = self
+                .shared
+                .coordinator
+                .revalidate(held.terminal_id, Origin::Operator, held.lease)
+                .await
+        {
+            return encode_refusal(&error);
+        }
+        // Commit the renewal under the token read lock so rotation cannot
+        // interleave with extending the existing gate.
+        let current = self
+            .token
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !current
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, token))
+        {
+            return stale_hold();
+        }
+        match lock(&self.shared.gates).get_mut(&held.terminal_id) {
+            Some(gate) => match gate.renew(held.hold, Instant::now()) {
+                Ok(()) => json!({"status": "renewed"}),
+                Err(error) => hold_refusal(error),
+            },
+            None => stale_hold(),
         }
     }
 

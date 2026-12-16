@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{Fixture, fixture_pool, wall_time};
 
 mod end_turn;
+mod provider_failure;
 
 async fn seed_session(fixture: &Fixture, status: &str) -> Result<Uuid> {
     let session = Uuid::new_v4();

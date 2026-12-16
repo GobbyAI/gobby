@@ -31,6 +31,14 @@ const CARRIER: &str = "fixture-carrier";
 const MCP_SESSION: &str = "fixture-mcp-session";
 const DISPATCH_PROJECT: &str = "5e000000-0000-4000-8000-0000000000c1";
 
+fn carrier_call(tool: &str) -> CanonicalCall {
+    CanonicalCall {
+        server: CARRIER.into(),
+        tool: tool.into(),
+        arguments: Map::new(),
+    }
+}
+
 /// The wait tool the wrapper contract names, whose call the wrapper times out.
 fn wait_tool() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
@@ -71,16 +79,53 @@ struct Probe {
 
 impl Probe {
     fn note(&self, tool: &'static str, ctx: &ToolContext) {
+        let tool_scope = (|| {
+            let authority = ctx.dispatch_authority.as_ref()?;
+            let session = ctx.session_id.as_deref()?;
+            let project = ctx.project_id.as_deref()?;
+            let call = carrier_call(tool);
+            if tool == "relay" {
+                assert_eq!(
+                    dispatch_tool_scope(authority, MCP_SESSION, project, &call),
+                    None
+                );
+                assert_eq!(
+                    dispatch_tool_scope(authority, session, DISPATCH_PROJECT, &call),
+                    None
+                );
+                for mismatch in [
+                    CanonicalCall {
+                        server: "fixture-other-server".into(),
+                        ..call.clone()
+                    },
+                    carrier_call("echo"),
+                    CanonicalCall {
+                        arguments: Map::from_iter([("fixture".into(), json!(true))]),
+                        ..call.clone()
+                    },
+                ] {
+                    assert_eq!(
+                        dispatch_tool_scope(authority, session, project, &mismatch),
+                        None
+                    );
+                }
+            }
+            if tool == "echo" {
+                assert_eq!(
+                    dispatch_tool_scope(authority, session, project, &carrier_call("relay")),
+                    None,
+                    "the nested handler cannot read the outer decision"
+                );
+            }
+            dispatch_tool_scope(authority, session, project, &call)
+        })();
         self.handled.lock().expect("handled").push(Handled {
             tool,
             caller: ctx.caller.clone(),
             session_id: ctx.session_id.clone(),
             project_id: ctx.project_id.clone(),
             principal: ctx.principal.clone(),
-            tool_scope: ctx
-                .dispatch_authority
-                .as_ref()
-                .and_then(dispatch_tool_scope),
+            tool_scope,
         });
         self.carriers
             .lock()
@@ -277,7 +322,7 @@ impl PreDispatch for AgentScopePolicy {
                 && context.session_id == SESSION
                 && context.project_id.as_deref() == Some(PROJECT)
                 && call.server == CARRIER
-                && call.tool == "echo"
+                && call.tool == "relay"
                 && call.arguments.is_empty())
             .then_some(ToolScope::Restrict)
         })
@@ -803,7 +848,7 @@ fn handled(tool: &'static str) -> Handled {
     }
 }
 
-async fn call_agent_echo(gateway: &Gateway) -> Option<Value> {
+async fn call_agent_tool(gateway: &Gateway, tool: &str) -> Option<Value> {
     let tools = gateway.runtime.tools().expect("the gateway tools");
     let cancel = gateway
         .runtime
@@ -823,11 +868,7 @@ async fn call_agent_echo(gateway: &Gateway) -> Option<Value> {
             call_id: None,
             session_ref: SESSION,
             project: Some(PROJECT),
-            call: CanonicalCall {
-                server: CARRIER.into(),
-                tool: "echo".into(),
-                arguments: Map::new(),
-            },
+            call: carrier_call(tool),
         })
         .await
 }
@@ -838,17 +879,34 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
         pending_scope: false,
     }))
     .await;
-    assert_eq!(call_agent_echo(&gateway).await, Some(json!({"echo": true})));
+    assert_eq!(
+        call_agent_tool(&gateway, "relay").await,
+        Some(json!({"relayed": true}))
+    );
+    let expected = Handled {
+        tool: "relay",
+        caller: Some(expected_caller(&agent_bearer())),
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        principal: None,
+        tool_scope: Some(ToolScope::Restrict),
+    };
+    let carrier = gateway.probe.carrier(0);
+    released(&carrier).await;
+    assert_eq!(
+        dispatch_tool_scope(&carrier, SESSION, PROJECT, &carrier_call("relay")),
+        None
+    );
     assert_eq!(
         gateway.probe.handled(),
-        [Handled {
-            tool: "echo",
-            caller: Some(expected_caller(&agent_bearer())),
-            session_id: Some(SESSION.into()),
-            project_id: Some(PROJECT.into()),
-            principal: None,
-            tool_scope: Some(ToolScope::Restrict),
-        }],
+        [
+            expected.clone(),
+            Handled {
+                tool: "echo",
+                tool_scope: None,
+                ..expected
+            }
+        ],
         "the canonical handler sees the independently evaluated typed scope"
     );
 }
@@ -860,7 +918,7 @@ async fn an_expired_tool_scope_evaluation_refuses_the_dispatch() {
     }))
     .await;
     assert_eq!(
-        call_agent_echo(&gateway).await,
+        call_agent_tool(&gateway, "echo").await,
         Some(crate::mcp::call_tool::failure(
             "policy evaluation unavailable"
         ))

@@ -170,8 +170,8 @@ impl<T> ActionGate<T> {
         })
     }
 
-    /// Admits one step under the hold and renews its TTL.
-    pub fn begin(&mut self, token: HoldToken, now: Instant) -> Result<EffectId, HoldError> {
+    /// Renew an idle hold without admitting a write or altering its queue.
+    pub fn renew(&mut self, token: HoldToken, now: Instant) -> Result<(), HoldError> {
         self.lapse(now);
         self.current(token)?;
         if self.in_flight.is_some() {
@@ -180,6 +180,12 @@ impl<T> ActionGate<T> {
         if let Some(hold) = self.hold.as_mut() {
             hold.expires = now + HOLD_TTL;
         }
+        Ok(())
+    }
+
+    /// Admits one step under the hold and renews its TTL.
+    pub fn begin(&mut self, token: HoldToken, now: Instant) -> Result<EffectId, HoldError> {
+        self.renew(token, now)?;
         let effect = EffectId(self.bump());
         self.in_flight = Some(InFlight {
             effect,
