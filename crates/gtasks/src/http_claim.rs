@@ -116,7 +116,6 @@ fn claim_failure(error: WriteError) -> Failure {
         WriteError::Invalid(_)
         | WriteError::TaskClosed(_)
         | WriteError::AlreadyClaimed { .. }
-        | WriteError::TeamScopeUnported { .. }
         | WriteError::UnadoptedEdits { .. } => {
             Failure::value_error(StatusCode::BAD_REQUEST, error.to_string())
         }

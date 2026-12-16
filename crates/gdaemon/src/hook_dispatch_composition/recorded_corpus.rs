@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
     future::pending,
-    io::Cursor,
+    io::{Cursor, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -28,10 +30,11 @@ use gobby_ingress::{
     envelope::AdapterDelivery,
     pipeline::{
         DispatchError,
-        compaction::UnboundCompactionReader,
+        compaction::{SessionTranscriptReader, UnboundCompactionReader},
         health::{HealthMonitor, HealthStatus},
         ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
         project::{ProjectCheckout, ProjectReads, ProjectSession},
+        rules::{CapturedResult, DiscoveryResults, process_dispatch_results},
     },
     seams::{HandlerError, HookHandlers},
     sessions::{
@@ -41,7 +44,11 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+use gobby_sessions::{
+    hook_rows::{HookRows, HookSessionPatch},
+    mutate::StatusSink,
+    transcripts::raw_read::TranscriptRoots,
+};
 use gobby_test_support::{
     database::start_migrated_run_database,
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -73,12 +80,17 @@ const PROJECT: Uuid = Uuid::from_u128(303);
 const LOCAL_SESSION: Uuid = Uuid::from_u128(304);
 const FOREIGN_SESSION: Uuid = Uuid::from_u128(305);
 const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
+const COMPACTION_CONTEXT: &str = "Context restored after the fresh compaction boundary.";
 
 #[derive(Default)]
 struct ReplayPorts {
     handlers: AtomicUsize,
     passes: AtomicUsize,
+    trace_compaction: AtomicBool,
     stall_receipt_settlement: AtomicBool,
+    captured_discovery: Mutex<Option<CapturedResult>>,
+    known_suggestions: Mutex<HashSet<String>>,
+    staged_suggestions: Mutex<Vec<(String, Vec<String>)>>,
     rule_error: Mutex<Option<DriverError>>,
     webhook_response: Mutex<Option<HookResponse>>,
     steps: Mutex<Vec<ReplayStep>>,
@@ -116,6 +128,8 @@ impl DriverLifecycle for ReplayPorts {
             }
             let triggers: &[RuleTriggerEvent] = match kind {
                 HookEventType::BeforeTool => &[RuleTriggerEvent::BeforeTool],
+                HookEventType::PreCompact => &[RuleTriggerEvent::PreCompact],
+                HookEventType::SessionStart => &[RuleTriggerEvent::SessionStart],
                 HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
                 HookEventType::SessionEnd => &[RuleTriggerEvent::SessionEnd],
                 HookEventType::AfterAgent => {
@@ -136,12 +150,32 @@ impl DriverLifecycle for ReplayPorts {
                     PassMode::Full,
                 )
                 .await?;
-            if kind != HookEventType::BeforeTool || self.webhook_response.lock().unwrap().is_some()
+            if kind != HookEventType::BeforeTool
+                || self.trace_compaction.load(Ordering::Relaxed)
+                || self.webhook_response.lock().unwrap().is_some()
             {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
+            let mut response = outcome.response;
+            let captured = self.captured_discovery.lock().unwrap().take();
+            if let Some(mut captured) = captured {
+                let session = context.session_id.map(|id| id.to_string());
+                let mut extra_context = Vec::new();
+                if let Some(intercepted) = process_dispatch_results(
+                    session.as_deref(),
+                    std::slice::from_mut(&mut captured),
+                    &mut extra_context,
+                    self,
+                )
+                .expect("the fixture processes the captured discovery result")
+                {
+                    response = intercepted;
+                } else {
+                    response.add_context(extra_context, false);
+                }
+            }
             Ok(DriverOutcome {
-                response: outcome.response,
+                response,
                 eager_changes: outcome.eager_changes,
                 staged_effects: Default::default(),
                 outcome: outcome.outcome,
@@ -149,6 +183,29 @@ impl DriverLifecycle for ReplayPorts {
                 observed_claim_task_id: None,
             })
         })
+    }
+}
+
+impl DiscoveryResults for ReplayPorts {
+    fn format(&self, captured: &CapturedResult) -> Result<String, DispatchError> {
+        Ok(captured.result.to_string())
+    }
+
+    fn suggested_names(&self, session_id: &str) -> Result<HashSet<String>, DispatchError> {
+        assert_eq!(session_id, LOCAL_SESSION.to_string());
+        Ok(self.known_suggestions.lock().unwrap().clone())
+    }
+
+    fn stage_suggested_names(
+        &self,
+        session_id: &str,
+        names: &[String],
+    ) -> Result<(), DispatchError> {
+        self.staged_suggestions
+            .lock()
+            .unwrap()
+            .push((session_id.to_owned(), names.to_vec()));
+        Ok(())
     }
 }
 
@@ -162,14 +219,32 @@ impl HookHandlers for ReplayPorts {
                 | HookEventType::SessionEnd
                 | HookEventType::AfterAgent
                 | HookEventType::PostCompact
-        )
+        ) || (self.trace_compaction.load(Ordering::Relaxed)
+            && matches!(
+                kind,
+                HookEventType::PreCompact | HookEventType::SessionStart
+            ))
     }
 
     fn handle_session_start<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        panic!("the recorded delivery selects the tool handler")
+        assert!(self.trace_compaction.load(Ordering::Relaxed));
+        assert_eq!(
+            event.metadata.get("_compaction_settled"),
+            Some(&json!(true))
+        );
+        self.steps
+            .lock()
+            .unwrap()
+            .push(ReplayStep::EventHandler(HookEventType::SessionStart));
+        Box::pin(async {
+            Ok(HookResponse {
+                context: Some(COMPACTION_CONTEXT.into()),
+                ..Default::default()
+            })
+        })
     }
 
     fn handle_session_end<'a>(
@@ -189,7 +264,10 @@ impl HookHandlers for ReplayPorts {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         if event.event_type == HookEventType::BeforeTool {
             self.handlers.fetch_add(1, Ordering::Relaxed);
-        } else {
+        }
+        if event.event_type != HookEventType::BeforeTool
+            || self.trace_compaction.load(Ordering::Relaxed)
+        {
             self.steps
                 .lock()
                 .unwrap()
@@ -627,6 +705,156 @@ fn recorded_case<'a>(corpus: &'a Value, id: &str) -> Result<&'a Value> {
 }
 
 #[test]
+fn dormant_dispatch_replays_claude_compaction_on_fresh_boundary() -> Result<()> {
+    use HookEventType::{BeforeTool, PreCompact, SessionStart};
+    use ReplayStep::{Broadcast, EventHandler, Pass, ReceiptSettlement};
+
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let pre = recorded_case(&corpus, "claude-pre-compact")?;
+    let tool = recorded_case(&corpus, "claude-pre-tool-use")?;
+    with_replay(pre, async |composition, fixture, checkout| {
+        fixture.trace_compaction.store(true, Ordering::Relaxed);
+        let mut manual = normalized_event(pre, pre["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let transcript = Path::new(
+            manual.data["transcript_path"]
+                .as_str()
+                .context("normalized compaction transcript path")?,
+        )
+        .to_owned();
+        fs::create_dir_all(
+            transcript
+                .parent()
+                .context("temporary transcript directory")?,
+        )?;
+        fs::write(
+            &transcript,
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"old\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
+        )?;
+        let row = composition
+            .rows
+            .update(
+                LOCAL_SESSION,
+                HookSessionPatch {
+                    transcript_path: Some(Some(transcript.to_str().context("UTF-8 transcript")?)),
+                    ..HookSessionPatch::default()
+                },
+            )
+            .await?
+            .context("the seeded local session")?;
+        let transcript_root = checkout.to_owned();
+        let roots = TranscriptRoots {
+            transcript_roots: std::slice::from_ref(&transcript_root),
+            archive_dir: &checkout.join("archive"),
+        };
+        let reader = SessionTranscriptReader::new(&row, HUB, &roots);
+        let composition = &HookDispatchComposition {
+            transcript: &reader,
+            ..*composition
+        };
+        let take_steps = || std::mem::take(&mut *fixture.steps.lock().unwrap());
+
+        // The corpus's manual PreCompact runs immediately. Use a fresh manager
+        // for the automatic cycle because a manual hook suppresses its own auto replay.
+        let manual_reply = dispatch(composition, &mut HookManager::default(), &mut manual)
+            .await
+            .expect("the local manual PreCompact dispatch succeeds with its transcript");
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(
+            EpochScope::Local,
+            checkout.to_str().context("UTF-8 temporary checkout")?,
+            &local,
+            &mut backend,
+        );
+        let rendered = ClaudeAdapter::new("pre-compact", EpochScope::Local, &mut reads)
+            .translate_from_hook_response(manual_reply)
+            .map_err(|error| anyhow::anyhow!("render manual PreCompact: {error}"))?;
+        assert_eq!(Value::Object(rendered), pre["expect"]["native_output"]);
+        assert_eq!(
+            take_steps(),
+            [
+                Pass(PreCompact),
+                EventHandler(PreCompact),
+                Broadcast(PreCompact)
+            ]
+        );
+
+        let mut manager = HookManager::default();
+        // These two variations are synthetic: auto trigger and compact startup.
+        let mut auto_payload = pre["payload"].clone();
+        auto_payload["trigger"] = json!("auto");
+        let mut auto = normalized_event(pre, auto_payload, LOCAL_SESSION, checkout)?;
+        let mut start = pre["setup"][0].clone();
+        start["payload"]["source"] = json!("compact");
+        let mut compact_start =
+            normalized_event(&start, start["payload"].clone(), LOCAL_SESSION, checkout)?;
+        for event in [&mut auto, &mut compact_start] {
+            let held = dispatch(composition, &mut manager, event).await?;
+            assert_eq!(held.decision, HookDecision::Allow);
+            assert_eq!(held.context, None);
+        }
+        assert_eq!(take_steps(), []);
+
+        let make_tool =
+            |session| normalized_event(tool, tool["payload"].clone(), session, checkout);
+        let tool_steps = [
+            ReceiptSettlement,
+            Pass(BeforeTool),
+            EventHandler(BeforeTool),
+            Broadcast(BeforeTool),
+        ];
+        let mut before_boundary = make_tool(LOCAL_SESSION)?;
+        let waiting = dispatch(composition, &mut manager, &mut before_boundary).await?;
+        assert_eq!(waiting.context, None);
+        assert_eq!(
+            before_boundary.metadata.get("_compaction_hold_open"),
+            Some(&json!(true))
+        );
+        assert_eq!(take_steps(), tool_steps);
+
+        OpenOptions::new().append(true).open(&transcript)?.write_all(
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"new\",\"timestamp\":\"1970-01-01T00:00:01Z\"}\n",
+        )?;
+        // The same readable path on a foreign row cannot consume the local cycle.
+        let mut foreign = make_tool(FOREIGN_SESSION)?;
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut foreign).await,
+            Err(DispatchError::CallerScopeRefused)
+        ));
+        assert_eq!(take_steps(), []);
+
+        let mut settling = make_tool(LOCAL_SESSION)?;
+        let settled = dispatch(composition, &mut manager, &mut settling).await?;
+        assert_eq!(settled.decision, HookDecision::Allow);
+        assert_eq!(settled.context.as_deref(), Some(COMPACTION_CONTEXT));
+        assert_eq!(
+            take_steps(),
+            [
+                Pass(PreCompact),
+                EventHandler(PreCompact),
+                Broadcast(PreCompact),
+                EventHandler(SessionStart),
+                Pass(SessionStart),
+                Broadcast(SessionStart),
+                ReceiptSettlement,
+                Pass(BeforeTool),
+                EventHandler(BeforeTool),
+                Broadcast(BeforeTool),
+            ]
+        );
+
+        let duplicate = dispatch(composition, &mut manager, &mut make_tool(LOCAL_SESSION)?).await?;
+        assert_eq!(duplicate.decision, HookDecision::Allow);
+        assert_eq!(duplicate.context, None);
+        assert_eq!(take_steps(), tool_steps);
+        Ok(())
+    })
+}
+
+#[test]
 fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -668,6 +896,93 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
         ));
         assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
         assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_dispatch_applies_captured_discovery_before_handler() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-pre-tool-use")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        // The captured result and names are synthetic collaborator inputs.
+        fixture
+            .known_suggestions
+            .lock()
+            .unwrap()
+            .insert("already-known".into());
+        *fixture.captured_discovery.lock().unwrap() = Some(CapturedResult {
+            server: "fixture-discovery".into(),
+            tool: "search_skills".into(),
+            result: json!({
+                "results": [
+                    {"skill_name": "already-known", "score": 0.9},
+                    {"skill_name": "below-threshold", "score": 0.64},
+                    {"skill_name": "fresh-match", "score": 0.65}
+                ],
+                "count": 3,
+            }),
+            success: true,
+            inject_result: true,
+            block_on_failure: false,
+            block_on_success: true,
+        });
+        let mut manager = HookManager::default();
+
+        let mut foreign_payload = row["payload"].clone();
+        foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
+        let mut foreign = normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout)?;
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut foreign).await,
+            Err(DispatchError::CallerScopeRefused)
+        ));
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert!(fixture.staged_suggestions.lock().unwrap().is_empty());
+        assert!(fixture.captured_discovery.lock().unwrap().is_some());
+
+        let mut local = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let intercepted = dispatch(composition, &mut manager, &mut local).await?;
+        assert_eq!(
+            intercepted.decision,
+            HookDecision::Block,
+            "the admitted capture intercepts BeforeTool before the handler"
+        );
+        assert_eq!(
+            intercepted.reason.as_deref(),
+            Some("Intercepted by fixture-discovery/search_skills — see context below.")
+        );
+        assert_eq!(
+            intercepted.context_contributors(),
+            [(
+                "mcp:fixture-discovery/search_skills".into(),
+                json!({
+                    "results": [{"skill_name": "fresh-match", "score": 0.65}],
+                    "count": 1,
+                })
+                .to_string(),
+            )]
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            std::mem::take(&mut *fixture.staged_suggestions.lock().unwrap()),
+            [(LOCAL_SESSION.to_string(), vec!["fresh-match".into()])]
+        );
+        assert!(fixture.captured_discovery.lock().unwrap().is_none());
+
+        let mut allowed_payload = row["payload"].clone();
+        allowed_payload["tool_use_id"] = json!("toolu_discovery_allow_control");
+        let mut allowed = normalized_event(row, allowed_payload, LOCAL_SESSION, checkout)?;
+        let allowed = dispatch(composition, &mut manager, &mut allowed).await?;
+        assert_eq!(allowed.decision, HookDecision::Allow);
+        assert_eq!(allowed.context, None);
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert!(fixture.staged_suggestions.lock().unwrap().is_empty());
         Ok(())
     })
 }

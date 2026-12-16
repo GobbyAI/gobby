@@ -8,6 +8,7 @@ use std::{
 };
 
 use gobby_core::{
+    bootstrap::RouteBackend,
     hook_ledger::EpochScope,
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -31,6 +32,12 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink, processor::Processor};
+use gobby_terminals::{
+    family::{OWNERSHIP_DEFAULT, RouteLatch, SupervisorMode, TerminalFamily, WsRoutes},
+    host::{HostOptions, PostgresEpochAuthority},
+    native_write::NativeWrite,
+    write_api::{Route, TokenSlot},
+};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -54,8 +61,11 @@ use uuid::Uuid;
 
 use super::HookDispatchComposition;
 use crate::{
-    hook_definition_reads::hook_definition_reads, hook_preparation_composition::test_processor,
-    hook_session_end::unregister_session_end_processor, lifecycle::worker_ops::WorkerOps,
+    hook_definition_reads::hook_definition_reads,
+    hook_handoff_delivery::{HandoffDeliveryRequest, delegate_after_tool_handoff},
+    hook_preparation_composition::test_processor,
+    hook_session_end::unregister_session_end_processor,
+    lifecycle::worker_ops::WorkerOps,
 };
 
 mod recorded_receipt;
@@ -81,6 +91,14 @@ struct Fixture {
     receipt_variable: Option<&'static str>,
     end_processor: Option<Processor>,
     block_end: AtomicBool,
+    handoff: Option<HandoffFixture>,
+}
+
+struct HandoffFixture {
+    terminals: RouteLatch,
+    route: Option<Arc<Route>>,
+    eligible_attempt: Option<(Uuid, &'static str)>,
+    requested: Mutex<Vec<HandoffDeliveryRequest<'static>>>,
 }
 
 impl DriverLifecycle for Fixture {
@@ -130,6 +148,7 @@ impl HookHandlers for Fixture {
             event,
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         ) || (event == HookEventType::SessionEnd && self.end_processor.is_some())
+            || (event == HookEventType::AfterTool && self.handoff.is_some())
     }
 
     fn handle_session_start<'a>(
@@ -164,6 +183,27 @@ impl HookHandlers for Fixture {
             self.seen.lock().unwrap().push(Seen::Handler(
                 event.metadata["_platform_session_id"].clone(),
             ));
+            if let (HookEventType::AfterTool, Some(handoff)) = (event.event_type, &self.handoff) {
+                let session_id = event.metadata["_platform_session_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap();
+                // The fixture supplies the classified result independently of hook text.
+                let completion = handoff.eligible_attempt.map(|(session_id, attempt_id)| {
+                    HandoffDeliveryRequest {
+                        session_id,
+                        attempt_id,
+                    }
+                });
+                delegate_after_tool_handoff(
+                    &handoff.terminals,
+                    handoff.route.as_deref(),
+                    session_id,
+                    completion,
+                    |_, request| handoff.requested.lock().unwrap().push(request),
+                );
+            }
             Ok(HookResponse {
                 reason: Some("handled fixture delivery".into()),
                 ..Default::default()
@@ -530,6 +570,200 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
 }
 
 #[test]
+fn dormant_after_tool_handoff_calls_the_terminal_owner_once() -> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            const ATTEMPT: &str = "d43bb416b6114c77a2af491b217b0c349";
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-handoff-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let authority = Arc::new(PostgresEpochAuthority::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-dormant-handoff-authority-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?));
+            seed(&pool).await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let cases = [
+                (
+                    "compiled default",
+                    OWNERSHIP_DEFAULT,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Observer,
+                    false,
+                ),
+                (
+                    "compare",
+                    RouteBackend::Compare,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Observer,
+                    false,
+                ),
+                (
+                    "missing route",
+                    RouteBackend::Native,
+                    false,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "unrelated result",
+                    RouteBackend::Native,
+                    true,
+                    None,
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "foreign delivery",
+                    RouteBackend::Native,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    FOREIGN_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "completion for a different session",
+                    RouteBackend::Native,
+                    true,
+                    Some((FOREIGN_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    false,
+                ),
+                (
+                    "eligible owner",
+                    RouteBackend::Native,
+                    true,
+                    Some((LOCAL_SESSION, ATTEMPT)),
+                    LOCAL_SESSION,
+                    SupervisorMode::Owner,
+                    true,
+                ),
+            ];
+            for (case, backend, configure_route, eligible_attempt, session, mode, expect_request) in
+                cases
+            {
+                let terminals = RouteLatch::new(backend, WsRoutes::Registered)?;
+                assert_eq!(terminals.mode(), mode, "{case}");
+                let options = HostOptions::default();
+                let family = TerminalFamily::new(&terminals, options.clone(), authority.clone());
+                let family = if configure_route {
+                    family.with_write_route(
+                        &options,
+                        Arc::clone(&pool),
+                        TokenSlot::default(),
+                        HUB,
+                        Arc::new(NativeWrite::new(options.clone())),
+                    )
+                } else {
+                    family
+                };
+                let route = family.route();
+                assert_eq!(
+                    route.is_some(),
+                    configure_route && mode == SupervisorMode::Owner,
+                    "{case}"
+                );
+                let fixture = Arc::new(Fixture {
+                    handoff: Some(HandoffFixture {
+                        terminals,
+                        route,
+                        eligible_attempt,
+                        requested: Mutex::default(),
+                    }),
+                    ..Default::default()
+                });
+                let driver = NativeRuleDriver::new(
+                    HubRuleSource::new(Arc::clone(&pool)),
+                    OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                    hook_definition_reads(Arc::clone(&pool)),
+                    fixture.clone(),
+                );
+                let composition = HookDispatchComposition {
+                    pool: &pool,
+                    rows: &rows,
+                    coordinator: &coordinator,
+                    hub_machine: HUB,
+                    project: PassProject::Project(PROJECT),
+                    worker: &worker,
+                    remaining_preparation: fixture.as_ref(),
+                    receipt_inbox: None,
+                    terminal: fixture.as_ref(),
+                    refs: None,
+                    project_reads: fixture.as_ref(),
+                    health: fixture.as_ref(),
+                    transcript: &UnboundCompactionReader,
+                    deferred: &UnboundDeferredMaterialization,
+                    handlers: fixture.as_ref(),
+                    rules: &driver,
+                    observers: fixture.as_ref(),
+                    webhooks: fixture.as_ref(),
+                };
+                let mut manager = HookManager::default();
+                let mut tool = event(session);
+                tool.event_type = HookEventType::AfterTool;
+                let delivered = deliver_event(&composition, &mut manager, &mut tool).await;
+                if session == FOREIGN_SESSION {
+                    assert!(
+                        matches!(delivered, Err(DispatchError::CallerScopeRefused)),
+                        "{case}"
+                    );
+                } else {
+                    let response = delivered?;
+                    assert_eq!(response.decision, HookDecision::Allow, "{case}");
+                    assert_eq!(response.reason.as_deref(), Some("handled fixture delivery"));
+                    assert_eq!(
+                        *fixture.seen.lock().unwrap(),
+                        [
+                            Seen::Rule(Some(LOCAL_SESSION), PassProject::Project(PROJECT)),
+                            Seen::Handler(json!(LOCAL_SESSION))
+                        ],
+                        "{case}"
+                    );
+                }
+                let requested = fixture.handoff.as_ref().unwrap().requested.lock().unwrap();
+                if expect_request {
+                    assert_eq!(
+                        *requested,
+                        [HandoffDeliveryRequest {
+                            session_id: LOCAL_SESSION,
+                            attempt_id: ATTEMPT
+                        }],
+                        "{case}"
+                    );
+                } else {
+                    assert!(requested.is_empty(), "{case}: {requested:?}");
+                }
+            }
+            Ok(())
+        })
+}
+
+#[test]
 fn dormant_initialization_reregisters_only_the_local_live_transcript() -> anyhow::Result<()> {
     let database = database()?;
     let directory = tempfile::tempdir()?;
@@ -762,12 +996,44 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 },
             )?);
             seed(&pool).await?;
+            let message = Uuid::new_v4();
+            let unacknowledged = Uuid::new_v4();
+            let foreign_message = Uuid::new_v4();
+            let already_delivered = Uuid::new_v4();
+            pool.transaction(None, async |tx| {
+                tx.execute(
+                    "INSERT INTO inter_session_messages
+                         (id, from_session, to_session, content, priority, sent_at, message_type,
+                          delivered_at)
+                     VALUES
+                         ($1, $5, $6, 'fixture message', 'normal', now(), 'message', NULL),
+                         ($2, $5, $6, 'unacknowledged', 'normal', now(), 'message', NULL),
+                         ($3, $6, $5, 'foreign recipient', 'normal', now(), 'message', NULL),
+                         ($4, $5, $6, 'already delivered', 'normal', now(), 'message',
+                          TIMESTAMPTZ '2026-01-01 00:00:00+00')",
+                    &[
+                        &message,
+                        &unacknowledged,
+                        &foreign_message,
+                        &already_delivered,
+                        &FOREIGN_SESSION,
+                        &LOCAL_SESSION,
+                    ],
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
             let exact = seed_receipt(
                 &pool,
                 inbox.path(),
                 LOCAL_SESSION,
                 2,
-                json!({"session_variables": {(RECEIPT_VARIABLE): "committed"}}),
+                json!({
+                    "session_variables": {(RECEIPT_VARIABLE): "committed"},
+                    "pending_message_ids": [message],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
             )
             .await?;
             let exact_carrier = inbox.path().join(format!("{exact}.json"));
@@ -826,6 +1092,41 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 }),
             )
             .await?;
+            let partial = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_partial_message_receipt": true},
+                    "pending_message_ids": [unacknowledged, foreign_message],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
+            let malformed = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_malformed_message_receipt": true},
+                    "pending_message_ids": [unacknowledged, "not-a-uuid"],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
+            let prior = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "pending_message_ids": [already_delivered],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
 
             let fixture = Arc::new(Fixture::default());
             let driver = NativeRuleDriver::new(
@@ -866,7 +1167,10 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
             let response = deliver_event(&composition, &mut manager, &mut tool).await?;
             assert_eq!(response.decision, HookDecision::Allow);
             let committed = receipt_state(&pool, exact).await?;
-            assert_eq!(committed.0, "acknowledged");
+            assert_eq!(
+                committed.0, "acknowledged",
+                "the admitted receipt must settle its message and sibling variable"
+            );
             assert!(
                 fixture
                     .seen
@@ -874,10 +1178,43 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                     .unwrap()
                     .contains(&Seen::ReceiptVariable(Some(json!("committed"))))
             );
-            for receipt in [stale, foreign, cross_session, cross_startup, mixed] {
+            assert_eq!(receipt_state(&pool, prior).await?.0, "acknowledged");
+            for receipt in [
+                stale,
+                foreign,
+                cross_session,
+                cross_startup,
+                mixed,
+                partial,
+                malformed,
+            ] {
                 assert_eq!(receipt_state(&pool, receipt).await?.0, "prepared");
             }
             let client = pool.get().await?;
+            let message_marks = client
+                .query_one(
+                    "SELECT
+                         EXISTS (SELECT 1 FROM inter_session_messages
+                                 WHERE id = $1 AND delivered_at IS NOT NULL),
+                         EXISTS (SELECT 1 FROM inter_session_messages
+                                 WHERE id = $2 AND delivered_at = TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+                         NOT EXISTS (SELECT 1 FROM inter_session_messages
+                                     WHERE id IN ($3, $4) AND delivered_at IS NOT NULL)",
+                    &[&message, &already_delivered, &unacknowledged, &foreign_message],
+                )
+                .await?;
+            assert!(
+                message_marks.try_get::<_, bool>(0)?,
+                "the represented message should settle with its receipt"
+            );
+            assert!(
+                message_marks.try_get::<_, bool>(1)?,
+                "an earlier delivery timestamp should be preserved"
+            );
+            assert!(
+                message_marks.try_get::<_, bool>(2)?,
+                "neither message in a refused receipt should be acknowledged"
+            );
             let no_refused_effects: bool = client
                 .query_one(
                     "SELECT NOT EXISTS (
@@ -886,7 +1223,8 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                            AND variables ?| ARRAY[
                                'fixture_stale_receipt', 'fixture_foreign_receipt',
                                'fixture_cross_session_receipt', 'fixture_partial_receipt',
-                               'fixture_mixed_receipt'
+                               'fixture_mixed_receipt', 'fixture_partial_message_receipt',
+                               'fixture_malformed_message_receipt'
                            ])",
                     &[&LOCAL_SESSION, &FOREIGN_SESSION],
                 )

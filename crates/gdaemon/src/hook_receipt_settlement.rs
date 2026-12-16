@@ -7,6 +7,7 @@ use std::{
     path::{Component, Path},
 };
 
+use gobby_agents::messaging::{acknowledge_in, lock_represented_messages_in};
 use gobby_core::{
     postgres_pool::{Pool, Transaction},
     session_variables::{SessionVariableMutation, mutate_in},
@@ -17,10 +18,10 @@ use gobby_ingress::{
     sessions::lookup::BoundSession,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::engine::receipt_effects::{PENDING_STEP_TRANSITION_NOTICE, StagedEffects};
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 // Carrier acknowledgments contain only a few identifiers and the envelope metadata.
@@ -193,13 +194,41 @@ async fn settle_in(
         // Cross-session effects require a transfer lock and separate authority proof.
         return Ok(());
     }
-    if payload
-        .pending_message_ids
-        .as_ref()
-        .is_some_and(|ids| !ids.is_null() && !ids.as_array().is_some_and(Vec::is_empty))
+    if !payload.step_transition_notice_ids.is_empty()
+        && payload
+            .session_id
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok())
+            != Some(session)
     {
-        // The message owner must settle the complete receipt, including its variable effects.
         return Ok(());
+    }
+    match payload.pending_message_ids.as_ref() {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) if ids.is_empty() => {}
+        Some(Value::Array(ids)) => {
+            let recipient = payload
+                .pending_message_session_id
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if recipient != Some(session) {
+                return Ok(());
+            }
+            let Some(ids) = ids
+                .iter()
+                .map(|id| Uuid::parse_str(id.as_str()?).ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(());
+            };
+            if !lock_represented_messages_in(tx, session, &ids).await? {
+                return Ok(());
+            }
+            acknowledge_in(tx, session, &ids).await?;
+        }
+        Some(_) => return Ok(()),
     }
 
     tx.execute(
@@ -209,6 +238,7 @@ async fn settle_in(
     )
     .await?;
     apply_variable_effects(tx, session, &payload).await?;
+    acknowledge_step_notices(tx, session, &payload.step_transition_notice_ids).await?;
     if let Some((generation, owner)) = startup.and_then(startup_claim) {
         tx.execute(
             "UPDATE sessions SET startup_claim_state = 'committed',
@@ -219,6 +249,42 @@ async fn settle_in(
         )
         .await?;
     }
+    Ok(())
+}
+
+async fn acknowledge_step_notices(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    ids: &[Uuid],
+) -> anyhow::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let delivered: BTreeSet<_> = ids.iter().copied().collect();
+    mutate_in(
+        tx,
+        session,
+        &[PENDING_STEP_TRANSITION_NOTICE],
+        false,
+        |stored| {
+            let Some(Value::Array(queue)) = stored.get_mut(PENDING_STEP_TRANSITION_NOTICE) else {
+                return ((), false);
+            };
+            let before = queue.len();
+            queue.retain(|notice| {
+                !notice["id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| delivered.contains(&id))
+            });
+            let changed = queue.len() != before;
+            if changed && queue.is_empty() {
+                stored.remove(PENDING_STEP_TRANSITION_NOTICE);
+            }
+            ((), changed)
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -249,7 +315,10 @@ async fn apply_variable_effects(
     let updates = payload
         .session_variables
         .as_ref()
-        .and_then(Value::as_object);
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.as_str() != PENDING_STEP_TRANSITION_NOTICE);
     let appends: Vec<_> = payload
         .append_set_variables
         .as_ref()
@@ -258,18 +327,15 @@ async fn apply_variable_effects(
         .flatten()
         .filter_map(|(key, value)| {
             let values = string_list(value);
-            (!key.is_empty() && !values.is_empty()).then_some((key.as_str(), values))
+            (!key.is_empty() && key != PENDING_STEP_TRANSITION_NOTICE && !values.is_empty())
+                .then_some((key.as_str(), values))
         })
         .collect();
     let grok_ids = payload
         .grok_context_ids
         .as_ref()
         .map_or_else(Vec::new, string_list);
-    let mut keys: Vec<&str> = updates
-        .into_iter()
-        .flat_map(Map::keys)
-        .map(String::as_str)
-        .collect();
+    let mut keys: Vec<&str> = updates.clone().map(|(key, _)| key.as_str()).collect();
     keys.extend(appends.iter().map(|(key, _)| *key));
     if !grok_ids.is_empty() {
         keys.extend(GROK_PENDING_KEYS);
@@ -291,12 +357,10 @@ async fn apply_variable_effects(
                 changed = true;
             }
         }
-        if let Some(updates) = updates {
-            for (key, value) in updates {
-                if variables.get(key) != Some(value) {
-                    variables.insert(key.clone(), value.clone());
-                    changed = true;
-                }
+        for (key, value) in updates {
+            if variables.get(key) != Some(value) {
+                variables.insert(key.clone(), value.clone());
+                changed = true;
             }
         }
         (Ok(()), changed)

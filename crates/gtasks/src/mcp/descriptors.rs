@@ -110,3 +110,9 @@ pub(super) const RESTORE_TASKS_DESCRIPTION: &str = r#"Restore a project's tasks 
 pub(super) const RESTORE_TASKS_BRIEF: &str =
     r#"Restore a project's tasks from its backup. Requires: project"#;
 pub(super) const RESTORE_TASKS_SCHEMA: &str = r#"{"type":"object","properties":{"project":{"type":"string","description":"Project name or UUID"}},"required":["project"],"additionalProperties":false}"#;
+
+pub(super) const LINK_TASK_TO_SESSION_DESCRIPTION: &str =
+    "Record a discovered task for the calling session or a session in its task delegation lineage.";
+pub(super) const LINK_TASK_TO_SESSION_BRIEF: &str =
+    "Record a discovered task for a session. Requires: task_id, action";
+pub(super) const LINK_TASK_TO_SESSION_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"session_id":{"type":"string","description":"Session reference (accepts #N, N, UUID, or prefix)","default":null},"action":{"type":"string","enum":["discovered"]}},"required":["task_id","action"]}"#;

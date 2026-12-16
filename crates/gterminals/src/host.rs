@@ -4,7 +4,7 @@ mod epochs;
 mod process;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -95,21 +95,26 @@ impl HostOptions {
             Ok(PathBuf::from(value))
         };
         let mut spawn_args = Vec::new();
-        for (key, flag, default) in [
+        for (key, flag, optional) in [
             (
                 "terminal_host.max_attachments_total",
                 "--max-attachments-total",
-                128,
+                true,
             ),
             (
                 "terminal_host.max_attachments_per_terminal",
                 "--max-attachments-per-terminal",
-                8,
+                false,
             ),
         ] {
-            let value = values
-                .get(key)
-                .map_or(Some(default), serde_json::Value::as_u64)
+            let Some(value) = values.get(key) else {
+                continue;
+            };
+            if optional && value.is_null() {
+                continue;
+            }
+            let value = value
+                .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("{key} must be a nonnegative integer"))?;
             spawn_args.extend([flag.to_owned(), value.to_string()]);
         }
@@ -465,7 +470,8 @@ impl HostSupervisor {
                 }
             }
         };
-        if await_host_exit(pid, grace).await? {
+        let socket_dir = &self.inner.options.socket_dir;
+        if await_host_exit(pid, socket_dir, grace).await? {
             return Ok(Some(pid));
         }
         for signal in ["-TERM", "-KILL"] {
@@ -478,7 +484,7 @@ impl HostSupervisor {
             if let Err(error) = identity {
                 // The host unlinks its identity before its final process grace.
                 // Prove exit even if the pidfile vanished during verification.
-                return if await_host_exit(pid, READY_DEADLINE).await? {
+                return if await_host_exit(pid, socket_dir, READY_DEADLINE).await? {
                     Ok(Some(pid))
                 } else {
                     Err(post_adoption_failure(error))
@@ -494,11 +500,13 @@ impl HostSupervisor {
             .map_err(|_| HostFailure::PostAdoptionIo("drain signal deadline exceeded".into()))?
             .map_err(|error| HostFailure::PostAdoptionIo(error.to_string()))?;
             if !result.status.success()
-                && !process_is_host(pid).await.map_err(post_adoption_failure)?
+                && !process_is_host(pid, socket_dir)
+                    .await
+                    .map_err(post_adoption_failure)?
             {
                 return Ok(Some(pid));
             }
-            if await_host_exit(pid, grace.max(Duration::from_millis(100))).await? {
+            if await_host_exit(pid, socket_dir, grace.max(Duration::from_millis(100))).await? {
                 return Ok(Some(pid));
             }
         }
@@ -509,10 +517,14 @@ impl HostSupervisor {
     }
 }
 
-async fn await_host_exit(pid: u32, grace: Duration) -> Result<bool, HostFailure> {
+async fn await_host_exit(
+    pid: u32,
+    socket_dir: &Path,
+    grace: Duration,
+) -> Result<bool, HostFailure> {
     let deadline = tokio::time::Instant::now() + grace;
     loop {
-        let alive = timeout(READY_DEADLINE, process_is_host(pid))
+        let alive = timeout(READY_DEADLINE, process_is_host(pid, socket_dir))
             .await
             .map_err(|_| {
                 HostFailure::PostAdoptionIo("host exit identity deadline exceeded".into())

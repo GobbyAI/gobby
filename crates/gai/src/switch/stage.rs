@@ -1,9 +1,10 @@
 //! Provider target resolution and staging for an embedding switch.
 //!
 //! Every remote call goes through the [`AiHost`] seam with one captured [`EmbeddingBinding`].
-//! No error, log line or journal field carries a response body, URL or credential: failures
-//! are [`StageError`] categories only. Model setup uses each provider's HTTP API (AI plan
-//! Decision 2, `25066-d1v2-a`) and never starts a server, spawns a process or unloads a model.
+//! Errors omit response bodies and credentials. Target resolution can report the configured
+//! origin, while staging failures use [`StageError`] categories. Model setup uses each provider's
+//! HTTP API (AI plan Decision 2, `25066-d1v2-a`) and never starts a server, spawns a process or
+//! unloads a model.
 
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use super::{StageError, StageOutcome, StageRequest, catalog, coordinator::Switch
 use crate::{
     config::EmbeddingBinding,
     host::{AiHost, HostRequest, HostResponse, HostTimeouts},
+    llm::embed::vector,
 };
 
 /// `fingerprint_embedding_server`'s per-request timeout (src/gobby/utils/deps.py:446-451).
@@ -71,10 +73,17 @@ pub async fn resolve_target(
             let base = binding
                 .api_base
                 .as_deref()
-                .ok_or(StageError::UnsupportedProvider)?;
+                .filter(|base| !base.is_empty())
+                .ok_or_else(|| StageError::ProviderDetectionFailed("(unset api_base)".into()))?;
             fingerprint(host, base, super::provider_key_for(binding, base)?)
                 .await
-                .ok_or(StageError::UnsupportedProvider)?
+                .ok_or_else(|| {
+                    let location = super::provider_origin(base).map_or_else(
+                        || "(configured api_base)".into(),
+                        |origin| origin.ascii_serialization(),
+                    );
+                    StageError::ProviderDetectionFailed(location)
+                })?
                 .to_owned()
         }
     };
@@ -612,7 +621,7 @@ async fn embed(
         Method::POST,
         format!("{}/embeddings", api_base.trim_end_matches('/')),
         key,
-        Some(&json!({"model": model, "input": input})),
+        Some(&json!({"model": model, "input": [input], "encoding_format": "base64"})),
         EMBEDDING_TIMEOUTS,
     )
     .await?;
@@ -622,11 +631,8 @@ async fn embed(
         .and_then(Value::as_array)
         .and_then(|data| data.first())
         .and_then(|item| item.get("embedding"))
-        .and_then(Value::as_array)
-        .ok_or(StageError::InvalidResponse)?
-        .iter()
-        .map(|value| value.as_f64().ok_or(StageError::InvalidResponse))
-        .collect()
+        .and_then(vector)
+        .ok_or(StageError::InvalidResponse)
 }
 
 async fn send(

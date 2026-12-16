@@ -11,7 +11,6 @@ use anyhow::{Context, Result, ensure};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_tasks::write::WriteError;
 use gobby_tasks::write::claim_transfer::{
     ActingAuthority, CheckoutProbe, CheckoutState, ClaimHandOff, ClaimRelease, ClaimScope,
     TransferError, TransferRefusal, Transferred, hand_off_claim, release_claim,
@@ -382,9 +381,8 @@ fn hand_off_moves_the_claim_and_records_the_actor() -> Result<()> {
 }
 
 #[test]
-fn authorized_hand_off_reaches_a_lineage_seat_that_ordinary_claims_refuse() -> Result<()> {
+fn pipeline_descendant_can_claim_release_and_receive_handoff() -> Result<()> {
     with_transfers(async |client, pool| {
-        let before = snapshot(&client).await?;
         let ordinary = claim_task(
             &pool,
             &Claim {
@@ -396,15 +394,28 @@ fn authorized_hand_off_reaches_a_lineage_seat_that_ordinary_claims_refuse() -> R
             },
         )
         .await;
-        assert!(
-            matches!(ordinary, Err(WriteError::TeamScopeUnported { ref session_id }) if session_id == LINEAGE_SEAT),
-            "ordinary lineage claim: {ordinary:?}"
+        ensure!(
+            ordinary.is_ok(),
+            "pipeline descendant claim refused: {ordinary:?}"
         );
-        assert_eq!(snapshot(&client).await?, before);
+        assert_eq!(owner(&client, CHILD).await?.as_deref(), Some(LINEAGE_SEAT));
 
-        seed_claim(&client, ROOT, FIRST).await?;
         let scope = ClaimScope::default();
         let clean = scripted(CheckoutState::Clean);
+        let released = run(
+            &pool,
+            &acting(ACTOR, &scope),
+            Op::Release(release(CHILD, LINEAGE_SEAT)),
+            Some(&clean),
+        )
+        .await;
+        ensure!(
+            released.is_ok(),
+            "pipeline descendant release refused: {released:?}"
+        );
+        assert_eq!(owner(&client, CHILD).await?, None);
+
+        seed_claim(&client, ROOT, FIRST).await?;
         let handed = run(
             &pool,
             &acting(ACTOR, &scope),

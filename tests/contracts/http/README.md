@@ -96,6 +96,9 @@ gdaemon's native `health` handler, which also sets `x-gobby-served-by: gdaemon`.
 `code_index_backend_down` is the front door's 503 for a request under
 `/api/code-index` that the native family does not claim. It is a POST because the
 Compare soak scores every GET under a registered family's prefix.
+`ai_embedding_switch_backend_down` pins the same 503 for a POST to the embedding
+switch status path. The native status handler serves GET, so this request falls
+through to the backend and is excluded from Compare soak scoring.
 
 ## Credential recipes
 

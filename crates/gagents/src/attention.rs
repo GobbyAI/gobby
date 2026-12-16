@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -12,6 +12,60 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_postgres::Row;
 use uuid::Uuid;
+
+mod roster;
+
+pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
+
+/// Read the stored turn start for the exact session, including legacy UTC timestamps.
+pub async fn turn_started_at(
+    pool: &Pool,
+    session_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, DomainError> {
+    let entry_id = format!("session:{session_id}");
+    let timestamp = pool
+        .read_snapshot::<_, TransactionError, _>(async |tx| {
+            let row = tx
+                .query_opt(
+                    "SELECT payload #> '{turn_lifecycle,started_at}'
+                     FROM attention_states WHERE entry_id = $1",
+                    &[&entry_id],
+                )
+                .await?;
+            match row {
+                Some(row) => Ok(row.try_get::<_, Option<Value>>(0)?),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    Ok(timestamp
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(parse_turn_start))
+}
+
+fn parse_turn_start(timestamp: &str) -> Option<DateTime<Utc>> {
+    if let Ok(aware) = DateTime::parse_from_rfc3339(timestamp) {
+        return Some(aware.to_utc());
+    }
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(timestamp, format) {
+            return Some(naive.and_utc());
+        }
+    }
+    Some(
+        NaiveDate::parse_from_str(timestamp, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc(),
+    )
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionState {
@@ -81,6 +135,22 @@ impl From<AttentionTransition<'_>> for PendingTransition {
 pub struct AttentionTransitionResult {
     pub applied: bool,
     pub current: Option<AttentionState>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttentionEpisodeResult {
+    Missing,
+    Stale {
+        attention_id: String,
+        fingerprint: Option<String>,
+    },
+    AlreadySeen,
+    Applied,
+}
+
+enum EpisodeMutation {
+    Seen,
+    Clear { fingerprint: String },
 }
 
 #[derive(Debug)]
@@ -237,6 +307,54 @@ impl AttentionStore {
             .map_err(DomainError::internal)?
     }
 
+    /// Mark a matching blocked episode seen while preserving the locked row's facts.
+    pub async fn mark_episode_seen(
+        &self,
+        entry_id: &str,
+        attention_id: &str,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        self.mutate_episode(entry_id, attention_id, EpisodeMutation::Seen)
+            .await
+    }
+
+    /// Clear a matching blocked episode without creating or replacing a row.
+    pub async fn clear_episode(
+        &self,
+        entry_id: &str,
+        attention_id: &str,
+        fingerprint: &str,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        self.mutate_episode(
+            entry_id,
+            attention_id,
+            EpisodeMutation::Clear {
+                fingerprint: fingerprint.to_owned(),
+            },
+        )
+        .await
+    }
+
+    async fn mutate_episode(
+        &self,
+        entry_id: &str,
+        attention_id: &str,
+        action: EpisodeMutation,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        validate_entry_id(entry_id)?;
+        let cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
+        let store = Arc::clone(&self.inner);
+        let entry_id = entry_id.to_owned();
+        let attention_id = attention_id.to_owned();
+        // The admitted task owns the cursor through commit and publication.
+        tokio::spawn(async move {
+            store
+                .apply_episode(cursor, &entry_id, &attention_id, action)
+                .await
+        })
+        .await
+        .map_err(DomainError::internal)?
+    }
+
     pub async fn set_metadata(
         &self,
         entry_id: &str,
@@ -305,37 +423,111 @@ impl AttentionStore {
                 if sweep_due {
                     sweep_empty_rows(tx, now).await?;
                 }
-                tx.query_as(
-                    "SELECT * FROM attention_states
-                     WHERE state IS NOT NULL
-                        OR jsonb_typeof(payload->'turn_lifecycle'->'provider_error') = 'object'
-                     ORDER BY entry_id",
-                    &[],
-                )
-                .await
+                load_snapshot_states(tx, None).await
             })
             .await
             .map_err(DomainError::internal)?;
         if sweep_due {
             cursor.next_sweep_at = Some((self.inner.clock)().1 + SWEEP_INTERVAL);
         }
-        let (now, instant) = (self.inner.clock)();
-        cursor.metadata.retain(|_, entry| entry.deadline > instant);
-        let metadata = cursor
-            .metadata
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.view(now, instant)))
-            .collect();
-        Ok(AttentionSnapshot {
-            epoch: cursor.epoch,
-            seq: cursor.seq,
-            states,
-            metadata,
-        })
+        Ok(cursor.snapshot_view(states, None, (self.inner.clock)()))
     }
 }
 
+impl Cursor {
+    fn snapshot_view(
+        &mut self,
+        states: Vec<AttentionState>,
+        roster_ids: Option<&[String]>,
+        (now, instant): (DateTime<Utc>, Instant),
+    ) -> AttentionSnapshot {
+        self.metadata.retain(|_, entry| entry.deadline > instant);
+        let metadata = self
+            .metadata
+            .iter()
+            .filter(|(id, _)| roster_ids.is_none_or(|ids| ids.binary_search(id).is_ok()))
+            .map(|(id, entry)| (id.clone(), entry.view(now, instant)))
+            .collect();
+        AttentionSnapshot {
+            epoch: self.epoch,
+            seq: self.seq,
+            states,
+            metadata,
+        }
+    }
+}
+
+async fn load_snapshot_states(
+    tx: &Transaction<'_>,
+    roster_ids: Option<&[String]>,
+) -> Result<Vec<AttentionState>, TransactionError> {
+    tx.query_as(
+        "SELECT * FROM attention_states
+         WHERE ($1::text[] IS NULL OR entry_id = ANY($1))
+           AND (state IS NOT NULL
+             OR jsonb_typeof(payload->'turn_lifecycle'->'provider_error') = 'object')
+         ORDER BY entry_id",
+        &[&roster_ids],
+    )
+    .await
+}
+
 impl StoreInner {
+    async fn apply_episode(
+        &self,
+        mut cursor: OwnedMutexGuard<Cursor>,
+        entry_id: &str,
+        attention_id: &str,
+        action: EpisodeMutation,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        let (result, updated) = self
+            .pool
+            .transaction::<_, TransactionError, _>(None, async |tx| {
+                let Some(current) = lock_attention_row(tx, entry_id).await? else {
+                    return Ok((AttentionEpisodeResult::Missing, None));
+                };
+                let stale = current.state.as_deref() != Some("blocked")
+                    || current.attention_id != attention_id
+                    || matches!(&action, EpisodeMutation::Clear { fingerprint }
+                    if current.fingerprint.as_deref() != Some(fingerprint.as_str()));
+                if stale {
+                    return Ok((stale_episode(current), None));
+                }
+                if matches!(action, EpisodeMutation::Seen) && current.seen_at.is_some() {
+                    return Ok((AttentionEpisodeResult::AlreadySeen, None));
+                }
+                let (now, _) = (self.clock)();
+                let updated = match action {
+                    EpisodeMutation::Seen => {
+                        tx.query_opt_as(
+                            "UPDATE attention_states SET seen_at = $2, updated_at = $2
+                     WHERE entry_id = $1 RETURNING *",
+                            &[&entry_id, &now],
+                        )
+                        .await?
+                    }
+                    EpisodeMutation::Clear { .. } => {
+                        let request = PendingTransition::from(AttentionTransition {
+                            entry_id,
+                            ..AttentionTransition::default()
+                        });
+                        update_existing(tx, &request, &current, Map::new(), now).await?
+                    }
+                };
+                Ok(match updated {
+                    Some(updated) => (AttentionEpisodeResult::Applied, Some(updated)),
+                    None => (stale_episode(current), None),
+                })
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        if let Some(updated) = updated {
+            let (now, instant) = (self.clock)();
+            (self.publish)(updated.event(&mut cursor, now, instant)).await;
+        }
+        Ok(result)
+    }
+
     async fn publish_metadata(
         &self,
         cursor: &mut Cursor,
@@ -503,13 +695,7 @@ async fn apply_transition(
     payload: Map<String, Value>,
     now: DateTime<Utc>,
 ) -> Result<AttentionTransitionResult, TransactionError> {
-    let existing = tx
-        .query_opt_as(
-            "SELECT * FROM attention_states WHERE entry_id = $1 FOR UPDATE",
-            &[&request.entry_id],
-        )
-        .await?;
-    let Some(existing) = existing else {
+    let Some(existing) = lock_attention_row(tx, &request.entry_id).await? else {
         return insert_missing(tx, request, payload, now).await;
     };
     let updated = update_existing(tx, request, &existing, payload, now).await?;
@@ -517,6 +703,24 @@ async fn apply_transition(
         applied: updated.is_some(),
         current: updated.or(Some(existing)),
     })
+}
+
+async fn lock_attention_row(
+    tx: &Transaction<'_>,
+    entry_id: &str,
+) -> Result<Option<AttentionState>, TransactionError> {
+    tx.query_opt_as(
+        "SELECT * FROM attention_states WHERE entry_id = $1 FOR UPDATE",
+        &[&entry_id],
+    )
+    .await
+}
+
+fn stale_episode(current: AttentionState) -> AttentionEpisodeResult {
+    AttentionEpisodeResult::Stale {
+        attention_id: current.attention_id,
+        fingerprint: current.fingerprint,
+    }
 }
 
 async fn insert_missing(

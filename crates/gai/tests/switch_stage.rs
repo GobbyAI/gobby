@@ -122,6 +122,38 @@ fn now() -> DateTime<Utc> {
 }
 
 #[tokio::test]
+async fn switch_preflight_sends_batched_input_and_accepts_base64_vectors() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let vector: Vec<u8> = std::iter::once(1_f32)
+        .chain(std::iter::repeat_n(0_f32, DIM - 1))
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let host = FixtureHost::new([
+        ok(json!({"data": [{"id": MODEL}]})),
+        ok(json!({"data": [{"embedding": STANDARD.encode(vector)}]})),
+    ]);
+
+    let resolved = resolve_target(
+        request(Some("vllm"), Some(MODEL)),
+        &binding(),
+        &host,
+        now(),
+        SUFFIX,
+    )
+    .await;
+
+    host.assert_drained();
+    let calls = host.calls.lock().unwrap();
+    let probe: Value = serde_json::from_slice(&calls[1].body).unwrap();
+    assert_eq!(
+        probe,
+        json!({"model": MODEL, "input": ["dim pre-flight"], "encoding_format": "base64"})
+    );
+    assert_eq!(resolved.unwrap().target_dim as usize, DIM);
+}
+
+#[tokio::test]
 async fn provider_preflight_keeps_credentials_on_the_configured_origin() {
     let alternate = "https://other.example.test/v1";
     let configured = binding();
@@ -309,13 +341,45 @@ async fn start_resolves_provider_and_live_model_like_python() {
     assert_eq!(target.provider, "vllm");
     assert_eq!(target.target_model, MODEL);
     automatic.assert_drained();
+}
 
-    let unidentified = FixtureHost::new((0..3).map(|_| response(StatusCode::NOT_FOUND, json!({}))));
+#[tokio::test]
+async fn auto_detection_reports_an_unset_api_base() {
+    let captured = EmbeddingBinding {
+        api_base: None,
+        api_key: None,
+        ..binding()
+    };
+    let request = StageRequest {
+        api_base: None,
+        ..request(None, None)
+    };
+    let host = FixtureHost::new([]);
+    let error = resolve_target(request, &captured, &host, now(), SUFFIX)
+        .await
+        .expect_err("an unset endpoint cannot be identified");
+    host.assert_drained();
     assert_eq!(
-        resolve_target(request(None, None), &captured, &unidentified, now(), SUFFIX).await,
-        Err(StageError::UnsupportedProvider)
+        error.to_string(),
+        "Cannot identify the embedding server at (unset api_base); pass --provider explicitly."
     );
-    unidentified.assert_drained();
+}
+
+#[tokio::test]
+async fn auto_detection_reports_only_the_configured_origin() {
+    let captured = EmbeddingBinding {
+        api_base: Some("http://127.0.0.1:9/private/v1?token=fixture-query#fixture-fragment".into()),
+        ..binding()
+    };
+    let host = FixtureHost::new((0..3).map(|_| response(StatusCode::NOT_FOUND, json!({}))));
+    let error = resolve_target(request(None, None), &captured, &host, now(), SUFFIX)
+        .await
+        .expect_err("three unsuccessful probes cannot identify the embedding server");
+    host.assert_drained();
+    assert_eq!(
+        error.to_string(),
+        "Cannot identify the embedding server at http://127.0.0.1:9; pass --provider explicitly."
+    );
 }
 
 use gobby_ai::switch::coordinator::{
@@ -820,20 +884,18 @@ async fn stage_validation_matches_python() {
                 .and_then(|x| x.to_str().ok())
                 == Some(format!("Bearer {KEY}").as_str())
         }));
-        let inputs: Vec<Value> = calls
+        let inputs: Vec<String> = calls[1..]
             .iter()
-            .map(|call| serde_json::from_slice::<Value>(&call.body).unwrap()["input"].clone())
+            .map(|call| {
+                let body: Value = serde_json::from_slice(&call.body).unwrap();
+                let [Value::String(input)] = body["input"].as_array().unwrap().as_slice() else {
+                    panic!("expected exactly one text in the embedding request");
+                };
+                input.clone()
+            })
             .collect();
-        assert!(
-            inputs[1]
-                .as_str()
-                .is_some_and(|input| input.starts_with(PROMPT))
-        );
-        assert!(inputs[2..].iter().all(|input| {
-            input
-                .as_str()
-                .is_some_and(|input| !input.starts_with(PROMPT))
-        }));
+        assert!(inputs[0].starts_with(PROMPT));
+        assert!(inputs[1..].iter().all(|input| !input.starts_with(PROMPT)));
     }
     let wrong_dim = FixtureHost::new([embedding(2, 0)]);
     assert_eq!(

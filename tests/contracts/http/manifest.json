@@ -29,7 +29,9 @@
     "hooks_execute_missing_auth.json",
     "templates_definitions_missing_auth.json",
     "rules_list_missing_auth.json",
-    "webhooks_list_missing_auth.json"
+    "webhooks_list_missing_auth.json",
+    "voice_backend_down.json",
+    "ai_embedding_switch_backend_down.json"
   ],
   "families": {
     "cron": {
@@ -57,7 +59,7 @@
       "origin": "python"
     },
     "voice": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "terminal_ws": {
@@ -109,7 +111,7 @@
       "origin": "python"
     },
     "ai-embedding-switch": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "providers": {

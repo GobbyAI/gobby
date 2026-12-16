@@ -19,6 +19,7 @@ use super::relay::{AbortOnDrop, Relay};
 use super::{FrameStream, TerminalHandle, TerminalLease, attach, control, locked};
 use crate::leases::{Attachment, Finalized, Requester};
 use crate::repository::Terminal;
+use crate::workspace::{read_ws, ws as workspace_ws};
 use crate::ws_protocol::{TERMINAL_WS_LIFECYCLE_SEND_TIMEOUT, TERMINAL_WS_SAFE_INTEGER_MAX};
 
 fn chain_key(frame: &Value) -> String {
@@ -48,7 +49,9 @@ const fn claim(message_type: &'static str, schedule: fn(&Value) -> WsSchedule) -
     }
 }
 
-static CLAIMS: [WsClaim; 15] = [
+const TERMINAL_CLAIM_COUNT: usize = 14;
+const WORKSPACE_OP_CLAIM: WsClaim = claim(workspace_ws::MESSAGE, workspace_ws::schedule);
+const ALL_CLAIMS: [WsClaim; TERMINAL_CLAIM_COUNT + 3] = [
     claim("terminal_attach", off_loop),
     claim("terminal_input", off_loop),
     claim("terminal_paste", off_loop),
@@ -63,11 +66,17 @@ static CLAIMS: [WsClaim; 15] = [
     claim("terminal_set_viewport", |_| WsSchedule::OnLoop),
     claim("terminal_set_scroll_offset", |_| WsSchedule::OnLoop),
     claim("terminal_set_theme", |_| WsSchedule::OnLoop),
-    claim(
-        crate::workspace::ws::MESSAGE,
-        crate::workspace::ws::schedule,
-    ),
+    claim(read_ws::ATTACH_MESSAGE, read_ws::schedule),
+    claim(read_ws::SNAPSHOT_MESSAGE, read_ws::schedule),
+    WORKSPACE_OP_CLAIM,
 ];
+
+static CLAIMS_WITH_READS: [WsClaim; ALL_CLAIMS.len()] = ALL_CLAIMS;
+static CLAIMS_WITH_OP_ONLY: [WsClaim; ALL_CLAIMS.len()] = {
+    let mut claims = ALL_CLAIMS;
+    claims[TERMINAL_CLAIM_COUNT] = WORKSPACE_OP_CLAIM;
+    claims
+};
 
 /// The terminal family's claims and attachment cleanup for one listener table.
 pub struct TerminalWs {
@@ -88,11 +97,13 @@ impl TerminalWs {
 
 impl WsClaimPort for TerminalWs {
     fn claims(&self) -> &'static [WsClaim] {
-        if self.context.extension::<crate::WorkspaceOps>().is_some() {
-            &CLAIMS
-        } else {
-            // The last claim requires a bound workspace service on this listener.
-            &CLAIMS[..CLAIMS.len() - 1]
+        let reads = self.context.extension::<read_ws::WorkspaceRead>().is_some();
+        let ops = self.context.extension::<crate::WorkspaceOps>().is_some();
+        match (reads, ops) {
+            (true, true) => &CLAIMS_WITH_READS,
+            (true, false) => &CLAIMS_WITH_READS[..TERMINAL_CLAIM_COUNT + 2],
+            (false, true) => &CLAIMS_WITH_OP_ONLY[..TERMINAL_CLAIM_COUNT + 1],
+            (false, false) => &CLAIMS_WITH_OP_ONLY[..TERMINAL_CLAIM_COUNT],
         }
     }
 
@@ -103,8 +114,21 @@ impl WsClaimPort for TerminalWs {
         frame: Value,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            if message_type == crate::workspace::ws::MESSAGE {
-                return crate::workspace::ws::handle(&self.context, connection, &frame).await;
+            if message_type == workspace_ws::MESSAGE {
+                return workspace_ws::handle(&self.context, connection, &frame).await;
+            }
+            if matches!(
+                message_type,
+                read_ws::ATTACH_MESSAGE | read_ws::SNAPSHOT_MESSAGE
+            ) {
+                let handler = self
+                    .context
+                    .extension::<read_ws::WorkspaceRead>()
+                    .ok_or(WsHandlerError)?;
+                return handler
+                    .handle(connection, &frame)
+                    .await
+                    .map_err(|_| WsHandlerError);
             }
             let handle = self.context.extension::<TerminalHandle>();
             let lease = handle.as_ref().and_then(|handle| handle.current());

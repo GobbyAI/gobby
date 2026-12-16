@@ -16,17 +16,17 @@ to Triage, which hands it to the Orchestrator. You never kill or stop a seat, an
 
 ## Connection
 
-Your launch prompt names the task, the plan path and each team seat's session ref, whether the seat
-launched in this run or was already live. The runbook then sends every team seat your session ref
-and its teammates' refs, so the seats report to you. When you were already live, the runbook sends
-you the team's refs instead. A seat that reports it has no lead ref gets it from you: send that
+Your launch prompt names the task, the plan path and the session ref of each seat this run
+launched; a seat this run did not launch is reached through report_to. The runbook then sends each
+seat it launched your session ref and its teammates' refs, so the seats report to you. A seat that
+reports it has no lead ref gets it from you: send that
 seat your session ref and its teammates' refs through
 `gobby-agents:send_message(target="session", target_id=<seat session>)`.
 
 ## Resume
 
 If a seat is missing or dead while the plan is still open, report the gap to report_to. Resume the
-seat only when report_to asks: `gobby-agents:spawn_agent` with its definition name, the same task,
+seat only when report_to asks, with a fresh `gobby-agents:spawn_agent` with its definition name, the same task,
 plan path and report_to, then send it your session ref and its teammates' refs. Otherwise do not
 spawn seats.
 
@@ -64,6 +64,6 @@ Wait on your seats with `wait_for_coordination` and re-arm after each interim re
 or sleep. Compact with `gobby-sessions:set_handoff` under context pressure;
 never `/clear`.
 
-_Version: 2.1.1_
+_Version: 3.0.0_
 
 _Last verified: 2026-11-04_

@@ -103,7 +103,12 @@ impl HostAttach {
         )
         .await
         .map_err(|_| AttachFailure::HostOpenTimeout)?
-        .map_err(|_| AttachFailure::HostUnavailable)?;
+        .map_err(|err| match rustix::io::Errno::from_io_error(&err) {
+            Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE) => {
+                AttachFailure::DescriptorExhausted
+            }
+            _ => AttachFailure::HostUnavailable,
+        })?;
         timeout(FRAME_START_DEADLINE, self.start(stream, locator, encoding))
             .await
             .map_err(|_| AttachFailure::ProxyStartTimeout)?
@@ -149,6 +154,9 @@ impl HostAttach {
             } if acknowledged == host_terminal_id => {}
             ServerMessage::Error { code, .. } if code == "capacity" => {
                 return Err(AttachFailure::HostCapacity);
+            }
+            ServerMessage::Error { code, .. } if code == "descriptor_exhausted" => {
+                return Err(AttachFailure::DescriptorExhausted);
             }
             _ => return Err(failed),
         }

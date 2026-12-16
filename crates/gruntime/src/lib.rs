@@ -40,6 +40,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::header::AUTHORIZATION;
@@ -83,7 +84,12 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
             CallerClass::BreakGlass,
             CallerClass::Agent,
         ],
-        gate: Some(|parts| parts.extensions.get::<NativeConfigPatch>().is_some()),
+        gate: Some(|parts| {
+            parts.extensions.get::<NativeConfigPatch>().is_some()
+                || admission::of(parts)
+                    .class()
+                    .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
+        }),
     },
     NativeRoute {
         method: Method::GET,
@@ -112,6 +118,18 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::POST,
         path: config_documents::EXPORT_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::PUT,
+        path: config_documents::TEMPLATE_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: config_documents::IMPORT_PATH,
         callers: OPERATOR_CALLERS,
         gate: None,
     },
@@ -232,6 +250,7 @@ pub(crate) struct RuntimeState {
     pool: Option<Arc<Pool>>,
     home: PathBuf,
     context: OnceLock<FamilyContext>,
+    config_write_wait: Duration,
     /// The daemon's project, resolved from the working directory at construction.
     project: Option<String>,
 }
@@ -250,9 +269,21 @@ pub struct RuntimeFamily {
 }
 
 impl RuntimeFamily {
+    /// Default maximum wait for a committed config revision to be published.
+    pub const DEFAULT_CONFIG_WRITE_WAIT: Duration = Duration::from_secs(65);
+
     /// The family over `pool` and `home`. The daemon project is resolved once, from
     /// the process working directory, as Python's daemon resolves it at start.
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
+        Self::with_config_write_wait(pool, home, Self::DEFAULT_CONFIG_WRITE_WAIT)
+    }
+
+    /// Creates the runtime family with an explicit configuration publication wait.
+    pub fn with_config_write_wait(
+        pool: Arc<Pool>,
+        home: PathBuf,
+        config_write_wait: Duration,
+    ) -> Self {
         let project = std::env::current_dir()
             .ok()
             .and_then(|cwd| prompts::daemon_project(&cwd));
@@ -261,6 +292,7 @@ impl RuntimeFamily {
                 pool: Some(pool),
                 home,
                 context: OnceLock::new(),
+                config_write_wait,
                 project,
             }),
         }
@@ -278,6 +310,7 @@ impl RuntimeFamily {
                 pool: None,
                 home,
                 context: OnceLock::new(),
+                config_write_wait: Self::DEFAULT_CONFIG_WRITE_WAIT,
                 project,
             }),
         }
@@ -293,6 +326,8 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => on(filter, config_patch::patch),
         (&Method::GET, config_documents::TEMPLATE_PATH)
         | (&Method::POST, config_documents::EXPORT_PATH) => on(filter, config_documents::export),
+        (&Method::PUT, config_documents::TEMPLATE_PATH)
+        | (&Method::POST, config_documents::IMPORT_PATH) => on(filter, config_documents::replace),
         (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
         (&Method::GET, "/api/config/tool-approvals/global") => {
             on(filter, active_reads::global_approvals)
@@ -376,17 +411,37 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         status: StatusCode,
         response: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
-        if parts.method == Method::POST
-            && parts.uri.path() == config_documents::EXPORT_PATH
-            && admission::of(parts)
-                .class()
-                .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
+        if admission::of(parts)
+            .class()
+            .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
         {
-            return Box::pin(config_documents::check_export(
-                &self.state,
-                status,
-                response,
-            ));
+            match (&parts.method, parts.uri.path()) {
+                (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => {
+                    return Box::pin(config_patch::check_proxied(
+                        &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
+                (&Method::POST, config_documents::EXPORT_PATH) => {
+                    return Box::pin(config_documents::check_export(
+                        &self.state,
+                        status,
+                        response,
+                    ));
+                }
+                (&Method::PUT, config_documents::TEMPLATE_PATH)
+                | (&Method::POST, config_documents::IMPORT_PATH) => {
+                    return Box::pin(config_documents::check_replacement(
+                        &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
+                _ => {}
+            }
         }
         Box::pin(verify::check(&self.state, parts, request, status, response))
     }

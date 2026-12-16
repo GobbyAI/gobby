@@ -31,6 +31,7 @@ pub use definition_resolution::{
 pub use definition_store::{
     DefinitionUnread, EffectiveAgentDefinition, ReadFailed as AgentDefinitionReadError,
     enabled_definition, read_effective_agent_definition, read_named_agent_definition,
+    read_named_agent_definition_in,
 };
 
 /// Family key shared by routing and native work admission.

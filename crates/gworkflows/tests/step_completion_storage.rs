@@ -195,7 +195,7 @@ fn dropped_response_keeps_step_notice_for_retry() {
 }
 
 #[test]
-fn committed_notice_survives_eager_merge_failures_until_model_delivery() {
+fn committed_notice_survives_eager_merge_failures_until_receipt() {
     let Some(db) = migrated_database() else {
         return;
     };
@@ -239,34 +239,38 @@ fn committed_notice_survives_eager_merge_failures_until_model_delivery() {
     assert_eq!(direct.err(), Some(DriverError::InputUnavailable));
     assert_eq!(committed.0, "ready");
     assert_eq!(committed.1, 0);
-    assert!(queued.get(PENDING).is_some_and(|value| !value.is_null()));
+    let id = queued[PENDING][0]["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .expect("the transition allocated a notice ID");
+    assert_eq!(queued[PENDING], json!([{"id": id, "text": NOTICE}]));
     assert_eq!(failed_prompt.err(), Some(DriverError::InputUnavailable));
     assert_eq!(after_failure[PENDING], queued[PENDING]);
-    assert_eq!(
-        prompt
-            .expect("retry model prompt")
-            .response
-            .context
-            .as_deref(),
-        Some(NOTICE),
-    );
-    assert_eq!(repeat.expect("repeat model prompt").response.context, None);
+    for outcome in [prompt, repeat] {
+        let outcome = outcome.expect("model prompt without receipt acknowledgement");
+        assert_eq!(outcome.response.context.as_deref(), Some(NOTICE));
+        assert_eq!(outcome.staged_effects.step_transition_notice_ids, [id]);
+    }
 }
 
-#[test]
-fn transition_chain_preserves_workflow_local_block_count_while_resetting_session_count() {
-    let Some(db) = migrated_database() else {
-        return;
-    };
+struct ChainResult {
+    name: String,
+    action_count: i32,
+    local: Value,
+    session: Value,
+}
+
+fn run_chain(second_condition: &str) -> Option<ChainResult> {
+    let db = migrated_database()?;
     seed_step_fixture(db.url(), SESSION);
     let pool = Arc::new(fixture_pool(db.url()));
-    let (completed, variables) = fixture_runtime().block_on(async {
+    let result = fixture_runtime().block_on(async {
         seed_policy(
             &pool,
             json!([
                 {"name": "collecting", "transitions": [{"to": "checking", "when": "True"}]},
                 {"name": "checking", "transitions": [
-                    {"to": "ready", "when": "vars.consecutive_tool_blocks == 7"}
+                    {"to": "ready", "when": second_condition}
                 ]},
                 {"name": "ready"},
             ]),
@@ -279,13 +283,37 @@ fn transition_chain_preserves_workflow_local_block_count_while_resetting_session
         deliver(&driver, HookEventType::AfterTool)
             .await
             .expect("evaluate direct completion");
-        (step(&pool).await, session_variables(&pool).await)
+        let (name, action_count, local) = step(&pool).await;
+        ChainResult {
+            name,
+            action_count,
+            local,
+            session: session_variables(&pool).await,
+        }
     });
     drop(pool);
     db.teardown().expect("remove isolated completion fixture");
+    Some(result)
+}
 
-    assert_eq!(completed.0, "ready");
-    assert_eq!(completed.1, 0);
-    assert_eq!(completed.2["consecutive_tool_blocks"], 7);
-    assert_eq!(variables["consecutive_tool_blocks"], 0);
+#[test]
+fn transition_chain_preserves_workflow_local_block_count_while_resetting_session_count() {
+    let Some(result) = run_chain("vars.consecutive_tool_blocks == 7") else {
+        return;
+    };
+    assert_eq!(result.name, "ready");
+    assert_eq!(result.action_count, 0);
+    assert_eq!(result.local["consecutive_tool_blocks"], 7);
+    assert_eq!(result.session["consecutive_tool_blocks"], 0);
+}
+
+#[test]
+fn transition_chain_commits_first_hop_when_second_condition_is_false() {
+    let Some(result) = run_chain("vars.consecutive_tool_blocks == 99") else {
+        return;
+    };
+    assert_eq!(result.name, "checking");
+    assert_eq!(result.action_count, 0);
+    assert_eq!(result.local["consecutive_tool_blocks"], 7);
+    assert_eq!(result.session["consecutive_tool_blocks"], 0);
 }

@@ -25,6 +25,7 @@ use crate::write::dependencies::{self, DependencyType};
 use crate::write::{WriteError, claims, ops};
 
 recorded!(ClaimTask, CLAIM_TASK_SCHEMA);
+recorded!(LinkTaskToSession, LINK_TASK_TO_SESSION_SCHEMA);
 recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
 recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
@@ -230,13 +231,22 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
 }
 
 pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
-    vec![tool::<ClaimTask, _, _>(
-        pool,
-        "claim_task",
-        CLAIM_TASK_DESCRIPTION,
-        CLAIM_TASK_BRIEF,
-        claim_task,
-    )]
+    vec![
+        tool::<ClaimTask, _, _>(
+            pool,
+            "claim_task",
+            CLAIM_TASK_DESCRIPTION,
+            CLAIM_TASK_BRIEF,
+            claim_task,
+        ),
+        tool::<LinkTaskToSession, _, _>(
+            pool,
+            "link_task_to_session",
+            LINK_TASK_TO_SESSION_DESCRIPTION,
+            LINK_TASK_TO_SESSION_BRIEF,
+            link_task_to_session,
+        ),
+    ]
 }
 
 async fn claim_task(
@@ -377,4 +387,81 @@ async fn remove_dependency(
         .await
         .map_err(write_failure)?;
     Ok(json!({"removed": true, "task_id": task_id, "depends_on": depends_on}))
+}
+
+async fn link_task_to_session(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<LinkTaskToSession>,
+) -> Result<Value, ToolError> {
+    let target_ref = arguments.str("session_id");
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Ok(if target_ref.is_some() {
+            json!({
+                "success": false,
+                "status": "error",
+                "error": "No session context available to verify an explicit session_id. Ensure session_id is set.",
+                "error_code": "SESSION_REQUIRED",
+            })
+        } else {
+            failure("No session context available. Ensure session_id is set.")
+        });
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(
+            "link_task_to_session requires the verified session and project",
+        ));
+    }
+    if arguments.str("action") != Some("discovered") {
+        return Ok(failure(
+            "The dormant link candidate accepts only discovered links",
+        ));
+    }
+    let caller = Uuid::parse_str(session_id).map_err(raised)?;
+    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let reference = arguments
+        .str("task_id")
+        .ok_or_else(|| raised("task_id is required"))?;
+    let (task, target) = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        let task = match scope::task_id(&client, &context, reference, Some(project_id)).await? {
+            Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+            Err(error) => return Ok(failure(error)),
+        };
+        let target = if let Some(reference) = target_ref {
+            match scope::session_id(&client, &context, reference).await? {
+                Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+                Err(error) => {
+                    return Ok(failure(format!(
+                        "Invalid session_id '{reference}': {error}"
+                    )));
+                }
+            }
+        } else {
+            caller
+        };
+        (task, target)
+    };
+    match claims::link_discovered_task(&pool, project, task, caller, target).await {
+        Ok(true) => Ok(json!({})),
+        Ok(false) => {
+            let reference = target_ref.unwrap_or(session_id);
+            Ok(json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot link task to session '{reference}': linking another session requires agent-run delegation lineage with that session for this task."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "target_session": target.to_string(),
+            }))
+        }
+        Err(WriteError::NotFound(_)) => Ok(failure(format!("Task {reference} not found"))),
+        Err(error) => Err(write_failure(error)),
+    }
 }

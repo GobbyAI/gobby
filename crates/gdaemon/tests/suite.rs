@@ -152,6 +152,9 @@ mod hook_execution;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_node.rs"]
+mod hooks_node;
+
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
 
@@ -439,6 +442,9 @@ mod ui_dispatch;
 mod ui_lifecycle;
 
 mod voice_registration;
+
+#[cfg(unix)]
+mod voice_vocab;
 
 #[cfg(unix)]
 mod webui_replay;

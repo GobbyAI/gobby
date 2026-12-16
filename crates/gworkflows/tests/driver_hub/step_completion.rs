@@ -14,7 +14,7 @@ use crate::support::{fixture_pool, fixture_runtime, migrated_database};
 
 const SESSION: Uuid = Uuid::from_u128(622);
 const NOTICE: &str = "Step transition: collecting -> ready\nReady to proceed";
-const PENDING: &str = "_pending_step_transition_notice";
+const PENDING: &str = "enforce_pending_step_transition_notice";
 
 async fn deliver(
     driver: &impl RuleDriver,
@@ -178,10 +178,20 @@ fn direct_after_tool_keeps_the_transition_notice_until_a_model_hook() {
         "direct completion advances the stored step"
     );
     assert_eq!(report.response.response.context, None);
-    assert_eq!(report.after_completion[PENDING], NOTICE);
+    assert!(!report.after_completion.contains_key(PENDING));
     assert_eq!(report.prompt.response.context.as_deref(), Some(NOTICE));
-    assert_eq!(report.after_prompt[PENDING], "");
-    assert_eq!(report.repeat_prompt.response.context, None);
+    assert!(!report.after_prompt.contains_key(PENDING));
+    assert_eq!(
+        report.repeat_prompt.response.context.as_deref(),
+        Some(NOTICE)
+    );
+    assert_eq!(
+        report
+            .repeat_prompt
+            .staged_effects
+            .step_transition_notice_ids,
+        report.prompt.staged_effects.step_transition_notice_ids,
+    );
 }
 
 #[test]

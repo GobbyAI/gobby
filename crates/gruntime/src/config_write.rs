@@ -18,7 +18,7 @@ use crate::validation::candidate::{
 use crate::validation::{Resolved, ValueError, carrier, validate_value};
 
 /// The largest integer JSON readers in every language hold exactly.
-const MAX_REVISION: i64 = (1 << 53) - 1;
+pub(crate) const MAX_REVISION: i64 = (1 << 53) - 1;
 
 /// The keys only an embedding switch changes.
 const EMBEDDING_STRUCTURE: [&str; 5] = [
@@ -195,6 +195,32 @@ pub async fn locked_snapshot(
     })
 }
 
+pub(crate) async fn compare_snapshot(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+) -> Result<Snapshot, ConfigWriteError> {
+    let row = tx
+        .query_one("SELECT revision FROM config_state WHERE id = true", &[])
+        .await?;
+    let revision = row.try_get(0).map_err(TransactionError::from)?;
+    Ok(Snapshot {
+        revision,
+        stored: read_stored(tx, store, revision).await?,
+    })
+}
+
+/// Validates an unscoped public PATCH against a read-only snapshot.
+pub(crate) async fn compare_patch(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    patch: &ConfigPatch,
+    snapshot: &Snapshot,
+) -> Result<BTreeSet<String>, ConfigWriteError> {
+    check_overlap(patch)?;
+    let (_, changed) = plan_patch(tx, store, patch, &snapshot.stored, false, None).await?;
+    Ok(changed)
+}
+
 /// Applies `write` for the embedding switch `switch`, or for any other writer.
 async fn apply(
     tx: &Transaction<'_>,
@@ -216,10 +242,8 @@ async fn apply(
         patch.to_mut().unset.extend(unnamed);
     }
     let patch = patch.as_ref();
-    admit(patch, &stored, switch)?;
-    let secrets = named_secrets(tx, store, patch, &stored).await;
-    let accepted = validate_candidate(patch, &stored, secrets, write.allow_internal)?;
-    let changed = effective_changes(patch, &accepted, &stored)?;
+    let (accepted, changed) =
+        plan_patch(tx, store, patch, &stored, write.allow_internal, switch).await?;
     if changed.is_empty() {
         return Ok(Committed { revision, changed });
     }
@@ -249,6 +273,21 @@ async fn apply(
     })
 }
 
+async fn plan_patch(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    patch: &ConfigPatch,
+    stored: &StoredConfig,
+    allow_internal: bool,
+    switch: Option<&str>,
+) -> Result<(Accepted, BTreeSet<String>), ConfigWriteError> {
+    admit(patch, stored, switch)?;
+    let secrets = named_secrets(tx, store, patch, stored).await;
+    let accepted = validate_candidate(patch, stored, secrets, allow_internal)?;
+    let changed = effective_changes(patch, &accepted, stored)?;
+    Ok((accepted, changed))
+}
+
 /// What is wrong with the request whatever is stored.
 fn check_request(write: &ConfigWrite<'_>) -> Result<(), ConfigWriteError> {
     if write
@@ -266,14 +305,17 @@ fn check_request(write: &ConfigWrite<'_>) -> Result<(), ConfigWriteError> {
             None,
         ));
     }
-    let values: BTreeSet<&String> = write.patch.values.iter().map(|(key, _)| key).collect();
-    let secrets: BTreeSet<&String> = write.patch.secrets.iter().map(|(key, _)| key).collect();
+    check_overlap(write.patch)
+}
+
+fn check_overlap(patch: &ConfigPatch) -> Result<(), ConfigWriteError> {
+    let values: BTreeSet<&String> = patch.values.iter().map(|(key, _)| key).collect();
+    let secrets: BTreeSet<&String> = patch.secrets.iter().map(|(key, _)| key).collect();
     let overlap: BTreeSet<&String> = values
         .intersection(&secrets)
         .copied()
         .chain(
-            write
-                .patch
+            patch
                 .unset
                 .iter()
                 .filter(|key| values.contains(key) || secrets.contains(key)),
@@ -588,7 +630,7 @@ fn effective_changes(
 }
 
 /// The config model's declared default: what the classifier gives a key with no row.
-fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
+pub(crate) fn default_value(key: &str) -> Result<Option<Json>, ConfigWriteError> {
     let nothing_stored = CapturedConfig {
         revision: 0,
         rows: Vec::new(),
