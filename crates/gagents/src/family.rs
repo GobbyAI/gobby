@@ -89,6 +89,18 @@ pub struct AgentsFamily;
 /// The one agents family.
 pub static AGENTS: AgentsFamily = AgentsFamily;
 
+impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
+    fn name(&self) -> &'static str {
+        "agents"
+    }
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/agents"]
+    }
+    fn router(&self) -> Router<S> {
+        Router::new()
+    }
+}
+
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     fn name(&self) -> &'static str {
         "checkouts"
