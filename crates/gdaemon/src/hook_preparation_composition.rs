@@ -30,6 +30,7 @@ pub struct ComposedPreparationOwner<'a> {
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
     activity_pulse: Option<&'a ActivityPulse>,
+    machine_ingress: bool,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -40,6 +41,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             receipt_inbox: None,
             automatic_terminal_repair: None,
             activity_pulse: None,
+            machine_ingress: false,
         }
     }
 
@@ -60,8 +62,9 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
-    #[cfg(test)]
-    fn with_machine_ingress(self) -> Self {
+    /// Enable existing-machine refresh for admitted hooks in this composition.
+    pub fn with_machine_ingress(mut self) -> Self {
+        self.machine_ingress = true;
         self
     }
 
@@ -126,6 +129,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
             return Box::pin(self.sessions.record_activity_pulse(scope, session, pulse));
         }
         match effect {
+            PreparationEffect::MachineIngress if self.machine_ingress => {
+                Box::pin(self.sessions.record_machine_ingress(event, scope))
+            }
             PreparationEffect::BackfillTerminal
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
