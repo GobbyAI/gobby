@@ -27,6 +27,7 @@ use super::helper_queries::HookRuleHelperQueries;
 use super::policy::{PendingToolContexts, SessionActivation, reconcile_ahead};
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
+use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
@@ -159,7 +160,19 @@ impl GatewayPolicy {
         let Some(modified) = response.modified_input else {
             return Ok(PolicyOutcome::Allow);
         };
-        rewrite(call, &modified)
+        let call = rewrite(call, &modified)?;
+        let authority = ctx.effect_authority.clone().ok_or(PolicyError::Refused)?;
+        let project = project.map(|id| id.to_string());
+        let scope = AuthorizedScope::new(
+            authority,
+            Some(ctx.session_id.clone()),
+            project.clone(),
+            project,
+        );
+        Ok(PolicyOutcome::NativeRewrite {
+            call,
+            scope: Box::new(scope),
+        })
     }
 
     /// `build_before_tool_event` (result_handling.py:31-63) with the session context Python
@@ -317,7 +330,7 @@ fn blocked(call: &CanonicalCall, reason: &str) -> Value {
 fn rewrite(
     call: &CanonicalCall,
     modified: &Map<String, Value>,
-) -> Result<PolicyOutcome, PolicyError> {
+) -> Result<CanonicalCall, PolicyError> {
     let text = |key: &str, given: &str| match modified.get(key) {
         Some(Value::String(value)) => value.clone(),
         Some(other) => other.to_string(),
@@ -333,7 +346,7 @@ fn rewrite(
         Some(Value::Null) => Map::new(),
         Some(_) => return Err(PolicyError::Refused),
     };
-    Ok(PolicyOutcome::Rewrite {
+    Ok(CanonicalCall {
         server: text("server_name", &call.server),
         tool: text("tool_name", &call.tool),
         arguments,
