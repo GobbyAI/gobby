@@ -9,13 +9,16 @@
 //! Every handler returns the tool's bare result, as Python's internal registry hands it to both
 //! of its transports. The gateway shapes it for `/mcp`.
 
+mod claim_transfer;
 mod closure;
+mod delete;
 mod descriptors;
 mod evidence;
 mod isoformat;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_write;
 mod scope;
 mod tools;
 mod write;
@@ -36,7 +39,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
+use crate::write::claim_transfer::CheckoutProbe;
 
 pub use listing::compact_page;
 pub use closure::CloseCandidateServices;
@@ -61,7 +66,6 @@ pub enum Slot {
     TasksCrud,
     TasksLifecycle,
     TasksSession,
-    TasksTeamProgress,
     TasksSearch,
     TasksDependency,
     TasksReadiness,
@@ -70,7 +74,9 @@ pub enum Slot {
     TasksCommits,
     TasksAttestations,
     OpsExpansion,
+    OpsAffectedFilesWrite,
     OpsAffectedFiles,
+    OpsArtifactsWrite,
     OpsArtifacts,
     OpsReindex,
     OpsDoctor,
@@ -203,10 +209,13 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 
 /// The dormant claim candidate, separate from the production registry until activation.
 /// `publisher` carries the `task_progress` frames an escalation or de-escalation sends.
+/// `probe` inspects a claim holder's checkout before a release or hand-off; without one, both
+/// refuse as an unresolved checkout.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<Fragment> {
     vec![Fragment {
         slot: Slot::TasksLifecycle,
@@ -214,6 +223,7 @@ pub fn claim_candidate_fragments(
             pool,
             current_machine,
             publisher,
+            probe,
         }),
     }]
 }
@@ -222,6 +232,7 @@ struct ClaimCandidate {
     pool: Arc<Pool>,
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 }
 
 impl ToolFamily for ClaimCandidate {
@@ -229,7 +240,50 @@ impl ToolFamily for ClaimCandidate {
         ToolServer::new(
             TASKS_SERVER,
             TASKS_DESCRIPTION,
-            write::claim_candidate(&self.pool, self.current_machine, self.publisher.clone()),
+            write::claim_candidate(
+                &self.pool,
+                self.current_machine,
+                self.publisher.clone(),
+                self.probe.clone(),
+            ),
+        )
+    }
+}
+
+/// The dormant delete candidate, separate from the production registry until activation,
+/// where its `delete_task` replaces the waiting one of [`write_fragments`]. `evaluator`
+/// closes the parent a delete vacates.
+pub fn delete_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksLifecycle,
+        family: Box::new(DeleteCandidate {
+            pool,
+            current_machine,
+            evaluator,
+        }),
+    }
+}
+
+struct DeleteCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+}
+
+impl ToolFamily for DeleteCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            delete::tools(
+                &self.pool,
+                self.current_machine,
+                Arc::clone(&self.evaluator),
+            ),
         )
     }
 }
@@ -261,6 +315,12 @@ pub fn observed_files_candidate_fragments(
     current_machine: String,
 ) -> Vec<Fragment> {
     vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
+    ops_write::fragments(pool, current_machine)
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.

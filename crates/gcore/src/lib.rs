@@ -66,6 +66,8 @@ pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;
+#[cfg(feature = "tar-reader")]
+pub mod tar;
 pub mod telemetry;
 pub mod token_budget;
 pub mod tool_error_text;

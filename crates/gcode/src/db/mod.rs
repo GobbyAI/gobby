@@ -24,11 +24,18 @@ pub use resolution::*;
 /// permissions, or replicas.
 pub fn connect_readwrite(database_url: &str) -> anyhow::Result<Client> {
     let mut client = gobby_core::postgres::connect_readwrite(database_url)?;
-    // pg_search's parallel BM25 scans can segfault a worker and restart the hub.
-    // Keep the index enabled, but execute searches in this connection's leader.
-    client.batch_execute("SET max_parallel_workers_per_gather = 0")?;
+    apply_session_settings(&mut client)?;
     schema::validate_runtime_schema(&mut client)?;
     Ok(client)
+}
+
+/// The settings every gcode session runs with.
+pub(crate) fn apply_session_settings(client: &mut Client) -> Result<(), postgres::Error> {
+    // pg_search's parallel BM25 scans can segfault a worker and restart the hub.
+    // Keep the index enabled, but execute searches in this connection's leader.
+    // A worktree overlay's plan is costed past `jit_above_cost`, and the hub's LLVM JIT can
+    // fail to compile it ("failed to look up symbol"); gcode's lookups never gain from JIT.
+    client.batch_execute("SET max_parallel_workers_per_gather = 0; SET jit = off")
 }
 
 /// Open the connection for freshness refreshes, which run under a try-lock and
@@ -50,7 +57,11 @@ pub fn connect_freshness_readwrite(database_url: &str) -> anyhow::Result<Client>
 /// permissions, or replicas.
 pub fn connect_readonly(database_url: &str) -> anyhow::Result<Client> {
     let mut client = gobby_core::postgres::connect_readonly(database_url)?;
-    client.batch_execute("SET max_parallel_workers_per_gather = 0")?;
+    apply_session_settings(&mut client)?;
     schema::validate_runtime_schema(&mut client)?;
     Ok(client)
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;

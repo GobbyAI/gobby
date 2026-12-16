@@ -301,7 +301,21 @@ async fn start_vite(
     };
 
     tokio::time::sleep(ALIVE_CHECK).await;
-    let running = match child.try_wait() {
+    let checked = match child.try_wait() {
+        // The process table drops a pid that is still in its exit path, before a wait can
+        // reap it, but a failed lookup reads the same, so the wait is bounded: an exit within
+        // it is an early exit, and a child still running after it is kept. The bound is
+        // wall-clock time on a blocking thread, which a paused clock cannot skip past. When
+        // the bound wins, one more look keeps an exit that raced it from being kept.
+        Ok(None) if child.id().is_some_and(|pid| !processes.is_alive(pid)) => {
+            tokio::select! {
+                exited = child.wait() => exited.map(Some),
+                _ = blocking(|| std::thread::sleep(ALIVE_CHECK)) => child.try_wait(),
+            }
+        }
+        checked => checked,
+    };
+    let running = match checked {
         Ok(None) => child.id(),
         Ok(Some(status)) => {
             // It may have left a child of its own. This comes first because its pid, which

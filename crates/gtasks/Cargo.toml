@@ -91,6 +91,10 @@ name = "write_ops"
 path = "tests/write_ops.rs"
 
 [[test]]
+name = "write_annotation_tools"
+path = "tests/write_annotation_tools.rs"
+
+[[test]]
 name = "write_dispatch_mutex"
 path = "tests/write_dispatch_mutex.rs"
 

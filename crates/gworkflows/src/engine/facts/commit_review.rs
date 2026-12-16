@@ -24,26 +24,26 @@ const DIFF: &[&str] = &[
     "-z",
 ];
 
-pub(super) struct CommitReviewInput<'a> {
-    pub(super) command: &'a Value,
-    pub(super) cwd: Option<&'a str>,
-    pub(super) project_path: &'a str,
-    pub(super) project_id: Option<&'a str>,
-    pub(super) session_id: Option<&'a str>,
-    pub(super) variables: Option<&'a Map<String, Value>>,
-    pub(super) integration_branch: Option<&'a str>,
-    pub(super) base_merge: bool,
+pub(in crate::engine) struct CommitReviewInput<'a> {
+    pub(in crate::engine) command: &'a Value,
+    pub(in crate::engine) cwd: Option<&'a str>,
+    pub(in crate::engine) project_path: &'a str,
+    pub(in crate::engine) project_id: Option<&'a str>,
+    pub(in crate::engine) session_id: Option<&'a str>,
+    pub(in crate::engine) variables: Option<&'a Map<String, Value>>,
+    pub(in crate::engine) integration_branch: Option<&'a str>,
+    pub(in crate::engine) base_merge: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(serde::Deserialize))]
-pub(super) struct CommitReviewScope {
-    pub(super) has_reviewable_paths: bool,
-    pub(super) session_owned_reviewable_paths: Option<Vec<String>>,
-    pub(super) records_only_plan_paths: bool,
+pub(in crate::engine) struct CommitReviewScope {
+    pub(in crate::engine) has_reviewable_paths: bool,
+    pub(in crate::engine) session_owned_reviewable_paths: Option<Vec<String>>,
+    pub(in crate::engine) records_only_plan_paths: bool,
 }
 
-pub(super) async fn inspect_commit_review_scope(
+pub(in crate::engine) async fn inspect_commit_review_scope(
     reads: &dyn FactReads,
     input: CommitReviewInput<'_>,
 ) -> CommitReviewScope {

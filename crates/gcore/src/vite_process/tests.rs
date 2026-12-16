@@ -225,6 +225,8 @@ impl Processes for FakeProcesses {
 struct OwnProcesses {
     directory: Option<PathBuf>,
     known: Vec<Found>,
+    /// Report every pid gone, as the process table does for one still in its exit path.
+    exiting: bool,
 }
 
 #[cfg(unix)]
@@ -244,7 +246,7 @@ impl OwnProcesses {
 #[cfg(unix)]
 impl Processes for OwnProcesses {
     fn is_alive(&self, pid: u32) -> bool {
-        SystemProcesses.is_alive(pid)
+        !self.exiting && SystemProcesses.is_alive(pid)
     }
 
     fn start_time(&self, pid: u32) -> Option<f64> {
@@ -1076,6 +1078,7 @@ fn stop_real_server(on_terminate: &str) -> (Server, bool, Duration, bool, Option
     let processes = OwnProcesses {
         directory: Some(web.canonicalize().expect("web exists")),
         known: server.known.clone(),
+        exiting: false,
     };
     let request = StopRequest {
         home: root.path(),
@@ -1123,6 +1126,7 @@ fn own_processes_refuse_a_stranger_in_their_folder() {
         let processes = OwnProcesses {
             directory: Some(folder.path().canonicalize().expect("the folder exists")),
             known: vec![known],
+            exiting: false,
         };
         let signals = [OwnProcesses::terminate, OwnProcesses::kill];
         signals.map(|signal| {

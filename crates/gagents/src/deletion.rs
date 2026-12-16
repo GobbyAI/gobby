@@ -109,13 +109,15 @@ async fn restore_prior_status(
     table: &str,
     id: Uuid,
     prior: &str,
+    reservation: &str,
 ) -> Result<(), DomainError> {
     let conn = pool.get().await.map_err(DomainError::internal)?;
     conn.execute(
         &format!(
-            "UPDATE {table} SET status=$2, updated_at=now() WHERE id=$1 AND status='deleting'"
+            "UPDATE {table} SET status=$2, updated_at=now() \
+             WHERE id=$1 AND status='deleting' AND xmin::text=$3"
         ),
-        &[&id, &prior],
+        &[&id, &prior, &reservation],
     )
     .await
     .map_err(DomainError::internal)?;
@@ -279,7 +281,7 @@ pub(crate) async fn delete(
                 error, error_code, ..
             } if matches!(kind, Kind::Clone) && error_code != "cargo_target_cleanup_failed" => {
                 if !recovery {
-                    let _ = restore_prior_status(&pool, table, id, &prior).await;
+                    let _ = restore_prior_status(&pool, table, id, &prior, &reservation).await;
                 }
                 return Ok(Outcome::Refused(
                     json!({"success":false,"error":format!("Failed to delete clone files: {error}")}),
@@ -304,7 +306,7 @@ pub(crate) async fn delete(
     };
     if let Some(outcome) = result {
         if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            restore_prior_status(&pool, table, id, &prior).await?;
+            restore_prior_status(&pool, table, id, &prior, &reservation).await?;
         }
         return Ok(outcome);
     }

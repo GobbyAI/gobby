@@ -1,6 +1,6 @@
 //! The native close service around one scripted evaluation boundary (tasks-family 3.7.1,
 //! 3.7.8 and 3.7.12; D41; D63). Python's contract: `_evaluate_close`
-//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:46-273`), `prepare_closure`
+//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:46-277`), `prepare_closure`
 //! (`src/gobby/tasks/closure_snapshot.py:138-269`), `_close_task_in_txn` and
 //! `close_eligible_parent_chain` (`src/gobby/storage/tasks/_close.py:32-208`).
 //!

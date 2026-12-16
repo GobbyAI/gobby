@@ -129,21 +129,15 @@ async def base_merge_admission(
 
 
 async def _admitted_tips(db: HubDatabase, task: Task, root: str) -> frozenset[str] | None:
-    """Commits of the integration branch and of the task's landing branch."""
-    from gobby.tasks.land_commit import main_checkout_target, task_landing_target
+    """The integration branch's tip, which the task's base merge may take in."""
+    from gobby.tasks.land_commit import main_checkout_target
 
     integration = await main_checkout_target(db, task.project_id)
-    landing = await task_landing_target(db, task)
-    tips: set[str] = set()
-    for target in (integration, landing):
-        if target is None:
-            return None
-        _path, branch = target
-        tip = await _git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
-        if tip is None:
-            return None
-        tips.add(tip)
-    return frozenset(tips)
+    if integration is None:
+        return None
+    _path, branch = integration
+    tip = await _git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
+    return None if tip is None else frozenset({tip})
 
 
 def _merge_head_arg(args: Sequence[str]) -> str | None:

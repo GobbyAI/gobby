@@ -615,6 +615,63 @@ fn llm_status_matches_python() {
 }
 
 #[test]
+fn recorded_audio_status_matches_python() {
+    let cases = [
+        (
+            include_str!("../../../tests/contracts/v3/catalog_ai_status_voice_disabled.json"),
+            WhisperAvailability::VoiceDisabled,
+            None,
+        ),
+        (
+            include_str!("../../../tests/contracts/v3/catalog_ai_status_stt_disabled.json"),
+            WhisperAvailability::SttDisabled,
+            None,
+        ),
+        (
+            include_str!("../../../tests/contracts/v3/catalog_ai_status_whisper_availability.json"),
+            WhisperAvailability::Available,
+            None,
+        ),
+        (
+            include_str!("../../../tests/contracts/v3/catalog_ai_status_openai_audio_config.json"),
+            WhisperAvailability::SttDisabled,
+            Some(OpenAiAudioStatus {
+                provider: "synthetic-audio".into(),
+                url: "http://127.0.0.1:9/v1".into(),
+                model: "synthetic-audio-model".into(),
+                transcription_enabled: true,
+                translation_enabled: false,
+                timeout_seconds: 3.0,
+            }),
+        ),
+    ];
+    let host = Arc::new(FixtureHost::default());
+    let ai = state(json!({}), host.clone());
+    for (recording, availability, remote) in cases {
+        let recorded: Value = serde_json::from_str(recording).expect("recorded LLM status");
+        let voice = VoiceAudioStatus {
+            whisper: Some(WhisperAudioStatus {
+                model: "base".into(),
+                device: "auto".into(),
+                compute_type: "int8".into(),
+                availability,
+            }),
+            openai_compatible: remote.into_iter().collect(),
+        };
+        let actual = llm_status(&ai, &voice);
+        for capability in ["audio_transcribe", "audio_translate"] {
+            assert_eq!(
+                actual["capabilities"][capability],
+                recorded["response"]["body"]["capabilities"][capability],
+                "{}: {capability}",
+                recorded["name"],
+            );
+        }
+    }
+    assert_eq!(host.calls(), 0);
+}
+
+#[test]
 fn audio_bindings_use_voice_seam() {
     let host = Arc::new(FixtureHost::default());
     let ai = state(json!({}), host.clone());

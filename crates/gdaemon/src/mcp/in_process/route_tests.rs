@@ -23,7 +23,7 @@ use super::*;
 use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
 use crate::mcp::dispatch::ToolScopeEvaluation;
 use crate::mcp::in_process::{
-    DecisionsFamily, bind_native_dispatch, dispatch_memory_write, dispatch_tool_scope,
+    DecisionsFamily, bind_native_dispatch, dispatch, dispatch_memory_write, dispatch_tool_scope,
     memory_write_policy, shared_dispatch,
 };
 use crate::mcp::intercept::{self, Interception};
@@ -299,6 +299,7 @@ struct AgentScopePolicy {
     pending_scope: bool,
     relay_scope: ToolScopeEvaluation,
     classified_call: CanonicalCall,
+    rewrite: bool,
 }
 
 impl PreDispatch for AgentScopePolicy {
@@ -325,6 +326,13 @@ impl PreDispatch for AgentScopePolicy {
                     context.project_id.clone(),
                 ))
                 .map_err(|_| PolicyError::Refused)?;
+            if self.rewrite {
+                return Ok(PolicyOutcome::Rewrite {
+                    server: self.classified_call.server.clone(),
+                    tool: self.classified_call.tool.clone(),
+                    arguments: self.classified_call.arguments.clone(),
+                });
+            }
             Ok(PolicyOutcome::Allow)
         })
     }
@@ -909,6 +917,7 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::Restrict),
         classified_call: carrier_call("relay"),
+        rewrite: false,
     }))
     .await;
     assert_eq!(
@@ -959,6 +968,7 @@ async fn memory_write_policy_requires_a_live_supported_classification() {
             pending_scope: false,
             relay_scope,
             classified_call: carrier_call("relay"),
+            rewrite: false,
         }))
         .await;
         assert_eq!(
@@ -999,7 +1009,9 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
             ("tags".into(), json!(["fixture"])),
         ]),
     };
-    let (bound, tool_context) = bind_visible_global_fixture(&call).await;
+    let (bound, tool_context) = bind_visible_global_fixture(&call)
+        .await
+        .expect("bind exact write");
     let result = memory_write_policy(&tool_context, &call).map(|_| ());
     assert_eq!(result, Ok(()), "exact visible-global policy is accepted");
     assert!(matches!(
@@ -1040,6 +1052,152 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
 }
 
 #[tokio::test]
+async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
+    let inbound = admitted(&agent_bearer());
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    let call = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(801))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    };
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NotEvaluated,
+        classified_call: call.clone(),
+        rewrite: false,
+    };
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        Err(PolicyError::Refused)
+    ));
+    assert_eq!(
+        policy.before(&context, &call).await,
+        Ok(PolicyOutcome::Allow)
+    );
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        Err(PolicyError::Refused)
+    ));
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+
+    let result = bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await;
+    assert_eq!(
+        result.map(|bound| bound.is_some()),
+        Err(PolicyError::Refused),
+        "an allowed native Memory write still needs a scope evaluation"
+    );
+    let pending = AgentScopePolicy {
+        pending_scope: true,
+        ..policy
+    };
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &context, &call, Some(&pending)).await,
+        Err(PolicyError::Unavailable)
+    ));
+}
+
+#[tokio::test]
+async fn a_rewritten_memory_write_requires_its_own_scope() {
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let call_context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    let original = carrier_call("relay");
+    let canonical = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([("tags".into(), json!(["fixture"]))]),
+    };
+    let policy = Arc::new(AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NoMatch,
+        classified_call: canonical.clone(),
+        rewrite: true,
+    });
+    let table = BackendTable::new(
+        [(
+            ToolKey::new(&canonical.server, &canonical.tool),
+            Backend::Native,
+        )],
+        Some(policy.clone()),
+    )
+    .expect("the isolated Memory route");
+    let original = CanonicalCall {
+        arguments: Map::new(),
+        ..original
+    };
+    let rewritten =
+        intercept::policy_pass(&table, policy.as_ref(), &call_context, original.clone())
+            .await
+            .expect("policy rewrites to the native Memory route");
+    assert_eq!(rewritten, canonical);
+    assert!(matches!(
+        bind_native_dispatch(&inbound, &call_context, &rewritten, None).await,
+        Err(PolicyError::Refused)
+    ));
+
+    let bound = bind_native_dispatch(&inbound, &call_context, &rewritten, Some(policy.as_ref()))
+        .await
+        .expect("evaluate the rewritten call")
+        .expect("bind the rewritten call");
+    let context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(expected_caller(&caller)),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    assert!(matches!(
+        memory_write_policy(&context, &rewritten),
+        Ok(gobby_memory::MemoryWritePolicy::Compiled)
+    ));
+    assert!(matches!(
+        memory_write_policy(&context, &original),
+        Err(PolicyError::Refused)
+    ));
+
+    let tools = Arc::new(NativeTools::new(
+        ToolRegistry::new(vec![]).expect("empty fixture registry"),
+        table,
+        Arc::new(Verified(failing_pool())),
+    ));
+    let try_nested = || {
+        dispatch(
+            Some(Arc::clone(&tools)),
+            None,
+            (&rewritten.server, &rewritten.tool),
+            rewritten.arguments.clone(),
+            context
+                .dispatch_authority
+                .as_ref()
+                .expect("fixture receipt"),
+        )
+    };
+    assert!(matches!(
+        try_nested().await,
+        Err(InProcessDispatchError::Unauthorized)
+    ));
+    drop(bound);
+    assert!(matches!(
+        memory_write_policy(&context, &rewritten),
+        Err(PolicyError::Refused)
+    ));
+    assert!(matches!(
+        try_nested().await,
+        Err(InProcessDispatchError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
 async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
     for (server, tool) in [
         ("gobby-memory", "create_memory"),
@@ -1052,18 +1210,29 @@ async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
             tool: tool.into(),
             arguments: Map::new(),
         };
-        let (_bound, context) = bind_visible_global_fixture(&call).await;
-        assert!(
-            matches!(
+        if server == "gobby-memory" {
+            assert!(
+                matches!(
+                    bind_visible_global_fixture(&call).await,
+                    Err(PolicyError::Refused)
+                ),
+                "{server}:{tool}"
+            );
+        } else {
+            let (_bound, context) = bind_visible_global_fixture(&call)
+                .await
+                .expect("bind unrelated call");
+            assert!(matches!(
                 memory_write_policy(&context, &call),
                 Err(PolicyError::Refused)
-            ),
-            "{server}:{tool}"
-        );
+            ));
+        }
     }
 }
 
-async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, ToolContext) {
+async fn bind_visible_global_fixture(
+    call: &CanonicalCall,
+) -> Result<(BoundDispatch, ToolContext), PolicyError> {
     let caller = agent_bearer();
     let inbound = admitted(&caller);
     let scope = scope_for(&inbound, &failing_pool()).await;
@@ -1077,14 +1246,14 @@ async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, To
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal),
         classified_call: call.clone(),
+        rewrite: false,
     };
     call_context
         .policy_not_after
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("set deadline once");
     let bound = bind_native_dispatch(&inbound, &call_context, call, Some(&policy))
-        .await
-        .expect("evaluate exact call")
+        .await?
         .expect("bind verified caller");
     let tool_context = ToolContext {
         session_id: Some(SESSION.into()),
@@ -1093,7 +1262,7 @@ async fn bind_visible_global_fixture(call: &CanonicalCall) -> (BoundDispatch, To
         dispatch_authority: Some(bound.authority().clone()),
         ..ToolContext::default()
     };
-    (bound, tool_context)
+    Ok((bound, tool_context))
 }
 
 #[tokio::test]
@@ -1144,6 +1313,7 @@ async fn the_memory_write_adapter_applies_the_bound_call_to_the_memory_family() 
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::Decision(ToolScope::Restrict),
         classified_call: call.clone(),
+        rewrite: false,
     };
     let bound = bind_native_dispatch(&inbound, &call_context, &call, Some(&policy))
         .await
@@ -1175,6 +1345,7 @@ async fn an_expired_tool_scope_evaluation_refuses_the_dispatch() {
         pending_scope: true,
         relay_scope: ToolScopeEvaluation::NotEvaluated,
         classified_call: carrier_call("relay"),
+        rewrite: false,
     }))
     .await;
     assert_eq!(

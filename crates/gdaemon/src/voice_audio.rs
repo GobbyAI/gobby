@@ -1,0 +1,57 @@
+//! Dormant adapter from active Voice configuration to AI audio status.
+
+use std::path::{Path, PathBuf};
+
+use gobby_ai::llm::status::{
+    OpenAiAudioStatus, VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability,
+};
+use gobby_core::postgres_pool::Pool;
+use gobby_runtime::config::active_state;
+use gobby_voice::audio_config::{AudioConfig, AudioConfigError, WhisperAvailability as Readiness};
+use gobby_voice::stt::whisper_engine;
+
+/// Read Voice audio status for the active deployment. The local availability
+/// probe is invoked only when Voice and STT are enabled.
+pub async fn active_voice_audio_status(
+    pool: &Pool,
+    deployment_token: &str,
+    home: &Path,
+    search_path: &[PathBuf],
+) -> Result<VoiceAudioStatus, AudioConfigError> {
+    let active = active_state(pool, deployment_token)
+        .await
+        .map_err(|_| AudioConfigError::Unavailable)?;
+    let Some(active) = active else {
+        return Ok(VoiceAudioStatus::default());
+    };
+    let Some(config) = AudioConfig::from_active(&active)? else {
+        return Ok(VoiceAudioStatus::default());
+    };
+    let probe = || whisper_engine(home, search_path).is_ok_and(|engine| engine.is_available());
+    let availability = match config.whisper_availability(Some(&probe)) {
+        Readiness::VoiceDisabled => WhisperAvailability::VoiceDisabled,
+        Readiness::SttDisabled => WhisperAvailability::SttDisabled,
+        Readiness::RuntimeUnavailable => WhisperAvailability::RuntimeUnavailable,
+        Readiness::Available => WhisperAvailability::Available,
+    };
+    Ok(VoiceAudioStatus {
+        whisper: Some(WhisperAudioStatus {
+            model: config.whisper_model,
+            device: config.whisper_device,
+            compute_type: config.whisper_compute_type,
+            availability,
+        }),
+        openai_compatible: config
+            .compatible
+            .into_iter()
+            .map(|endpoint| OpenAiAudioStatus {
+                provider: endpoint.provider,
+                url: endpoint.url,
+                model: endpoint.model,
+                transcription_enabled: endpoint.transcription_enabled,
+                translation_enabled: endpoint.translation_enabled,
+                timeout_seconds: endpoint.timeout_seconds,
+            })
+            .collect(),
+    })
+}
