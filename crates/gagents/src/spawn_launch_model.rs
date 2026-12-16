@@ -51,13 +51,27 @@ pub struct LaunchReasoning<'a> {
     pub required: Option<bool>,
 }
 
+/// Apply launch defaults before resolving reasoning against provider capabilities.
 pub fn launch_reasoning_request<'a>(
-    _source: &LaunchModelSource,
-    _requested: LaunchReasoning<'a>,
-    _policy_effort: Option<&'a str>,
-    _definition: LaunchReasoning<'a>,
+    source: &LaunchModelSource,
+    requested: LaunchReasoning<'a>,
+    policy_effort: Option<&'a str>,
+    definition: LaunchReasoning<'a>,
 ) -> LaunchReasoning<'a> {
-    LaunchReasoning::default()
+    let policy = match source {
+        LaunchModelSource::Policy => policy_effort,
+        LaunchModelSource::Explicit | LaunchModelSource::Definition => None,
+    };
+    let effort = [requested.effort, policy, definition.effort]
+        .into_iter()
+        .flatten()
+        .find(|effort| !effort.is_empty())
+        .unwrap_or("medium");
+
+    LaunchReasoning {
+        effort: Some(effort),
+        required: requested.required.or(definition.required),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,10 +106,41 @@ pub enum LaunchChainError<'a> {
     FallbackModelDenied { model: &'a str },
 }
 
+/// Build the ordered chain after resolving the primary model's reasoning request.
 pub fn build_launch_model_chain(
-    _input: LaunchChainInput<'_>,
+    input: LaunchChainInput<'_>,
 ) -> Result<Vec<LaunchChainChoice<'_>>, LaunchChainError<'_>> {
-    Err(LaunchChainError::RequiredReasoningUnavailable)
+    if input.reasoning_required && input.effective_effort.is_none() {
+        return Err(LaunchChainError::RequiredReasoningUnavailable);
+    }
+    let fallbacks = match input.primary.source {
+        LaunchModelSource::Explicit => &[],
+        LaunchModelSource::Policy => input.policy_fallbacks,
+        LaunchModelSource::Definition => input.definition_fallbacks,
+    };
+
+    let mut chain = Vec::with_capacity(fallbacks.len() + 1);
+    chain.push(LaunchChainChoice {
+        provider: input.provider,
+        model: input.primary.model,
+        effort: input.requested_effort,
+    });
+    for fallback in fallbacks {
+        if is_denylisted(fallback.model, input.denylist) {
+            return Err(LaunchChainError::FallbackModelDenied {
+                model: fallback.model,
+            });
+        }
+        chain.push(LaunchChainChoice {
+            provider: fallback.provider,
+            model: fallback.model,
+            effort: fallback
+                .effort
+                .filter(|effort| !effort.is_empty())
+                .unwrap_or(input.requested_effort),
+        });
+    }
+    Ok(chain)
 }
 
 /// Resolve the definition's provider input before selecting the effective provider.
