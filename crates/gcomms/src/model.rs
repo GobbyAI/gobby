@@ -43,6 +43,16 @@ pub struct CommsMessage {
     pub metadata_json: Value,
 }
 
+/// The `comms_identities` columns Python's `list_identities` answers with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsIdentity {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub external_user_id: String,
+    pub external_username: Option<String>,
+    pub session_id: Option<Uuid>,
+}
+
 impl CommsMessage {
     /// `created_at` as Python's `datetime.isoformat()` writes it: no fraction when the
     /// microsecond is 0.

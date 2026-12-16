@@ -70,6 +70,7 @@ mod admission_wiring;
 mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
+mod ag4_checkouts_cleanup;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
@@ -152,6 +153,9 @@ mod full_daemon_session_token;
 
 #[path = "heartbeat.rs"]
 mod heartbeat;
+
+#[path = "hook_agent_instructions.rs"]
+mod hook_agent_instructions;
 
 #[path = "hook_deferred_activation.rs"]
 mod hook_deferred_activation;
@@ -351,6 +355,9 @@ mod node_command_parity;
 
 #[path = "node_hooks.rs"]
 mod node_hooks;
+
+#[path = "node_hub_ingress.rs"]
+mod node_hub_ingress;
 
 #[path = "node_internal_route.rs"]
 mod node_internal_route;

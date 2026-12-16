@@ -6,6 +6,8 @@ mod http_delete;
 mod http_lifecycle;
 #[path = "write_relations/http_update.rs"]
 mod http_update;
+#[path = "write_relations/http_validation.rs"]
+mod http_validation;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

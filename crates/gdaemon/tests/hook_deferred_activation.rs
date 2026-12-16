@@ -12,6 +12,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::hook_deferred_activation::{
     AgentInstructions, HubDeferredMaterialization, HubTranscriptRederive, MaterializedActivation,
     STARTUP_STAGED_EFFECTS, StartupClaimCommit, TranscriptRederive, UnboundStep,
+    agent_instructions::HubAgentInstructions,
 };
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
@@ -129,6 +130,7 @@ impl Calls {
 /// Webhooks that block with `block`, when given, and record each call.
 struct Hooks {
     block: Option<HookResponse>,
+    blocking_error: bool,
     calls: Arc<Calls>,
 }
 
@@ -140,7 +142,12 @@ impl Webhooks for Hooks {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         self.calls
             .push(format!("webhooks.blocking {}", event.event_type.as_str()));
-        Box::pin(async { Ok(self.block.clone()) })
+        Box::pin(async {
+            if self.blocking_error {
+                return Err(DispatchError::SeamUnavailable);
+            }
+            Ok(self.block.clone())
+        })
     }
 
     fn dispatch<'a>(
@@ -251,6 +258,7 @@ fn world(
         rules: Arc::clone(&rules) as Arc<dyn RuleDriver>,
         webhooks: Arc::new(Hooks {
             block,
+            blocking_error: false,
             calls: Arc::clone(&calls),
         }),
         help: Arc::new(Help),
@@ -727,5 +735,108 @@ fn the_start_pass_staged_effects_ride_the_delivery() -> Result<()> {
         work.metadata.get(STARTUP_STAGED_EFFECTS),
         Some(&serde_json::to_value(&staged)?)
     );
+    Ok(())
+}
+
+#[test]
+fn agent_instructions_merge_with_the_start_pass_receipt() -> Result<()> {
+    let pass = StagedEffects {
+        session_variables: Some(json!({"started": true})),
+        pending_message_ids: Some(json!(["m1"])),
+        ..StagedEffects::default()
+    };
+    let mut world = world(
+        HUB,
+        json!({DEFERRED: true, "_persona_name":"fixture-persona"}),
+        Rules::staging(rule_context(), pass),
+        None,
+    )?;
+    let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-persona', $2::text::jsonb, true)",
+        &[
+            &PROJECT,
+            &json!({
+                "name":"fixture-persona", "surfaces":["persona"],
+                "prompts":{"persona":"Fixture preamble"}, "workflows":{"rule_selectors":{}}
+            })
+            .to_string(),
+        ],
+    )?;
+    world.service.agent_instructions =
+        Arc::new(HubAgentInstructions::new(Arc::clone(&world.hub.pool)));
+    let mut work = event(HookEventType::BeforeTool, json!({}));
+    assert_eq!(
+        runtime()?.block_on(world.service.activate(&mut work, deadline())),
+        Ok(None)
+    );
+    assert_eq!(
+        work.metadata[STARTUP_STAGED_EFFECTS],
+        json!({
+            "pending_message_ids":["m1"], "session_id":SESSION,
+            "session_variables":{
+                "started":true, "_agent_context_injected":true,
+                "_agent_identity_reinject":false, "_agent_context_rehydrate_pending":false
+            }
+        })
+    );
+    assert_eq!(
+        work.metadata["_startup_context"][0],
+        json!(["agent_prompt", "Fixture preamble"])
+    );
+    assert!(!work.metadata.contains_key("_gobby_staged_effects"));
+    assert!(world.variables()?.get("_agent_context_injected").is_none());
+    Ok(())
+}
+
+struct UnavailableInstructions;
+
+impl AgentInstructions for UnavailableInstructions {
+    fn inject<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _session: &'a SessionRow,
+        _response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "fixture instructions unavailable".into(),
+            })
+        })
+    }
+}
+
+#[test]
+fn failed_activation_preserves_the_start_pass_receipt() -> Result<()> {
+    let pass = StagedEffects {
+        session_variables: Some(json!({"started":true})),
+        pending_message_ids: Some(json!(["m1"])),
+        ..StagedEffects::default()
+    };
+    let expected = serde_json::to_value(&pass)?;
+    let runtime = runtime()?;
+    for fail_webhook in [true, false] {
+        let mut world = world(
+            HUB,
+            json!({DEFERRED:true}),
+            Rules::staging(rule_context(), pass.clone()),
+            None,
+        )?;
+        world.service.webhooks = Arc::new(Hooks {
+            block: None,
+            blocking_error: fail_webhook,
+            calls: Arc::clone(&world.calls),
+        });
+        world.service.agent_instructions = Arc::new(UnavailableInstructions);
+        let mut work = event(HookEventType::BeforeTool, json!({}));
+        let result = runtime.block_on(world.service.activate(&mut work, deadline()));
+        if fail_webhook {
+            assert!(matches!(result, Err(HandlerError::Handler { .. })));
+        } else {
+            assert!(matches!(result, Err(HandlerError::SeamUnavailable { .. })));
+        }
+        assert_eq!(work.metadata.get(STARTUP_STAGED_EFFECTS), Some(&expected));
+    }
     Ok(())
 }

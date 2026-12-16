@@ -10193,3 +10193,209 @@ mod base_merge_git_step {
         );
     }
 }
+
+/// observer_commits.py:99-125: a credited commit keeps its credit and records no merge when its
+/// HEAD has no second parent or its HEAD cannot be read. A remote delivery reads only its own
+/// node: with that node absent or refusing, a hub checkout whose HEAD is a merge, at the very
+/// cwd the event names, is never read in its place.
+#[tokio::test]
+async fn remote_merge_reads_keep_credit_without_second_parent_or_hub_fallback() {
+    use driver_cases::{Admission, Probe, input};
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, RuleDriver};
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::SessionSource;
+    use gobby_workflows::seams::{
+        NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+    };
+    use lifecycle_rewrite::Seams;
+    use observer_reads::{ScriptedReads, event, observers};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const CWD: &str = "/synthetic/node/checkout";
+    const HISTORY: &str = "_authored_merge_commits";
+    const MACHINE: Uuid = Uuid::from_u128(508);
+
+    #[derive(Clone, Copy)]
+    enum Node {
+        /// HEAD reads; `HEAD^2` exits 1, as git does for a commit with one parent.
+        SingleParent,
+        /// Every read fails.
+        Refusing,
+    }
+
+    struct Checkout {
+        node: Node,
+        reads: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl NodeCheckoutBackend for Checkout {
+        fn read(
+            &mut self,
+            machine_id: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine_id, MACHINE);
+            let NodeRequest::Git {
+                cwd,
+                args,
+                stdin,
+                timeout_ms,
+            } = request
+            else {
+                panic!("expected a bounded revision read, got {request:?}");
+            };
+            assert!(stdin.is_none());
+            assert!((1..=5_000).contains(&timeout_ms));
+            let args: Vec<_> = args
+                .iter()
+                .map(|arg| arg.to_str().expect("fixture argument").to_owned())
+                .collect();
+            self.reads
+                .lock()
+                .expect("revision reads")
+                .push((cwd, args.join(" ")));
+            let stdout = match (self.node, args.last().map(String::as_str)) {
+                (Node::Refusing, _) => return Err(NodeReadError::TransportClosed),
+                (Node::SingleParent, Some("HEAD^{commit}")) => format!("{HEAD}\n"),
+                (Node::SingleParent, _) => String::new(),
+            };
+            Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(i32::from(stdout.is_empty())),
+                timed_out: false,
+                stdout: stdout.into_bytes(),
+                stderr: String::new(),
+                truncated: false,
+            }))
+        }
+    }
+
+    // A hub checkout whose HEAD is a merge: a hub read of it would record that HEAD.
+    let hub = tempfile::tempdir().expect("hub checkout");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(hub.path())
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("git output")
+    };
+    git(&["init", "-q", "-b", "fixture-main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(&["checkout", "-q", "-b", "fixture-side"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "side"]);
+    git(&["checkout", "-q", "fixture-main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "main"]);
+    git(&["merge", "-q", "--no-ff", "fixture-side", "-m", "merge"]);
+    git(&["rev-parse", "--verify", "-q", "HEAD^2"]);
+    let hub_cwd = hub.path().to_str().expect("hub checkout path").to_owned();
+
+    let commit = ("git commit --no-edit", "[fixture-main abc1234] fixture\n");
+    for (label, cwd, node, expected_reads) in [
+        (
+            "a commit with one parent",
+            CWD,
+            Some(Node::SingleParent),
+            Some(vec![
+                (
+                    CWD.to_owned(),
+                    "rev-parse --verify -q HEAD^{commit}".to_owned(),
+                ),
+                (CWD.to_owned(), format!("rev-parse --verify -q {HEAD}^2")),
+            ]),
+        ),
+        (
+            "an unreadable HEAD",
+            CWD,
+            Some(Node::Refusing),
+            Some(vec![(
+                CWD.to_owned(),
+                "rev-parse --verify -q HEAD^{commit}".to_owned(),
+            )]),
+        ),
+        // Whatever the refusing node is asked, it is asked at the event's cwd, and the hub
+        // checkout there answers nothing.
+        (
+            "a refusing node over a hub merge checkout",
+            hub_cwd.as_str(),
+            Some(Node::Refusing),
+            None,
+        ),
+        (
+            "no node over a hub merge checkout",
+            hub_cwd.as_str(),
+            None,
+            Some(Vec::new()),
+        ),
+    ] {
+        let probe = Arc::new(Probe::default());
+        let lifecycle = lifecycle_rewrite::subject(Seams {
+            observers: observers(Arc::new(ScriptedReads::default())),
+            ..Seams::default()
+        });
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut driver = driver_cases::subject(Vec::new(), probe.clone(), Arc::new(lifecycle));
+        if let Some(node) = node {
+            let backend_reads = reads.clone();
+            driver = driver.with_node_checkout(move || {
+                Box::new(Checkout {
+                    node,
+                    reads: backend_reads.clone(),
+                })
+            });
+        }
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let (command, output) = commit;
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "command": command, "tool_output": output}),
+        );
+        hook.cwd = Some(cwd.into());
+        hook.machine_id = Some(MACHINE.to_string());
+        let mut admission = Admission(0);
+        let result = driver
+            .evaluate(DriverInput {
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(
+                    &mut hook,
+                    Some(Uuid::from_u128(509)),
+                    &classes,
+                    &mut admission,
+                )
+            })
+            .await
+            .expect("passive observation completes");
+
+        assert_eq!(result.response.decision, HookDecision::Allow, "{label}");
+        let variables = probe.variables();
+        assert_eq!(
+            variables.get("task_has_commits"),
+            Some(&json!(true)),
+            "{label}"
+        );
+        assert_eq!(variables.get(HISTORY), None, "{label}");
+        let reads = reads.lock().expect("revision reads").clone();
+        match expected_reads {
+            Some(expected) => assert_eq!(reads, expected, "{label}"),
+            None => assert!(
+                !reads.is_empty() && reads.iter().all(|(at, _)| at == cwd),
+                "{label}: {reads:?}"
+            ),
+        }
+    }
+}

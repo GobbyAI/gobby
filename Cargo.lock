@@ -2678,6 +2678,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "form_urlencoded",
  "gobby-core",
@@ -2690,6 +2691,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
+ "unicode-normalization",
  "uuid",
  "yaml_serde",
 ]
@@ -3101,6 +3103,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

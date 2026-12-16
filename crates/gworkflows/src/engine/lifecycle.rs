@@ -33,12 +33,13 @@ use gobby_sessions::step_instances::ActiveStepInstance;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::definitions::RuleTriggerEvent;
+use crate::definitions::{Delivery, RuleTriggerEvent};
 use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
 use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
+use super::mcp_injection_cache::injected;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
@@ -440,6 +441,8 @@ impl NativeLifecycle {
                 Recheck::ProxyBlocked(denial) => {
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
+                    let reason = denial.reason.as_deref().unwrap_or_default();
+                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), reason, &[]);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -451,6 +454,25 @@ impl NativeLifecycle {
                     }
                     gates = replayed;
                 }
+            }
+        }
+
+        // core.py:641, 750: late results ride only a finally allowed hook with model context.
+        if gates.is_empty()
+            && !matches!(decision, recovery::Override::Block(_))
+            && context.supports_model_context
+            && let Some(port) = pass.inline_mcp()
+        {
+            for late in port.take_late().await {
+                if let Some(name) = &late.call.success_variable {
+                    state.set(name, Value::Bool(true));
+                    if late.call.delivery == Delivery::OnReceipt {
+                        state
+                            .receipt_variables
+                            .insert(name.clone(), Value::Bool(true));
+                    }
+                }
+                response.add_context(injected(port, &late.call, &late.result), false);
             }
         }
 
@@ -473,6 +495,15 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
+        // list holding one keeps the recorded block.
+        if before_tool
+            && response.decision == HookDecision::Block
+            && !gates.iter().any(|gate| gate.retry_limit)
+        {
+            let reason = response.reason.as_deref().unwrap_or_default();
+            recovery::remember_block(&mut state, &data, None, reason, &gates);
+        }
         if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
             && current_step::can_deliver_notice(&context)
         {
@@ -503,7 +534,8 @@ impl DriverLifecycle for NativeLifecycle {
 }
 
 /// End the event on an agent or step refusal. `state` already holds the step check's writes, so
-/// the runner hears the step that the audit row names (evaluation.py:377).
+/// the runner hears the step that the audit row names (evaluation.py:377). Every refusal is a
+/// BeforeTool block, so it records the recovery state.
 fn refuse(
     denial: EnforcementDenial,
     pass: &mut dyn PassRunner,
@@ -515,6 +547,13 @@ fn refuse(
         recovery::clear_edit_write(&mut state);
     }
     pass.refused(denial.rule_name, data, &state.vars);
+    recovery::remember_block(
+        &mut state,
+        data,
+        Some(denial.rule_name),
+        &denial.reason,
+        &[],
+    );
     outcome(denial.into_response(), state, Outcome::Block)
 }
 

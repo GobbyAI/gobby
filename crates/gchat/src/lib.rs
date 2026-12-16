@@ -4,6 +4,7 @@ pub mod acp_lifecycle;
 mod admission;
 mod attachment_view;
 mod cleanup;
+pub mod cli_attachments;
 pub mod family;
 mod query;
 pub mod resume_read;

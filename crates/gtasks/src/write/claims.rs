@@ -312,7 +312,7 @@ async fn record_successful_claim(
     record_claim_origin(tx, task_id, &session_id, handed).await?;
     record_claim(tx, task_id, &session_id, prior != Some(claimant)).await?;
     if let Some(prior) = prior.filter(|prior| *prior != claimant) {
-        release_projection(tx, prior, task_id).await?;
+        release_projection(tx, prior, &[task_id]).await?;
     }
     let seq: Option<i32> = column(
         &tx.query_one(
@@ -364,7 +364,7 @@ pub(super) async fn release_locked(
     )
     .await?;
     if let Some(prior) = prior {
-        release_projection(tx, prior, task_id).await?;
+        release_projection(tx, prior, &[task_id]).await?;
     }
     Ok(())
 }
@@ -476,15 +476,18 @@ async fn select_projection(
 }
 
 /// `SessionVariableManager.release_task_claim` with `release_claimed_task`
-/// (state_manager.py:602-614, task_claim_state.py:252-276); edit attribution is kept.
-async fn release_projection(
+/// (state_manager.py:602-614, task_claim_state.py:252-276) for each of `task_ids`; edit
+/// attribution is kept.
+pub(super) async fn release_projection(
     tx: &Transaction<'_>,
     session_id: Uuid,
-    task_id: &str,
+    task_ids: &[impl AsRef<str>],
 ) -> Result<(), WriteError> {
     mutate_in(tx, session_id, RELEASE_KEYS, false, |variables| {
         let mut tasks = claimed_tasks(variables);
-        tasks.remove(task_id);
+        for task_id in task_ids {
+            tasks.remove(task_id.as_ref());
+        }
         let active = variables
             .get("active_task_id")
             .filter(|active| active.as_str().is_some_and(|id| tasks.contains_key(id)))
