@@ -7,6 +7,9 @@ mod batch;
 mod cursor;
 mod page;
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::ToolContext;
 use gobby_core::session_skills::record_skills_used;
@@ -21,7 +24,7 @@ use crate::model::SkillSummary;
 use crate::registry::Failure;
 use crate::repo;
 use crate::scanner::{ScanFile, Scanner, ServeMode};
-use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_cursor};
+use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_batch_cursor, decode_cursor};
 use page::build_content_page;
 
 const RESTART_ENTRY: &str = "Call get_skill again without cursor to restart.";
@@ -66,6 +69,7 @@ pub struct Completion<'a> {
 }
 
 /// The owner row and companion files selected together for delivery.
+#[derive(Default)]
 pub struct DeliverySnapshot {
     documents: Vec<DeliveryDocument>,
 }
@@ -196,6 +200,49 @@ impl crate::registry::Registry {
         context: &ToolContext,
         name: &str,
     ) -> Result<Option<DeliverySnapshot>, DomainError> {
+        let snapshot = self.delivery_snapshot_for_names(context, &[name]).await?;
+        Ok((!snapshot.documents.is_empty()).then_some(snapshot))
+    }
+
+    /// Resolve every owner used by an entry page in the same dispatch-project snapshot.
+    pub(crate) async fn delivery_entry_snapshot(
+        &self,
+        context: &ToolContext,
+        name: Option<&str>,
+        names: Option<&[String]>,
+        cursor: Option<&str>,
+    ) -> Result<DeliverySnapshot, DomainError> {
+        let identities = match cursor {
+            Some(cursor) if name.is_none() && names.is_none() => decode_batch_cursor(cursor)
+                .ok()
+                .map(|state| Cow::Owned(state.names)),
+            Some(_) => None,
+            None => names.map(Cow::Borrowed),
+        };
+        if let Some(identities) = identities {
+            if identities.len() > batch::MAX_BATCH_NAMES {
+                return Ok(DeliverySnapshot::default());
+            }
+            let mut seen = HashSet::new();
+            let owners: Vec<&str> = identities
+                .iter()
+                .filter_map(|identity| batch::parse_requirement(identity).ok())
+                .map(|requirement| requirement.skill)
+                .filter(|name| seen.insert(*name))
+                .collect();
+            return self.delivery_snapshot_for_names(context, &owners).await;
+        }
+        match name.filter(|_| cursor.is_none()) {
+            Some(name) => self.delivery_snapshot_for_names(context, &[name]).await,
+            None => Ok(DeliverySnapshot::default()),
+        }
+    }
+
+    async fn delivery_snapshot_for_names(
+        &self,
+        context: &ToolContext,
+        names: &[&str],
+    ) -> Result<DeliverySnapshot, DomainError> {
         let project = context
             .project_id
             .as_deref()
@@ -205,36 +252,39 @@ impl crate::registry::Registry {
         let snapshot = self
             .pool()
             .read_snapshot(async |tx| -> Result<_, Failure> {
-                let Some(skill) = repo::by_name(tx, project, name).await? else {
-                    return Ok(None);
-                };
-                let owner = repo::delivery_owner(tx, skill).await?;
-                let files = delivery_companions(tx, owner.id).await?;
-                let mut documents = Vec::with_capacity(1 + files.len());
-                documents.push(owner);
-                // Companion entries carry identity and bytes. The entry document
-                // supplies package metadata and provenance for every serve scan.
-                for (path, content) in files {
-                    let owner = &documents[0];
-                    documents.push(DeliveryDocument {
-                        id: owner.id,
-                        name: owner.name.clone(),
-                        path: Some(path),
-                        content,
-                        description: String::new(),
-                        version: None,
-                        license: None,
-                        compatibility: None,
-                        allowed_tools: Vec::new(),
-                        metadata: Value::Null,
-                        enabled: owner.enabled,
-                        source_scope: owner.source_scope.clone(),
-                        source_type: owner.source_type.clone(),
-                        source_path: None,
-                        source_ref: None,
-                    });
+                let mut documents = Vec::new();
+                for name in names {
+                    let Some(skill) = repo::by_name(tx, project, name).await? else {
+                        continue;
+                    };
+                    let owner = repo::delivery_owner(tx, skill).await?;
+                    let files = delivery_companions(tx, owner.id).await?;
+                    let owner_index = documents.len();
+                    documents.push(owner);
+                    // Companion entries carry identity and bytes. The entry document
+                    // supplies package metadata and provenance for every serve scan.
+                    for (path, content) in files {
+                        let owner = &documents[owner_index];
+                        documents.push(DeliveryDocument {
+                            id: owner.id,
+                            name: owner.name.clone(),
+                            path: Some(path),
+                            content,
+                            description: String::new(),
+                            version: None,
+                            license: None,
+                            compatibility: None,
+                            allowed_tools: Vec::new(),
+                            metadata: Value::Null,
+                            enabled: owner.enabled,
+                            source_scope: owner.source_scope.clone(),
+                            source_type: owner.source_type.clone(),
+                            source_path: None,
+                            source_ref: None,
+                        });
+                    }
                 }
-                Ok(Some(DeliverySnapshot { documents }))
+                Ok(DeliverySnapshot { documents })
             })
             .await?;
         Ok(snapshot)

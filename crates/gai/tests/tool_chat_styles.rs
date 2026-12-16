@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
+use gobby_ai::llm::tool_chat::dispatch::run_tool_chat_candidates;
 use gobby_ai::llm::tool_chat::droid::{
     DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
 };
@@ -15,6 +16,7 @@ use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
     StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolPolicy, ToolSchema,
 };
+use gobby_core::ai_types::AiError;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -976,4 +978,112 @@ fn grok_policy() -> ToolPolicy {
         tools: vec!["search".into(), "grep".into()],
         allow_mutation: false,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_and_deadline_match_python() {
+    let start = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(10);
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], timeout, |candidate| {
+        attempted.push(candidate);
+        async move {
+            if candidate == 0 {
+                tokio::time::advance(Duration::from_secs(6)).await;
+                Err(AiError::CapabilityUnavailable {
+                    capability: "tool_chat".into(),
+                    message: "fixture adapter unavailable".into(),
+                })
+            } else {
+                std::future::pending::<Result<&str, AiError>>().await
+            }
+        }
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert_eq!(attempted, [0, 1]);
+    assert_eq!(start.elapsed(), timeout);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_fallback_reaches_the_first_available_candidate() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], IO_TIMEOUT, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(if candidate == 0 {
+            Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: "fixture adapter unavailable".into(),
+            })
+        } else {
+            Ok(candidate)
+        })
+    })
+    .await;
+    assert_eq!(result, Ok(1));
+    assert_eq!(attempted, [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_preserves_definitive_failures_without_fallback() {
+    let failures = [
+        AiError::NotConfigured {
+            capability: Some("tool_chat".into()),
+            message: "fixture configuration error".into(),
+        },
+        AiError::TransportFailure {
+            status: None,
+            body: None,
+            source: "fixture transport timeout".into(),
+            timeout: true,
+        },
+    ];
+    for failure in failures {
+        let mut attempted = Vec::new();
+        let result: Result<(), AiError> =
+            run_tool_chat_candidates([0, 1], IO_TIMEOUT, |candidate| {
+                attempted.push(candidate);
+                std::future::ready(Err(failure.clone()))
+            })
+            .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!(attempted, [0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_reports_all_unavailable_candidates() {
+    let result: Result<(), AiError> =
+        run_tool_chat_candidates(["first", "second"], IO_TIMEOUT, |label| {
+            std::future::ready(Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: label.into(),
+            }))
+        })
+        .await;
+    assert_eq!(
+        result,
+        Err(AiError::CapabilityUnavailable {
+            capability: "tool_chat".into(),
+            message: "All tool_chat candidates unavailable: first; second".into(),
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_does_not_dispatch_after_deadline() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1], Duration::ZERO, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(Ok(candidate))
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert!(attempted.is_empty());
 }

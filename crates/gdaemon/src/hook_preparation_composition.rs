@@ -72,7 +72,10 @@ impl<'a> ComposedPreparationOwner<'a> {
     }
 
     #[cfg(test)]
-    fn with_native_binding_reconciliation(mut self, reads: &'a ComposedObserverReads) -> Self {
+    pub(crate) fn with_native_binding_reconciliation(
+        mut self,
+        reads: &'a ComposedObserverReads,
+    ) -> Self {
         self.native_binding_reads = Some(reads);
         self
     }

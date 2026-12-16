@@ -31,6 +31,11 @@ impl WorkspaceMcp {
     pub fn new(ops: Option<Arc<WorkspaceOps>>) -> Self {
         Self(ops)
     }
+
+    /// Compose the family from the same context that serves workspace WebSockets.
+    pub fn from_context(context: &gobby_core::family::FamilyContext) -> Self {
+        Self::new(context.extension::<WorkspaceOps>())
+    }
 }
 
 #[derive(Clone, Copy)]

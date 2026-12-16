@@ -122,6 +122,14 @@ pub enum PolicyError {
     Refused,
 }
 
+/// The outcome of evaluating scope for a verified canonical call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolScopeEvaluation {
+    NotEvaluated,
+    NoMatch,
+    Decision(ToolScope),
+}
+
 /// The object-safe async policy seam a Native backend entry requires.
 pub trait PreDispatch: Send + Sync {
     /// How long the gateway waits for `before` to answer.
@@ -140,8 +148,8 @@ pub trait PreDispatch: Send + Sync {
         _context: &'a CallContext,
         _caller: &'a VerifiedScopeCaller<'_>,
         _call: &'a CanonicalCall,
-    ) -> BoxFut<'a, Result<Option<ToolScope>, PolicyError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        Box::pin(async { Ok(ToolScopeEvaluation::NotEvaluated) })
     }
 
     /// Whether a decision made under `stamp` still authorizes an effect. A policy that
@@ -259,13 +267,14 @@ impl PreDispatch for FixtureEffectPolicy<'_> {
         _context: &'a CallContext,
         caller: &'a VerifiedScopeCaller<'_>,
         call: &'a CanonicalCall,
-    ) -> BoxFut<'a, Result<Option<ToolScope>, PolicyError>> {
-        Box::pin(evaluate_verified_installed_scope(
-            self.driver,
-            self.pool,
-            caller,
-            call,
-        ))
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        Box::pin(async move {
+            Ok(
+                evaluate_verified_installed_scope(self.driver, self.pool, caller, call)
+                    .await?
+                    .map_or(ToolScopeEvaluation::NoMatch, ToolScopeEvaluation::Decision),
+            )
+        })
     }
 }
 

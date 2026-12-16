@@ -36,6 +36,7 @@ use gobby_ingress::{
         project::{ProjectCheckout, ProjectReads, ProjectSession},
         rules::{CapturedResult, DiscoveryResults, process_dispatch_results},
     },
+    receipt_store::HubReceiptPreparation,
     seams::{HandlerError, HookHandlers, PendingContextError},
     sessions::{
         activation::{DeferredMaterialization, UnboundDeferredMaterialization},
@@ -58,18 +59,25 @@ use gobby_workflows::{
     engine::{
         compiled::HubRuleSource,
         driver::{
-            AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
+            AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeCounts, PassProject,
+            RuleDriver,
+        },
+        lifecycle::{
+            EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity, ProxyContext,
+            ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
         },
         native_driver::{
             DriverLifecycle, LifecycleContext, NativeRuleDriver, OwnedHubDriverStore, PassMode,
             PassRunner,
         },
+        observers::{ObservationKind, ObserverResult, Observers},
+        pass::{CheckoutHelpers, DeferredProxyHook},
         tool_class::ToolClassPolicy,
     },
     event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
     seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheckout},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -107,6 +115,7 @@ enum ReplayStep {
     ReceiptSettlement,
     Pass(HookEventType),
     RuleError(HookEventType, DriverError),
+    LifecycleObservation(ObservationKind),
     BlockingWebhook(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
@@ -631,12 +640,22 @@ async fn dispatch_with_deadline(
     event: &mut HookEvent,
     deadline: Instant,
 ) -> Result<HookResponse, DispatchError> {
+    dispatch_delivery(composition, manager, event, deadline, None).await
+}
+
+async fn dispatch_delivery(
+    composition: &HookDispatchComposition<'_>,
+    manager: &mut HookManager,
+    event: &mut HookEvent,
+    deadline: Instant,
+    receipt_delivery_id: Option<&str>,
+) -> Result<HookResponse, DispatchError> {
     composition
         .dispatch(
             manager,
             AdmittedDelivery {
                 event,
-                receipt_delivery_id: None,
+                receipt_delivery_id,
                 scope: EpochScope::Local,
                 caller: Some(HookCallerScope::Project {
                     caller_project: PROJECT,
@@ -653,6 +672,18 @@ async fn dispatch_with_deadline(
 fn with_replay<T>(
     row: &Value,
     replay: impl AsyncFnOnce(&HookDispatchComposition<'_>, &ReplayPorts, &Path) -> Result<T>,
+) -> Result<T> {
+    with_replay_lifecycle(
+        row,
+        |fixture| fixture,
+        async move |composition, fixture, checkout, _| replay(composition, fixture, checkout).await,
+    )
+}
+
+fn with_replay_lifecycle<T>(
+    row: &Value,
+    lifecycle: impl FnOnce(Arc<ReplayPorts>) -> Arc<dyn DriverLifecycle>,
+    replay: impl AsyncFnOnce(&HookDispatchComposition<'_>, &ReplayPorts, &Path, &Arc<Pool>) -> Result<T>,
 ) -> Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
@@ -690,7 +721,7 @@ fn with_replay<T>(
                 HubRuleSource::new(Arc::clone(&pool)),
                 OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
                 hook_definition_reads(Arc::clone(&pool)),
-                fixture.clone(),
+                lifecycle(Arc::clone(&fixture)),
             );
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, HUB);
@@ -717,7 +748,7 @@ fn with_replay<T>(
                 observers: fixture.as_ref(),
                 webhooks: fixture.as_ref(),
             };
-            replay(&composition, fixture.as_ref(), checkout.path()).await
+            replay(&composition, fixture.as_ref(), checkout.path(), &pool).await
         })
 }
 
@@ -1174,7 +1205,7 @@ fn dormant_claude_before_tool_propagates_rule_deadline() -> Result<()> {
     })
 }
 
-fn claude_handler_corpus() -> Result<Value> {
+fn handler_corpus() -> Result<Value> {
     Ok(serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/pipeline/cases/handlers.json"
@@ -1216,7 +1247,7 @@ fn replay_claude_stop_rule_deadline(row: &Value, kind: HookEventType) -> Result<
 
 #[test]
 fn dormant_claude_stop_continues_after_rule_deadline() -> Result<()> {
-    let corpus = claude_handler_corpus()?;
+    let corpus = handler_corpus()?;
     let row = recorded_case(&corpus, "claude-stop")?;
     let output = replay_claude_stop_rule_deadline(row, HookEventType::Stop)?;
     assert_eq!(output, row["expect"]["native_output"]);
@@ -1225,7 +1256,7 @@ fn dormant_claude_stop_continues_after_rule_deadline() -> Result<()> {
 
 #[test]
 fn dormant_claude_stop_failure_continues_after_rule_deadline() -> Result<()> {
-    let corpus = claude_handler_corpus()?;
+    let corpus = handler_corpus()?;
     let row = recorded_case(&corpus, "claude-stop-failure")?;
     let output = replay_claude_stop_rule_deadline(row, HookEventType::StopFailure)?;
     assert_eq!(output, row["expect"]["native_output"]);
@@ -1234,7 +1265,7 @@ fn dormant_claude_stop_failure_continues_after_rule_deadline() -> Result<()> {
 
 #[test]
 fn dormant_claude_stop_propagates_other_driver_errors() -> Result<()> {
-    let corpus = claude_handler_corpus()?;
+    let corpus = handler_corpus()?;
     let row = recorded_case(&corpus, "claude-stop")?;
     with_replay(row, async |composition, fixture, checkout| {
         let mut manager = HookManager::default();
@@ -1255,7 +1286,7 @@ fn dormant_claude_stop_propagates_other_driver_errors() -> Result<()> {
 
 #[test]
 fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()> {
-    let corpus = claude_handler_corpus()?;
+    let corpus = handler_corpus()?;
     let stop = recorded_case(&corpus, "claude-stop")?;
     let end = recorded_case(&corpus, "claude-session-end")?;
     assert_eq!(stop["payload"]["session_id"], end["payload"]["session_id"]);
@@ -1338,10 +1369,7 @@ fn dormant_dispatch_replays_recorded_claude_stop_and_session_end() -> Result<()>
 
 #[test]
 fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
-    let corpus: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/contracts/pipeline/cases/handlers.json"
-    )))?;
+    let corpus = handler_corpus()?;
     let cases = [
         (
             "agy-post-invocation",
@@ -1381,13 +1409,7 @@ fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
                     payload[session_key] = json!(FOREIGN_EXTERNAL);
                 }
                 match source {
-                    SessionSource::Agy => {
-                        for key in ["artifactDirectoryPath", "transcriptPath"] {
-                            let path = payload[key].as_str().context("recorded AGY path")?;
-                            payload[key] = json!(path.replace("<project>", root));
-                        }
-                        payload["workspacePaths"][0] = json!(root);
-                    }
+                    SessionSource::Agy => set_agy_checkout(&mut payload, root)?,
                     SessionSource::Grok => {
                         payload["cwd"] = json!(root);
                         payload["workspaceRoot"] = json!(root);
@@ -1437,6 +1459,189 @@ fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn set_agy_checkout(payload: &mut Value, root: &str) -> Result<()> {
+    for key in ["artifactDirectoryPath", "transcriptPath"] {
+        let path = payload[key].as_str().context("recorded AGY path")?;
+        payload[key] = json!(path.replace("<project>", root));
+    }
+    payload["workspacePaths"][0] = json!(root);
+    Ok(())
+}
+
+impl Observers for ReplayPorts {
+    fn observe<'a>(
+        &'a self,
+        kind: ObservationKind,
+        event: &'a HookEvent,
+        _variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
+    ) -> BoxFut<'a, ObserverResult> {
+        Box::pin(async move {
+            assert_eq!(event.event_type, HookEventType::AfterAgent);
+            assert_eq!(session_id, Some(LOCAL_SESSION));
+            self.steps
+                .lock()
+                .unwrap()
+                .push(ReplayStep::LifecycleObservation(kind));
+            ObserverResult::Unchanged
+        })
+    }
+}
+
+impl ToolEnforcement for ReplayPorts {
+    fn agent<'a>(
+        &'a self,
+        _input: EnforcementInput<'a>,
+        _base_merge_write: bool,
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
+        panic!("AfterAgent must not use agent tool enforcement")
+    }
+
+    fn step<'a>(
+        &'a self,
+        _input: EnforcementInput<'a>,
+        _checkout: Option<&'a mut dyn CheckoutHelpers>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
+        panic!("AfterAgent must not use step tool enforcement")
+    }
+}
+
+impl ProxyHooks for ReplayPorts {
+    fn run<'a>(
+        &'a self,
+        _hooks: &'a [DeferredProxyHook],
+        _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        panic!("AfterAgent must not invoke tool proxy hooks")
+    }
+}
+
+impl ProcessIdentity for ReplayPorts {
+    fn token(&self) -> String {
+        "agy-corpus-replay".into()
+    }
+}
+
+#[test]
+fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
+    let corpus = handler_corpus()?;
+    let row = recorded_case(&corpus, "agy-post-invocation")?;
+    with_replay_lifecycle(
+        row,
+        |ports| {
+            Arc::new(NativeLifecycle::new(
+                ports.clone(),
+                ports.clone(),
+                ports.clone(),
+                ports,
+            ))
+        },
+        async |composition, fixture, checkout, pool| {
+            let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+            let hook = row["hook_type"]
+                .as_str()
+                .context("recorded AGY hook type")?;
+            let adapter = AgyAdapter::new(EpochScope::Local, Default::default(), fixture);
+            let local = LocalCheckout::default();
+            let mut backend = ScriptedCheckout::default();
+            let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+            let mut normalize = |session: Uuid| -> Result<HookEvent> {
+                let mut payload = row["payload"].clone();
+                payload["machine_id"] = json!(HUB);
+                if session == FOREIGN_SESSION {
+                    payload["conversationId"] = json!(FOREIGN_EXTERNAL);
+                }
+                set_agy_checkout(&mut payload, root)?;
+                adapter
+                    .translate_event::<_, Cursor<&[u8]>>(
+                        &AdapterDelivery {
+                            source: SessionSource::Agy.as_str(),
+                            hook_type: hook,
+                            key: None,
+                            platform_session_id: Some(session.to_string()),
+                            enqueued_at: None,
+                            input_data: payload,
+                        },
+                        &mut reads,
+                        None,
+                    )?
+                    .context("recorded AGY hook translates to an event")
+            };
+            let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
+                HubReceiptPreparation::new(Arc::clone(pool), Arc::new(chrono::Utc::now)),
+            ));
+            let mut admitted = normalize(LOCAL_SESSION)?;
+            assert_eq!(admitted.source, SessionSource::Agy);
+            assert_eq!(admitted.event_type.as_str(), row["expect"]["event_type"]);
+            assert!(composition.rules.outcome_snapshot().is_empty());
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut admitted,
+                Instant::now() + Duration::from_secs(5),
+                Some("recorded-agy-post-invocation-local"),
+            )
+            .await?;
+            assert_eq!(
+                Value::Object(adapter.translate_response(hook, response)?),
+                row["expect"]["native_output"]
+            );
+            assert_eq!(
+                std::mem::take(&mut *fixture.steps.lock().unwrap()),
+                [
+                    ReplayStep::LifecycleObservation(ObservationKind::Interrupt),
+                    ReplayStep::LifecycleObservation(ObservationKind::TaskBindings),
+                    ReplayStep::LifecycleObservation(ObservationKind::Plan),
+                    ReplayStep::LifecycleObservation(ObservationKind::ClaimedTasks),
+                    ReplayStep::EventHandler(HookEventType::AfterAgent),
+                    ReplayStep::Broadcast(HookEventType::AfterAgent),
+                ]
+            );
+            let outcomes = composition.rules.outcome_snapshot();
+            assert_eq!(
+                outcomes,
+                [(
+                    "after_agent".to_owned(),
+                    OutcomeCounts {
+                        zero_match: 1,
+                        ..OutcomeCounts::default()
+                    }
+                )]
+                .into()
+            );
+
+            let mut foreign = normalize(FOREIGN_SESSION)?;
+            assert!(matches!(
+                dispatch_delivery(
+                    composition,
+                    &mut manager,
+                    &mut foreign,
+                    Instant::now() + Duration::from_secs(5),
+                    Some("recorded-agy-post-invocation-foreign"),
+                )
+                .await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert_eq!(composition.rules.outcome_snapshot(), outcomes);
+            assert!(fixture.steps.lock().unwrap().is_empty());
+            let persisted = pool
+                .get()
+                .await?
+                .query(
+                    "SELECT session_id, variables FROM session_variables WHERE session_id IN ($1, $2)",
+                    &[&LOCAL_SESSION, &FOREIGN_SESSION],
+                )
+                .await?;
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].try_get::<_, Uuid>(0)?, LOCAL_SESSION);
+            let variables: Value = persisted[0].try_get(1)?;
+            assert_eq!(variables["_gobby_feedback_survey_active"], json!(false));
+            Ok(())
+        },
+    )
 }
 
 struct GrokReplayPreparation<'a>(ComposedPreparationOwner<'a>);

@@ -32,18 +32,22 @@ use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
 #[path = "http_claim.rs"]
 pub(crate) mod claim;
+#[path = "http_lifecycle.rs"]
+mod lifecycle;
 #[path = "http_write.rs"]
 mod write;
 
 type Reads = Option<Arc<Pool>>;
 
-/// What the start hook took from the context: the serve pool, and the frame publisher
-/// the task and comment writes broadcast through.
+/// What the start hook took from the context: the serve pool, the frame publisher
+/// the task and comment writes broadcast through, and the closure evaluator a delete's
+/// vacated parent goes through.
 #[derive(Clone)]
 pub(crate) struct Handles {
     pub(crate) pool: Reads,
     pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
     pub(crate) assignment: Option<Arc<crate::AssignmentNotifierPort>>,
+    pub(crate) closure: Option<Arc<dyn crate::closure::ClosureEvaluator>>,
 }
 
 impl FromRef<Handles> for Reads {
@@ -79,7 +83,17 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Rout
         .route(
             "/api/tasks/{task_id}/dependencies/{depends_on_id}",
             delete(write::remove_edge).fallback(method_not_allowed),
-        );
+        )
+        .route(
+            "/api/tasks/{task_id}/release-claim",
+            post(lifecycle::release_claim),
+        )
+        .route("/api/tasks/{task_id}/escalate", post(lifecycle::escalate))
+        .route(
+            "/api/tasks/{task_id}/de-escalate",
+            post(lifecycle::de_escalate),
+        )
+        .route("/api/tasks/{task_id}/reopen", post(lifecycle::reopen));
     let router = if handles.assignment.is_some() {
         router.route("/api/tasks/{task_id}/claim", post(claim::claim))
     } else {
@@ -515,6 +529,11 @@ async fn admitted_task(
 /// `_apply_owner_ref` (`tasks.py:167-212`): each task's owning session with a readable ref. As
 /// in Python, a failed lookup leaves the bare session id.
 async fn add_owner_refs(client: &Client, tasks: &mut [Value]) {
+    owner_refs(Some(client), tasks).await;
+}
+
+/// [`add_owner_refs`], where no client is a failed lookup.
+async fn owner_refs(client: Option<&Client>, tasks: &mut [Value]) {
     let owner = |task: &Value| {
         [
             &task["state"]["owner_session_id"],
@@ -526,7 +545,9 @@ async fn add_owner_refs(client: &Client, tasks: &mut [Value]) {
     };
     let ids: BTreeSet<String> = tasks.iter().filter_map(owner).collect();
     let mut sessions: HashMap<String, (String, Option<String>)> = HashMap::new();
-    if !ids.is_empty() {
+    if !ids.is_empty()
+        && let Some(client) = client
+    {
         match session_refs(client, ids.into_iter().collect()).await {
             Ok(found) => sessions = found,
             Err(error) => {

@@ -709,10 +709,12 @@ pub(crate) async fn reopen_claimed(
 /// reopen's or escalation's release then writes that table; two such transitions holding SHARE
 /// at once would deadlock on that upgrade. A link or a de-escalation takes the same SHARE lock
 /// but never writes the table, so it never upgrades; a de-escalation takes this lock anyway so
-/// the three transitions share one lock order.
+/// the three transitions share one lock order. A claim release or hand-off that reads its
+/// acting session's grant in its write transaction ([`super::claim_transfer`]) writes the table
+/// too, so it takes this lock as well.
 /// The absent row cannot be held by the session's advisory lock instead, because not every first
 /// insert takes it (src/gobby/sessions/handoff.py:429-469 inserts under the sessions row lock).
-struct ClaimedTransition;
+pub(super) struct ClaimedTransition;
 
 impl LockTarget for ClaimedTransition {
     /// Below every other target, so it is always the first a transition takes.
@@ -770,6 +772,15 @@ async fn local_claim_role(
     {
         return Ok(None);
     }
+    session_role(tx, caller).await
+}
+
+/// The role (`_agent_type`) of any session, held as [`local_claim_role`] holds it: the stored
+/// variable row FOR SHARE, else the defaults with the tables held against a first write.
+pub(crate) async fn session_role(
+    tx: &Transaction<'_>,
+    caller: Uuid,
+) -> Result<Option<String>, SessionVariableError> {
     let mut stored = stored_role(tx, caller).await?;
     if stored.is_none() {
         tx.execute("LOCK TABLE session_variables IN SHARE MODE NOWAIT", &[])

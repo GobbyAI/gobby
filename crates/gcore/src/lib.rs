@@ -66,6 +66,8 @@ pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;
+#[cfg(feature = "tar-reader")]
+pub mod tar;
 pub mod telemetry;
 pub mod token_budget;
 pub mod tool_error_text;
@@ -140,6 +142,8 @@ pub mod admission;
 pub mod capability_signing_key;
 #[cfg(feature = "route-family")]
 pub mod capability_token;
+#[cfg(feature = "route-family")]
+pub mod comms_mirror_read;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]

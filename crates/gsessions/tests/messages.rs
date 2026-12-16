@@ -29,7 +29,7 @@ use gobby_sessions::owner::{
     OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
     OwnerUnavailable, owner_unavailable_message,
 };
-use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
+use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead};
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
 use serde_json::{Value, json};
@@ -270,8 +270,8 @@ impl CheckoutRead for NoCheckouts {
         &self,
         _: CheckoutSession,
         _: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn primary_checkout(
         &self,
@@ -292,26 +292,12 @@ impl TaskRead for NoTaskReads {
     ) -> BoxFut<'a, Result<BTreeMap<Uuid, TaskRefs>, DomainError>> {
         Box::pin(async { Ok(BTreeMap::new()) })
     }
-    fn sessions_with_task_refs(
-        &self,
-        _task_ref: i32,
-        _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Vec<Uuid>, DomainError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
     fn closed_task_count(
         &self,
         _session_id: Uuid,
         _scope: ProjectScope,
     ) -> BoxFut<'_, Result<i64, DomainError>> {
         Box::pin(async { Ok(0) })
-    }
-    fn checkout_worktree(
-        &self,
-        _session_id: Uuid,
-        _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Worktree>, DomainError>> {
-        Box::pin(async { Ok(None) })
     }
 }
 

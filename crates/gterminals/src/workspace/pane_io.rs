@@ -5,6 +5,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use gobby_core::postgres_pool::Pool;
+use regex::{Regex, RegexBuilder};
+use regex_syntax::ast::{self, AssertionKind, Ast, ErrorKind, Visitor, parse::Parser};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -233,7 +235,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
             let snapshot = self.capture.capture(terminal.id, WAIT_LINES).await.ok();
             if let Some(capture) = &snapshot {
                 failures = 0;
-                if matcher.is_match(&capture.text)? {
+                if matcher.is_match(&capture.text) {
                     return Ok(PaneWaitResult::new(PaneWaitState::Matched, snapshot));
                 }
             }
@@ -267,10 +269,7 @@ async fn fetch_terminal(pool: &Pool, id: Uuid) -> Result<Option<Terminal>, PaneI
         .map_err(|_| PaneIoError::new("terminal_failed", "Pane terminal lookup failed"))
 }
 
-enum Matcher {
-    Linear(regex::Regex),
-    Fallback(fancy_regex::Regex),
-}
+struct Matcher(Regex);
 
 impl Matcher {
     fn new(pattern: &str) -> Result<Self, PaneIoError> {
@@ -282,20 +281,63 @@ impl Matcher {
                 "Pattern must contain 1 to 2048 characters",
             ));
         }
-        if let Ok(regex) = regex::Regex::new(pattern) {
-            return Ok(Self::Linear(regex));
-        }
-        fancy_regex::Regex::new(pattern)
-            .map(Self::Fallback)
+        let syntax = Parser::new().parse(pattern).map_err(|error| {
+            let reason = match error.kind() {
+                ErrorKind::UnsupportedLookAround => {
+                    "Invalid regular expression: lookaround is not supported"
+                }
+                ErrorKind::UnsupportedBackreference => {
+                    "Invalid regular expression: backreferences are not supported"
+                }
+                ErrorKind::FlagUnrecognized
+                    if pattern[..error.span().start.offset].ends_with("(?")
+                        && pattern[error.span().start.offset..].starts_with("P=") =>
+                {
+                    "Invalid regular expression: backreferences are not supported"
+                }
+                ErrorKind::EscapeUnrecognized
+                    if pattern[error.span().start.offset..].starts_with(r"\g<") =>
+                {
+                    "Invalid regular expression: backreferences are not supported"
+                }
+                _ => "Invalid regular expression",
+            };
+            PaneIoError::new("invalid_op", reason)
+        })?;
+        ast::visit(&syntax, RejectAbsoluteEnd)?;
+        RegexBuilder::new(pattern)
+            .multi_line(true)
+            .build()
+            .map(Self)
             .map_err(|_| PaneIoError::new("invalid_op", "Invalid regular expression"))
     }
 
-    fn is_match(&self, text: &str) -> Result<bool, PaneIoError> {
-        match self {
-            Self::Linear(regex) => Ok(regex.is_match(text)),
-            Self::Fallback(regex) => regex.is_match(text).map_err(|_| {
-                PaneIoError::new("invalid_op", "pattern execution exceeded its time budget")
-            }),
+    fn is_match(&self, text: &str) -> bool {
+        // Python's terminal `$` can also match just before the final LF.
+        self.0.is_match(text)
+            || text
+                .strip_suffix('\n')
+                .is_some_and(|without_final_lf| self.0.is_match(without_final_lf))
+    }
+}
+
+struct RejectAbsoluteEnd;
+
+impl Visitor for RejectAbsoluteEnd {
+    type Output = ();
+    type Err = PaneIoError;
+
+    fn finish(self) -> Result<(), PaneIoError> {
+        Ok(())
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), PaneIoError> {
+        if matches!(ast, Ast::Assertion(assertion) if assertion.kind == AssertionKind::EndText) {
+            return Err(PaneIoError::new(
+                "invalid_op",
+                "Invalid regular expression: absolute end anchor \\z is not supported",
+            ));
         }
+        Ok(())
     }
 }

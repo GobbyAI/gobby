@@ -120,6 +120,7 @@ def test_obs_recording_covers_owned_rows() -> None:
             if case.get("response", {}).get("code") != "browser_authority_refused":
                 assert case.get("classification") in {
                     "d84_confined_filter",
+                    "python_parity",
                     "s3_pending_waiver",
                 }, case["name"]
                 assert re.fullmatch(r"src/gobby/.+\.py:\d+", case.get("source", "")), case["name"]

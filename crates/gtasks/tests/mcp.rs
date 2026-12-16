@@ -12,6 +12,7 @@
 //! cite their Python declarations.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,12 +21,14 @@ use gobby_core::mcp::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{
     CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
     compose, read_fragments, write_fragments,
 };
+use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -174,6 +177,8 @@ fn recorded_schema(tool: &str) -> Value {
         "reopen_task" => contract!("tasks_mcp_schema_reopen_task"),
         "escalate_task" => contract!("tasks_mcp_schema_escalate_task"),
         "de_escalate_task" => contract!("tasks_mcp_schema_de_escalate_task"),
+        "release_task_claim" => contract!("tasks_mcp_schema_release_task_claim"),
+        "hand_off_task_claim" => contract!("tasks_mcp_schema_hand_off_task_claim"),
         other => panic!("no recorded schema for {other}"),
     };
     structured(json)["tool"].clone()
@@ -1100,7 +1105,12 @@ fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> R
             )
             .await?
             .get(0);
-        let registry = registry(claim_candidate_fragments(pool(&url)?, MACHINE.parse()?))?;
+        let registry = registry(claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+            None,
+            None,
+        ))?;
         let call = |caller: &str, target: Option<&str>, task_ref: &str| {
             let context = ToolContext {
                 session_id: Some(caller.to_owned()),
@@ -1224,6 +1234,8 @@ fn guarded_task_links_default_to_worked_on_and_admit_pending_delegation() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         assert_eq!(
             call_guarded_link(&registry, LINK_OWNER, json!({"task_id": "#1"})).await?,
@@ -1313,6 +1325,8 @@ fn reviewing_task_links_replace_only_the_target_sessions_current_review() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let reviewing = |task| json!({"task_id": task, "action": "reviewing"});
         for (caller, task) in [(LINK_OWNER, "#1"), (LINK_CALLER, "#1"), (LINK_CALLER, "#2")] {
@@ -1393,6 +1407,8 @@ fn guarded_task_links_require_an_enabled_local_root_grant_for_claim_override() -
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let link = |task| json!({"task_id": task, "action": "mentioned"});
         assert_eq!(
@@ -1475,6 +1491,8 @@ fn guarded_task_links_refuse_claim_conflict_before_invalid_target() -> Result<()
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let args = json!({"task_id": "#1", "session_id": "#99"});
         let denied = call_guarded_link(&registry, LINK_CALLER, args.clone()).await?;
@@ -1499,6 +1517,8 @@ fn guarded_task_links_refuse_during_installed_grant_revocation() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         // The installed grant authorizes before the revocation, so a refusal below is the
         // revocation's and not an inert fixture's.
@@ -1565,6 +1585,8 @@ async fn assert_role_selection_held(
     let registry = &registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool(url)?,
         MACHINE.parse()?,
+        None,
+        None,
     ))?;
     let args = json!({"task_id": "#1", "action": "mentioned"});
     let granted = call_guarded_link(registry, LINK_CALLER, args.clone()).await?;
@@ -1670,6 +1692,8 @@ fn reopen_task_descriptor_matches_python_listing() -> Result<()> {
     let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool("postgresql://test@127.0.0.1:1/test")?,
         MACHINE.parse()?,
+        None,
+        None,
     ))?;
     let registered = registry.tool(TASKS, "reopen_task").expect("reopen_task");
     let schema = recorded_schema("reopen_task");
@@ -1713,6 +1737,8 @@ fn reopen_task_replays_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
+                None,
             ))?;
             call(
                 &registry,
@@ -1773,6 +1799,8 @@ fn reopen_task_overrides_another_sessions_claim_only_with_delegation_or_grant() 
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let reopen = |task: &'static str| {
             registry.call(
@@ -1873,6 +1901,8 @@ fn reopen_task_without_a_session_answers_session_required() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let context = ToolContext {
             project_id: Some(LINK_PROJECT.to_owned()),
@@ -1973,6 +2003,8 @@ fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let reopen = |caller: &'static str, task: &'static str| {
             registry.call(
@@ -2107,6 +2139,8 @@ fn escalation_descriptors_match_python_listing() -> Result<()> {
     let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool("postgresql://test@127.0.0.1:1/test")?,
         MACHINE.parse()?,
+        None,
+        None,
     ))?;
     let listing = recorded_listing(TASKS);
     for name in ["escalate_task", "de_escalate_task"] {
@@ -2162,6 +2196,8 @@ fn escalation_tools_replay_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
+                None,
             ))?;
             call(
                 &registry,
@@ -2223,6 +2259,8 @@ fn escalate_task_overrides_another_sessions_claim_only_with_authority() -> Resul
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let escalate = |caller: &'static str, task: &'static str, reason: &'static str| {
             registry.call(
@@ -2313,6 +2351,8 @@ fn de_escalate_task_admits_the_creator_and_delegator_and_keeps_the_claim() -> Re
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let de_escalate = |task: &'static str| {
             registry.call(
@@ -2398,6 +2438,8 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
         let sessionless = ToolContext {
             project_id: Some(LINK_PROJECT.to_owned()),
@@ -2527,6 +2569,8 @@ fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed()
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
+            None,
         ))?;
 
         // The gate holds both task rows until both transitions wait on a lock, then lets them
@@ -2596,4 +2640,878 @@ fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed()
         }
         Ok(())
     })
+}
+
+/// Records each published frame; the filter of a `task_progress` frame is the frame itself.
+#[derive(Default)]
+struct ProgressPublisher {
+    frames: std::sync::Mutex<Vec<Value>>,
+}
+
+impl gobby_core::family::FramePublisher for ProgressPublisher {
+    fn publish_frames(
+        &self,
+        filter: &Value,
+        frames: Vec<String>,
+    ) -> std::result::Result<(), gobby_core::family::PublishRefused> {
+        assert_eq!(
+            frames,
+            [filter.to_string()],
+            "one frame, equal to its filter"
+        );
+        self.frames.lock().unwrap().push(filter.clone());
+        Ok(())
+    }
+}
+
+const PROGRESS_TASK: &str = "d5000000-0000-4000-8000-000000000006";
+
+/// `escalated_at` as Python's `datetime.isoformat()` renders it in UTC.
+async fn escalated_at_isoformat(client: &Client, task: &str) -> Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT to_char(escalated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')
+                 || CASE WHEN date_part('microseconds', escalated_at)::bigint % 1000000 = 0
+                         THEN '' ELSE to_char(escalated_at AT TIME ZONE 'UTC', '.US') END
+                 || '+00:00'
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .get(0))
+}
+
+/// `notify_parent_on_task_state_change` (`tasks/_notifications.py:17-75`): an applied
+/// escalation or de-escalation tells the parent session of the task's newest live agent run,
+/// once the transition commits. A refusal, a claim release on an already escalated task and
+/// a task with no live run send nothing.
+#[test]
+fn escalation_tools_send_python_task_progress_to_the_live_runs_parent() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        // #3, unclaimed, with only a finished run.
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'progress fixture', 3)",
+                &[&PROGRESS_TASK, &LINK_PROJECT],
+            )
+            .await?;
+        let mut runs = Vec::new();
+        for (task, parent, status, age) in [
+            (LINK_TASK, LINK_OWNER, "running", "2 hours"),
+            (LINK_TASK, LINK_CALLER, "pending", "1 hour"),
+            (LINK_TASK, LINK_OWNER, "completed", "1 minute"),
+            (LINK_OTHER_TASK, LINK_CALLER, "running", "1 hour"),
+            (PROGRESS_TASK, LINK_CALLER, "completed", "1 hour"),
+        ] {
+            let run: String = client
+                .query_one(
+                    "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status,
+                                             prompt, task_id, created_at)
+                     VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'codex', $3,
+                             'fixture', $4::text::uuid, now() - $5::text::interval)
+                     RETURNING id::text",
+                    &[&MACHINE, &parent, &status, &task, &age],
+                )
+                .await?
+                .get(0);
+            runs.push(run);
+        }
+        let live_run = &runs[1];
+        let publisher = Arc::new(ProgressPublisher::default());
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+            Some(publisher.clone()),
+            None,
+        ))?;
+        let call = |tool: &'static str, caller: &'static str, task: &'static str| {
+            registry.call(
+                TASKS,
+                tool,
+                session_context(caller, LINK_PROJECT),
+                json!({"task_id": task, "reason": "progress"}),
+            )
+        };
+        let published = || publisher.frames.lock().unwrap().clone();
+
+        // A refused escalation sends nothing.
+        assert_eq!(
+            call("escalate_task", LINK_CALLER, "#1").await?,
+            claim_conflict("escalate_task", "#1", LINK_OWNER)
+        );
+        assert_eq!(published(), [] as [Value; 0]);
+
+        // The owner's escalation reaches the parent of the newest pending or running run.
+        assert_eq!(call("escalate_task", LINK_OWNER, "#1").await?, json!({}));
+        let frames = published();
+        assert_eq!(frames.len(), 1, "escalate published no task_progress");
+        let escalated_at = escalated_at_isoformat(&client, LINK_TASK).await?;
+        let mut escalated = frames[0].clone();
+        let timestamp = escalated["timestamp"].take();
+        assert!(
+            timestamp
+                .as_str()
+                .is_some_and(|stamp| stamp.ends_with("+00:00")),
+            "timestamp is not isoformat UTC: {timestamp}"
+        );
+        assert_eq!(
+            escalated,
+            json!({
+                "type": "task_event",
+                "event": "task_progress",
+                "task_id": LINK_TASK,
+                "timestamp": null,
+                "state": "escalated",
+                "ref": "#1",
+                "parent_session_id": LINK_CALLER,
+                "run_id": live_run,
+                "event_id": format!("task-escalated:{LINK_TASK}:{escalated_at}"),
+            })
+        );
+
+        // Already escalated: a second escalation is refused, and the owner escalating its
+        // escalated claim only releases the claim. Neither sends progress.
+        assert_eq!(
+            call("escalate_task", LINK_OWNER, "#1").await?["error_code"],
+            "TASK_INVALID_STATUS"
+        );
+        mark_escalated(&client, LINK_OTHER_TASK, "first").await?;
+        assert_eq!(call("escalate_task", LINK_OWNER, "#2").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_OTHER_TASK).await?, None);
+        // A task whose runs have all finished has no parent to tell.
+        assert_eq!(call("escalate_task", LINK_CALLER, "#3").await?, json!({}));
+        assert_eq!(published().len(), 1);
+
+        // De-escalation sends the projected state, with no event_id.
+        assert_eq!(
+            call("de_escalate_task", LINK_CALLER, "#1").await?,
+            json!({})
+        );
+        let frames = published();
+        assert_eq!(frames.len(), 2, "de-escalate published no task_progress");
+        let mut resumed = frames[1].clone();
+        resumed["timestamp"].take();
+        assert_eq!(
+            resumed,
+            json!({
+                "type": "task_event",
+                "event": "task_progress",
+                "task_id": LINK_TASK,
+                "timestamp": null,
+                "state": "open",
+                "ref": "#1",
+                "parent_session_id": LINK_CALLER,
+                "run_id": live_run,
+            })
+        );
+
+        // The frame keys are those of Python's recorded close notice.
+        let recorded = parsed(contract!("tasks_mcp_authority_lineage_close"))["side_effects"]
+            .as_array()
+            .and_then(|effects| {
+                effects
+                    .iter()
+                    .find(|effect| effect["channel"] == "ws_publish")
+            })
+            .map(|effect| effect["recorded"][0].clone())
+            .expect("recorded task_progress");
+        assert_eq!(recorded["event"], "task_progress");
+        let keys = |frame: &Value| {
+            let mut keys: Vec<String> = frame.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&frames[1]), keys(&recorded));
+        let mut with_event_id = keys(&recorded);
+        with_event_id.push("event_id".into());
+        with_event_id.sort();
+        assert_eq!(keys(&frames[0]), with_event_id);
+        Ok(())
+    })
+}
+
+/// The verified caller of the claim-transfer cases: the recorder's seeded coordinator or
+/// bystander, an unspawned root session of the case project on this machine.
+const TRANSFER_CALLER: &str = "d7000000-0000-4000-8000-000000000001";
+const TRANSFER_DEFINITION: &str = "claim-transfer-fixture";
+/// The dirty attributed file the scripted probe reports; the recordings mask it as `@mask@`.
+const DIRTY_PATH: &str = "/synthetic-root/synthetic/held.txt";
+
+/// A holder-checkout probe that answers one scripted state and counts its calls.
+struct ScriptedProbe {
+    state: CheckoutState,
+    calls: AtomicUsize,
+}
+
+impl ScriptedProbe {
+    fn new(state: CheckoutState) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn dirty() -> Arc<Self> {
+        Self::new(CheckoutState::Dirty(vec![DIRTY_PATH.to_owned()]))
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl CheckoutProbe for ScriptedProbe {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { self.state.clone() })
+    }
+}
+
+fn transfer_definition(name: &str, capabilities: &[&str], scope: Option<Value>) -> Value {
+    let mut definition = json!({
+        "name": name,
+        "capabilities": capabilities,
+        "prompts": {"agent": "claim transfer fixture"},
+        "workflows": {"rule_selectors": {}},
+    });
+    if let Some(scope) = scope {
+        definition["task_claim_scope"] = scope;
+    }
+    definition
+}
+
+/// Give `session` the definition as its stored role, enabled in `project`.
+async fn grant_definition(
+    client: &Client,
+    session: &str,
+    project: &str,
+    definition: &Value,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+            &[&session, &json!({"_agent_type": definition["name"]})],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, $3, true)",
+            &[
+                &project,
+                &definition["name"].as_str().expect("definition name"),
+                definition,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Seed the case project and the recorder's caller session (`<case>/<role>`, seq 1, this
+/// machine) with `definition` as its stored role, then the case's own seed, whose sessions
+/// take the caller's machine.
+async fn seed_transfer(client: &Client, case: &Case, role: &str, definition: &Value) -> Result<()> {
+    seed_machine(client).await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&case.project, &case.name],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, 'active', 1)",
+            &[
+                &TRANSFER_CALLER,
+                &format!("{}/{role}", case.name),
+                &MACHINE,
+                &case.project,
+            ],
+        )
+        .await?;
+    grant_definition(client, TRANSFER_CALLER, case.project, definition).await?;
+    client.batch_execute(case.sql).await?;
+    Ok(())
+}
+
+fn coordinator() -> Value {
+    transfer_definition(TRANSFER_DEFINITION, &["manage_task_claims"], None)
+}
+
+/// The claim candidate with `probe` and a recording publisher. Python publishes no task event
+/// for either tool: every recorded case's `ws_publish` side effect is empty.
+fn transfer_registry(
+    url: &str,
+    probe: Option<Arc<dyn CheckoutProbe>>,
+) -> Result<(ToolRegistry, Arc<ProgressPublisher>)> {
+    let publisher = Arc::new(ProgressPublisher::default());
+    let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool(url)?,
+        MACHINE.parse()?,
+        Some(publisher.clone()),
+        probe,
+    ))?;
+    Ok((registry, publisher))
+}
+
+fn published(publisher: &ProgressPublisher) -> Vec<Value> {
+    publisher.frames.lock().unwrap().clone()
+}
+
+/// A task's owner and state bucket.
+async fn task_holding(client: &Client, task: &str) -> Result<(Option<String>, String)> {
+    let row = client
+        .query_one(
+            "SELECT claimed_by_session_id::text, state_bucket::text FROM tasks
+             WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// A task's lifecycle events as (from, to, reason, actor), sorted.
+async fn lifecycle_events(
+    client: &Client,
+    task: &str,
+) -> Result<Vec<(Option<String>, String, String, Option<String>)>> {
+    let mut events: Vec<_> = client
+        .query(
+            "SELECT from_state, to_state, reason, by_actor::text FROM task_lifecycle_events
+             WHERE task_id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    events.sort();
+    Ok(events)
+}
+
+fn event(
+    from: Option<&str>,
+    to: &str,
+    reason: &str,
+    actor: &str,
+) -> (Option<String>, String, String, Option<String>) {
+    (
+        from.map(str::to_owned),
+        to.to_owned(),
+        reason.to_owned(),
+        Some(actor.to_owned()),
+    )
+}
+
+/// Call the recorded invocation of `case` as `caller` and return the REST-shaped answer.
+async fn call_transfer(registry: &ToolRegistry, case: &Case, caller: &str) -> Result<Value> {
+    let recorded = parsed(case.json);
+    let invocation = &recorded["invocation"];
+    let output = registry
+        .call(
+            TASKS,
+            invocation["tool"].as_str().expect("tool"),
+            session_context(caller, case.project),
+            invocation["arguments"].clone(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", case.name))?;
+    Ok(rest_payload(output))
+}
+
+/// Compare an answer with the expected one, then its text, whose key order an agent reads.
+fn assert_answer(answer: &Value, expected: &Value, name: &str) {
+    assert_eq!(answer, expected, "{name}");
+    assert_eq!(answer.to_string(), expected.to_string(), "{name}");
+}
+
+/// The recorded answer of `case` with the recorder's masks filled in: the caller's id and the
+/// probe's dirty path.
+fn recorded_transfer_answer(case: &Case) -> Value {
+    let text = parsed(case.json)["response"]
+        .to_string()
+        .replace("@uuid:1@", TRANSFER_CALLER)
+        .replace("@mask@", DIRTY_PATH);
+    serde_json::from_str(&text).expect("recorded answer")
+}
+
+const RELEASE_TASK: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5db1";
+const RELEASE_HOLDER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5f02";
+const HAND_OFF_TASK: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc311";
+const HAND_OFF_HOLDER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f1";
+const HAND_OFF_RECIPIENT: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc3f2";
+
+fn release_ok() -> Case {
+    seeded!(
+        "tasks_mcp_release_task_claim_ok",
+        "a91f2024-4be9-5971-ac96-2cbcd40ba8bf"
+    )
+}
+
+fn hand_off_ok() -> Case {
+    seeded!(
+        "tasks_mcp_hand_off_task_claim_ok",
+        "731899c6-c82e-59a8-8d36-dc90ecca1274"
+    )
+}
+
+#[test]
+fn claim_transfer_descriptors_match_python_listing() -> Result<()> {
+    let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool("postgresql://test@127.0.0.1:1/test")?,
+        MACHINE.parse()?,
+        None,
+        None,
+    ))?;
+    let listing = recorded_listing(TASKS);
+    for name in ["release_task_claim", "hand_off_task_claim"] {
+        let registered = registry.tool(TASKS, name).expect(name);
+        let schema = recorded_schema(name);
+        let listed = listing
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("listed in the recording");
+        assert_eq!(registered.description(), schema["description"], "{name}");
+        assert_eq!(registered.input_schema(), &schema["inputSchema"], "{name}");
+        assert_eq!(
+            registered.brief().map(Value::from),
+            Some(listed["brief"].clone()),
+            "{name}"
+        );
+        assert!(!registered.read_only(), "{name}");
+    }
+    Ok(())
+}
+
+/// One recorded claim-transfer case: the caller's role, the probe's answer, how often the
+/// probe must be asked, and the task, whose row a refused case leaves as it was.
+struct TransferCase {
+    case: Case,
+    role: &'static str,
+    state: CheckoutState,
+    probed: usize,
+    task: &'static str,
+}
+
+/// Python checks the named holder, the caller's authority and the recipient before it
+/// inspects the holder's checkout (`_claim_release.py:116-150`, `:244-273`), so a refused
+/// case never asks the probe.
+#[test]
+fn claim_transfer_tools_replay_pythons_recorded_cases() -> Result<()> {
+    let dirty = || CheckoutState::Dirty(vec![DIRTY_PATH.to_owned()]);
+    let cases = [
+        TransferCase {
+            case: release_ok(),
+            role: "coordinator",
+            state: CheckoutState::Clean,
+            probed: 1,
+            task: RELEASE_TASK,
+        },
+        TransferCase {
+            case: seeded!(
+                "tasks_mcp_release_task_claim_coordinator_required",
+                "de1ef83d-cfb3-5d9f-a7f2-98dd0b5e9078"
+            ),
+            role: "bystander",
+            state: dirty(),
+            probed: 0,
+            task: "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5dc1",
+        },
+        TransferCase {
+            case: seeded!(
+                "tasks_mcp_release_task_claim_task_has_uncommitted_changes",
+                "e3c8879a-27d3-56f5-9486-0defbcbc97c5"
+            ),
+            role: "coordinator",
+            state: dirty(),
+            probed: 1,
+            task: "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3ba011",
+        },
+        TransferCase {
+            case: hand_off_ok(),
+            role: "coordinator",
+            state: CheckoutState::Clean,
+            probed: 1,
+            task: HAND_OFF_TASK,
+        },
+        TransferCase {
+            case: seeded!(
+                "tasks_mcp_hand_off_task_claim_transfer_refusal",
+                "f61d1d24-171b-5561-b6dc-ddfbd5f7e63d"
+            ),
+            role: "coordinator",
+            state: dirty(),
+            probed: 0,
+            task: "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bc511",
+        },
+    ];
+    for expected in cases {
+        let name = expected.case.name;
+        let definition = if expected.role == "bystander" {
+            transfer_definition(TRANSFER_DEFINITION, &[], None)
+        } else {
+            coordinator()
+        };
+        with_database_url(async |url, client| {
+            seed_transfer(&client, &expected.case, expected.role, &definition).await?;
+            let before = task_holding(&client, expected.task).await?;
+            let probe = ScriptedProbe::new(expected.state.clone());
+            let (registry, publisher) = transfer_registry(&url, Some(probe.clone()))?;
+            let answer = call_transfer(&registry, &expected.case, TRANSFER_CALLER).await?;
+            assert_answer(&answer, &recorded_transfer_answer(&expected.case), name);
+            assert_eq!(probe.calls(), expected.probed, "{name}");
+            assert_eq!(published(&publisher), Vec::<Value>::new(), "{name}");
+            // The recorded db_delta: the task row, the session links and the lifecycle events.
+            let (holding, links, events) = match name {
+                "tasks_mcp_release_task_claim_ok" => (
+                    (None, "open".to_owned()),
+                    vec![],
+                    vec![event(
+                        Some("claim:held"),
+                        "claim:released",
+                        &format!(
+                            "Released claim held by {RELEASE_HOLDER}: Synthetic stalled holder"
+                        ),
+                        TRANSFER_CALLER,
+                    )],
+                ),
+                // The recipient's claim arrived by hand-off (`record_claim_origin`,
+                // storage/session_tasks.py:63-87), then was recorded as its first claim.
+                "tasks_mcp_hand_off_task_claim_ok" => (
+                    (Some(HAND_OFF_RECIPIENT.to_owned()), before.1.clone()),
+                    vec![
+                        link(HAND_OFF_TASK, HAND_OFF_RECIPIENT, "claim_handed"),
+                        link(HAND_OFF_TASK, HAND_OFF_RECIPIENT, "claimed"),
+                    ],
+                    vec![
+                        event(
+                            None,
+                            "claim:started",
+                            "First task claim",
+                            HAND_OFF_RECIPIENT,
+                        ),
+                        event(
+                            Some("claim:held"),
+                            "claim:handed_off",
+                            &format!(
+                                "Handed claim from {HAND_OFF_HOLDER} to {HAND_OFF_RECIPIENT}: \
+                                 Synthetic hand-off to the recipient"
+                            ),
+                            TRANSFER_CALLER,
+                        ),
+                    ],
+                ),
+                _ => (before.clone(), vec![], vec![]),
+            };
+            assert_eq!(
+                task_holding(&client, expected.task).await?,
+                holding,
+                "{name}"
+            );
+            let mut linked = session_task_links(&client).await?;
+            linked.sort();
+            assert_eq!(linked, links, "{name}");
+            assert_eq!(
+                lifecycle_events(&client, expected.task).await?,
+                events,
+                "{name}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn release_refuses_a_stale_holder_before_inspecting_its_checkout() -> Result<()> {
+    let case = release_ok();
+    with_database_url(async |url, client| {
+        seed_transfer(&client, &case, "coordinator", &coordinator()).await?;
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1::text::uuid",
+                &[&RELEASE_TASK],
+            )
+            .await?;
+        let probe = ScriptedProbe::dirty();
+        let (registry, publisher) = transfer_registry(&url, Some(probe.clone()))?;
+        let answer = call_transfer(&registry, &case, TRANSFER_CALLER).await?;
+        assert_answer(
+            &answer,
+            &json!({
+                "error": "The named holder no longer owns this open task",
+                "error_code": "task_claim_conflict",
+                "success": false,
+            }),
+            case.name,
+        );
+        assert_eq!(probe.calls(), 0);
+        assert_eq!(published(&publisher), Vec::<Value>::new());
+        assert_eq!(task_owner(&client, RELEASE_TASK).await?, None);
+        assert_eq!(lifecycle_events(&client, RELEASE_TASK).await?, vec![]);
+        Ok(())
+    })
+}
+
+/// A holder whose definition declares `release_own_claim` releases its own claim when the
+/// task is inside its claim scope, and is refused outside it (`_may_release_own_claim`,
+/// `_claim_release.py:38-52`).
+#[test]
+fn a_holder_releases_its_own_claim_within_its_claim_scope() -> Result<()> {
+    for (task_type, admitted) in [("task", true), ("bug", false)] {
+        let case = release_ok();
+        with_database_url(async |url, client| {
+            // The recorded seed puts the holder on the `<case>/coordinator` session's machine;
+            // here that caller holds no claim capability.
+            seed_transfer(
+                &client,
+                &case,
+                "coordinator",
+                &transfer_definition(TRANSFER_DEFINITION, &[], None),
+            )
+            .await?;
+            grant_definition(
+                &client,
+                RELEASE_HOLDER,
+                case.project,
+                &transfer_definition(
+                    "claim-release-own-fixture",
+                    &["release_own_claim"],
+                    Some(json!({"task_types": [task_type]})),
+                ),
+            )
+            .await?;
+            let probe = ScriptedProbe::new(CheckoutState::Clean);
+            let (registry, publisher) = transfer_registry(&url, Some(probe.clone()))?;
+            let answer = call_transfer(&registry, &case, RELEASE_HOLDER).await?;
+            let (expected, probed, owner, events) = if admitted {
+                (
+                    json!({"success": true, "result": {
+                        "task_id": RELEASE_TASK,
+                        "released_from_session_id": RELEASE_HOLDER,
+                        "released_by_session_id": RELEASE_HOLDER,
+                        "reason": "Synthetic stalled holder",
+                        "event_id": 906001,
+                    }}),
+                    1,
+                    None,
+                    vec![event(
+                        Some("claim:held"),
+                        "claim:released",
+                        &format!(
+                            "Released claim held by {RELEASE_HOLDER}: Synthetic stalled holder"
+                        ),
+                        RELEASE_HOLDER,
+                    )],
+                )
+            } else {
+                (
+                    json!({
+                        "error": "Caller lacks authority to release this claim",
+                        "error_code": "coordinator_required",
+                        "success": false,
+                    }),
+                    0,
+                    Some(RELEASE_HOLDER),
+                    vec![],
+                )
+            };
+            assert_answer(&answer, &expected, task_type);
+            assert_eq!(probe.calls(), probed, "{task_type}");
+            assert_eq!(published(&publisher), Vec::<Value>::new(), "{task_type}");
+            assert_eq!(
+                task_owner(&client, RELEASE_TASK).await?.as_deref(),
+                owner,
+                "{task_type}"
+            );
+            assert_eq!(
+                lifecycle_events(&client, RELEASE_TASK).await?,
+                events,
+                "{task_type}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// With no checkout probe bound, a transfer cannot inspect the holder's checkout, so it fails
+/// closed with the answer Python gives an unresolvable root (`_uncommitted_refusal`,
+/// `_claim_release.py:70-71`); approved for the dormant chunk until the Git-backed probe lands.
+#[test]
+fn claim_transfer_without_a_probe_refuses_an_unresolved_checkout() -> Result<()> {
+    for (case, task, holder) in [
+        (release_ok(), RELEASE_TASK, RELEASE_HOLDER),
+        (hand_off_ok(), HAND_OFF_TASK, HAND_OFF_HOLDER),
+    ] {
+        with_database_url(async |url, client| {
+            seed_transfer(&client, &case, "coordinator", &coordinator()).await?;
+            let (registry, publisher) = transfer_registry(&url, None)?;
+            let answer = call_transfer(&registry, &case, TRANSFER_CALLER).await?;
+            assert_answer(
+                &answer,
+                &json!({
+                    "error": "Holder checkout is unresolved",
+                    "error_code": "checkout_unresolved",
+                    "success": false,
+                }),
+                case.name,
+            );
+            assert_eq!(
+                task_owner(&client, task).await?.as_deref(),
+                Some(holder),
+                "{}",
+                case.name
+            );
+            assert_eq!(published(&publisher), Vec::<Value>::new(), "{}", case.name);
+            assert_eq!(
+                lifecycle_events(&client, task).await?,
+                vec![],
+                "{}",
+                case.name
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A clean-checkout probe that commits `sql` while it is asked, after the transfer's unlocked
+/// authority check has passed and before its locked write.
+struct MutatingProbe {
+    pool: Arc<Pool>,
+    sql: String,
+    calls: AtomicUsize,
+}
+
+impl MutatingProbe {
+    fn new(url: &str, sql: String) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            pool: pool(url)?,
+            sql,
+            calls: AtomicUsize::new(0),
+        }))
+    }
+}
+
+impl CheckoutProbe for MutatingProbe {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let client = self.pool.get().await.expect("probe checkout");
+            client
+                .batch_execute(&self.sql)
+                .await
+                .expect("the probe's concurrent change");
+            CheckoutState::Clean
+        })
+    }
+}
+
+/// The release-ok and hand-off-ok seeds, each task and its holder.
+fn transfer_ok_cases() -> [(Case, &'static str, &'static str); 2] {
+    [
+        (release_ok(), RELEASE_TASK, RELEASE_HOLDER),
+        (hand_off_ok(), HAND_OFF_TASK, HAND_OFF_HOLDER),
+    ]
+}
+
+/// Run the release-ok and hand-off-ok seeds with a probe that commits `change(case)` mid-
+/// transfer. Each outcome is the answer (as JSON and as text), the probe's call count, the
+/// task's owner, the frames published and the lifecycle events written.
+fn locked_recheck_outcomes(change: impl Fn(&Case) -> String) -> Result<Vec<Value>> {
+    let mut outcomes = Vec::new();
+    for (case, task, _) in transfer_ok_cases() {
+        let sql = change(&case);
+        with_database_url(async |url, client| {
+            seed_transfer(&client, &case, "coordinator", &coordinator()).await?;
+            let probe = MutatingProbe::new(&url, sql)?;
+            let (registry, publisher) = transfer_registry(&url, Some(probe.clone()))?;
+            let answer = call_transfer(&registry, &case, TRANSFER_CALLER).await?;
+            outcomes.push(json!({
+                "case": case.name,
+                "text": answer.to_string(),
+                "answer": answer,
+                "probed": probe.calls.load(Ordering::SeqCst),
+                "owner": task_owner(&client, task).await?,
+                "frames": published(&publisher),
+                "events": lifecycle_events(&client, task).await?.len(),
+            }));
+            Ok(())
+        })?;
+    }
+    Ok(outcomes)
+}
+
+/// The outcomes of a transfer refused under the lock with `answers` (release, then hand-off):
+/// probed once, the holder still owns the task, no frame and no lifecycle event.
+fn refused_unmoved(answers: [Value; 2]) -> Vec<Value> {
+    transfer_ok_cases()
+        .into_iter()
+        .zip(answers)
+        .map(|((case, _, holder), answer)| {
+            json!({
+                "case": case.name,
+                "text": answer.to_string(),
+                "answer": answer,
+                "probed": 1,
+                "owner": holder,
+                "frames": [],
+                "events": 0,
+            })
+        })
+        .collect()
+}
+
+/// The caller's authority is read again inside the locked write, so a definition disabled
+/// after the unlocked check refuses the transfer and moves nothing, as Python's locked recheck
+/// refuses it (`_claim_release.py:142-149`, `:255-266`). The hand-off answer is native's
+/// documented wording.
+#[test]
+fn claim_transfer_rechecks_the_callers_definition_under_the_lock() -> Result<()> {
+    let outcomes = locked_recheck_outcomes(|_| {
+        format!("UPDATE agent_definitions SET enabled = false WHERE name = '{TRANSFER_DEFINITION}'")
+    })?;
+    let refused = |error: &str| json!({"error": error, "error_code": "claim_authority_required", "success": false});
+    assert_eq!(
+        outcomes,
+        refused_unmoved([
+            refused("Caller lacks authority to release this claim"),
+            refused("Caller lacks authority to hand off this task's claim"),
+        ])
+    );
+    Ok(())
+}
+
+/// A transfer stays bound to the project it was admitted in: when the caller, the other
+/// parties and the task all move to another project before the lock, the locked task row is
+/// outside the admitted project and is not found, as Python's locked row check answers
+/// (`_claim_release.py:138-139`, `:251-252`). The admitted project's definition is never
+/// applied to the moved caller.
+#[test]
+fn claim_transfer_stays_bound_to_the_admitted_project() -> Result<()> {
+    const MOVED: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b0e00";
+    let outcomes = locked_recheck_outcomes(|case| {
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{MOVED}', 'claim-transfer-moved');
+             UPDATE sessions SET project_id = '{MOVED}' WHERE project_id = '{project}';
+             UPDATE tasks SET project_id = '{MOVED}' WHERE project_id = '{project}';",
+            project = case.project,
+        )
+    })?;
+    let not_found =
+        json!({"error": "Task not found", "error_code": "task_not_found", "success": false});
+    assert_eq!(outcomes, refused_unmoved([not_found.clone(), not_found]));
+    Ok(())
 }

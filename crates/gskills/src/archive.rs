@@ -1,6 +1,9 @@
-//! Dormant ZIP snapshot reader for Skills acquisition.
+//! Dormant archive readers for Skills acquisition.
 
 mod codec;
+mod topic_tar;
+
+pub use topic_tar::read_topic_tar;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};

@@ -1,9 +1,11 @@
 //! Dormant release and hand-off of a held task claim by an acting session
 //! (src/gobby/mcp_proxy/tools/tasks/_claim_release.py). No route reaches this module yet.
 //!
-//! The acting session's declared facts arrive as [`ActingAuthority`]: whether its installed
-//! definition holds each claim capability, and its declared task scope. Every session, task
-//! and run fact is read from the database inside the mutation. The holder's checkout state
+//! The acting session's facts are whether its installed definition holds each claim
+//! capability, and its declared task scope. They arrive declared as [`ActingAuthority`], or
+//! are read from the installed definition, fenced, inside each transaction that checks them
+//! (`Authority`). Every session, task and run fact is read from the database inside the
+//! mutation. The holder's checkout state
 //! comes from an injected [`CheckoutProbe`]; with none bound, every transfer refuses.
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
@@ -14,11 +16,13 @@
 //! keeps them, and the shared body refuses it as an ordinary claim would.
 //!
 //! The final authorization is one point in time inside the write transaction. Its locks
-//! come in this order: the recipient's claim lock (hand-off), the task row, the
-//! session-variable transfer lock, and the participants' session rows FOR SHARE in id order.
-//! Then the acting session's newest active run is read and the effect follows. The task and
-//! the participants' identity stay locked through commit, so a revocation committed while
-//! the transfer waits refuses it. A run inserted, rebound or ended after that read orders
+//! come in this order: the claim-authority transition lock (`ClaimedTransition`), the
+//! recipient's claim lock (hand-off), the task row, the session-variable transfer lock, and
+//! the participants' session rows FOR SHARE in id order. Then an installed grant is read
+//! fenced (its role row or table and definition held SHARE, NOWAIT), the acting session's
+//! newest active run is read, and the effect follows. The task, the participants' identity
+//! and an installed grant stay locked through commit, so a revocation committed while the
+//! transfer waits refuses it, and one in flight denies the grant. A run inserted, rebound or ended after that read orders
 //! after the transfer. Whole-operation serializability is not claimed. Python
 //! (`_claim_release.py`) reads these facts unlocked before its transfer lock and stays
 //! exposed. Recipient status is not checked (Python parity), so a recipient that expires
@@ -35,11 +39,13 @@ use std::collections::BTreeSet;
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableTransfer;
+use gobby_templates::read_enabled_agent_definition_fenced;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::claims::{
-    AgentTaskClaimMutation, Claim, ClaimMode, ClaimPath, claim_locked, release_locked,
+    AgentTaskClaimMutation, Claim, ClaimMode, ClaimPath, ClaimedTransition, claim_locked,
+    release_locked, session_role,
 };
 use super::{WriteError, column, task_json};
 
@@ -65,6 +71,125 @@ pub struct ActingAuthority<'a> {
     /// The definition holds the capability to release the session's own claim.
     pub release_own_claim: bool,
     pub scope: &'a ClaimScope,
+}
+
+/// Where a transfer's acting facts come from: declared by this module's caller, or read from
+/// the acting session's enabled installed definition in its project, as Python's
+/// `session_agent_definition` (workflows/agent_resolver.py:22-45) reads it for any session,
+/// inside each transaction that checks them, after that transaction's row locks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Authority<'a> {
+    Declared(ActingAuthority<'a>),
+    Installed {
+        session_id: &'a str,
+        local_machine_id: &'a str,
+        project: Uuid,
+    },
+}
+
+/// One transaction's reading of an [`Authority`].
+struct Grant<'a> {
+    session_id: &'a str,
+    local_machine_id: &'a str,
+    manage_task_claims: bool,
+    release_own_claim: bool,
+    scope: ClaimScope,
+}
+
+impl<'a> Authority<'a> {
+    /// The project an installed authority was admitted in.
+    fn admitted(&self) -> Option<Uuid> {
+        match self {
+            Self::Declared(_) => None,
+            Self::Installed { project, .. } => Some(*project),
+        }
+    }
+
+    fn session_id(&self) -> &'a str {
+        match self {
+            Self::Declared(acting) => acting.session_id,
+            Self::Installed { session_id, .. } => session_id,
+        }
+    }
+
+    /// The role and definition are read fenced, so a revocation in flight answers Busy and the
+    /// grant stays held until the transaction ends. Every failure grants nothing; a failed read
+    /// leaves the transaction failed, and every check of an empty grant refuses before another
+    /// statement runs. An installed grant belongs to the admitted project only while the
+    /// caller's current session row, as this transaction read it, is still in that project; a
+    /// caller moved elsewhere is granted nothing.
+    async fn grant(&self, tx: &Transaction<'_>, caller: &Seat) -> Grant<'a> {
+        let (session_id, local_machine_id, project) = match *self {
+            Self::Declared(acting) => {
+                return Grant {
+                    session_id: acting.session_id,
+                    local_machine_id: acting.local_machine_id,
+                    manage_task_claims: acting.manage_task_claims,
+                    release_own_claim: acting.release_own_claim,
+                    scope: acting.scope.clone(),
+                };
+            }
+            Self::Installed {
+                session_id,
+                local_machine_id,
+                project,
+            } => (session_id, local_machine_id, project),
+        };
+        let mut grant = Grant {
+            session_id,
+            local_machine_id,
+            manage_task_claims: false,
+            release_own_claim: false,
+            scope: ClaimScope::default(),
+        };
+        if caller.project.as_deref() != Some(project.to_string().as_str()) {
+            return grant;
+        }
+        let Ok(Some(role)) = session_role(tx, caller.id).await else {
+            return grant;
+        };
+        let Ok(Some(definition)) =
+            read_enabled_agent_definition_fenced(tx, &role, Some(project)).await
+        else {
+            return grant;
+        };
+        let body = &definition.body;
+        grant.manage_task_claims = body.holds("manage_task_claims");
+        grant.release_own_claim = body.holds("release_own_claim");
+        grant.scope = claim_scope(&body.normalized()["task_claim_scope"]);
+        grant
+    }
+}
+
+impl Grant<'_> {
+    fn acting(&self) -> ActingAuthority<'_> {
+        ActingAuthority {
+            session_id: self.session_id,
+            local_machine_id: self.local_machine_id,
+            manage_task_claims: self.manage_task_claims,
+            release_own_claim: self.release_own_claim,
+            scope: &self.scope,
+        }
+    }
+}
+
+/// The normalized `task_claim_scope` (`AgentTaskScope`).
+fn claim_scope(scope: &Value) -> ClaimScope {
+    let names = |key: &str| {
+        scope[key].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    };
+    ClaimScope {
+        task_types: names("task_types"),
+        categories: names("categories"),
+        own_claim_only: scope["own_claim_only"] == true,
+        assigned_only: scope["assigned_only"] == true,
+    }
 }
 
 /// The holder checkout's state for the task's attributed files.
@@ -214,23 +339,42 @@ pub async fn release_claim(
     release: &ClaimRelease<'_>,
     probe: Option<&dyn CheckoutProbe>,
 ) -> Result<Transferred, TransferError> {
+    release_claim_as(pool, Authority::Declared(*acting), release, probe).await
+}
+
+/// [`release_claim`] with the acting facts from `authority`.
+pub(crate) async fn release_claim_as(
+    pool: &Pool,
+    authority: Authority<'_>,
+    release: &ClaimRelease<'_>,
+    probe: Option<&dyn CheckoutProbe>,
+) -> Result<Transferred, TransferError> {
     let reason = required_reason(release.reason)?;
-    let caller_id = caller_id(acting)?;
+    let caller_id = caller_id(authority.session_id())?;
     let holder_id = Uuid::parse_str(release.holder).ok();
     let task_id = task_id(release.task_id)?;
     pool.transaction(None, async |tx| -> Result<(), TransferError> {
-        let parties = parties(tx, acting, caller_id, holder_id, task_id).await?;
+        let mut parties = parties(tx, caller_id, holder_id, task_id).await?;
+        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+        let acting = grant.acting();
         match &parties.holder {
-            Some(holder) if may_release(acting, &parties, holder) => Ok(()),
-            _ => Err(TransferRefusal::CoordinatorRequired.into()),
+            Some(holder) if may_release(&acting, &parties, holder) => {}
+            _ => return Err(TransferRefusal::CoordinatorRequired.into()),
         }
+        if stale(&parties.task, holder_id) {
+            return Err(TransferRefusal::StaleHolder.into());
+        }
+        Ok(())
     })
     .await?;
     inspect(probe, release.holder, release.task_id).await?;
-    pool.transaction(None, async |tx| {
-        let (parties, _) = locked_parties(tx, acting, caller_id, holder_id, None, task_id).await?;
+    pool.transaction(Some(&ClaimedTransition), async |tx| {
+        let (mut parties, _) =
+            locked_parties(tx, &authority, caller_id, holder_id, None, task_id).await?;
+        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+        let acting = grant.acting();
         let holder = match &parties.holder {
-            Some(holder) if may_release(acting, &parties, holder) => holder,
+            Some(holder) if may_release(&acting, &parties, holder) => holder,
             _ => return Err(TransferRefusal::ClaimAuthorityRequired.into()),
         };
         release_locked(tx, release.task_id, Some(holder.id)).await?;
@@ -257,14 +401,25 @@ pub async fn hand_off_claim(
     hand_off: &ClaimHandOff<'_>,
     probe: Option<&dyn CheckoutProbe>,
 ) -> Result<Transferred, TransferError> {
+    hand_off_claim_as(pool, Authority::Declared(*acting), hand_off, probe).await
+}
+
+/// [`hand_off_claim`] with the acting facts from `authority`.
+pub(crate) async fn hand_off_claim_as(
+    pool: &Pool,
+    authority: Authority<'_>,
+    hand_off: &ClaimHandOff<'_>,
+    probe: Option<&dyn CheckoutProbe>,
+) -> Result<Transferred, TransferError> {
     let reason = required_reason(hand_off.reason)?;
-    let caller_id = caller_id(acting)?;
+    let caller_id = caller_id(authority.session_id())?;
     let holder_id = Uuid::parse_str(hand_off.holder).ok();
     let recipient_id = Uuid::parse_str(hand_off.recipient).ok();
     let task_id = task_id(hand_off.task_id)?;
     pool.transaction(None, async |tx| -> Result<(), TransferError> {
-        let parties = parties(tx, acting, caller_id, holder_id, task_id).await?;
-        if !may_manage(acting, &parties) {
+        let mut parties = parties(tx, caller_id, holder_id, task_id).await?;
+        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+        if !may_manage(&grant.acting(), &parties) {
             return Err(TransferRefusal::ClaimAuthorityRequired.into());
         }
         let recipient = seat(tx, recipient_id).await?;
@@ -272,6 +427,12 @@ pub async fn hand_off_claim(
             (Some(holder), Some(recipient))
                 if holder.beside(&parties.caller) && recipient.beside(&parties.caller) =>
             {
+                if stale(&parties.task, holder_id) {
+                    return Err(TransferRefusal::StaleHolder.into());
+                }
+                if holder.id == recipient.id {
+                    return Err(TransferRefusal::SameSeat.into());
+                }
                 Ok(())
             }
             _ => Err(TransferRefusal::ParticipantScope.into()),
@@ -282,12 +443,15 @@ pub async fn hand_off_claim(
     let observed = edit_adoption::observe(pool, recipient_id, hand_off.task_id, probe).await?;
     let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
     let lock: &dyn LockTarget = &recipient_lock;
-    pool.transaction(Some(lock), async |tx| {
-        let (parties, recipient) =
-            locked_parties(tx, acting, caller_id, holder_id, recipient_id, task_id).await?;
+    pool.transaction(Some(&ClaimedTransition), async |tx| {
+        tx.acquire_lock(lock).await?;
+        let (mut parties, recipient) =
+            locked_parties(tx, &authority, caller_id, holder_id, recipient_id, task_id).await?;
+        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+        let acting = grant.acting();
         let (holder, recipient) = match (&parties.holder, &recipient) {
             (Some(holder), Some(recipient))
-                if recipient.beside(&parties.caller) && can_release(acting, &parties, holder) =>
+                if recipient.beside(&parties.caller) && can_release(&acting, &parties, holder) =>
             {
                 (holder, recipient)
             }
@@ -328,8 +492,21 @@ fn required_reason(reason: &str) -> Result<&str, TransferRefusal> {
     }
 }
 
-fn caller_id(acting: &ActingAuthority<'_>) -> Result<Uuid, TransferRefusal> {
-    Uuid::parse_str(acting.session_id).map_err(|_| TransferRefusal::SessionRequired)
+fn caller_id(session_id: &str) -> Result<Uuid, TransferRefusal> {
+    Uuid::parse_str(session_id).map_err(|_| TransferRefusal::SessionRequired)
+}
+
+/// Read `authority` after `parties`' row reads, then the acting session's newest active run
+/// when its scope is assigned-only.
+async fn granted<'a>(
+    tx: &Transaction<'_>,
+    authority: &Authority<'a>,
+    caller_id: Uuid,
+    parties: &mut Parties,
+) -> Result<Grant<'a>, WriteError> {
+    let grant = authority.grant(tx, &parties.caller).await;
+    parties.assigned = assigned_task(tx, &grant.acting(), caller_id).await?;
+    Ok(grant)
 }
 
 fn task_id(task_id: &str) -> Result<Uuid, TransferRefusal> {
@@ -354,9 +531,9 @@ async fn inspect(
 }
 
 /// Read the parties before any lock, refusing a missing caller or task.
+/// The assigned run is read with the grant ([`granted`]).
 async fn parties(
     tx: &Transaction<'_>,
-    acting: &ActingAuthority<'_>,
     caller_id: Uuid,
     holder_id: Option<Uuid>,
     task_id: Uuid,
@@ -368,24 +545,25 @@ async fn parties(
         .await?
         .ok_or(TransferRefusal::TaskNotFound)?;
     let holder = seat(tx, holder_id).await?;
-    let assigned = assigned_task(tx, acting, caller_id).await?;
     Ok(Parties {
         caller,
         holder,
         task,
-        assigned,
+        assigned: None,
     })
 }
 
 /// The final authorization's facts, read under the transfer's locks in order: the task row,
 /// the holder's and recipient's session-variable transfer lock, the participants' session
-/// rows FOR SHARE in id order, and last the acting session's newest active run. The task and
-/// every participant's identity stay locked through commit; the run is read at this point in
-/// time. A task outside the caller's project is not found, and a closed task or another
-/// owner is a stale holder. Returns the parties and the recipient's seat.
+/// rows FOR SHARE in id order; then [`granted`] reads the acting session's grant and last its
+/// newest active run. The task and every participant's identity stay locked through commit;
+/// the run is read at that point in time. A task outside the caller's project, or outside an
+/// installed authority's admitted project (`_claim_release.py:138`, `:251`), is not found, and
+/// a closed task or another owner is a stale holder. Returns the parties and the recipient's
+/// seat.
 async fn locked_parties(
     tx: &Transaction<'_>,
-    acting: &ActingAuthority<'_>,
+    authority: &Authority<'_>,
     caller_id: Uuid,
     holder_id: Option<Uuid>,
     recipient_id: Option<Uuid>,
@@ -408,24 +586,33 @@ async fn locked_parties(
     let pick =
         |id: Option<Uuid>| id.and_then(|id| seats.iter().find(|seat| seat.id == id).cloned());
     let caller = pick(Some(caller_id)).ok_or(TransferRefusal::ClaimAuthorityRequired)?;
-    if task.project != caller.project {
+    let admitted = authority.admitted().map(|project| project.to_string());
+    if task.project != caller.project
+        || admitted.is_some_and(|admitted| task.project.as_deref() != Some(admitted.as_str()))
+    {
         return Err(TransferRefusal::TaskNotFound.into());
     }
-    if task.closed || holder_id.is_none() || task.owner != holder_id {
+    if stale(&task, holder_id) {
         return Err(TransferRefusal::StaleHolder.into());
     }
     let holder = pick(holder_id);
     let recipient = pick(recipient_id);
-    let assigned = assigned_task(tx, acting, caller_id).await?;
     Ok((
         Parties {
             caller,
             holder,
             task,
-            assigned,
+            assigned: None,
         },
         recipient,
     ))
+}
+
+/// A closed task, or one the named holder no longer owns. Checked before the probe, as Python
+/// checks it before the dirty-file check (`_claim_release.py:140-141` before `:151`, `:252-253`
+/// before `:273`), and again under the task lock.
+fn stale(task: &TaskFacts, holder_id: Option<Uuid>) -> bool {
+    task.closed || holder_id.is_none() || task.owner != holder_id
 }
 
 /// The session rows of `ids`, held FOR SHARE (locked in id order) through commit.
