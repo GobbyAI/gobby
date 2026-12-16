@@ -21,6 +21,7 @@ mod ops;
 mod ops_write;
 mod scope;
 mod tools;
+mod update;
 mod write;
 
 pub(crate) use write::notify_parent;
@@ -280,6 +281,43 @@ impl ToolFamily for DeleteCandidate {
             TASKS_SERVER,
             TASKS_DESCRIPTION,
             delete::tools(
+                &self.pool,
+                self.current_machine,
+                Arc::clone(&self.evaluator),
+            ),
+        )
+    }
+}
+
+/// The dormant update candidate, separate from the production registry until activation,
+/// which lists no `update_task` yet. `evaluator` closes the parent an update moves a task out of.
+pub fn update_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksCrud,
+        family: Box::new(UpdateCandidate {
+            pool,
+            current_machine,
+            evaluator,
+        }),
+    }
+}
+
+struct UpdateCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+}
+
+impl ToolFamily for UpdateCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            update::tools(
                 &self.pool,
                 self.current_machine,
                 Arc::clone(&self.evaluator),
