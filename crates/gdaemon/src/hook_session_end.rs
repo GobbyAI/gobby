@@ -86,14 +86,28 @@ pub struct SessionEndScope {
 }
 
 /// Write SessionEnd status for the session bound by Ingress.
+/// The admitted caller supplies the trusted scope and classified disposition.
 pub async fn write_admitted_session_end_status(
-    _pool: &Pool,
-    _sink: StatusSink,
-    _bound: &BoundSession,
-    _scope: SessionEndScope,
-    _disposition: EndDisposition,
+    pool: &Pool,
+    sink: StatusSink,
+    bound: &BoundSession,
+    scope: SessionEndScope,
+    disposition: EndDisposition,
 ) -> anyhow::Result<EndStatusOutcome> {
-    Ok(EndStatusOutcome::NotFoundInScope)
+    let row = bound.row();
+    let machine_id = row
+        .machine_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if machine_id != Some(scope.machine_id) {
+        return Ok(EndStatusOutcome::NotFoundInScope);
+    }
+    let Ok(session_id) = Uuid::parse_str(&row.id) else {
+        return Ok(EndStatusOutcome::NotFoundInScope);
+    };
+    OwnerScopedSessionEndStatus::new(pool, sink)
+        .write(scope, session_id, disposition)
+        .await
 }
 
 /// Required SES-3B port for the live SessionEnd status branch.
