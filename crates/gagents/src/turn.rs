@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::attention::parse_turn_start;
 
+pub mod end_turn;
 mod queued_prompt;
 
 use queued_prompt::QueuedPromptDecision;

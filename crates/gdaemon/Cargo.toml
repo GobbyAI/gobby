@@ -48,6 +48,7 @@ gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-skills = { path = "../gskills" }
 gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
@@ -105,7 +106,6 @@ assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
-gobby-skills = { path = "../gskills" }
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
 [[test]]

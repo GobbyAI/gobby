@@ -12,6 +12,7 @@ description = "Workspace-private gdaemon Skills family"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false }
 fancy-regex = "=0.11.0"
 gobby-core = { path = "../gcore", features = ["child-process", "route-family", "search"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
