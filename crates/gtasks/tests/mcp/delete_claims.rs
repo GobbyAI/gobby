@@ -250,6 +250,49 @@ fn delete_task_cascade_releases_each_deleted_members_claims() -> Result<()> {
     })
 }
 
+/// A caller admitted by its `manage_task_claims` grant deletes another session's task. The grant
+/// read holds the caller's variable row, which the caller's own stale claim also makes a holder
+/// row: both holders are locked before that read, and both are released with the caller's role
+/// kept.
+#[test]
+fn delete_task_by_a_grant_holder_releases_every_holder() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        hold(
+            &client,
+            LINK_OWNER,
+            json!({LINK_TASK: "#1", LINK_OTHER_TASK: "#2"}),
+            LINK_TASK,
+        )
+        .await?;
+        client
+            .execute(
+                "UPDATE session_variables SET variables = variables
+                     || jsonb_build_object('claimed_tasks', jsonb_build_object($2::text, '#1'),
+                                           'active_task_id', $2::text, 'task_claimed', true)
+                 WHERE session_id = $1::text::uuid",
+                &[&LINK_CALLER, &LINK_TASK],
+            )
+            .await?;
+        let registry = delete_registry(&url, &Vacated::new(true))?;
+
+        assert_eq!(
+            delete_as(&registry, LINK_CALLER, json!({"task_id": "#1"})).await?,
+            json!({"ref": "#1", "deleted_task_id": LINK_TASK})
+        );
+        let owner = claim_state(ledger(&client, LINK_OWNER).await?.as_ref());
+        assert_eq!(owner["claimed_tasks"], json!({LINK_OTHER_TASK: "#2"}));
+        assert_eq!(owner["active_task_id"], Value::Null);
+        let caller = ledger(&client, LINK_CALLER).await?.unwrap_or_default();
+        assert_eq!(caller["claimed_tasks"], json!({}));
+        assert_eq!(caller["task_claimed"], json!(false));
+        assert_eq!(caller["active_task_id"], Value::Null);
+        assert_eq!(caller["_agent_type"], json!("claim-link-fixture"));
+        Ok(())
+    })
+}
+
 /// A delete refused for another session's claim, or for children without `cascade`, releases
 /// nothing.
 #[test]
