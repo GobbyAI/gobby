@@ -8,8 +8,11 @@
 //! Git-derived caller facts enter as Python's `facts=` argument does; their derivation is a
 //! separate surface. `task_land` vectors belong to landing and are not replayed here.
 //!
-//! Seed replay: the case project, the principal session (external id `<case>/<label>`, its
-//! recorded id and machine) with its `_agent_type`, the family's startup agent definitions
+//! Seed replay: the case project with its registered primary checkout (a temporary directory
+//! holding the `.gobby/project.json` marker Python's `_seed_project` writes,
+//! `tests/contracts/recorder_v3_seeds.py:363-396`; case SQL keys JSON by its `root_path`), the
+//! principal session when the case seeds one (external id `<case>/<label>`, its recorded id
+//! and machine) with its `_agent_type`, the family's startup agent definitions
 //! from `tests/contracts/v3/manifest.json`, the recorded rule rows, the case SQL, and each
 //! recorded attestation where the case recorded one through `record_attestation`. The closing
 //! task's `updated_at` is then set to its recorded value, which that tool call rewrote.
@@ -37,8 +40,7 @@ use support::with_database_url;
 
 const WRITE_APP: &str = "gobby-gdaemon-task-close-snapshot-test";
 const WRITE_TOKEN: &str = "task-close-snapshot-test";
-/// Used only where the recording has no session or machine.
-const FALLBACK_SESSION: &str = "60000000-0000-0000-0000-000000000001";
+/// Used only where the recording has no machine: a sessionless close.
 const FALLBACK_MACHINE: &str = "60000000-0000-0000-0000-000000000002";
 /// Facts `_evaluate_close` derives before the snapshot (`_lifecycle_close.py:182-196`), plus
 /// the intent Python's caller may set; everything else in `facts` is captured.
@@ -140,9 +142,10 @@ struct Replay {
     case_id: String,
     vector: Value,
     sql: String,
-    principal_label: String,
-    principal_agent: String,
-    records_attestation: bool,
+    /// The seeded session's label and `_agent_type`; `None` for a sessionless case.
+    principal: Option<(String, String)>,
+    /// How many attestations the case recorded through `record_attestation` after its SQL.
+    recorded_attestations: usize,
     prospective: bool,
     agents: Vec<(String, Value)>,
 }
@@ -154,7 +157,7 @@ impl Replay {
         let case = read_json(&v3.join(format!("{case_id}.json")))?;
         let mut sql = String::new();
         let mut principal = None;
-        let mut records_attestation = false;
+        let mut recorded_attestations = 0;
         for step in case["seed"].as_array().context("seed steps")? {
             let Some((kind, body)) = step.as_object().and_then(|step| step.iter().next()) else {
                 bail!("{case_id}: empty seed step");
@@ -172,15 +175,17 @@ impl Replay {
                     sql = fs::read_to_string(v3.join("seeds").join(file))?;
                 }
                 "http" if body["path"] == "/api/mcp/gobby-tasks/tools/record_attestation" => {
-                    records_attestation = true;
+                    recorded_attestations += 1;
                 }
                 // Repository state only feeds caller facts, which the vector supplies.
                 "git" | "dirty" => {}
                 _ => bail!("{case_id}: seed step {kind} {body} has no replay here"),
             }
         }
-        let (principal_label, principal_agent) =
-            principal.with_context(|| format!("{case_id}: no session principal"))?;
+        let recorded_session = vector["snapshot"]["caller"]["session_id"].is_string();
+        if principal.is_some() != recorded_session {
+            bail!("{case_id}: seeded principal {principal:?} disagrees with the recorded caller");
+        }
         let family = case["family"].as_str().context("family")?;
         let agents = manifest["startup"][family]["definitions"]["agents"]
             .as_array()
@@ -196,9 +201,8 @@ impl Replay {
         Ok(Self {
             case_id,
             sql,
-            principal_label,
-            principal_agent,
-            records_attestation,
+            principal,
+            recorded_attestations,
             prospective: case["invocation"]["arguments"].get("commit_sha").is_some(),
             agents,
             vector,
@@ -213,30 +217,26 @@ impl Replay {
         &self.snapshot()["caller"]
     }
 
-    fn session_id(&self) -> &str {
-        self.caller()["session_id"]
-            .as_str()
-            .unwrap_or(FALLBACK_SESSION)
-    }
-
     fn task_id(&self) -> &str {
         self.snapshot()["task"]["id"].as_str().unwrap_or_default()
     }
 
-    async fn seed(&self, client: &Client) -> Result<()> {
+    /// Seed this case; the returned checkout must outlive the capture.
+    async fn seed(&self, client: &Client) -> Result<Checkout> {
+        let at = |stage: &str| format!("{}: seed {stage}", self.case_id);
         let project = self.snapshot()["task"]["project_id"]
             .as_str()
-            .context("project")?;
+            .with_context(|| at("project id"))?;
         let machine = self.caller()["machine_id"]
             .as_str()
             .unwrap_or(FALLBACK_MACHINE);
-        let external_id = format!("{}/{}", self.case_id, self.principal_label);
         client
             .execute(
                 "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
                 &[&project, &self.case_id],
             )
-            .await?;
+            .await
+            .with_context(|| at("project"))?;
         client
             .execute(
                 "WITH owner AS (
@@ -249,24 +249,38 @@ impl Replay {
                  SELECT $1::text::uuid, id FROM owner",
                 &[&machine],
             )
-            .await?;
+            .await
+            .with_context(|| at("machine"))?;
+        let checkout = Checkout::create(project, &self.case_id).with_context(|| at("checkout"))?;
         client
             .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
-                 VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 1)",
-                &[&self.session_id(), &external_id, &machine, &project],
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[&machine, &project, &checkout.root()],
             )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO session_variables (session_id, variables)
-                 VALUES ($1::text::uuid, $2)",
-                &[
-                    &self.session_id(),
-                    &json!({"_agent_type": self.principal_agent}),
-                ],
-            )
-            .await?;
+            .await
+            .with_context(|| at("checkout row"))?;
+        if let Some((label, agent)) = &self.principal {
+            let session = self.caller()["session_id"].as_str();
+            let external_id = format!("{}/{label}", self.case_id);
+            client
+                .execute(
+                    "INSERT INTO sessions
+                        (id, external_id, machine_id, source, project_id, seq_num)
+                     VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 1)",
+                    &[&session, &external_id, &machine, &project],
+                )
+                .await
+                .with_context(|| at("principal session"))?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables)
+                     VALUES ($1::text::uuid, $2)",
+                    &[&session, &json!({"_agent_type": agent})],
+                )
+                .await
+                .with_context(|| at("principal variables"))?;
+        }
         for (name, definition) in &self.agents {
             client
                 .execute(
@@ -274,7 +288,8 @@ impl Replay {
                      VALUES (gen_random_uuid(), $1, TRUE, $2, 'installed')",
                     &[name, definition],
                 )
-                .await?;
+                .await
+                .with_context(|| at(&format!("agent definition {name}")))?;
         }
         for rule in self.vector["rules"].as_array().context("rules")? {
             client
@@ -289,27 +304,58 @@ impl Replay {
                      FROM jsonb_populate_record(NULL::rule_definitions, $1)",
                     &[rule],
                 )
-                .await?;
+                .await
+                .with_context(|| at(&format!("rule {}", rule["name"])))?;
         }
-        client.batch_execute(&self.sql).await?;
-        if self.records_attestation {
-            for record in self.snapshot()["attestations"]
-                .as_array()
-                .context("attestations")?
-            {
-                client
-                    .execute(
-                        "INSERT INTO task_comments (id, task_id, author, author_type, body)
-                         VALUES ($1::text::uuid, $2::text::uuid, $3, 'task_attestation', $4)",
-                        &[
-                            &record["id"].as_str(),
-                            &record["task_id"].as_str(),
-                            &record["session_id"].as_str(),
-                            &record.to_string(),
-                        ],
-                    )
-                    .await?;
-            }
+        client
+            .batch_execute(&self.sql)
+            .await
+            .with_context(|| at("case sql"))?;
+        // The case SQL can seed attestation rows itself; only the records Python's
+        // `record_attestation` calls added after it are inserted here, one per call.
+        let seeded: Vec<String> = client
+            .query(
+                "SELECT id::text FROM task_comments WHERE author_type = 'task_attestation'",
+                &[],
+            )
+            .await
+            .with_context(|| at("seeded attestations"))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let added: Vec<&Value> = self.snapshot()["attestations"]
+            .as_array()
+            .with_context(|| at("attestations"))?
+            .iter()
+            .filter(|record| {
+                !record["id"]
+                    .as_str()
+                    .is_some_and(|id| seeded.iter().any(|seeded| seeded == id))
+            })
+            .collect();
+        if added.len() != self.recorded_attestations {
+            bail!(
+                "{}: {} recorded attestations are absent after the case SQL, but the case made {} \
+                 record_attestation calls",
+                self.case_id,
+                added.len(),
+                self.recorded_attestations
+            );
+        }
+        for record in added {
+            client
+                .execute(
+                    "INSERT INTO task_comments (id, task_id, author, author_type, body)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, 'task_attestation', $4)",
+                    &[
+                        &record["id"].as_str(),
+                        &record["task_id"].as_str(),
+                        &record["session_id"].as_str(),
+                        &record.to_string(),
+                    ],
+                )
+                .await
+                .with_context(|| at(&format!("attestation {}", record["id"])))?;
         }
         client
             .execute(
@@ -319,8 +365,9 @@ impl Replay {
                     &self.task_id(),
                 ],
             )
-            .await?;
-        Ok(())
+            .await
+            .with_context(|| at("task updated_at"))?;
+        Ok(checkout)
     }
 
     fn request(&self) -> CloseRequest {
@@ -351,9 +398,18 @@ impl Replay {
         }
     }
 
-    /// The recorded snapshot, with a session caller's hash taken over the row seeded here.
+    /// The recorded snapshot, with a session caller's hash taken over the row seeded here and
+    /// `facts.claimants` in code-point order. Python records `sorted(claimant_sessions(...))`
+    /// (`closure_snapshot.py:262`) over the run's own session ids, and the recorder's
+    /// `substitution` (`tests/contracts/closure_capture/expected.py:86-108`) then renumbers each
+    /// run-specific id by first appearance, which does not preserve that order. This replay
+    /// seeds the renumbered ids, so the recorded order is projected onto them; every other
+    /// array keeps its recorded order.
     fn expected_snapshot(&self) -> Result<Value> {
         let mut expected = self.snapshot().clone();
+        if let Some(claimants) = expected["facts"]["claimants"].as_array_mut() {
+            claimants.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
         if self.caller()["session_id"].is_string() {
             let definition = self.caller()["definition"].as_str().context("definition")?;
             let (_, stored) = self
@@ -380,7 +436,7 @@ impl Replay {
                     &[&WRITE_TOKEN],
                 )
                 .await?;
-            self.seed(&client).await?;
+            let _checkout = self.seed(&client).await?;
             let pool = Pool::build(
                 &url,
                 PoolSettings {
@@ -405,7 +461,12 @@ impl Replay {
                 )
                 .await?
                 .get(0);
-            assert_eq!(before, after, "{}: capture writes nothing", self.case_id);
+            same(
+                &self.case_id,
+                "tasks table after the capture",
+                &after,
+                &before,
+            )?;
             prepared = Some(captured.map_err(|refusal| {
                 anyhow::anyhow!("{}: capture refused: {refusal:?}", self.case_id)
             })?);
@@ -414,25 +475,92 @@ impl Replay {
         Ok(prepared)
     }
 
+    /// Exact equality of the snapshot, agent body and ordered rule rows, as an error naming
+    /// the case so one run reports every vector.
     fn assert_parity(&self, prepared: &PreparedClosure) -> Result<()> {
-        assert_eq!(
-            serde_json::to_value(&prepared.snapshot)?,
-            self.expected_snapshot()?,
-            "{}: snapshot",
-            self.case_id
+        let case = &self.case_id;
+        let claimants: Vec<&str> = prepared.snapshot.facts["claimants"]
+            .as_array()
+            .with_context(|| format!("{case}: claimants"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if !claimants.is_sorted() {
+            bail!("{case}: claimants are not in code-point order: {claimants:?}");
+        }
+        same(
+            case,
+            "snapshot",
+            &serde_json::to_value(&prepared.snapshot)?,
+            &self.expected_snapshot()?,
+        )?;
+        same(case, "agent", &prepared.agent, &self.vector["agent"])?;
+        same(
+            case,
+            "ordered effective rules",
+            &Value::Array(prepared.rules.clone()),
+            &self.vector["rules"],
+        )
+    }
+}
+
+/// `native == recorded`, else an error naming the case, the compared value and the first
+/// differing JSON path.
+fn same(case: &str, what: &str, native: &Value, recorded: &Value) -> Result<()> {
+    if native == recorded {
+        return Ok(());
+    }
+    let path = first_difference(native, recorded, String::new()).unwrap_or_default();
+    bail!("{case}: {what} differs at '{path}'\n  native:   {native}\n  recorded: {recorded}")
+}
+
+fn first_difference(native: &Value, recorded: &Value, path: String) -> Option<String> {
+    match (native, recorded) {
+        (Value::Object(left), Value::Object(right)) => {
+            let keys: std::collections::BTreeSet<&String> =
+                left.keys().chain(right.keys()).collect();
+            keys.into_iter()
+                .find_map(|key| match (left.get(key), right.get(key)) {
+                    (Some(a), Some(b)) => first_difference(a, b, format!("{path}/{key}")),
+                    _ => Some(format!("{path}/{key}")),
+                })
+        }
+        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => left
+            .iter()
+            .zip(right)
+            .enumerate()
+            .find_map(|(index, (a, b))| first_difference(a, b, format!("{path}/{index}"))),
+        _ if native == recorded => None,
+        _ => Some(path),
+    }
+}
+
+/// A case's primary checkout: a temporary directory with Python's project marker
+/// (`json.dumps({"id": ..., "name": ...})`), removed on drop.
+struct Checkout(PathBuf);
+
+impl Checkout {
+    fn create(project: &str, case_id: &str) -> Result<Self> {
+        let root =
+            std::env::temp_dir().join(format!("gobby-close-snapshot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join(".gobby"))?;
+        let checkout = Self(root);
+        let marker = format!(
+            r#"{{"id": "{project}", "name": "{}"}}"#,
+            case_id.replace('/', "-")
         );
-        assert_eq!(
-            prepared.agent, self.vector["agent"],
-            "{}: agent",
-            self.case_id
-        );
-        assert_eq!(
-            Value::Array(prepared.rules.clone()),
-            self.vector["rules"],
-            "{}: ordered effective rules",
-            self.case_id
-        );
-        Ok(())
+        fs::write(checkout.0.join(".gobby/project.json"), marker)?;
+        Ok(checkout)
+    }
+
+    fn root(&self) -> &str {
+        self.0.to_str().unwrap_or_default()
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -449,12 +577,31 @@ fn closure_snapshot_matches_python() -> Result<()> {
         82,
         "every recorded task_close vector is replayed"
     );
+    // Each vector replays into its own database, so one failure does not stop the others.
+    let mut failures = Vec::new();
     for vector in vectors {
-        let replay = Replay::load(vector, &manifest)?;
-        let Some(prepared) = replay.prepare()? else {
-            return Ok(());
-        };
-        replay.assert_parity(&prepared)?;
+        let case = vector["case_id"].as_str().unwrap_or_default().to_owned();
+        let outcome = Replay::load(vector, &manifest)
+            .with_context(|| format!("{case}: load"))
+            .and_then(|replay| {
+                let Some(prepared) = replay.prepare()? else {
+                    return Ok(false);
+                };
+                replay.assert_parity(&prepared)?;
+                Ok(true)
+            });
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => failures.push(format!("{error:#}")),
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "{} of 82 vectors failed:\n\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
     }
     Ok(())
 }

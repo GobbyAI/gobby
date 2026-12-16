@@ -562,14 +562,16 @@ pub(crate) async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<
 /// `list_close_receipts` as `[kind, commit_sha, recorded_at, facts]` rows
 /// (`tasks/close_receipts.py:124-133,189-212`). Unreadable bodies are skipped, as in Python.
 pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Value, Error> {
-    let rows = client
-        .query(
-            "SELECT body, created_at FROM task_comments
-             WHERE task_id = $1::text::uuid AND author_type = 'close_receipt'
-             ORDER BY created_at, id",
-            &[&task_id],
-        )
-        .await?;
+    close_receipt_rows(&client.query(CLOSE_RECEIPTS, &[&task_id]).await?)
+}
+
+/// The rows [`close_receipt_rows`] reads, for task id `$1`.
+pub(crate) const CLOSE_RECEIPTS: &str = "SELECT body, created_at FROM task_comments
+     WHERE task_id = $1::text::uuid AND author_type = 'close_receipt'
+     ORDER BY created_at, id";
+
+/// [`close_receipts`] over rows already read with [`CLOSE_RECEIPTS`].
+pub(crate) fn close_receipt_rows(rows: &[Row]) -> Result<Value, Error> {
     let mut receipts = Vec::new();
     for row in rows {
         let body: String = row.try_get("body")?;
@@ -584,7 +586,7 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
         if kind != "landing" {
             continue;
         }
-        receipts.push(json!([kind, sha, timestamp(&row, "created_at")?, facts]));
+        receipts.push(json!([kind, sha, timestamp(row, "created_at")?, facts]));
     }
     Ok(Value::Array(receipts))
 }
@@ -601,16 +603,19 @@ pub(crate) async fn attestations_in(
     client: &impl GenericClient,
     task_id: &str,
 ) -> Result<Vec<Value>, ReadError> {
-    let rows = client
-        .query(
-            "SELECT id::text, task_id::text, author, body FROM task_comments
-             WHERE task_id = $1::text::uuid AND author_type = 'task_attestation'",
-            &[&task_id],
-        )
-        .await?;
+    attestation_rows(task_id, &client.query(ATTESTATIONS, &[&task_id]).await?)
+}
+
+/// The rows [`attestation_rows`] reads, for task id `$1`.
+pub(crate) const ATTESTATIONS: &str = "SELECT id::text, task_id::text, author, body
+     FROM task_comments
+     WHERE task_id = $1::text::uuid AND author_type = 'task_attestation'";
+
+/// [`attestations_in`] over rows already read with [`ATTESTATIONS`].
+pub(crate) fn attestation_rows(task_id: &str, rows: &[Row]) -> Result<Vec<Value>, ReadError> {
     let mut records = Vec::with_capacity(rows.len());
     for row in rows {
-        records.push(stored_attestation(&row)?);
+        records.push(stored_attestation(row)?);
     }
     records.sort_by_key(|record| record["sequence"].as_i64().unwrap_or_default());
     validate_history(task_id, &records)?;
@@ -666,6 +671,12 @@ fn stored_attestation(row: &Row) -> Result<Value, ReadError> {
         ("idempotency_key", Value::Null),
     ] {
         record.entry(key).or_insert(default);
+    }
+    if let Some(canonical) = record["created_at"]
+        .as_str()
+        .and_then(crate::model::pydantic_datetime)
+    {
+        record.insert("created_at".to_owned(), Value::String(canonical));
     }
     // `model_dump` writes the model's field order (`tasks/attestations.py:38-80`). Each key
     // moves with its value unchanged; a key the model does not name follows them.

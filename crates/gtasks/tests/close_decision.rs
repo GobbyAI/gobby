@@ -46,9 +46,14 @@ const GUARDED: &str = "40000000-0000-0000-0000-000000000005";
 const CLOSER_DEFINITION: &str = "synthetic-closer";
 /// Stored as written; already in Python's `sort_keys` compact form, so its bytes are the
 /// digest input of `session_agent_definition` (`agent_resolver.py:41-43`).
-const CLOSER_BODY: &str =
-    r#"{"capabilities":["synthetic-capability"],"respect_task_protections":false}"#;
+/// `AgentDefinitionBody` requires `workflows.rule_selectors` (`agent_models.py:79,228`), and the
+/// default `spawn` surface requires a nonblank `prompts.agent`.
+const CLOSER_BODY: &str = r#"{"capabilities":["synthetic-capability"],"prompts":{"agent":"Synthetic."},"respect_task_protections":false,"workflows":{"rule_selectors":{}}}"#;
 const LINKED_SHA: &str = "c0ffee0000000000000000000000000000000001";
+/// Evaluator failure text that must never reach a refusal.
+const WORKER_MARKER: &str = "worker-diagnostic-marker-7f3a";
+/// An attestation row whose body is not a stored record.
+const BROKEN_ATTESTATION: &str = "60000000-0000-0000-0000-000000000001";
 
 type Outcome = Result<ClosureDecision, ClosureEvaluationError>;
 
@@ -98,11 +103,16 @@ async fn seed_definitions(client: &Client) -> Result<()> {
                     ('{GUARDED}', '{{\"_agent_type\": \"synthetic-guarded\"}}');
              INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
              VALUES (gen_random_uuid(), '{CLOSER_DEFINITION}', TRUE, '{CLOSER_BODY}', 'installed'),
-                    (gen_random_uuid(), 'synthetic-disabled', FALSE, '{{}}', 'installed'),
+                    (gen_random_uuid(), 'synthetic-disabled', FALSE,
+                     '{{\"prompts\": {{\"agent\": \"Synthetic.\"}},
+                       \"workflows\": {{\"rule_selectors\": {{}}}}}}', 'installed'),
                     (gen_random_uuid(), 'synthetic-guarded', TRUE,
-                     '{{\"respect_task_protections\": true}}', 'installed'),
+                     '{{\"respect_task_protections\": true, \"prompts\": {{\"agent\": \"Synthetic.\"}},
+                       \"workflows\": {{\"rule_selectors\": {{}}}}}}', 'installed'),
                     (gen_random_uuid(), 'default', TRUE,
-                     '{{\"capabilities\": [\"synthetic-default-capability\"]}}', 'installed');"
+                     '{{\"capabilities\": [\"synthetic-default-capability\"],
+                       \"prompts\": {{\"agent\": \"Synthetic.\"}},
+                       \"workflows\": {{\"rule_selectors\": {{}}}}}}', 'installed');"
         ))
         .await?;
     Ok(())
@@ -374,7 +384,7 @@ fn matching_snapshot_revision_closes() -> Result<()> {
 #[test]
 fn failed_or_timed_out_evaluation_refuses_as_snapshot_unavailable() -> Result<()> {
     let failures: [fn() -> ClosureEvaluationError; 2] = [
-        || ClosureEvaluationError::Failed("worker op failed".into()),
+        || ClosureEvaluationError::Failed(format!("worker op failed: {WORKER_MARKER}")),
         || ClosureEvaluationError::TimedOut,
     ];
     for failure in failures {
@@ -391,6 +401,11 @@ fn failed_or_timed_out_evaluation_refuses_as_snapshot_unavailable() -> Result<()
             assert!(
                 !matches!(refusal, CloseRefusal::Blocked(_)),
                 "an evaluation failure is no policy decision: {refusal:?}"
+            );
+            let shown = format!("{refusal} {refusal:?}");
+            assert!(
+                !shown.contains(WORKER_MARKER),
+                "the refusal carries no evaluator text: {shown}"
             );
             assert_eq!(evaluator.evaluated().len(), 1);
             Ok(())
@@ -438,6 +453,39 @@ fn ancestor_without_an_allowed_decision_stays_open_while_the_leaf_closes() -> Re
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn ancestor_capture_failure_rolls_back_the_leaf_close() -> Result<()> {
+    with_close_database(async |client, pool| {
+        client
+            .execute(
+                "INSERT INTO task_comments (id, task_id, author, author_type, body)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'tester', 'task_attestation', 'not a record')",
+                &[&BROKEN_ATTESTATION, &ROOT],
+            )
+            .await?;
+        let evaluator = Scripted::allowing();
+        let refusal = assert_refused(
+            &client,
+            &pool,
+            &request(CHILD, Some(CALLER)),
+            &evaluator,
+            "closure_snapshot_unavailable",
+        )
+        .await?;
+        assert!(
+            matches!(refusal, CloseRefusal::SnapshotUnavailable(_)),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            evaluator.evaluated(),
+            [(CHILD.to_owned(), "explicit".to_owned())],
+            "the ancestor's capture fails before its evaluation"
+        );
+        assert_eq!(closed(&client, CHILD).await?, (false, None, None));
+        Ok(())
+    })
 }
 
 #[test]
