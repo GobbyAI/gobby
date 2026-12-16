@@ -84,6 +84,25 @@ pub fn publish_artifact(
     Ok(())
 }
 
+/// Verify and publish a complete artifact byte response.
+///
+/// Pass the response from the admitted byte locator with redirects disabled.
+/// Only HTTP 200 proceeds to the body and trusted cache destination.
+pub fn publish_byte_response(
+    status: StatusCode,
+    body: impl Read,
+    destination: &Path,
+    expected_sha256: &str,
+) -> io::Result<()> {
+    if status != StatusCode::OK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper byte response must be HTTP 200",
+        ));
+    }
+    publish_artifact(body, destination, expected_sha256)
+}
+
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
 pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
     let (scheme, remainder) = locator.split_once("://")?;
