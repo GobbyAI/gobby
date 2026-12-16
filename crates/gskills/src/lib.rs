@@ -9,6 +9,7 @@ pub mod materialize;
 pub mod mcp;
 pub mod model;
 pub mod parser;
+pub mod refresh;
 pub mod registry;
 mod repo;
 pub mod runtime;
