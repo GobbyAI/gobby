@@ -12,11 +12,20 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
+use crate::ws_config::config_claim;
+
 const HEARTBEAT: &str = "heartbeat";
-const CLAIMS: &[WsClaim] = &[WsClaim {
-    message_type: HEARTBEAT,
-    schedule: |_| WsSchedule::OnLoop,
-}];
+const CLAIMS: &[WsClaim] = &[
+    WsClaim {
+        message_type: HEARTBEAT,
+        schedule: |_| WsSchedule::OnLoop,
+    },
+    config_claim("set_agent"),
+    config_claim("set_mode"),
+    config_claim("set_project"),
+    config_claim("set_provider"),
+    config_claim("set_worktree"),
+];
 
 /// The stored identity and activity of an open web chat conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
