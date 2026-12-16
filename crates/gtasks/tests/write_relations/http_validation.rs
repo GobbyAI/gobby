@@ -1,7 +1,7 @@
 //! Request validation on the native Tasks routes outside the lifecycle POSTs: `GET /api/tasks`,
-//! `POST /api/tasks`, `DELETE /api/tasks/{id}`, the comment and dependency list and add routes,
-//! and `POST /api/tasks/{id}/claim`. Where FastAPI answers 422, the native route answers the
-//! same `{"detail": [...]}` body with the `Validation` class's 400
+//! `POST /api/tasks`, `PATCH` and `DELETE /api/tasks/{id}`, the comment and dependency list and
+//! add routes, and `POST /api/tasks/{id}/claim`. Where FastAPI answers 422, the native route
+//! answers the same `{"detail": [...]}` body with the `Validation` class's 400
 //! (`docs/contracts/domain-errors.md:121-124`) under the fixture waivers in
 //! `tests/fixtures/tasks_validation_waivers.json`.
 //!
@@ -146,6 +146,7 @@ fn recorded_validation_refusals_answer_400() -> Result<()> {
             recording!("tasks_http_create_missing_title"),
             recording!("tasks_http_create_null_priority"),
             recording!("tasks_http_create_null_task_type"),
+            recording!("tasks_http_update_null_affected_files"),
             recording!("tasks_http_comments_list_limit_501"),
             recording!("tasks_http_dependencies_list_bad_direction"),
             recording!("tasks_http_dependency_add_bad_dep_type"),
@@ -260,6 +261,7 @@ fn validation_waivers_stay_a_fixture_copy() -> Result<()> {
                 "HTTP POST /api/tasks/{task_id}/reopen",
                 "HTTP GET /api/tasks",
                 "HTTP POST /api/tasks",
+                "HTTP PATCH /api/tasks/{task_id}",
                 "HTTP DELETE /api/tasks/{task_id}",
                 "HTTP GET /api/tasks/{task_id}/comments",
                 "HTTP POST /api/tasks/{task_id}/comments",

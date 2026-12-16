@@ -21,6 +21,69 @@
       "behaviour": "A body FastAPI's request validation refuses (malformed JSON, a body sent with a media type other than JSON, a reason that is neither a string nor null, or a body that is not an object) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:52-55,229-230). Apart from the parser limit below, the body is FastAPI's {\"detail\": [...]} list unchanged; json_invalid carries json.loads' position and message. No body and {} still reopen. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Parser limit: the native route decodes with serde_json, which refuses four inputs json.loads accepts: NaN, Infinity and -Infinity tokens (json_invalid at the token, 'Expecting value'), and a number beyond a double's range, a lone surrogate escape or nesting deeper than 128 levels (json_invalid at position 0 with serde_json's message). Such a body answers 400 json_invalid and writes nothing; the crate keeps one JSON parser, as the MEM-1 divergence accepts (docs/port/record.md:4388, coordinator 45088009). For example, with {\"reason\": \"x\", \"n\": 1e999} on a closed task Python ignores n and answers 200 with the reopened task, while the native route answers 400 json_invalid.",
       "decision": "#26293",
       "replacement": "Apart from the 413 and the parser limit above, only the status changes; the detail list is identical, and nothing is written or published either way. The web task UI (web/src/components/activity/taskFieldRouting.ts:27-47) posts this route with an optional string reason; no caller was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-list.validation-400",
+      "surface": "HTTP GET /api/tasks",
+      "behaviour": "A query FastAPI's request validation refuses (claimed or closed not a boolean, state outside its literal, priority not an integer, limit outside 1..1000, or offset below 0) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks.py:227-247; case tasks_http_list_limit_zero). The body is FastAPI's {\"detail\": [...]} list unchanged, every refused parameter in declaration order. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26398",
+      "replacement": "Only the status changes; the detail list a caller reads is identical, and nothing is read or written either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-create.validation-400",
+      "surface": "HTTP POST /api/tasks",
+      "behaviour": "A body TaskCreateRequest refuses (no body, a body that is not an object, a missing or non-string title, a priority that is not an integer, a task_type that is not a string or not a known type, labels that are not a list of strings, an implementation_domain outside its literal, or another field of the wrong type) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks.py:52-83,305-306; cases tasks_http_create_bad_type, tasks_http_create_missing_title, tasks_http_create_null_priority, tasks_http_create_null_task_type). The body is FastAPI's {\"detail\": [...]} list unchanged, except as below. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Body reader limits until order 3937: a body serde_json cannot decode, malformed JSON included, answers json_invalid at loc [\"body\", 0] with 'Expecting value' where FastAPI reports json.loads' position and message; the Content-Type is not read, so a JSON object sent with another media type is decoded where FastAPI refuses it with model_attributes_type; a JSON null body answers model_attributes_type where FastAPI answers missing; and bytes that are not UTF-8, UTF-16 or UTF-32 text answer json_invalid where FastAPI answers 400 'There was an error parsing the body'.",
+      "decision": "#26398",
+      "replacement": "Apart from the 413 and the body reader limits above, only the status changes; the detail list a caller reads is identical, and nothing is written or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-update.validation-400",
+      "surface": "HTTP PATCH /api/tasks/{task_id}",
+      "behaviour": "A body TaskUpdateRequest refuses (no body, a body that is not an object, a title, description, parent_task_id, category or validation_criteria that is neither a string nor null, a priority that is neither an integer nor null, a task_type that is not a known type, labels that are not a list of strings, an implementation_domain outside its literal, or an affected_files that is not a list of strings, null included) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks.py:86-114,345-346; case tasks_http_update_null_affected_files). The body binds before the task resolves, so the refusal comes before any 404. The body is FastAPI's {\"detail\": [...]} list unchanged, except as below. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Body reader limits until order 3937: a body serde_json cannot decode, malformed JSON included, answers json_invalid at loc [\"body\", 0] with 'Expecting value' where FastAPI reports json.loads' position and message; the Content-Type is not read, so a JSON object sent with another media type is decoded where FastAPI refuses it with model_attributes_type; a JSON null body answers model_attributes_type where FastAPI answers missing; and bytes that are not UTF-8, UTF-16 or UTF-32 text answer json_invalid where FastAPI answers 400 'There was an error parsing the body'.",
+      "decision": "#26398",
+      "replacement": "Apart from the 413 and the body reader limits above, only the status changes; the detail list a caller reads is identical, and nothing is written or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-delete.validation-400",
+      "surface": "HTTP DELETE /api/tasks/{task_id}",
+      "behaviour": "A cascade query value that is not a boolean answers 400 where Python answers 422 (src/gobby/servers/routes/tasks.py:394-397). The body is FastAPI's {\"detail\": [...]} list unchanged: one bool_parsing error at loc [\"query\", \"cascade\"]. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26398",
+      "replacement": "Only the status changes; the detail list a caller reads is identical, and nothing is deleted or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-comments-list.validation-400",
+      "surface": "HTTP GET /api/tasks/{task_id}/comments",
+      "behaviour": "A limit outside 1..500 or an offset below 0, including one that is not an integer, answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_comment_routes.py:41-45; case tasks_http_comments_list_limit_501). The body is FastAPI's {\"detail\": [...]} list unchanged. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26398",
+      "replacement": "Only the status changes; the detail list a caller reads is identical, and nothing is read or written either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-comments-create.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/comments",
+      "behaviour": "A body TaskCommentCreateRequest refuses (no body, a body that is not an object, a missing or non-string body or author, an author_type that is not a string, or a parent_comment_id that is neither a string nor null) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_comment_routes.py:21-29,74-75). The body is FastAPI's {\"detail\": [...]} list unchanged, except as below. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Body reader limits until order 3937: a body serde_json cannot decode, malformed JSON included, answers json_invalid at loc [\"body\", 0] with 'Expecting value' where FastAPI reports json.loads' position and message; the Content-Type is not read, so a JSON object sent with another media type is decoded where FastAPI refuses it with model_attributes_type; a JSON null body answers model_attributes_type where FastAPI answers missing; and bytes that are not UTF-8, UTF-16 or UTF-32 text answer json_invalid where FastAPI answers 400 'There was an error parsing the body'.",
+      "decision": "#26398",
+      "replacement": "Apart from the 413 and the body reader limits above, only the status changes; the detail list a caller reads is identical, and nothing is written or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-dependencies-list.validation-400",
+      "surface": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "behaviour": "A direction outside 'blockers', 'blocking' or 'both', or a max_depth outside 1..50, including one that is not an integer, answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_dependency_routes.py:138-144; case tasks_http_dependencies_list_bad_direction). The body is FastAPI's {\"detail\": [...]} list unchanged. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26398",
+      "replacement": "Only the status changes; the detail list a caller reads is identical, and nothing is read or written either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-dependencies-add.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/dependencies",
+      "behaviour": "A body DependencyAddRequest refuses (no body, a body that is not an object, a missing or non-string depends_on, or a dep_type outside 'blocks', 'related' or 'discovered-from') answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_dependency_routes.py:23-29,160-161; case tasks_http_dependency_add_bad_dep_type). The body is FastAPI's {\"detail\": [...]} list unchanged, except as below. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Body reader limits until order 3937: a body serde_json cannot decode, malformed JSON included, answers json_invalid at loc [\"body\", 0] with 'Expecting value' where FastAPI reports json.loads' position and message; the Content-Type is not read, so a JSON object sent with another media type is decoded where FastAPI refuses it with model_attributes_type; a JSON null body answers model_attributes_type where FastAPI answers missing; and bytes that are not UTF-8, UTF-16 or UTF-32 text answer json_invalid where FastAPI answers 400 'There was an error parsing the body'.",
+      "decision": "#26398",
+      "replacement": "Apart from the 413 and the body reader limits above, only the status changes; the detail list a caller reads is identical, and nothing is written or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-claim.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/claim",
+      "behaviour": "A body TaskClaimRequest refuses (no body, a body that is not an object, a missing or non-string session_id, or a force that is not a boolean) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:24-28,110-111). The body is FastAPI's {\"detail\": [...]} list unchanged, except as below. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Body reader limits until order 3937: a body serde_json cannot decode, malformed JSON included, answers json_invalid at loc [\"body\", 0] with 'Expecting value' where FastAPI reports json.loads' position and message; the Content-Type is not read, so a JSON object sent with another media type is decoded where FastAPI refuses it with model_attributes_type; a JSON null body answers model_attributes_type where FastAPI answers missing; bytes that are not UTF-8, UTF-16 or UTF-32 text answer json_invalid where FastAPI answers 400 'There was an error parsing the body'; and a body refusing both session_id and force lists only the session_id error where FastAPI lists both.",
+      "decision": "#26398",
+      "replacement": "Apart from the 413 and the body reader limits above, only the status changes; the detail list a caller reads is identical, and nothing is claimed or published either way. No caller in src/gobby, crates/gclient or web/src was found that branches on 422."
     }
   ]
 }
