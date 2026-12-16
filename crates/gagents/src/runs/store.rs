@@ -58,8 +58,12 @@ impl RunCandidateRead for HubRuns {
                      FROM agent_runs
                      WHERE ($1::text IS NULL OR status = $1)
                        AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid))
+                       AND ($5::uuid IS NULL OR EXISTS (
+                           SELECT 1 FROM sessions parent
+                           WHERE parent.id = agent_runs.parent_session_id
+                             AND parent.project_id = $5))
                      ORDER BY created_at DESC, id DESC LIMIT $4",
-                    &[&status, &after_time, &after_id, &limit],
+                    &[&status, &after_time, &after_id, &limit, &selector.project],
                 )
                 .await?;
             rows.iter().map(run_summary).collect()

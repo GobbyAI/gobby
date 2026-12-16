@@ -19,6 +19,8 @@ mod scope;
 mod tools;
 mod write;
 
+pub(crate) use write::notify_parent;
+
 use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;

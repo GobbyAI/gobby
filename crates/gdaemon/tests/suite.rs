@@ -187,6 +187,7 @@ mod sessions_message_dispatch;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
+mod sessions_read_services;
 mod sessions_readonly;
 mod sessions_reads;
 
