@@ -4,20 +4,15 @@ The rule's authorship split is read from the bundled YAML. Nothing here names a 
 definition, rule or pipeline except the exempt `default` definition.
 """
 
-import json
 import re
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 import yaml
 
-from gobby.agents.team_admission_records import TeamBinding
 from gobby.storage.definitions.rules import RuleDefinitionManager
 from gobby.storage.hub.protocol import HubDatabase
-from gobby.storage.pipelines import LocalPipelineExecutionManager
-from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager
 from gobby.tasks.attestations import (
     AttestationError,
@@ -26,10 +21,8 @@ from gobby.tasks.attestations import (
     record_attestation,
 )
 from gobby.tasks.closure_policy import ClosureDecision, ClosureSnapshot, evaluate_closure_policy
-from gobby.utils.machine_id import require_machine_id
 from gobby.workflows.agent_models import AgentDefinitionBody
 from gobby.workflows.definitions import RuleDefinitionBody
-from gobby.workflows.pipeline_state import StepStatus
 from tests.fixtures.agent_sessions import AgentSessions
 
 pytestmark = pytest.mark.unit
@@ -133,179 +126,6 @@ def test_explicit_writes_never_pair_the_implementation_kind_with_a_review_kind()
         and not set(definition["task_attestation_writes"]) <= makers
     ]
     assert offenders == []
-
-
-def _claim_flows() -> list[dict[str, Any]]:
-    flows: list[dict[str, Any]] = []
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "claim_flow" and isinstance(value, dict):
-                    flows.append(value)
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    for document in _yaml_files("pipelines"):
-        walk(document)
-    return flows
-
-
-def test_claim_flow_stages_that_need_an_implementation_need_only_maker_kinds() -> None:
-    implementation_kind, makers = _declared_authorship()
-    implement_stages = [
-        stage["done_when"]
-        for flow in _claim_flows()
-        for stage in flow.values()
-        if isinstance(stage, dict) and implementation_kind in (stage.get("done_when") or [])
-    ]
-    assert implement_stages, "no claim_flow stage requires an implementation"
-    for done_when in implement_stages:
-        assert set(done_when) <= makers
-
-
-def _bundled_definition(name: str) -> dict[str, Any]:
-    matches = [definition for definition in _definitions() if definition.get("name") == name]
-    assert len(matches) == 1, f"expected one bundled agent definition named {name!r}"
-    return matches[0]
-
-
-def _implementation_stages() -> list[tuple[dict[str, Any], str]]:
-    implementation_kind, _makers = _declared_authorship()
-    return [
-        (document, name)
-        for document in _yaml_files("pipelines")
-        for name, stage in (document.get("claim_flow") or {}).items()
-        if implementation_kind in (stage.get("done_when") or []) and stage.get("seat")
-    ]
-
-
-def _admits(stage: dict[str, Any], category: str | None) -> bool:
-    return not stage.get("categories") or category in stage["categories"]
-
-
-def test_bundled_claim_flow_declares_a_seat_stage_for_an_implementation() -> None:
-    assert _implementation_stages(), "no bundled claim_flow seat stage requires an implementation"
-
-
-def _legacy_review(db: HubDatabase, seats: AgentSessions, task_id: str) -> str:
-    """A session that recorded a review before the authorship rule existed."""
-    legacy = seats.add("legacy-seat", ["sign-off"])
-    record_attestation(
-        db,
-        task_id=task_id,
-        session_id=legacy,
-        submission=AttestationSubmission(kind="sign-off", result="approved", summary="Reviewed."),
-    )
-    return legacy
-
-
-@pytest.mark.parametrize("stale_review", [False, True], ids=["fresh", "stale-review"])
-@pytest.mark.parametrize("index", range(len(_implementation_stages())))
-def test_bundled_implementation_stage_advances_on_its_maker_kinds_alone(
-    temp_db: HubDatabase, sample_project: dict[str, Any], index: int, stale_review: bool
-) -> None:
-    document, stage_name = _implementation_stages()[index]
-    project = sample_project["id"]
-    _install_bundled_closure_rules(temp_db, project)
-    flow: dict[str, Any] = document["claim_flow"]
-    stage = flow[stage_name]
-    implementation_kind, _makers = _declared_authorship()
-    done_when = list(stage["done_when"])
-    implementation_index = done_when.index(implementation_kind)
-    candidate = {"scheme": "git", "value": "a" * 40}
-    steps_by_id = {step["id"]: step for step in document.get("steps") or []}
-    tasks = LocalTaskManager(temp_db)
-    task = tasks.create_task(
-        project, "Build the change", category="code", validation_criteria="Criteria hold."
-    )
-
-    seats = AgentSessions(temp_db, project)
-    legacy = _legacy_review(temp_db, seats, task.id) if stale_review else None
-    agent_by_seat: dict[str, str] = {}
-    session_by_seat: dict[str, str] = {}
-    for seat in sorted({entry["seat"] for entry in flow.values() if entry.get("seat")}):
-        agent = steps_by_id[seat]["mcp"]["arguments"]["agent"]
-        agent_by_seat[seat] = agent
-        bundled = _bundled_definition(agent)
-        session_by_seat[seat] = seats.add(
-            agent,
-            definition_fields={
-                "task_attestation_writes": bundled.get("task_attestation_writes") or [],
-                "task_attestation_kinds": bundled.get("task_attestation_kinds") or {},
-            },
-        )
-
-    executions = LocalPipelineExecutionManager(temp_db, project)
-    execution = executions.create_execution(
-        "claim-flow",
-        definition_json=json.dumps(
-            {
-                "name": "claim-flow",
-                "claim_flow": flow,
-                "steps": [
-                    {"id": "admit", "exec": "true"},
-                    *[
-                        {
-                            "id": seat,
-                            "mcp": {
-                                "server": "seats",
-                                "tool": "spawn",
-                                "arguments": {"agent": agent},
-                            },
-                        }
-                        for seat, agent in agent_by_seat.items()
-                    ],
-                ],
-            }
-        ),
-    )
-    parent = SessionManager(temp_db).register(
-        external_id=f"pipeline-{execution.id}",
-        source="pipeline",
-        machine_id=require_machine_id(),
-        project_id=project,
-    )
-    binding = TeamBinding(execution.id, task.id, project, "claim-flow", "main", None, None)
-    outputs: list[tuple[str, dict[str, Any]]] = [("admit", {"team": asdict(binding)})]
-    outputs += [(seat, {"child_session_id": sid}) for seat, sid in session_by_seat.items()]
-    for name, output in outputs:
-        step = executions.create_step_execution(execution.id, name)
-        executions.update_step_execution(
-            step.id, status=StepStatus.COMPLETED, output_json=json.dumps(output)
-        )
-    for session in session_by_seat.values():
-        temp_db.execute(
-            "UPDATE sessions SET parent_session_id = %s WHERE id = %s", (parent.id, session)
-        )
-    holder = session_by_seat[stage["seat"]]
-    tasks.claim_task(task.id, holder)
-
-    route = next(name for name in stage["next"] if _admits(flow[name], task.category))
-    expected = session_by_seat[flow[route]["seat"]]
-    for position, kind in enumerate(done_when):
-        record_attestation(
-            temp_db,
-            task_id=task.id,
-            session_id=holder,
-            submission=AttestationSubmission(
-                kind=kind,
-                result="approved",
-                summary="Observed.",
-                reference=candidate if position >= implementation_index else None,
-            ),
-        )
-        if position < len(done_when) - 1:
-            assert tasks.get_task(task.id).claimed_by_session_id == holder, kind
-    assert tasks.get_task(task.id).claimed_by_session_id == expected
-    if legacy is not None:
-        assert [
-            record.kind
-            for record in list_attestations(temp_db, task.id)
-            if record.session_id == legacy
-        ] == ["sign-off"]
 
 
 def _install_rules(db: HubDatabase, project_id: str, documents: list[dict[str, Any]]) -> None:

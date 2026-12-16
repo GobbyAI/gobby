@@ -29,7 +29,7 @@ from gobby.storage.tasks import TaskNotFoundError
 from gobby.storage.workspace_machine_scope import MachineOwnershipMismatchError
 from gobby.tasks.close_receipts import list_close_receipts
 from gobby.tasks.closure_snapshot import prepare_closure
-from gobby.tasks.land_commit import LandingGitError, candidate_scope_paths, task_landing_target
+from gobby.tasks.land_commit import LandingGitError, candidate_scope_paths, main_checkout_target
 from gobby.tasks.lifecycle_access import task_protection_refusal, task_scope_refusal
 from gobby.tasks.state_semantics import (
     get_claimed_session_id,
@@ -223,7 +223,11 @@ async def _evaluate_close(
                 descends_from_all, evaluation.candidate_commit_sha, commits, repo
             )
         try:
-            target = await task_landing_target(ctx.task_manager.db, task) if commits else None
+            target = (
+                await main_checkout_target(ctx.task_manager.db, task.project_id)
+                if commits
+                else None
+            )
         except (LandingGitError, CheckoutNotFoundError, ValueError):
             target = None
         landed = bool(target and commits)

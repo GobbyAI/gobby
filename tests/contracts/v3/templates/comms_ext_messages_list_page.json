@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_page",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "limit": "2",
+      "offset": "1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus page row 1"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus page row 2"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus page row 3"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus page row 4"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus page row 5"
+        }
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/1/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/1/created_at"
+  ]
+}

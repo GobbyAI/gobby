@@ -4,13 +4,11 @@ This directory holds the committed contract for Python's inter-session message d
 live wakes: the mailbox (`src/gobby/sessions/mailbox.py`, `mailbox_delivery.py`), the
 `send_message` tool's delivery status, daemon notices, the wake dispatcher's session-state,
 web-chat and SDK paths (`src/gobby/events/wake*.py`), the local composer gate, a node
-terminal under each reported composer state, batch wakes, turn-end replay, and teams admitted
-through a synthetic team pipeline (`src/gobby/agents/team_lifecycle.py`,
-`src/gobby/mcp_proxy/tools/runbook_seat_tools.py`).
+terminal under each reported composer state, batch wakes and turn-end replay.
 
 - `manifest.json` names the schema version, the case kinds (`delivery`, `wake`, `composer`,
-  `node`, `batch`, `replay`, `team`), the step ops per kind, the collaborators a case may
-  fail, the synthetic team pipeline, the families this one references instead of recording,
+  `node`, `batch`, `replay`), the step ops per kind, the collaborators a case may
+  fail, the families this one references instead of recording,
   what is deliberately not recorded, and the platform record.
 - `cases/*.json` each hold `{"cases": [...]}`. The loader
   (`tests/contracts/agents_messaging_corpus.py`) reads every file; a missing `cases/` directory
@@ -33,22 +31,19 @@ through a synthetic team pipeline (`src/gobby/agents/team_lifecycle.py`,
 }
 ```
 
-- Every identity (`external_id`, `terminal_id`, `run_id`, `project`, `machine_id`, `team_id`,
+- Every identity (`external_id`, `terminal_id`, `run_id`, `project`, `machine_id`,
   `definition`) starts with `synthetic-`.
 - Seed steps record only their op. Every other step records its return as `result` (or
   `raised` with the error type and message), the collaborator calls it made in order
   (`calls`: terminal writes, batch sender calls, web-chat registry and SDK resumer calls,
   attention reads and writes, composer retry scheduling), the table deltas it caused (`db`:
-  message rows, session variables, agent run results, team rows) and its log lines (`logs`).
+  message rows, session variables, agent run results) and its log lines (`logs`).
   Generated ids are written as `@uuid:<n>@` ordinals.
 - A `node` case also records the node double's outbound frames (`frames`); a node terminal is
   never typed into, so a withheld wake sends none.
 - A case's optional `failure` (`{"collaborator", "method"}`) makes that collaborator raise for
   the whole case; a step's optional `fail`, with the same shape, makes it raise during that
   step only.
-- `team` cases run the synthetic team pipeline named in the manifest: its first step is the
-  admit step, and its seat step is never run, so no case launches a seat. The team tools run
-  under the named caller's session context over a temporary Git main checkout.
 - No step op starts with `wait_for_`: coordination and completion waits are recorded once, in
   `agents_completion`.
 
@@ -71,7 +66,7 @@ DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test \
 Besides the replay, each case is replayed with its production path broken (the mailbox
 persist or wake hand-off its final delivery step calls, the dispatcher's session read for
 wake and composer cases, the node pane store for node cases, the native batch send for batch
-cases, the replay run for replay cases, and the team tool's production call for team cases);
+cases, and the replay run for replay cases);
 the outcome must change.
 
 ## Re-record

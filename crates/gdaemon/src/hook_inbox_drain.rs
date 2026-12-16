@@ -1,11 +1,13 @@
 //! The hub's startup inbox drain: one pass over its own local hook inbox
 //! (Python `src/gobby/hooks/inbox.py:496-730`), returned to the recovery barrier as
-//! [`DrainFields`].
+//! [`DrainFields`], and the startup barrier over such passes (`barrier`).
 //!
 //! Dormant: nothing registers it for `RecoverySlot::HookInboxDrain` until the flip.
 //! The machine is the hub's own, given at construction and never read from an envelope.
 //! Hook envelopes run through an injected [`ReplayDispatch`] and delivery receipts through
 //! the injected [`ReceiptAck`]; this module makes no HTTP call.
+
+mod barrier;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
@@ -27,13 +29,22 @@ use gobby_sessions::{
 };
 use serde_json::{Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 use uuid::Uuid;
+
+/// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
+pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+/// Python's barrier poll between passes.
+pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
@@ -112,16 +123,25 @@ pub trait ReplayDispatch: Send + Sync {
     ) -> BoxFut<'a, DispatchOutcome>;
 }
 
-/// The native step for `RecoverySlot::HookInboxDrain`.
+/// The native step for `RecoverySlot::HookInboxDrain`. Its passes run in tasks it owns, so
+/// one can outlive a barrier that stopped waiting for it; `stop` ends them.
 pub struct HubInboxDrain {
+    core: Arc<Core>,
+}
+
+struct Core {
     pool: Arc<Pool>,
     hub_machine: Uuid,
     inbox: PathBuf,
     ledger: Ledger,
     dispatch: Arc<dyn ReplayDispatch>,
     receipts: Arc<dyn ReceiptAck>,
-    /// One pass at a time per drain; a second waits, as Python's pass lock does.
-    pass: tokio::sync::Mutex<()>,
+    /// One pass at a time per drain; a second waits, as Python's pass lock does. A pass owns
+    /// it until the pass ends.
+    pass: Arc<tokio::sync::Mutex<()>>,
+    passes: Mutex<barrier::Passes>,
+    /// The budgets of the barriers now waiting, renewed by each hook a pass settles.
+    budgets: Mutex<Vec<Arc<barrier::Budget>>>,
 }
 
 /// What a supported envelope is, as Python's `load_envelope` validates it.
@@ -142,21 +162,29 @@ impl HubInboxDrain {
         receipts: Arc<dyn ReceiptAck>,
     ) -> Self {
         Self {
-            pool,
-            hub_machine,
-            ledger: Ledger::new(inbox.clone()),
-            inbox,
-            dispatch,
-            receipts,
-            pass: tokio::sync::Mutex::new(()),
+            core: Arc::new(Core {
+                pool,
+                hub_machine,
+                ledger: Ledger::new(inbox.clone()),
+                inbox,
+                dispatch,
+                receipts,
+                pass: Arc::default(),
+                passes: Mutex::default(),
+                budgets: Mutex::default(),
+            }),
         }
     }
+}
 
-    /// One pass. Envelopes whose filename timestamp is at or after `restart_horizon_ms`
-    /// are live and left to the periodic drain. While another owner holds the inbox's
-    /// drain lock the pass changes nothing and only reports what remains.
-    pub async fn drain_once(&self, restart_horizon_ms: i64) -> Result<DrainFields, HookError> {
-        let _pass = self.pass.lock().await;
+impl Core {
+    /// One pass, run by the task that holds the pass lock. Each hook it settles or refuses
+    /// for good adds to `own` and renews every waiting barrier's budget at that instant. A
+    /// stopping drain starts no pass, and a pass stops before its next file.
+    async fn pass(&self, restart_horizon_ms: i64, own: &AtomicU64) -> Result<(), HookError> {
+        if self.stopping() {
+            return Err(ordinary("the drain is stopping"));
+        }
         let inbox = self.inbox.clone();
         let lock = tokio::task::spawn_blocking(move || {
             let lock = prepare_drain(&inbox)?;
@@ -168,25 +196,32 @@ impl HubInboxDrain {
         .await
         .map_err(ordinary)?
         .map_err(ordinary)?;
-        let mut replayed = 0;
-        if let Some(lock) = lock {
-            let lock = Arc::new(lock);
-            let mut timed_out = HashSet::new();
-            for path in self.listing().await? {
-                match self
-                    .drain_file(&path, restart_horizon_ms, &lock, &mut timed_out)
-                    .await
-                {
-                    Ok(settled) => replayed += settled,
-                    Err(error) => tracing::warn!(
-                        target: "gobby.hooks",
-                        "hub hook drain retaining {}: {error:#}",
-                        path.display()
-                    ),
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let lock = Arc::new(lock);
+        let mut timed_out = HashSet::new();
+        for path in self.listing().await? {
+            if self.stopping() {
+                break;
+            }
+            match self
+                .drain_file(&path, restart_horizon_ms, &lock, &mut timed_out)
+                .await
+            {
+                Ok(0) => (),
+                Ok(settled) => {
+                    own.fetch_add(settled, Ordering::Relaxed);
+                    self.settled(tokio::time::Instant::now());
                 }
+                Err(error) => tracing::warn!(
+                    target: "gobby.hooks",
+                    "hub hook drain retaining {}: {error:#}",
+                    path.display()
+                ),
             }
         }
-        self.classify(replayed, restart_horizon_ms).await
+        Ok(())
     }
 
     async fn listing(&self) -> Result<Vec<PathBuf>, HookError> {
@@ -197,11 +232,19 @@ impl HubInboxDrain {
             .map_err(ordinary)
     }
 
-    /// Python `_classify_inbox_files`, read-only: what remains after the pass.
-    async fn classify(&self, replayed: u64, horizon_ms: i64) -> Result<DrainFields, HookError> {
+    /// Python `_classify_inbox_files`, read-only: what remains after the pass. A timed-out
+    /// answer also names the sessions and runs of its valid residue hooks (Python
+    /// `_unresolved_envelope_identities`).
+    async fn classify(
+        &self,
+        replayed: u64,
+        horizon_ms: i64,
+        timed_out: bool,
+    ) -> Result<DrainFields, HookError> {
         let paths = self.listing().await?;
-        let (residue, live, receipts) = tokio::task::spawn_blocking(move || {
+        let (residue, live, receipts, runs, sessions) = tokio::task::spawn_blocking(move || {
             let (mut residue, mut live, mut receipts) = (0, 0, 0);
+            let (mut runs, mut sessions) = (BTreeSet::new(), BTreeSet::new());
             for path in paths {
                 let envelope = read_bytes(&path)
                     .ok()
@@ -215,17 +258,24 @@ impl HubInboxDrain {
                     live += 1;
                 } else {
                     residue += 1;
+                    if timed_out
+                        && let Some(envelope) = &envelope
+                        && let Some(Shape::Hook) = shape(envelope)
+                        && let Some(map) = envelope.as_object()
+                    {
+                        barrier::identities(map, &mut runs, &mut sessions);
+                    }
                 }
             }
-            (residue, live, receipts)
+            (residue, live, receipts, runs, sessions)
         })
         .await
         .map_err(ordinary)?;
         Ok(DrainFields {
             replayed,
-            timed_out: false,
-            unresolved_run_ids: Vec::new(),
-            unresolved_session_ids: Vec::new(),
+            timed_out,
+            unresolved_run_ids: runs.into_iter().collect(),
+            unresolved_session_ids: sessions.into_iter().collect(),
             residue_hook_count: residue,
             live_hook_count: live,
             receipt_count: receipts,
@@ -285,8 +335,9 @@ impl HubInboxDrain {
                 .and_then(|data| data.get("machine_id")),
         ) != Some(self.hub_machine.to_string().as_str())
         {
-            quarantine(path, "hook_machine_mismatch", &identity).await?;
-            return Ok(1);
+            return Ok(quarantine(path, "hook_machine_mismatch", &identity)
+                .await?
+                .into());
         }
         let Some(binding) = self.binding_on_hub(map).await else {
             return Ok(0);
@@ -322,13 +373,21 @@ impl HubInboxDrain {
                 Ok(0)
             }
             DispatchOutcome::AuthRejected => {
-                self.release_claim(id, path, &identity).await?;
-                quarantine(path, "replay_auth_rejected", &identity).await?;
+                // Python order: quarantine, then release the processing claim by id once the
+                // file has moved; a file the dispatcher replaced keeps both.
+                let expected = self.ledger.marker(id).await?;
+                if !quarantine(path, "replay_auth_rejected", &identity).await? {
+                    return Ok(0);
+                }
+                self.ledger
+                    .remove_spool_marker(id, expected, true, || Ok(true))
+                    .await?;
                 Ok(1)
             }
             DispatchOutcome::MachineMismatch => {
-                quarantine(path, "hook_machine_mismatch", &identity).await?;
-                Ok(1)
+                Ok(quarantine(path, "hook_machine_mismatch", &identity)
+                    .await?
+                    .into())
             }
         }
     }
@@ -389,10 +448,7 @@ impl HubInboxDrain {
                 }
                 Ok(0)
             }
-            "archived" => {
-                quarantine(path, "superseded_hook", identity).await?;
-                Ok(1)
-            }
+            "archived" => Ok(quarantine(path, "superseded_hook", identity).await?.into()),
             "below_floor" => {
                 self.release_claim(id, path, identity).await?;
                 quarantine(path, "below_floor_response_capability", identity).await?;
@@ -552,7 +608,7 @@ impl NativeRecoveryStep for HubInboxDrain {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            self.drain_once(input.restart_horizon_ms)
+            self.barrier(input.restart_horizon_ms, BARRIER_BUDGET, BARRIER_POLL)
                 .await
                 .map(StepOutput::Drain)
         })
@@ -604,23 +660,27 @@ fn truthy(value: Option<&Value>) -> bool {
 
 /// The replay fence's named session: the any-case session header, then the terminal context.
 fn named_session(envelope: &Map<String, Value>) -> Option<&str> {
+    header(envelope, SESSION_HEADER).or_else(|| {
+        nonempty(
+            envelope
+                .get("input_data")
+                .and_then(|data| data.get("terminal_context"))
+                .and_then(|context| context.get("gobby_session_id")),
+        )
+    })
+}
+
+/// The first non-empty value of header `name` in any ASCII case.
+fn header<'a>(envelope: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     envelope
         .get("headers")
         .and_then(Value::as_object)
         .and_then(|headers| {
             headers.iter().find_map(|(key, value)| {
-                key.eq_ignore_ascii_case(SESSION_HEADER)
+                key.eq_ignore_ascii_case(name)
                     .then(|| nonempty(Some(value)))
                     .flatten()
             })
-        })
-        .or_else(|| {
-            nonempty(
-                envelope
-                    .get("input_data")
-                    .and_then(|data| data.get("terminal_context"))
-                    .and_then(|context| context.get("gobby_session_id")),
-            )
         })
 }
 
@@ -698,6 +758,7 @@ async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
     hook_spool::unlink(path, identity, boundary).await
 }
 
-async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
+/// Answers whether the file moved to quarantine; a lost or replaced file did not.
+async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<bool> {
     hook_spool::quarantine(path, reason, identity, boundary).await
 }

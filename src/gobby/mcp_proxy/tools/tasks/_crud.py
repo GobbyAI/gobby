@@ -38,7 +38,6 @@ from gobby.storage.tasks import (
 from gobby.tasks.attestations import list_attestations
 from gobby.tasks.categories import IMPLEMENTATION_DOMAINS
 from gobby.tasks.close_receipts import list_close_receipts
-from gobby.tasks.lifecycle_access import can_add_team_task_labels
 from gobby.tasks.state_semantics import get_claimed_session_id
 from gobby.utils.datetime import datetime_to_iso
 from gobby.workflows.claimed_task_extra_skills import build_claimed_task_extra_skill_state
@@ -580,25 +579,11 @@ def create_crud_registry(ctx: RegistryContext) -> InternalToolRegistry:
                 kwargs["escalation_reason"] = escalation_reason
 
             if labels is not None:
-                from gobby.utils.session_context import get_current_session_id
-
-                label_only = set(kwargs) == {"labels"}
                 denied = require_claim_authority(
-                    ctx.task_manager,
-                    current_task,
-                    "update_task labels",
-                    allow_team_label_additions=label_only,
+                    ctx.task_manager, current_task, "update_task labels"
                 )
                 if denied:
                     return denied
-                caller = get_current_session_id()
-                if (
-                    label_only
-                    and caller
-                    and can_add_team_task_labels(ctx.task_manager.db, caller, current_task)
-                ):
-                    labels = list(dict.fromkeys([*(current_task.labels or ()), *labels]))
-                    kwargs["labels"] = labels
                 label_error = live_session_label_change_error(ctx, current_task.labels, labels)
                 if label_error:
                     return {"error": label_error}

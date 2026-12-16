@@ -1,0 +1,124 @@
+//! The one adapter contract every communications adapter implements (D28): connect,
+//! inbound, outbound, attachments and identity. COMMS-2 implements it for each shipped
+//! platform. Python's `BaseChannelAdapter` owns every live connection until then
+//! (`src/gobby/communications/adapters/base.py:36`), so nothing here is called yet.
+//!
+//! Inbound covers both delivery shapes the contract must serve: a platform pushing to the
+//! daemon (a webhook, a bridge or a gateway event) and the daemon pulling (polling). That
+//! lets a bridge-delivered or polled platform such as iMessage, and Discord's gateway, be
+//! added after 1.0 without a contract change.
+
+use std::path::Path;
+
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
+
+/// Why an adapter call did not complete. The text never carries a secret or message content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdapterError {
+    /// The platform refused the channel's credentials or configuration.
+    #[error("channel configuration refused: {0}")]
+    Config(String),
+    /// The platform could not be reached or answered with a failure.
+    #[error("platform call failed: {0}")]
+    Platform(String),
+    /// The adapter does not offer this operation (Python's `NotImplementedError`).
+    #[error("operation not supported by this adapter")]
+    Unsupported,
+}
+
+/// An adapter call.
+pub type AdapterCall<'a, T> = BoxFut<'a, Result<T, AdapterError>>;
+
+/// Resolves a `$secret:<name>` reference in channel configuration (Python's `secret_resolver`).
+pub trait SecretLookup: Send + Sync {
+    /// The secret's value, or `None` when it is not stored.
+    fn resolve(&self, name: &str) -> Option<String>;
+}
+
+/// How inbound traffic reached the daemon.
+#[derive(Debug, Clone, Copy)]
+pub enum InboundDelivery<'a> {
+    /// The platform pushed it: a signed webhook, a bridge or a gateway event. The adapter
+    /// verifies the signature with the channel's secret before reading the payload.
+    Pushed {
+        payload: &'a [u8],
+        headers: &'a [(String, String)],
+    },
+    /// The daemon asks the platform for anything new.
+    Poll,
+}
+
+/// The platform account behind a message. The communications core links it to a Gobby
+/// identity; the adapter only reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformIdentity {
+    pub platform_user_id: String,
+    pub display_name: Option<String>,
+}
+
+/// A file an inbound message carries, for the core to download and store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundAttachment {
+    pub platform_file_id: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+}
+
+/// One inbound message as the platform delivered it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundMessage {
+    pub content: String,
+    pub content_type: String,
+    pub platform_message_id: Option<String>,
+    pub platform_thread_id: Option<String>,
+    pub platform_destination: String,
+    pub sender: Option<PlatformIdentity>,
+    pub attachments: Vec<InboundAttachment>,
+    pub metadata: Map<String, Value>,
+}
+
+/// One outbound message to a platform destination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboundMessage {
+    pub platform_destination: String,
+    pub content: String,
+    pub content_type: String,
+    pub platform_thread_id: Option<String>,
+}
+
+/// A platform's adapter. One value serves one configured channel.
+pub trait ChannelAdapter: Send + Sync {
+    /// Opens the platform connection with the channel's configuration
+    /// (Python's `initialize`).
+    fn connect<'a>(
+        &'a self,
+        config: &'a Map<String, Value>,
+        secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()>;
+
+    /// Closes the connection (Python's `shutdown`).
+    fn disconnect(&self) -> AdapterCall<'_, ()>;
+
+    /// Reads inbound messages from a push or a poll. A push whose signature does not verify
+    /// is refused with [`AdapterError::Config`] and yields no message.
+    fn inbound<'a>(&'a self, delivery: InboundDelivery<'a>)
+    -> AdapterCall<'a, Vec<InboundMessage>>;
+
+    /// Sends a message; the platform's message id when it returns one.
+    fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
+
+    /// Sends a stored file with a message; the platform's message id when it returns one.
+    fn send_attachment<'a>(
+        &'a self,
+        message: &'a OutboundMessage,
+        file: &'a Path,
+    ) -> AdapterCall<'a, Option<String>>;
+
+    /// Downloads an inbound message's file into `into`.
+    fn fetch_attachment<'a>(
+        &'a self,
+        attachment: &'a InboundAttachment,
+        into: &'a Path,
+    ) -> AdapterCall<'a, ()>;
+}

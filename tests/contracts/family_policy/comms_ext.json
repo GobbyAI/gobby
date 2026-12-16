@@ -28,6 +28,12 @@
         "method": "POST",
         "route": "/api/comms/webhooks/{channel_name}"
       }
+    ],
+    "comms_reads": [
+      {
+        "method": "GET",
+        "route": "/api/comms/messages"
+      }
     ]
   },
   "signed_headers": {
