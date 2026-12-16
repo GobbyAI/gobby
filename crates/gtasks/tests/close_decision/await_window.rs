@@ -16,7 +16,7 @@ use gobby_tasks::closure::{ClosureEvaluator, ClosureSnapshot};
 use serde_json::Value;
 use tokio_postgres::Client;
 
-use super::support::{CHILD, ROOT};
+use super::support::{BLOCKER, CHILD, ROOT};
 use super::{
     CALLER, OPERATOR, Outcome, Result, Scripted, WRITE_APP, allow, closed, request, seed_rules,
     task_id, with_close_database,
@@ -393,6 +393,57 @@ fn a_panicking_evaluation_releases_the_task_for_the_next_close() -> Result<()> {
         let outcome = close_task(&pool, &request(CHILD, Some(CALLER)), &Scripted::allowing()).await;
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(closed(&client, CHILD).await?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_attestation_appended_during_evaluation_refuses_stale() -> Result<()> {
+    with_close_database(async |client, pool| {
+        // The production append's lock contract: the task row FOR UPDATE, then the insert, in
+        // one transaction. The record is valid, so only the changed history can refuse.
+        let record = serde_json::json!({
+            "kind": "implementation",
+            "result": "approved",
+            "summary": "appended mid-evaluation",
+            "id": "60000000-0000-0000-0000-000000000001",
+            "task_id": CHILD,
+            "sequence": 1,
+            "session_id": CALLER,
+            "agent_definition": "synthetic",
+            "agent_definition_hash": "0",
+            "agent_capabilities": [],
+            "created_at": "2026-01-02T00:00:00Z",
+        });
+        let sql = format!(
+            "WITH locked AS (SELECT id FROM tasks WHERE id = '{CHILD}' FOR UPDATE)
+             INSERT INTO task_comments (id, task_id, author, author_type, body)
+             SELECT '60000000-0000-0000-0000-000000000001', id, '{CALLER}', 'task_attestation',
+                    '{record}'
+               FROM locked"
+        );
+        let evaluator = Gated::write(&client, &pool, 1, sql);
+        let outcome = close_task(&pool, &request(CHILD, Some(CALLER)), &evaluator).await;
+        assert_eq!(
+            evaluator.seen(),
+            Some(Seen::Write(Ok(1))),
+            "the append takes the task row while its evaluation is pending"
+        );
+        assert!(stale(&outcome), "{outcome:?}");
+        assert_eq!(closed(&client, CHILD).await?, (false, None, None));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_descendant_added_during_evaluation_refuses_stale() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let sql = format!("UPDATE tasks SET parent_task_id = '{CHILD}' WHERE id = '{BLOCKER}'");
+        let evaluator = Gated::write(&client, &pool, 1, sql);
+        let outcome = close_task(&pool, &request(CHILD, Some(CALLER)), &evaluator).await;
+        assert_eq!(evaluator.seen(), Some(Seen::Write(Ok(1))));
+        assert!(stale(&outcome), "{outcome:?}");
+        assert_eq!(closed(&client, CHILD).await?, (false, None, None));
         Ok(())
     })
 }
