@@ -356,6 +356,9 @@ mod node_hub_ingress;
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
+#[path = "node_reported_panes.rs"]
+mod node_reported_panes;
+
 #[path = "nodes.rs"]
 mod nodes;
 
