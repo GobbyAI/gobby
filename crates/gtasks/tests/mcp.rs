@@ -2425,11 +2425,30 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
                 "{tool}"
             );
         }
-        for (tool, error) in [
-            ("escalate_task", "Task #99 not found in project"),
+        // A project-qualified reference is project-scoped too (#26234), so its refusals are
+        // TaskNotFoundError as well.
+        let foreign = "Task reference 'other#1' does not match scoped project 'guarded-links'";
+        for (tool, reference, error) in [
+            (
+                "escalate_task",
+                "#99",
+                "Task #99 not found in project".to_owned(),
+            ),
             (
                 "de_escalate_task",
-                "Invalid task_id: Task #99 not found in project",
+                "#99",
+                "Invalid task_id: Task #99 not found in project".to_owned(),
+            ),
+            (
+                "escalate_task",
+                "guarded-links#99",
+                "Task guarded-links#99 not found in project".to_owned(),
+            ),
+            ("escalate_task", "other#1", foreign.to_owned()),
+            (
+                "de_escalate_task",
+                "other#1",
+                format!("Invalid task_id: {foreign}"),
             ),
         ] {
             assert_eq!(
@@ -2438,7 +2457,7 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
                         TASKS,
                         tool,
                         session_context(LINK_CALLER, LINK_PROJECT),
-                        json!({"task_id": "#99", "reason": "r"}),
+                        json!({"task_id": reference, "reason": "r"}),
                     )
                     .await?,
                 json!({
@@ -2447,7 +2466,7 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
                     "error": error,
                     "error_code": "TASK_NOT_FOUND",
                 }),
-                "{tool}"
+                "{tool} {reference}"
             );
         }
         assert_eq!(escalation(&client, LINK_TASK).await?, (false, None, None));

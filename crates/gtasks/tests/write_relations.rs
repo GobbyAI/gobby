@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
 
-use support::{CHILD, ROOT, with_database_url};
+use support::{BLOCKER, CHILD, FOREIGN, ROOT, with_database_url};
 
 const FENCE: &str = "task-relations-test";
 const OTHER_COMMENT: &str = "52000000-0000-4000-8000-000000000001";
@@ -156,6 +156,16 @@ async fn comment_request(
         Some(id) => format!("/api/tasks/{ROOT}/comments/{id}"),
         None => format!("/api/tasks/{ROOT}/comments"),
     };
+    task_request(router, method, &path, body).await
+}
+
+/// One admitted API-key request to the Tasks family; a body that is not JSON is returned as text.
+async fn task_request(
+    router: &mut Router,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> Result<(StatusCode, Value)> {
     let request = Request::builder()
         .method(method)
         .uri(path)
@@ -194,6 +204,80 @@ fn python_http_response(case: &Value, actual: (StatusCode, Value)) -> Result<()>
         case["response"],
     );
     Ok(())
+}
+
+/// The dependency routes resolve the blocker as storage `get_task(ref, project_id=
+/// task.project_id)` (tasks_dependency_routes.py:160-185, storage/tasks/_read.py:19-46): a
+/// reference holding a `#` resolves in the task's project and checks its qualifier (#26234),
+/// and a UUID must name a task of that project. Adding answers 400, removing 404.
+#[test]
+fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
+    with_relations(async |_client, pool, url| {
+        let mut router = comments_router(pool, Arc::new(CommentPublisher::new(url))).await?;
+        let add = format!("/api/tasks/{ROOT}/dependencies");
+        let unknown = "20000000-0000-0000-0000-0000000000ff";
+        for (blocker, detail) in [
+            (
+                "seed-other#1",
+                "Task reference 'seed-other#1' does not match scoped project 'seed-primary'"
+                    .to_owned(),
+            ),
+            (FOREIGN, format!("Task {FOREIGN} not found in project")),
+            (unknown, format!("Task {unknown} not found in project")),
+            ("seed-primary", "Task seed-primary not found".to_owned()),
+        ] {
+            assert_eq!(
+                task_request(
+                    &mut router,
+                    Method::POST,
+                    &add,
+                    json!({"depends_on": blocker})
+                )
+                .await?,
+                (StatusCode::BAD_REQUEST, json!({"detail": detail})),
+                "{blocker}"
+            );
+        }
+        let (status, edge) = task_request(
+            &mut router,
+            Method::POST,
+            &add,
+            json!({"depends_on": "seed-primary#5"}),
+        )
+        .await?;
+        assert_eq!(
+            (status, &edge["task_id"], &edge["depends_on"]),
+            (StatusCode::CREATED, &json!(ROOT), &json!(BLOCKER)),
+            "{edge}"
+        );
+        assert_eq!(
+            task_request(
+                &mut router,
+                Method::DELETE,
+                &format!("{add}/{FOREIGN}"),
+                Value::Null
+            )
+            .await?,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"detail": format!("Task {FOREIGN} not found in project")}),
+            ),
+        );
+        assert_eq!(
+            task_request(
+                &mut router,
+                Method::DELETE,
+                &format!("{add}/seed-primary%235"),
+                Value::Null
+            )
+            .await?,
+            (
+                StatusCode::OK,
+                json!({"removed": true, "task_id": ROOT, "depends_on": BLOCKER}),
+            ),
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -506,6 +590,7 @@ fn concurrent_declared_replacements_leave_one_complete_set() -> Result<()> {
                     if row.get::<_, i64>(0) == 2 {
                         return Ok::<_, tokio_postgres::Error>(());
                     }
+                    // test-quality: allow SLEEP_IN_TEST -- bounded poll for both writers to wait on a PostgreSQL row lock
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
