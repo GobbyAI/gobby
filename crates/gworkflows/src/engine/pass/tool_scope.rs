@@ -81,59 +81,63 @@ impl PassDriver {
             {
                 return Err(PassError::DefinitionsUnavailable);
             }
-            let mut effects = rule
-                .effects
-                .iter()
-                .filter(|effect| effect.effect.effect_type == EffectType::SetToolScope)
-                .peekable();
-            if effects.peek().is_none() {
-                continue;
-            }
-            let selector_matches = |facts| {
-                selected(
-                    rule,
-                    &data,
-                    facts,
-                    input.is_spawned_agent,
-                    Some(input.selection),
-                )
-            };
-            if !selector_matches(&selector_facts) {
-                if let ScopeAudience::Unresolved = input.audience
-                    && let Some(required_audience) = rule.body.audience.as_deref()
-                    && effects.clone().any(|effect| {
+            {
+                let mut effects = rule
+                    .effects
+                    .iter()
+                    .filter(|effect| effect.effect.effect_type == EffectType::SetToolScope);
+                if effects.clone().next().is_none() {
+                    continue;
+                }
+                let selector_matches = |facts| {
+                    selected(
+                        rule,
+                        &data,
+                        facts,
+                        input.is_spawned_agent,
+                        Some(input.selection),
+                    )
+                };
+                if !selector_matches(&selector_facts) {
+                    if let ScopeAudience::Unresolved = input.audience
+                        && let Some(required_audience) = rule.body.audience.as_deref()
+                        && effects.any(|effect| {
+                            effect.effect.command_pattern.is_some()
+                                || effect.effect.command_not_pattern.is_some()
+                                || effect_matches_event(effect, &data)
+                        })
+                    {
+                        // A hypothetical match only detects missing authority. It cannot
+                        // select a rule or supply facts to its conditions.
+                        let mut possible_facts = selector_facts.clone();
+                        possible_facts.insert("_audience".into(), required_audience.into());
+                        if selector_matches(&possible_facts) {
+                            return Err(PassError::InputUnavailable);
+                        }
+                    }
+                    continue;
+                }
+                // This evaluator has canonical MCP facts, not hook replay or shell facts.
+                if rule.body.match_.is_some()
+                    || effects.clone().any(|effect| {
                         effect.effect.command_pattern.is_some()
                             || effect.effect.command_not_pattern.is_some()
-                            || effect_matches_event(effect, &data)
                     })
                 {
-                    // A hypothetical match only detects missing authority. It cannot
-                    // select a rule or supply facts to its conditions.
-                    let mut possible_facts = selector_facts.clone();
-                    possible_facts.insert("_audience".into(), required_audience.into());
-                    if selector_matches(&possible_facts) {
-                        return Err(PassError::InputUnavailable);
-                    }
+                    return Err(PassError::InputUnavailable);
                 }
+                if !effects.any(|effect| effect_matches_event(effect, &data)) {
+                    continue;
+                }
+            }
+            if !condition_scope.matches(rule.when.as_ref()).await? {
                 continue;
             }
-            // This evaluator has canonical MCP facts, not hook replay or shell facts.
-            if rule.body.match_.is_some()
-                || effects.clone().any(|effect| {
-                    effect.effect.command_pattern.is_some()
-                        || effect.effect.command_not_pattern.is_some()
-                })
-            {
-                return Err(PassError::InputUnavailable);
-            }
-            let mut effects = effects
-                .filter(|effect| effect_matches_event(effect, &data))
-                .peekable();
-            if effects.peek().is_none() || !condition_scope.matches(rule.when.as_ref()).await? {
-                continue;
-            }
-            for effect in effects {
-                if !condition_scope.matches(effect.when.as_ref()).await? {
+            for effect in &rule.effects {
+                if effect.effect.effect_type != EffectType::SetToolScope
+                    || !effect_matches_event(effect, &data)
+                    || !condition_scope.matches(effect.when.as_ref()).await?
+                {
                     continue;
                 }
                 let scope = effect
