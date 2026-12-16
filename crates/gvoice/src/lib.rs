@@ -16,6 +16,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
+pub mod api;
 pub mod audio_config;
 pub mod crane;
 pub mod engine;
@@ -24,6 +25,7 @@ pub mod stt;
 pub mod text;
 mod vocab;
 
+pub use api::VoiceService;
 pub use gobby_core::voice::VoiceError;
 pub use vocab::{bind_vocabulary_config, vocabulary_tools};
 
