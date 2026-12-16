@@ -107,6 +107,36 @@ pub async fn set_scoped(
     description: Option<&str>,
     project_id: Option<Uuid>,
 ) -> Result<(), SecretWriteError> {
+    let (name, encrypted) = validated_ciphertext(tx, store, name, plaintext, category).await?;
+    tx.execute(
+        UPSERT,
+        &[&name, &encrypted, &category, &description, &project_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Inserts `$1` in the nullable project `$5`'s exact scope, or on its conflict replaces the
+/// row's value, category and description.
+const UPSERT: &str = "INSERT INTO secrets \
+         (id, name, encrypted_value, category, description, project_id) \
+     VALUES (gen_random_uuid(), $1, $2, $3, $4, \
+             COALESCE($5::uuid, '00000000-0000-0000-0000-000000000002'::uuid)) \
+     ON CONFLICT (name, project_id) DO UPDATE SET \
+         encrypted_value = EXCLUDED.encrypted_value, \
+         category = EXCLUDED.category, \
+         description = EXCLUDED.description, \
+         updated_at = EXCLUDED.updated_at";
+
+/// The normalized `name` and the ciphertext of `plaintext`, after Python's category and
+/// name refusals.
+async fn validated_ciphertext(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+) -> Result<(String, String), SecretWriteError> {
     if !CATEGORIES.contains(&category) {
         return Err(SecretWriteError::Invalid(format!(
             "Invalid category '{category}'. Must be one of: ['{}']",
@@ -115,19 +145,7 @@ pub async fn set_scoped(
     }
     let name = normalize_and_validate_secret_name(name)?;
     let encrypted = store.encrypt_in(tx, plaintext).await?;
-    tx.execute(
-        "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id) \
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, \
-                 COALESCE($5::uuid, '00000000-0000-0000-0000-000000000002'::uuid)) \
-         ON CONFLICT (name, project_id) DO UPDATE SET \
-             encrypted_value = EXCLUDED.encrypted_value, \
-             category = EXCLUDED.category, \
-             description = EXCLUDED.description, \
-             updated_at = EXCLUDED.updated_at",
-        &[&name, &encrypted, &category, &description, &project_id],
-    )
-    .await?;
-    Ok(())
+    Ok((name, encrypted))
 }
 
 /// Encrypts and writes `name` in exactly `project_id`'s scope, the global one for `None`,
@@ -147,16 +165,17 @@ pub async fn set_owned_scoped(
     expected_marker: &str,
     project_id: Option<Uuid>,
 ) -> Result<bool, SecretWriteError> {
-    let _ = (
-        tx,
-        store,
-        name,
-        plaintext,
-        category,
-        expected_marker,
-        project_id,
-    );
-    Ok(false)
+    let (name, encrypted) = validated_ciphertext(tx, store, name, plaintext, category).await?;
+    // The marker check rides on the conflict arm of the one statement, so a row another
+    // transaction committed after any earlier read is judged by its stored marker: a
+    // foreign or null description makes the update arm a no-op and returns no row.
+    let written = tx
+        .query_opt(
+            &format!("{UPSERT} WHERE secrets.description = EXCLUDED.description RETURNING id"),
+            &[&name, &encrypted, &category, &expected_marker, &project_id],
+        )
+        .await?;
+    Ok(written.is_some())
 }
 
 /// Deletes `name` in exactly `project_id`'s scope, the global one for `None`, only when
@@ -171,8 +190,15 @@ pub async fn delete_owned_scoped(
     expected_marker: &str,
     project_id: Option<Uuid>,
 ) -> Result<bool, SecretWriteError> {
-    let _ = (tx, name, expected_marker, project_id);
-    Ok(false)
+    let deleted = tx
+        .execute(
+            "DELETE FROM secrets WHERE name = $1 \
+             AND project_id = COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid) \
+             AND description = $3",
+            &[&normalize_secret_name(name), &project_id, &expected_marker],
+        )
+        .await?;
+    Ok(deleted > 0)
 }
 
 /// Deletes the global secret `name`, and says whether there was one.
