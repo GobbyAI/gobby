@@ -1,5 +1,6 @@
+use std::collections::HashMap;
+
 use postgres::GenericClient;
-use uuid::Uuid;
 
 use super::ids::{id_param, id_string, opt_id_string};
 
@@ -41,97 +42,252 @@ pub fn resolve_local_callee_symbol_id(
     target_files: &[String],
     name: &str,
 ) -> anyhow::Result<Option<String>> {
-    if target_files.is_empty() || name.is_empty() {
-        return Ok(None);
-    }
-    let machine_id = id_param(machine_id)?;
-    let project_id = id_param(project_id)?;
-    let exact = query_exact_file_candidates(conn, &machine_id, &project_id, target_files, name)?;
-    if !exact.is_empty() {
-        return Ok(select_local_callee_candidate_id(&exact));
-    }
-    let prefixes = module_root_like_prefixes(target_files);
-    if prefixes.is_empty() {
-        return Ok(None);
-    }
-    let subtree = query_module_prefix_candidates(conn, &machine_id, &project_id, &prefixes, name)?;
-    Ok(select_local_callee_candidate_id(&subtree))
+    let request = [(target_files.to_vec(), name.to_string())];
+    Ok(
+        resolve_local_callee_symbol_ids(conn, project_id, machine_id, &request)?
+            .pop()
+            .flatten(),
+    )
 }
 
-/// Resolve a Rust `Type::assoc()` call whose UpperCamelCase qualifier came from a
-/// local item import (`use crate::foo::Bar; Bar::new()`), searching the files
-/// import resolution attributed to `qualifier`. Only a method whose
-/// `qualified_name` is `"{qualifier}::{name}"` matches (cross-file `impl` blocks
-/// keep that name, see `parser::collapse_rust_impl_symbols`), and it must be
-/// unique — a free `fn new` or another type's `new` never binds.
-pub fn resolve_local_type_member_symbol_id(
+/// Batch form of [`resolve_local_callee_symbol_id`]: one answer per
+/// `(candidate files, name)` request, in request order, with the same tiers and
+/// fallback. Two statements at most however many requests: one exact-file query,
+/// then one module-prefix query for the requests whose exact query found nothing.
+/// An exact hit, even an ambiguous one, never falls through to the prefix query.
+pub fn resolve_local_callee_symbol_ids(
     conn: &mut impl GenericClient,
     project_id: &str,
     machine_id: &str,
-    target_files: &[String],
-    qualifier: &str,
-    name: &str,
-) -> anyhow::Result<Option<String>> {
-    if target_files.is_empty() || qualifier.is_empty() || name.is_empty() {
-        return Ok(None);
+    requests: &[(Vec<String>, String)],
+) -> anyhow::Result<Vec<Option<String>>> {
+    let mut answers = vec![None; requests.len()];
+    let live: Vec<usize> = (0..requests.len())
+        .filter(|&slot| !requests[slot].0.is_empty() && !requests[slot].1.is_empty())
+        .collect();
+    if live.is_empty() {
+        return Ok(answers);
     }
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
-    let qualified_name = format!("{qualifier}::{name}");
+    let mut exact = SlotRequests::default();
+    for &slot in &live {
+        let (files, name) = &requests[slot];
+        for file in files {
+            exact.push(slot, [file.clone(), name.clone()])?;
+        }
+    }
+    let exact_sql = format!(
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, file_path, name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path = req.file_path
+         ) s"
+    );
+    let rows = conn.query(
+        &exact_sql,
+        &[
+            &machine_id,
+            &project_id,
+            &exact.slots,
+            &exact.columns[0],
+            &exact.columns[1],
+        ],
+    )?;
+    let found = candidates_by_slot(&rows)?;
+    let mut prefix = SlotRequests::default();
+    for &slot in &live {
+        if let Some(candidates) = found.get(&slot) {
+            answers[slot] = select_local_callee_candidate_id(candidates);
+            continue;
+        }
+        let (files, name) = &requests[slot];
+        for module_prefix in module_root_like_prefixes(files) {
+            prefix.push(slot, [module_prefix, name.clone()])?;
+        }
+    }
+    if prefix.slots.is_empty() {
+        return Ok(answers);
+    }
+    let kinds = ["function", "class", "type"];
+    let prefix_sql = format!(
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, module_prefix, name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path LIKE req.module_prefix ESCAPE '#'
+               AND s.parent_symbol_id IS NULL
+               AND s.kind = ANY($6)
+         ) s"
+    );
+    let rows = conn.query(
+        &prefix_sql,
+        &[
+            &machine_id,
+            &project_id,
+            &prefix.slots,
+            &prefix.columns[0],
+            &prefix.columns[1],
+            &kinds.as_slice(),
+        ],
+    )?;
+    for (slot, candidates) in candidates_by_slot(&rows)? {
+        answers[slot] = select_local_callee_candidate_id(&candidates);
+    }
+    Ok(answers)
+}
+
+/// Resolve Rust `Type::assoc()` calls whose UpperCamelCase qualifier came from a
+/// local item import (`use crate::foo::Bar; Bar::new()`), one answer per
+/// `(candidate files, qualifier, name)` request, in one statement. Each request
+/// searches the files import resolution attributed to its qualifier. Only a method
+/// whose `qualified_name` is `"{qualifier}::{name}"` matches (cross-file `impl`
+/// blocks keep that name, see `parser::collapse_rust_impl_symbols`), and it must
+/// be unique — a free `fn new` or another type's `new` never binds.
+pub fn resolve_local_type_member_symbol_ids(
+    conn: &mut impl GenericClient,
+    project_id: &str,
+    machine_id: &str,
+    requests: &[(Vec<String>, String, String)],
+) -> anyhow::Result<Vec<Option<String>>> {
+    let mut answers = vec![None; requests.len()];
+    let mut members = SlotRequests::default();
+    for (slot, (files, qualifier, name)) in requests.iter().enumerate() {
+        if qualifier.is_empty() || name.is_empty() {
+            continue;
+        }
+        for file in files {
+            members.push(
+                slot,
+                [file.clone(), name.clone(), format!("{qualifier}::{name}")],
+            )?;
+        }
+    }
+    if members.slots.is_empty() {
+        return Ok(answers);
+    }
+    let machine_id = id_param(machine_id)?;
+    let project_id = id_param(project_id)?;
     let sql = format!(
-        "SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-          AND s.name = $4
-          AND s.file_path = ANY($3)
-          AND s.qualified_name = $5
-          AND s.kind = 'method'
-         ORDER BY s.file_path, s.byte_start"
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[], $6::text[])
+              AS req(slot, file_path, name, qualified_name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path = req.file_path
+               AND s.qualified_name = req.qualified_name
+               AND s.kind = 'method'
+         ) s"
     );
     let rows = conn.query(
         &sql,
         &[
             &machine_id,
             &project_id,
-            &target_files,
-            &name,
-            &qualified_name,
+            &members.slots,
+            &members.columns[0],
+            &members.columns[1],
+            &members.columns[2],
         ],
     )?;
-    let candidates = candidates_from_rows(&rows)?;
-    let ids: Vec<&String> = candidates.iter().map(|candidate| &candidate.id).collect();
-    Ok(unique_id(&ids))
+    for (slot, candidates) in candidates_by_slot(&rows)? {
+        let ids: Vec<&String> = candidates.iter().map(|candidate| &candidate.id).collect();
+        answers[slot] = unique_id(&ids);
+    }
+    Ok(answers)
 }
 
-pub fn resolve_default_import_symbol_id(
+/// Resolve JavaScript default imports, one answer per candidate-file request, in
+/// one statement: the unique top-level `function`/`class`/`type` in the files.
+pub fn resolve_default_import_symbol_ids(
     conn: &mut impl GenericClient,
     project_id: &str,
     machine_id: &str,
-    target_files: &[String],
-) -> anyhow::Result<Option<String>> {
-    if target_files.is_empty() {
-        return Ok(None);
+    requests: &[Vec<String>],
+) -> anyhow::Result<Vec<Option<String>>> {
+    let mut answers = vec![None; requests.len()];
+    let mut defaults = SlotRequests::default();
+    for (slot, files) in requests.iter().enumerate() {
+        for file in files {
+            defaults.push(slot, [file.clone()])?;
+        }
+    }
+    if defaults.slots.is_empty() {
+        return Ok(answers);
     }
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
     let target_kinds = ["function", "class", "type"];
     let sql = format!(
-        "SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-          AND s.file_path = ANY($3)
-          AND s.parent_symbol_id IS NULL
-          AND s.kind = ANY($4)
-         ORDER BY s.file_path, s.byte_start"
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[]) AS req(slot, file_path)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.file_path = req.file_path
+               AND s.parent_symbol_id IS NULL
+               AND s.kind = ANY($5)
+         ) s"
     );
     let rows = conn.query(
         &sql,
         &[
             &machine_id,
             &project_id,
-            &target_files,
+            &defaults.slots,
+            &defaults.columns[0],
             &target_kinds.as_slice(),
         ],
     )?;
-    Ok(select_default_import_candidate_id(&candidates_from_rows(
-        &rows,
-    )?))
+    for (slot, candidates) in candidates_by_slot(&rows)? {
+        answers[slot] = select_default_import_candidate_id(&candidates);
+    }
+    Ok(answers)
+}
+
+/// Parallel arrays for one `unnest` batch: the owning request slot of each row
+/// plus `N` text columns. A request contributes one row per candidate file (or
+/// module prefix); `SELECT DISTINCT` keeps a symbol that several of one request's
+/// rows reach from counting twice, matching the single-request `= ANY` form.
+struct SlotRequests<const N: usize> {
+    slots: Vec<i64>,
+    columns: [Vec<String>; N],
+}
+
+impl<const N: usize> Default for SlotRequests<N> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            columns: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+impl<const N: usize> SlotRequests<N> {
+    fn push(&mut self, slot: usize, values: [String; N]) -> anyhow::Result<()> {
+        self.slots.push(i64::try_from(slot)?);
+        for (column, value) in self.columns.iter_mut().zip(values) {
+            column.push(value);
+        }
+        Ok(())
+    }
+}
+
+fn candidates_by_slot(
+    rows: &[postgres::Row],
+) -> anyhow::Result<HashMap<usize, Vec<LocalCalleeCandidate>>> {
+    let mut by_slot: HashMap<usize, Vec<LocalCalleeCandidate>> = HashMap::new();
+    for row in rows {
+        let slot = usize::try_from(row.try_get::<_, i64>("slot")?)?;
+        by_slot
+            .entry(slot)
+            .or_default()
+            .push(candidate_from_row(row)?);
+    }
+    Ok(by_slot)
 }
 
 // The overlay's effective view: its own active symbols plus symbols of the
@@ -163,62 +319,12 @@ const LOCAL_SYMBOL_FROM: &str = "
          ) s
          WHERE TRUE";
 
-fn query_exact_file_candidates(
-    conn: &mut impl GenericClient,
-    machine_id: &Uuid,
-    project_id: &Uuid,
-    target_files: &[String],
-    name: &str,
-) -> anyhow::Result<Vec<LocalCalleeCandidate>> {
-    let sql = format!(
-        "SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-          AND s.name = $4
-          AND s.file_path = ANY($3)
-         ORDER BY s.file_path, s.byte_start"
-    );
-    let rows = conn.query(&sql, &[machine_id, project_id, &target_files, &name])?;
-    candidates_from_rows(&rows)
-}
-
-fn query_module_prefix_candidates(
-    conn: &mut impl GenericClient,
-    machine_id: &Uuid,
-    project_id: &Uuid,
-    prefixes: &[String],
-    name: &str,
-) -> anyhow::Result<Vec<LocalCalleeCandidate>> {
-    let kinds = ["function", "class", "type"];
-    let sql = format!(
-        "SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-          AND s.name = $4
-          AND EXISTS (
-              SELECT 1 FROM unnest($3::text[]) AS module_prefix(value)
-              WHERE s.file_path LIKE module_prefix.value ESCAPE '#'
-          )
-          AND s.parent_symbol_id IS NULL
-          AND s.kind = ANY($5)
-         ORDER BY s.file_path, s.byte_start"
-    );
-    let rows = conn.query(
-        &sql,
-        &[machine_id, project_id, &prefixes, &name, &kinds.as_slice()],
-    )?;
-    candidates_from_rows(&rows)
-}
-
-fn candidates_from_rows(rows: &[postgres::Row]) -> anyhow::Result<Vec<LocalCalleeCandidate>> {
-    rows.iter()
-        .map(|row| {
-            let id = id_string(row, "id")?;
-            let kind: String = row.try_get("kind")?;
-            let parent_symbol_id = opt_id_string(row, "parent_symbol_id")?;
-            Ok(LocalCalleeCandidate {
-                id,
-                kind,
-                parent_symbol_id,
-            })
-        })
-        .collect()
+fn candidate_from_row(row: &postgres::Row) -> anyhow::Result<LocalCalleeCandidate> {
+    Ok(LocalCalleeCandidate {
+        id: id_string(row, "id")?,
+        kind: row.try_get("kind")?,
+        parent_symbol_id: opt_id_string(row, "parent_symbol_id")?,
+    })
 }
 
 fn module_root_like_prefixes(target_files: &[String]) -> Vec<String> {
