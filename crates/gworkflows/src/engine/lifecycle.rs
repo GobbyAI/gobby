@@ -33,12 +33,13 @@ use gobby_sessions::step_instances::ActiveStepInstance;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::definitions::RuleTriggerEvent;
+use crate::definitions::{Delivery, RuleTriggerEvent};
 use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
 use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
+use super::mcp_injection_cache::injected;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
@@ -454,6 +455,25 @@ impl NativeLifecycle {
             }
         }
 
+        // core.py:641, 750: late results ride only a finally allowed hook with model context.
+        if gates.is_empty()
+            && !matches!(decision, recovery::Override::Block(_))
+            && context.supports_model_context
+            && let Some(port) = pass.inline_mcp()
+        {
+            for late in port.take_late().await {
+                if let Some(name) = &late.call.success_variable {
+                    state.set(name, Value::Bool(true));
+                    if late.call.delivery == Delivery::OnReceipt {
+                        state
+                            .receipt_variables
+                            .insert(name.clone(), Value::Bool(true));
+                    }
+                }
+                response.add_context(injected(port, &late.call, &late.result), false);
+            }
+        }
+
         // core.py:790-805.
         response.modified_input = modified_input;
         let tool_name = match recovery::tool_identity(&data) {
@@ -495,6 +515,10 @@ impl DriverLifecycle for NativeLifecycle {
 
     fn enforces_tools(&self) -> bool {
         true
+    }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.observers.tdd_skill()
     }
 }
 

@@ -1,0 +1,896 @@
+//! Inline `mcp_call` through the host port and late delivery of cached results
+//! (effects.py:141-240, mcp_injections.py, d9bd4195fd), with synthetic rules and a scripted port.
+
+#[path = "support/driver_cases.rs"]
+pub mod driver_cases;
+#[path = "support/lifecycle_fixtures.rs"]
+pub mod lifecycle_fixtures;
+#[path = "support/lifecycle_rewrite.rs"]
+pub mod lifecycle_rewrite;
+
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::route_family::BoxFut;
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::definitions::{
+    DefinitionsUnavailable, Delivery, RuleDefinitionBody, RuleTriggerEvent, StoredRule,
+};
+use gobby_workflows::engine::compiled::{
+    CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
+};
+use gobby_workflows::engine::mcp_injection_cache::{
+    InlineMcp, InlineMcpCall, InlineMcpOutcome, LateMcpResult,
+};
+use gobby_workflows::engine::pass::{
+    HelperContext, HelperHost, Outcome, PassDriver, PassInput, PassOutcome,
+};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
+use gobby_workflows::templates::Templates;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+const SERVER: &str = "fixture-server";
+
+/// A scripted port: outcomes by tool, the calls it saw, and a late queue it drains on take.
+#[derive(Default)]
+struct ScriptedMcp {
+    cached_tools: Vec<&'static str>,
+    outcomes: Vec<(&'static str, InlineMcpOutcome)>,
+    calls: Mutex<Vec<InlineMcpCall>>,
+    late: Mutex<Vec<LateMcpResult>>,
+    takes: AtomicUsize,
+    ticks: AtomicUsize,
+}
+
+impl ScriptedMcp {
+    fn dispatched(&self) -> Vec<InlineMcpCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl InlineMcp for ScriptedMcp {
+    fn cached(&self, call: &InlineMcpCall) -> bool {
+        self.cached_tools.contains(&call.tool.as_str())
+    }
+
+    fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome> {
+        self.calls.lock().unwrap().push(call.clone());
+        let outcome = self
+            .outcomes
+            .iter()
+            .find(|(tool, _)| *tool == call.tool)
+            .map(|(_, outcome)| outcome.clone())
+            .unwrap_or_else(|| InlineMcpOutcome::Failed("unscripted".into()));
+        Box::pin(async move { outcome })
+    }
+
+    fn format(&self, _server: &str, tool: &str, result: &Value) -> Option<String> {
+        Some(format!("{tool} said {result}"))
+    }
+
+    fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
+        self.takes.fetch_add(1, Ordering::SeqCst);
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        Box::pin(async move { late })
+    }
+}
+
+struct Host(Option<Arc<ScriptedMcp>>);
+
+/// A template helper whose every evaluation the port's `ticks` counts.
+const TICK: &str = "fixture_tick";
+
+impl HelperHost for Host {
+    fn has_function(&self, name: &str) -> bool {
+        name == TICK
+    }
+
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.0.as_deref().map(|port| port as &dyn InlineMcp)
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, name: &'a str, _: Args) -> HelperFuture<'a> {
+        let result = match (name, &self.0) {
+            (TICK, Some(port)) => {
+                port.ticks.fetch_add(1, Ordering::SeqCst);
+                ConditionValue::from_json(&json!("tick")).map_err(|_| HelperError::Exception)
+            }
+            _ => Err(HelperError::Exception),
+        };
+        Box::pin(async move { result })
+    }
+}
+
+struct Rows(Vec<StoredRule>);
+
+impl CompiledRuleSource for Rows {
+    fn revisions(
+        &self,
+    ) -> impl Future<Output = Result<RevisionVector, DefinitionsUnavailable>> + Send {
+        std::future::ready(Ok(RevisionVector {
+            rules: 1,
+            agents: 2,
+            step_workflows: 3,
+        }))
+    }
+
+    fn load(
+        &self,
+        _triggers: &[RuleTriggerEvent],
+        _project_id: Option<Uuid>,
+    ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send {
+        std::future::ready(Ok(self.0.clone()))
+    }
+}
+
+fn rule(id: u128, name: &str, effects: Value) -> StoredRule {
+    let definition = json!({"event": "before_tool", "mandatory": true, "effects": effects});
+    RuleDefinitionBody::parse(&definition).unwrap_or_else(|error| panic!("{name}: {error}"));
+    StoredRule {
+        id: Uuid::from_u128(id),
+        project_id: None,
+        name: name.to_owned(),
+        priority: id as i32,
+        definition: Some(definition),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    }
+}
+
+fn call(tool: &str, extra: Value) -> Value {
+    let mut effect = json!({"type": "mcp_call", "server": SERVER, "tool": tool});
+    effect
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    effect
+}
+
+async fn run(rows: Vec<StoredRule>, port: Option<Arc<ScriptedMcp>>) -> PassOutcome {
+    let functions: FunctionNames = Arc::new(rule_functions);
+    let driver = PassDriver::new(CompiledRules::new(functions, Arc::new(Templates::new())));
+    let host = Host(port);
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let data = json!({"tool_name": "Read", "tool_input": {"file_path": "/fixture/a.txt"}});
+    let variables = json!({"fixture_value": "seen"});
+    let input = PassInput {
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: "before_tool",
+        project_id: None,
+        project_path: None,
+        data: data.as_object().unwrap(),
+        metadata: &Map::new(),
+        variables: variables.as_object().unwrap(),
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &host,
+        path_host: None,
+        can_rewrite_input: false,
+    };
+    driver
+        .evaluate(&Rows(rows), &input, &mut reads, None, None)
+        .await
+        .expect("the pass runs")
+}
+
+fn expected_call(id: u128, rule_name: &str, tool: &str) -> InlineMcpCall {
+    InlineMcpCall {
+        rule_id: Uuid::from_u128(id),
+        rule_name: rule_name.into(),
+        server: SERVER.into(),
+        tool: tool.into(),
+        arguments: Map::new(),
+        background: false,
+        block_on_failure: false,
+        block_on_success: false,
+        timeout_seconds: None,
+        success_variable: None,
+        delivery: Delivery::Eager,
+    }
+}
+
+#[tokio::test]
+async fn an_inline_success_writes_its_variable_stages_its_receipt_and_injects() {
+    let port = Arc::new(ScriptedMcp {
+        outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+        ..Default::default()
+    });
+    let rows = vec![rule(
+        1,
+        "fixture-inline",
+        json!([call(
+            "probe",
+            json!({
+                "arguments": {"query": "{{ variables.fixture_value }}", "nested": {"keep": "{{ x }}"}},
+                "inject_result": true,
+                "timeout_seconds": 2.5,
+                "success_variable": "fixture_probe_ok",
+                "delivery": "on_receipt",
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    let mut expected = expected_call(1, "fixture-inline", "probe");
+    expected.arguments = json!({"query": "seen", "nested": {"keep": "{{ x }}"}})
+        .as_object()
+        .unwrap()
+        .clone();
+    expected.timeout_seconds = Some(2.5);
+    expected.success_variable = Some("fixture_probe_ok".into());
+    expected.delivery = Delivery::OnReceipt;
+    assert_eq!(port.dispatched(), vec![expected]);
+    assert_eq!(
+        outcome.eager_changes.get("fixture_probe_ok"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        outcome.receipt_variables.get("fixture_probe_ok"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        outcome.response.context_parts,
+        vec![(
+            format!("mcp:{SERVER}/probe"),
+            r#"probe said {"count":2}"#.to_owned()
+        )]
+    );
+    assert_eq!(outcome.response.metadata.get("mcp_calls"), None);
+    assert_eq!(outcome.outcome, Outcome::MatchedAllow);
+}
+
+#[tokio::test]
+async fn a_failed_inline_call_publishes_no_receipt_and_blocks_only_on_request() {
+    let port = Arc::new(ScriptedMcp {
+        outcomes: vec![
+            ("probe", InlineMcpOutcome::Failed("boom".into())),
+            (
+                "heal",
+                InlineMcpOutcome::Failed("timed out after 2.5s".into()),
+            ),
+        ],
+        ..Default::default()
+    });
+    let rows = vec![rule(
+        1,
+        "fixture-failing",
+        json!([
+            call(
+                "probe",
+                json!({
+                    "inject_result": true,
+                    "success_variable": "fixture_probe_ok",
+                    "delivery": "on_receipt",
+                })
+            ),
+            call(
+                "heal",
+                json!({
+                    "inject_result": true,
+                    "block_on_failure": true,
+                    "success_variable": "fixture_heal_ok",
+                })
+            ),
+        ]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    assert_eq!(port.dispatched().len(), 2, "both calls run inline");
+    assert_eq!(outcome.outcome, Outcome::Block);
+    let reasons: Vec<_> = outcome
+        .gates
+        .iter()
+        .map(|gate| (gate.rule_name.as_str(), gate.reason.as_str()))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![(
+            "fixture-failing",
+            "Auto-heal prerequisite failed: fixture-server/heal: timed out after 2.5s"
+        )]
+    );
+    for name in ["fixture_probe_ok", "fixture_heal_ok"] {
+        assert_eq!(outcome.eager_changes.get(name), None, "{name}");
+        assert_eq!(outcome.receipt_variables.get(name), None, "{name}");
+    }
+    assert!(outcome.response.context_parts.is_empty());
+}
+
+#[tokio::test]
+async fn block_on_success_intercepts_after_writing_its_variable_and_context() {
+    let port = Arc::new(ScriptedMcp {
+        outcomes: vec![("guard", InlineMcpOutcome::Succeeded(json!("stop here")))],
+        ..Default::default()
+    });
+    let rows = vec![rule(
+        1,
+        "fixture-guard",
+        json!([call(
+            "guard",
+            json!({
+                "inject_result": true,
+                "block_on_success": true,
+                "success_variable": "fixture_guard_ok",
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    assert_eq!(port.dispatched().len(), 1);
+    assert_eq!(outcome.outcome, Outcome::Block);
+    assert_eq!(outcome.gates.len(), 1);
+    assert_eq!(
+        outcome.gates[0].reason,
+        "Intercepted by fixture-server/guard — see context below."
+    );
+    assert_eq!(
+        outcome.eager_changes.get("fixture_guard_ok"),
+        Some(&json!(true))
+    );
+    assert_eq!(outcome.receipt_variables.get("fixture_guard_ok"), None);
+    assert_eq!(
+        outcome.response.context_parts,
+        vec![(
+            format!("mcp:{SERVER}/guard"),
+            r#"guard said "stop here""#.to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn calls_defer_without_a_port_or_inline_eligibility() {
+    let effects = json!([
+        call(
+            "probe",
+            json!({"inject_result": true, "success_variable": "fixture_probe_ok"})
+        ),
+        call("quiet", json!({})),
+        call("later", json!({"inject_result": true, "background": true})),
+        call("pooled", json!({"inject_result": true, "background": true})),
+    ]);
+    let descriptor = |tool: &str, inject: bool, background: bool| {
+        json!({
+            "server": SERVER, "tool": tool, "arguments": {}, "background": background,
+            "inject_result": inject, "block_on_failure": false, "block_on_success": false,
+        })
+    };
+
+    // No port: every call is deferred and nothing is written (pair 8's contract).
+    let unbound = run(vec![rule(1, "fixture-defer", effects.clone())], None).await;
+    assert_eq!(
+        unbound.response.metadata.get("mcp_calls"),
+        Some(&json!([
+            descriptor("probe", true, false),
+            descriptor("quiet", false, false),
+            descriptor("later", true, true),
+            descriptor("pooled", true, true),
+        ]))
+    );
+    assert_eq!(unbound.eager_changes.get("fixture_probe_ok"), None);
+
+    // A bound port runs inject_result calls that are foreground or cached; the rest defer.
+    let port = Arc::new(ScriptedMcp {
+        cached_tools: vec!["pooled"],
+        outcomes: vec![
+            ("probe", InlineMcpOutcome::Succeeded(json!(null))),
+            ("pooled", InlineMcpOutcome::Succeeded(json!(null))),
+        ],
+        ..Default::default()
+    });
+    let bound = run(vec![rule(1, "fixture-defer", effects)], Some(port.clone())).await;
+    let tools: Vec<_> = port
+        .dispatched()
+        .into_iter()
+        .map(|call| call.tool)
+        .collect();
+    assert_eq!(tools, vec!["probe", "pooled"]);
+    assert_eq!(
+        bound.response.metadata.get("mcp_calls"),
+        Some(&json!([
+            descriptor("quiet", false, false),
+            descriptor("later", true, true),
+        ]))
+    );
+    assert_eq!(
+        bound.eager_changes.get("fixture_probe_ok"),
+        Some(&json!(true))
+    );
+    assert!(
+        bound.response.context_parts.is_empty(),
+        "a null result injects nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_declined_background_call_renders_its_arguments_once() {
+    // The host lends a port but does not cache this call, so it defers.
+    let port = Arc::new(ScriptedMcp::default());
+    let rows = vec![rule(
+        1,
+        "fixture-defer",
+        json!([call(
+            "later",
+            json!({
+                "arguments": {"query": "{{ fixture_tick() }}"},
+                "inject_result": true,
+                "background": true,
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    assert_eq!(port.ticks.load(Ordering::SeqCst), 1);
+    assert!(port.dispatched().is_empty());
+    assert_eq!(
+        outcome.response.metadata.get("mcp_calls"),
+        Some(&json!([{
+            "server": SERVER, "tool": "later", "arguments": {"query": "tick"},
+            "background": true, "inject_result": true,
+            "block_on_failure": false, "block_on_success": false,
+        }]))
+    );
+}
+
+#[tokio::test]
+async fn a_pending_cached_call_publishes_nothing_inline() {
+    let port = Arc::new(ScriptedMcp {
+        cached_tools: vec!["recall"],
+        outcomes: vec![("recall", InlineMcpOutcome::Pending)],
+        ..Default::default()
+    });
+    let rows = vec![rule(
+        1,
+        "fixture-recall",
+        json!([call(
+            "recall",
+            json!({
+                "inject_result": true,
+                "success_variable": "fixture_recall_ok",
+                "delivery": "on_receipt",
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    assert_eq!(port.dispatched().len(), 1);
+    assert_eq!(outcome.response.metadata.get("mcp_calls"), None);
+    assert_eq!(outcome.eager_changes.get("fixture_recall_ok"), None);
+    assert_eq!(outcome.receipt_variables.get("fixture_recall_ok"), None);
+    assert!(outcome.response.context_parts.is_empty());
+    assert_eq!(outcome.outcome, Outcome::MatchedAllow);
+}
+
+#[tokio::test]
+async fn an_on_receipt_success_keeps_its_receipt_when_a_later_rule_blocks() {
+    let port = Arc::new(ScriptedMcp {
+        outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+        ..Default::default()
+    });
+    let rows = vec![
+        rule(
+            1,
+            "fixture-inline",
+            json!([call(
+                "probe",
+                json!({
+                    "inject_result": true,
+                    "success_variable": "fixture_probe_ok",
+                    "delivery": "on_receipt",
+                })
+            )]),
+        ),
+        rule(
+            2,
+            "fixture-block",
+            json!([{"type": "block", "reason": "fixture stop"}]),
+        ),
+    ];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    // The call already ran, so its receipt stands, as in Python.
+    assert_eq!(port.dispatched().len(), 1);
+    assert_eq!(outcome.outcome, Outcome::Block);
+    assert_eq!(
+        outcome.eager_changes.get("fixture_probe_ok"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        outcome.receipt_variables.get("fixture_probe_ok"),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn a_reserved_success_variable_from_an_ordinary_rule_writes_nothing() {
+    let port = Arc::new(ScriptedMcp {
+        outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+        ..Default::default()
+    });
+    // An installed rule without the internal tag may not write a reserved name.
+    let rows = vec![rule(
+        1,
+        "fixture-inline",
+        json!([call(
+            "probe",
+            json!({
+                "inject_result": true,
+                "success_variable": "enforce_fixture_probe",
+                "delivery": "on_receipt",
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    let mut expected = expected_call(1, "fixture-inline", "probe");
+    expected.delivery = Delivery::OnReceipt;
+    assert_eq!(port.dispatched(), vec![expected]);
+    assert_eq!(outcome.eager_changes.get("enforce_fixture_probe"), None);
+    assert_eq!(outcome.receipt_variables.get("enforce_fixture_probe"), None);
+    assert_eq!(
+        outcome.response.context_parts,
+        vec![(
+            format!("mcp:{SERVER}/probe"),
+            r#"probe said {"count":2}"#.to_owned()
+        )]
+    );
+}
+
+/// Late delivery at the lifecycle: only after the final allow, on a hook with model context,
+/// once, and never in the block-only replay (mcp_injections.py:267-301, core.py:641, 750).
+mod late {
+    use std::time::{Duration, Instant};
+
+    use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
+    use gobby_workflows::engine::pass::CheckoutHelpers;
+    use gobby_workflows::event::{HookDecision, HookEventType, HookResponse, SessionSource};
+
+    use super::*;
+    use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner, event};
+    use crate::lifecycle_rewrite::{
+        NativeLifecycle, ProxyResult, RecordingEnforcement, ScriptedPasses, ScriptedProxy, Seams,
+        gate, object, pass, proxy_hook, replay, subject,
+    };
+
+    const RECEIPT: &str = "fixture_recall_ok";
+
+    /// Scripted passes that lend the port.
+    struct LatePasses {
+        passes: ScriptedPasses,
+        port: Arc<ScriptedMcp>,
+    }
+
+    impl PassRunner for LatePasses {
+        fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+            self.passes.checkout()
+        }
+
+        fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+            Some(self.port.as_ref())
+        }
+
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            self.passes.evaluate(triggers, data, variables, facts, mode)
+        }
+    }
+
+    /// A port holding one late on_receipt result.
+    fn queued() -> Arc<ScriptedMcp> {
+        let mut call = expected_call(7, "fixture-recall", "recall");
+        call.success_variable = Some(RECEIPT.into());
+        call.delivery = Delivery::OnReceipt;
+        let port = Arc::new(ScriptedMcp::default());
+        port.late.lock().unwrap().push(LateMcpResult {
+            call,
+            result: json!(["lesson"]),
+        });
+        port
+    }
+
+    fn passes(port: &Arc<ScriptedMcp>, results: Vec<PassOutcome>) -> LatePasses {
+        LatePasses {
+            passes: ScriptedPasses::new(results),
+            port: port.clone(),
+        }
+    }
+
+    fn allow() -> PassOutcome {
+        pass(None, Vec::new(), Vec::new())
+    }
+
+    fn read() -> Value {
+        json!({"tool_name": "Read", "tool_input": {"file_path": "/fixture/a.txt"}})
+    }
+
+    fn bash() -> Value {
+        json!({"tool_name": "Bash", "tool_input": {"command": "fixture-a"}})
+    }
+
+    fn rewriting() -> Seams {
+        Seams {
+            proxies: Arc::new(ScriptedProxy::new(ProxyResult::Changed(object(
+                json!({"command": "fixture-b"}),
+            )))),
+            ..Seams::default()
+        }
+    }
+
+    async fn run_hook(
+        lifecycle: &NativeLifecycle,
+        kind: HookEventType,
+        data: Value,
+        variables: Value,
+        model_context: bool,
+        runner: &mut LatePasses,
+    ) -> DriverOutcome {
+        let hook = gobby_workflows::event::HookEvent {
+            event_type: kind,
+            data: object(data),
+            ..event(SessionSource::Claude)
+        };
+        lifecycle
+            .run(
+                LifecycleContext {
+                    event: &hook,
+                    session_id: Some(Uuid::from_u128(503)),
+                    project: PassProject::GlobalOnly,
+                    tool_classes: &ToolClassPolicy::default(),
+                    variables: &object(variables),
+                    can_rewrite_input: true,
+                    supports_model_context: model_context,
+                    is_spawned_agent: false,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    base_merge_write: false,
+                    base_merge_git_step: false,
+                    config: Default::default(),
+                },
+                runner,
+            )
+            .await
+            .expect("the lifecycle runs")
+    }
+
+    fn delivered() -> (String, String) {
+        (
+            format!("mcp:{SERVER}/recall"),
+            r#"recall said ["lesson"]"#.to_owned(),
+        )
+    }
+
+    fn first_pass_note() -> (String, String) {
+        ("fixture-pass".to_owned(), "first pass note".to_owned())
+    }
+
+    #[tokio::test]
+    async fn an_allowed_hook_with_model_context_delivers_late_results_once() {
+        let port = queued();
+        let lifecycle = subject(Seams::default());
+        let mut runner = passes(&port, vec![allow(), allow()]);
+
+        let first = run_hook(
+            &lifecycle,
+            HookEventType::BeforeTool,
+            read(),
+            json!({}),
+            true,
+            &mut runner,
+        )
+        .await;
+
+        assert_eq!(port.takes.load(Ordering::SeqCst), 1);
+        assert!(port.late.lock().unwrap().is_empty());
+        assert_eq!(first.response.decision, HookDecision::Allow);
+        assert_eq!(
+            first.response.context_parts,
+            vec![first_pass_note(), delivered()]
+        );
+        assert_eq!(first.eager_changes.get(RECEIPT), Some(&json!(true)));
+        assert_eq!(
+            first.staged_effects.session_variables,
+            Some(json!({RECEIPT: true}))
+        );
+
+        // Taken once: the next allowed hook delivers nothing more.
+        let again = run_hook(
+            &lifecycle,
+            HookEventType::BeforeTool,
+            read(),
+            json!({}),
+            true,
+            &mut runner,
+        )
+        .await;
+        assert_eq!(port.takes.load(Ordering::SeqCst), 2);
+        assert_eq!(again.response.context_parts, vec![first_pass_note()]);
+        assert_eq!(again.eager_changes.get(RECEIPT), None);
+        assert_eq!(again.staged_effects.session_variables, None);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_allow_delivers_once_after_the_replay() {
+        let port = queued();
+        let lifecycle = subject(rewriting());
+        let mut runner = passes(
+            &port,
+            vec![
+                pass(None, vec![proxy_hook()], Vec::new()),
+                replay(Vec::new()),
+            ],
+        );
+
+        let outcome = run_hook(
+            &lifecycle,
+            HookEventType::BeforeTool,
+            bash(),
+            json!({}),
+            true,
+            &mut runner,
+        )
+        .await;
+
+        let modes = runner
+            .passes
+            .calls
+            .iter()
+            .map(|call| call.mode)
+            .collect::<Vec<_>>();
+        assert_eq!(modes, vec![PassMode::Full, PassMode::BlockEffectsOnly]);
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+        assert_eq!(port.takes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome.response.context_parts,
+            vec![first_pass_note(), delivered()]
+        );
+        assert_eq!(
+            outcome.staged_effects.session_variables,
+            Some(json!({RECEIPT: true}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_hook_or_one_without_model_context_leaves_late_results_queued() {
+        let proxy_block = HookResponse {
+            decision: HookDecision::Block,
+            reason: Some("fixture proxy stop".into()),
+            ..Default::default()
+        };
+        // Name, seams, hook, data, variables, model context, scripted passes.
+        type Case = (
+            &'static str,
+            Seams,
+            HookEventType,
+            Value,
+            Value,
+            bool,
+            Vec<PassOutcome>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "no model context",
+                Seams::default(),
+                HookEventType::BeforeTool,
+                read(),
+                json!({}),
+                false,
+                vec![allow()],
+            ),
+            (
+                "rule gate",
+                Seams::default(),
+                HookEventType::BeforeTool,
+                read(),
+                json!({}),
+                true,
+                vec![pass(
+                    None,
+                    Vec::new(),
+                    vec![gate("fixture-gate", "fixture stop")],
+                )],
+            ),
+            (
+                "stop override",
+                Seams::default(),
+                HookEventType::Stop,
+                json!({}),
+                json!({"tool_block_pending": true}),
+                true,
+                vec![allow()],
+            ),
+            (
+                "proxy block",
+                Seams {
+                    proxies: Arc::new(ScriptedProxy::new(ProxyResult::Block(Box::new(
+                        proxy_block,
+                    )))),
+                    ..Seams::default()
+                },
+                HookEventType::BeforeTool,
+                bash(),
+                json!({}),
+                true,
+                vec![pass(None, vec![proxy_hook()], Vec::new())],
+            ),
+            (
+                "enforcement block",
+                Seams {
+                    enforcement: Arc::new(RecordingEnforcement::default()),
+                    ..Seams::default()
+                },
+                HookEventType::BeforeTool,
+                json!({"tool_name": "Edit", "tool_input": {"file_path": "/fixture/a.txt"}}),
+                json!({}),
+                true,
+                Vec::new(),
+            ),
+            (
+                "replay gate",
+                rewriting(),
+                HookEventType::BeforeTool,
+                bash(),
+                json!({}),
+                true,
+                vec![
+                    pass(None, vec![proxy_hook()], Vec::new()),
+                    replay(vec![gate("fixture-replay-gate", "fixture stop")]),
+                ],
+            ),
+        ];
+        for (name, seams, kind, data, variables, model_context, results) in cases {
+            let port = queued();
+            let lifecycle = subject(seams);
+            let mut runner = passes(&port, results);
+
+            let outcome = run_hook(
+                &lifecycle,
+                kind,
+                data,
+                variables,
+                model_context,
+                &mut runner,
+            )
+            .await;
+
+            let expected = if model_context {
+                HookDecision::Block
+            } else {
+                HookDecision::Allow
+            };
+            assert_eq!(outcome.response.decision, expected, "{name}");
+            assert_eq!(port.takes.load(Ordering::SeqCst), 0, "{name}");
+            assert_eq!(port.late.lock().unwrap().len(), 1, "{name}");
+            assert!(
+                !outcome.response.context_parts.contains(&delivered()),
+                "{name}"
+            );
+            assert_eq!(outcome.eager_changes.get(RECEIPT), None, "{name}");
+            assert_eq!(outcome.staged_effects.session_variables, None, "{name}");
+        }
+    }
+}

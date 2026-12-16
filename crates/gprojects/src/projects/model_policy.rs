@@ -32,7 +32,7 @@ pub struct ProjectModelChoice {
 pub enum ProjectModelPolicyError {
     Unavailable,
     InvalidPolicy,
-    InvalidModelDefaults,
+    InvalidModelDefaults(String),
 }
 
 impl fmt::Display for ProjectModelPolicyError {
@@ -40,7 +40,7 @@ impl fmt::Display for ProjectModelPolicyError {
         formatter.write_str(match self {
             Self::Unavailable => "project policy is unavailable",
             Self::InvalidPolicy => "installed project policy writers conflict or are malformed",
-            Self::InvalidModelDefaults => "project model defaults or denylist are malformed",
+            Self::InvalidModelDefaults(message) => message,
         })
     }
 }
@@ -64,70 +64,122 @@ pub async fn read_model_policy(
 fn model_defaults(
     policy: &Map<String, Value>,
 ) -> Result<ProjectModelPolicy, ProjectModelPolicyError> {
-    let defaults = match policy.get("agent_model_defaults") {
-        Some(value) => value
-            .as_object()
-            .ok_or(InvalidModelDefaults)?
-            .iter()
-            .map(|(agent, entry)| Ok((agent.clone(), model_default(entry)?)))
-            .collect::<Result<_, ProjectModelPolicyError>>()?,
-        None => BTreeMap::new(),
-    };
+    let entries = policy
+        .get("agent_model_defaults")
+        .map(|value| {
+            value.as_object().ok_or_else(|| {
+                InvalidModelDefaults("agent_model_defaults must map agent names to entries".into())
+            })
+        })
+        .transpose()?;
     let mut denylist = Vec::new();
     if let Some(value) = policy.get("default_model_denylist") {
-        for term in value.as_array().ok_or(InvalidModelDefaults)? {
-            let term = policy_strip(term.as_str().ok_or(InvalidModelDefaults)?);
+        let invalid = || {
+            InvalidModelDefaults(
+                "default_model_denylist must be a list of model name tokens".into(),
+            )
+        };
+        for term in value.as_array().ok_or_else(invalid)? {
+            let term = policy_strip(term.as_str().ok_or_else(invalid)?);
             if !term.is_empty() {
                 denylist.push(term.to_lowercase());
             }
         }
     }
+    let defaults = entries
+        .into_iter()
+        .flatten()
+        .map(|(agent, entry)| Ok((agent.clone(), model_default(agent, entry)?)))
+        .collect::<Result<BTreeMap<_, _>, ProjectModelPolicyError>>()?;
     Ok(ProjectModelPolicy { defaults, denylist })
 }
 
-fn model_default(entry: &Value) -> Result<ProjectModelDefault, ProjectModelPolicyError> {
-    let entry = entry.as_object().ok_or(InvalidModelDefaults)?;
-    let primary = model_choice(entry, true)?;
-    let fallbacks = match entry.get("fallbacks") {
-        Some(value) => value
-            .as_array()
-            .ok_or(InvalidModelDefaults)?
-            .iter()
-            .map(|entry| model_choice(entry.as_object().ok_or(InvalidModelDefaults)?, false))
-            .collect::<Result<_, _>>()?,
-        None => Vec::new(),
-    };
+fn model_default(
+    agent: &str,
+    entry: &Value,
+) -> Result<ProjectModelDefault, ProjectModelPolicyError> {
+    let field = format!("agent_model_defaults.{agent}");
+    let entry = model_fields(entry, &field, true)?;
+    let fallbacks = entry
+        .get("fallbacks")
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or_else(|| InvalidModelDefaults(format!("{field}.fallbacks must be a list")))
+        })
+        .transpose()?;
+    let primary = model_choice(entry, &field)?;
+    let fallbacks = fallbacks
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, choice)| {
+            let field = format!("{field}.fallbacks[{index}]");
+            model_choice(model_fields(choice, &field, false)?, &field)
+        })
+        .collect::<Result<_, _>>()?;
     Ok(ProjectModelDefault { primary, fallbacks })
+}
+
+fn model_fields<'a>(
+    entry: &'a Value,
+    field: &str,
+    primary: bool,
+) -> Result<&'a Map<String, Value>, ProjectModelPolicyError> {
+    let entry = entry
+        .as_object()
+        .ok_or_else(|| InvalidModelDefaults(format!("{field} must be a mapping")))?;
+    let mut unknown: Vec<_> = entry
+        .keys()
+        .map(String::as_str)
+        .filter(|key| match *key {
+            "provider" | "model" | "reasoning_effort" => false,
+            "fallbacks" => !primary,
+            _ => true,
+        })
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(InvalidModelDefaults(format!(
+            "{field} has unknown keys: {}",
+            unknown.join(", ")
+        )));
+    }
+    Ok(entry)
 }
 
 fn model_choice(
     entry: &Map<String, Value>,
-    primary: bool,
+    field: &str,
 ) -> Result<ProjectModelChoice, ProjectModelPolicyError> {
-    if entry.keys().any(|key| match key.as_str() {
-        "provider" | "model" | "reasoning_effort" => false,
-        "fallbacks" => !primary,
-        _ => true,
-    }) {
-        return Err(InvalidModelDefaults);
-    }
+    let (Some(provider), Some(model)) = (
+        model_name(entry.get("provider")),
+        model_name(entry.get("model")),
+    ) else {
+        return Err(InvalidModelDefaults(format!(
+            "{field} needs a provider and a model"
+        )));
+    };
     let reasoning_effort = match entry.get("reasoning_effort") {
         None | Some(Value::Null) => None,
-        value => Some(model_name(value)?),
+        value => Some(model_name(value).ok_or_else(|| {
+            InvalidModelDefaults(format!(
+                "{field}.reasoning_effort must be a non-empty string"
+            ))
+        })?),
     };
     Ok(ProjectModelChoice {
-        provider: model_name(entry.get("provider"))?,
-        model: model_name(entry.get("model"))?,
+        provider,
+        model,
         reasoning_effort,
     })
 }
 
-fn model_name(value: Option<&Value>) -> Result<String, ProjectModelPolicyError> {
+fn model_name(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .filter(|value| !policy_strip(value).is_empty())
         .map(str::to_owned)
-        .ok_or(InvalidModelDefaults)
 }
 
 fn policy_strip(value: &str) -> &str {
