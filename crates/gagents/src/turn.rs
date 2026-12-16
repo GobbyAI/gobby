@@ -16,9 +16,11 @@ use crate::attention::parse_turn_start;
 pub mod end_turn;
 pub mod provider_failure;
 mod queued_prompt;
+mod reducer;
 
 use queued_prompt::QueuedPromptDecision;
 pub use queued_prompt::QueuedPromptObservation;
+pub use reducer::{DatabaseTurnReducer, current_turn};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnSnapshot {
