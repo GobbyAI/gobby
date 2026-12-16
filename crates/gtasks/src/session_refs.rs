@@ -200,6 +200,18 @@ pub async fn fetch_task_refs_by_session(
     task_refs_from_rows(session_ids, &rows)
 }
 
+/// The session detail's `tasks_closed`: the session's `closed` links, from any project
+/// (`servers/routes/sessions/lifecycle.py:47-56`). `tasks.closed_in_session_id` is not read.
+pub async fn closed_task_count(client: &impl GenericClient, session: Uuid) -> Result<i64, Error> {
+    client
+        .query_one(
+            "SELECT COUNT(*) FROM session_tasks WHERE session_id = $1 AND action = 'closed'",
+            &[&session],
+        )
+        .await?
+        .try_get(0)
+}
+
 /// Task IDs linked to the session, newest link first, for claimed-task context.
 ///
 /// Every link counts, whatever its action, so a task linked twice appears twice.
