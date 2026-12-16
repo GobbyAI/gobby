@@ -246,7 +246,10 @@ fn append_model(items: &mut Vec<Value>, provider: &str, model: LaunchModelEvalua
                 "model",
                 Info,
                 "MODEL_RESOLVED",
-                format!("Model resolved to '{model}' for provider {provider}"),
+                format!(
+                    "Model resolved to {} for provider {provider}",
+                    gobby_runtime::pystr::repr(model)
+                ),
                 Some(json!({
                     "model": model,
                     "reasoning_effort": reasoning_effort,
