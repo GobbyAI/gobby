@@ -201,7 +201,7 @@ pub struct ObserverHost {
     pub config: watch::Receiver<ConfigEpoch>,
 }
 
-pub(super) struct ComposedObserverReads {
+pub(crate) struct ComposedObserverReads {
     pool: Arc<Pool>,
     hub: HubObserverReads,
     local_machine: Uuid,
@@ -209,7 +209,7 @@ pub(super) struct ComposedObserverReads {
 }
 
 impl ComposedObserverReads {
-    pub(super) fn new(pool: Arc<Pool>, local_machine: Uuid, host: ObserverHost) -> Self {
+    pub(crate) fn new(pool: Arc<Pool>, local_machine: Uuid, host: ObserverHost) -> Self {
         Self {
             hub: HubObserverReads::new(Arc::clone(&pool)),
             pool,

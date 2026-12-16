@@ -68,6 +68,14 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
+    #[cfg(test)]
+    fn with_native_binding_reconciliation(
+        self,
+        _reads: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    ) -> Self {
+        self
+    }
+
     /// Supply the owner of automatic native terminal repair.
     pub fn with_automatic_terminal_repair(
         mut self,
@@ -187,6 +195,9 @@ pub(crate) use tests::test_processor;
 
 #[cfg(test)]
 mod activity_machine_tests;
+
+#[cfg(test)]
+mod native_bindings_tests;
 
 #[cfg(test)]
 mod tests {
