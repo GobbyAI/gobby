@@ -12,12 +12,17 @@
 //! Every seam is constructor-injected; none has a production default.
 
 mod current_step;
+mod dirty_facts;
 mod recovery;
 mod response;
+mod review_facts;
 mod rewrite;
 mod state;
+mod stop_accounting;
 mod stop_analysis;
+mod stop_refusal;
 mod triggers;
+mod unclaimed_work;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -243,10 +248,12 @@ impl NativeLifecycle {
         }
         // hooks.py:581-620 builds these facts, and applies their releases, before the observers.
         let ownership = eval_context::ownership_facts(&context, pass, &data).await;
+        let review = review_facts::supply(&context, pass).await;
 
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
         // deadline ends the event before the pass.
+        let mut reconcile_failed = false;
         for kind in triggers::observation_kinds(event.event_type) {
             // observer_terminal_hosting.py:10 pops the key before anything can fail, so it is
             // absent for the rest of the evaluation unless the observer writes it; the pop is
@@ -273,11 +280,21 @@ impl NativeLifecycle {
                 }
                 // Writes made in place before a raise are kept (observer_dispatch.py:71-89;
                 // hooks.py:687-700 persists the post-observer diff).
-                ObserverResult::FailedAfter(delta) => state.absorb(delta),
-                ObserverResult::Unchanged | ObserverResult::Failed => {}
+                ObserverResult::FailedAfter(delta) => {
+                    reconcile_failed |= kind == ObservationKind::ClaimedTasks;
+                    state.absorb(delta);
+                }
+                ObserverResult::Failed => reconcile_failed |= kind == ObservationKind::ClaimedTasks,
+                ObserverResult::Unchanged => {}
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
         }
+        // hooks.py:696-712.
+        if reconcile_failed && event.event_type == HookEventType::Stop {
+            return Ok(stop_refusal::refuse(pass, &data, state));
+        }
+        // hooks.py:774-795 reads and latches before the rule pass and its early returns.
+        let unclaimed = unclaimed_work::observe(&context, pass, &mut state).await;
 
         // core.py:280-306.
         let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
@@ -362,9 +379,12 @@ impl NativeLifecycle {
         // core.py:697-702.
         let mut facts = eval_context::facts(&context);
         facts.extend(ownership);
+        facts.extend(review);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
+        let anchored = dirty_facts::anchored(&context, pass);
+        dirty_facts::write(&context, anchored, &data, &state.vars, target, &mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
         let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
             (Some(host), Some(session_id)) => Some(
@@ -375,6 +395,10 @@ impl NativeLifecycle {
         };
         if let Some(stop_wait) = &stop_wait {
             stop_wait.write_facts(&mut facts);
+        }
+        unclaimed_work::write_facts(unclaimed, &mut facts);
+        if turn_end && let Some(stop_wait) = &stop_wait {
+            stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
         }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
@@ -397,6 +421,7 @@ impl NativeLifecycle {
                 triggers: &rule_events,
                 facts: &facts,
                 target,
+                anchored,
             };
             match rewrite
                 .run(

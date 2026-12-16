@@ -103,7 +103,41 @@ impl PrincipalKind {
     pub fn is_managed(self) -> bool {
         matches!(self, Self::AgentRun | Self::ToolChat | Self::Maintenance)
     }
+
+    /// Whether a tool-chat principal may run the gcode command these words name: reads only,
+    /// and of `graph` only `view`.
+    pub fn admits_tool_chat_gcode(words: &[&str]) -> bool {
+        match words {
+            ["graph", rest @ ..] => rest.first() == Some(&"view"),
+            [command, ..] => TOOL_CHAT_GCODE_COMMANDS.contains(command),
+            [] => false,
+        }
+    }
 }
+
+/// The gcode commands a tool-chat principal may run: reads only. `graph` is admitted only as
+/// `graph view`.
+pub const TOOL_CHAT_GCODE_COMMANDS: &[&str] = &[
+    "search",
+    "search-symbol",
+    "search-text",
+    "search-content",
+    "grep",
+    "outline",
+    "symbol",
+    "symbols",
+    "symbol-at",
+    "repo-outline",
+    "tree",
+    "kinds",
+    "callers",
+    "callees",
+    "usages",
+    "imports",
+    "path",
+    "blast-radius",
+    "graph",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

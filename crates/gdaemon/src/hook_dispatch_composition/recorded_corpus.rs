@@ -14,8 +14,10 @@ use std::{
 use anyhow::{Context, Result};
 use gobby_core::{
     hook_ledger::EpochScope,
+    mcp::{ToolFamily, ToolRegistry, ToolServer},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
+    project::GLOBAL_PROJECT_ID,
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
 };
@@ -107,6 +109,7 @@ struct ReplayPorts {
     staged_suggestions: Mutex<Vec<(String, Vec<String>)>>,
     rule_error: Mutex<Option<DriverError>>,
     webhook_response: Mutex<Option<HookResponse>>,
+    grok_compaction_rule_context: Mutex<Vec<ContextPart>>,
     steps: Mutex<Vec<ReplayStep>>,
 }
 
@@ -115,7 +118,7 @@ enum ReplayStep {
     ReceiptSettlement,
     Pass(HookEventType),
     RuleError(HookEventType, DriverError),
-    LifecycleObservation(ObservationKind),
+    LifecycleObservation(HookEventType, ObservationKind),
     BlockingWebhook(HookEventType),
     EventHandler(HookEventType),
     EndHandler(HookEventType),
@@ -249,6 +252,7 @@ impl HookHandlers for ReplayPorts {
         matches!(
             kind,
             HookEventType::BeforeTool
+                | HookEventType::BeforeAgent
                 | HookEventType::Stop
                 | HookEventType::StopFailure
                 | HookEventType::SessionEnd
@@ -476,10 +480,16 @@ impl TerminalChecks for ReplayPorts {
 impl ResponseObservers for ReplayPorts {
     fn enrich<'a>(
         &'a self,
-        _: &'a HookEvent,
+        event: &'a HookEvent,
         _: &'a mut HookResponse,
-        _: &'a [ContextPart],
+        workflow_context: &'a [ContextPart],
     ) -> BoxFut<'a, Result<(), DispatchError>> {
+        if event.source == SessionSource::Grok && event.event_type == HookEventType::PostCompact {
+            self.grok_compaction_rule_context
+                .lock()
+                .unwrap()
+                .extend_from_slice(workflow_context);
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -728,7 +738,9 @@ fn with_replay_lifecycle<T>(
             let coordinator = SessionCoordinator::default();
             let (_sender, receiver) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(receiver);
+            let registry = ToolRegistry::new(vec![Box::new(ReplayInventoryFamily)])?;
             let composition = HookDispatchComposition {
+                mcp_registry: Some(&registry),
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -750,6 +762,18 @@ fn with_replay_lifecycle<T>(
             };
             replay(&composition, fixture.as_ref(), checkout.path(), &pool).await
         })
+}
+
+struct ReplayInventoryFamily;
+
+impl ToolFamily for ReplayInventoryFamily {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            "gobby-native-replay",
+            "Recorded replay inventory",
+            Vec::new(),
+        )
+    }
 }
 
 fn recorded_case<'a>(corpus: &'a Value, id: &str) -> Result<&'a Value> {
@@ -1042,6 +1066,130 @@ fn dormant_dispatch_applies_captured_discovery_before_handler() -> Result<()> {
         assert!(fixture.staged_suggestions.lock().unwrap().is_empty());
         Ok(())
     })
+}
+
+#[test]
+fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
+    let corpus = handler_corpus()?;
+    let row = recorded_case(&corpus, "claude-user-prompt-submit")?;
+    with_replay_lifecycle(
+        row,
+        |ports| {
+            Arc::new(NativeLifecycle::new(
+                ports.clone(),
+                ports.clone(),
+                ports.clone(),
+                ports,
+            ))
+        },
+        async |composition, fixture, checkout, pool| {
+            let foreign_project = Uuid::from_u128(309);
+            let global_project: Uuid = GLOBAL_PROJECT_ID.parse()?;
+            let connection = pool.get().await?;
+            connection
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1, 'foreign-discovery'),
+                        ($2, 'global-discovery') ON CONFLICT (id) DO NOTHING",
+                    &[&foreign_project, &global_project],
+                )
+                .await?;
+            connection
+                .execute(
+                    "INSERT INTO mcp_servers (id, name, project_id, transport)
+                     VALUES ($1, 'gobby-hook-replay', $2, 'stdio'),
+                        ($3, 'gobby-hook-foreign', $4, 'stdio'),
+                        ($5, 'gobby-hook-global', $6, 'stdio'),
+                        ($7, 'unmatched-hook-replay', $2, 'stdio'),
+                        ($8, 'gobby-hook-replay', $6, 'stdio')",
+                    &[
+                        &Uuid::from_u128(308),
+                        &PROJECT,
+                        &Uuid::from_u128(310),
+                        &foreign_project,
+                        &Uuid::from_u128(311),
+                        &global_project,
+                        &Uuid::from_u128(312),
+                        &Uuid::from_u128(313),
+                    ],
+                )
+                .await?;
+            drop(connection);
+            let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
+                HubReceiptPreparation::new(Arc::clone(pool), Arc::new(chrono::Utc::now)),
+            ));
+
+            let mut foreign_payload = row["payload"].clone();
+            foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
+            let mut foreign = normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout)?;
+            assert!(matches!(
+                dispatch_delivery(
+                    composition,
+                    &mut manager,
+                    &mut foreign,
+                    Instant::now() + Duration::from_secs(5),
+                    Some("recorded-claude-first-turn-foreign"),
+                )
+                .await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert!(composition.rules.outcome_snapshot().is_empty());
+            assert!(fixture.steps.lock().unwrap().is_empty());
+
+            let mut local = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+            assert_eq!(local.event_type, HookEventType::BeforeAgent);
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut local,
+                Instant::now() + Duration::from_secs(5),
+                Some("recorded-claude-first-turn-local"),
+            )
+            .await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            let steps = std::mem::take(&mut *fixture.steps.lock().unwrap());
+            assert!(steps.contains(&ReplayStep::LifecycleObservation(
+                HookEventType::BeforeAgent,
+                ObservationKind::Interrupt,
+            )));
+            assert!(steps.contains(&ReplayStep::EventHandler(HookEventType::BeforeAgent)));
+            let context = response.context_contributors();
+            assert!(
+                context.iter().any(|(source, text)| {
+                    source == "mcp:_proxy/list_mcp_servers" && text.contains("gobby-hook-replay")
+                }),
+                "the admitted native first-turn descriptor contributes its scoped server inventory"
+            );
+            let (_, inventory) = context
+                .iter()
+                .find(|(source, _)| source == "mcp:_proxy/list_mcp_servers")
+                .context("the discovery contributor exists")?;
+            assert!(inventory.contains("gobby-native-replay (connected)"));
+            assert!(inventory.contains("gobby-hook-global (unknown)"));
+            assert!(!inventory.contains("gobby-hook-foreign"));
+            assert!(!inventory.contains("unmatched-hook-replay"));
+            assert_eq!(inventory.matches("gobby-hook-replay (unknown)").count(), 2);
+
+            let receipt_id: Uuid = serde_json::from_value(
+                response.metadata["_gobby_delivery_receipt"]["receipt_id"].clone(),
+            )?;
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT staged_payload, variables
+                     FROM hook_receipt_effects
+                     JOIN session_variables USING (session_id)
+                     WHERE receipt_id = $1 AND session_id = $2",
+                    &[&receipt_id, &LOCAL_SESSION],
+                )
+                .await?;
+            let staged: Value = row.try_get("staged_payload")?;
+            let variables: Value = row.try_get("variables")?;
+            assert_eq!(staged["session_variables"]["servers_listed"], json!(true));
+            assert!(variables.get("servers_listed").is_none());
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -1461,6 +1609,130 @@ fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
+    use HookEventType::PostCompact;
+    use ReplayStep::{Broadcast, EventHandler, Pass};
+
+    const CONTEXT: &str = "Recover the fixture context after compaction.";
+    let corpus = handler_corpus()?;
+    let mut row = recorded_case(&corpus, "grok-post-compact")?.clone();
+    row["rules"] = json!([{
+        "name": "fixture-compaction-context",
+        "priority": 10,
+        "event": "post_compact",
+        "effects": [{"type": "inject_context", "template": CONTEXT}]
+    }]);
+    with_replay_lifecycle(
+        &row,
+        |fixture| fixture,
+        async |composition, fixture, checkout, pool| {
+            let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+            let hook = row["hook_type"].as_str().context("recorded hook type")?;
+            let external = row["payload"]["sessionId"]
+                .as_str()
+                .context("recorded Grok session")?;
+            let adapter = GrokAdapter::new(EpochScope::Local);
+            let local = LocalCheckout::default();
+            let mut backend = ScriptedCheckout::default();
+            let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+            let mut normalize =
+                |record: &Value, session: Uuid, external: &str| -> Result<HookEvent> {
+                    let hook = record["hook_type"].as_str().context("recorded hook type")?;
+                    let mut payload = record["payload"].clone();
+                    payload["cwd"] = json!(root);
+                    payload["workspaceRoot"] = json!(root);
+                    payload["machine_id"] = json!(HUB);
+                    payload["sessionId"] = json!(external);
+                    adapter
+                        .translate_event(
+                            &AdapterDelivery {
+                                source: "grok",
+                                hook_type: hook,
+                                key: None,
+                                platform_session_id: Some(session.to_string()),
+                                enqueued_at: None,
+                                input_data: payload,
+                            },
+                            &mut reads,
+                            None,
+                        )?
+                        .context("the recorded Grok event translates")
+                };
+            let mut manager = HookManager::default();
+            let mut foreign = normalize(&row, FOREIGN_SESSION, FOREIGN_EXTERNAL)?;
+            assert!(matches!(
+                dispatch(composition, &mut manager, &mut foreign).await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert!(fixture.steps.lock().unwrap().is_empty());
+
+            let mut event = normalize(&row, LOCAL_SESSION, external)?;
+            assert_eq!(event.event_type, PostCompact);
+            let response = dispatch(composition, &mut manager, &mut event).await?;
+            let output = adapter.translate_response(hook, response)?;
+            assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+            assert_eq!(
+                std::mem::take(&mut *fixture.steps.lock().unwrap()),
+                [
+                    EventHandler(PostCompact),
+                    Pass(PostCompact),
+                    Broadcast(PostCompact)
+                ]
+            );
+            assert!(
+                fixture
+                    .grok_compaction_rule_context
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, text)| text == CONTEXT),
+                "the native pass produced the fixture context"
+            );
+
+            let queued: Option<String> = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT (SELECT variables->'grok_pending_turn_context'->0->>'text'
+                             FROM session_variables WHERE session_id = $1)",
+                    &[&LOCAL_SESSION],
+                )
+                .await?
+                .try_get(0)?;
+            assert_eq!(
+                queued.as_deref(),
+                Some(CONTEXT),
+                "the admitted Grok PostCompact response queues native rule context"
+            );
+
+            let adapter_corpus: Value = serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/contracts/adapters/cases/grok.json"
+            )))?;
+            let tool = recorded_case(&adapter_corpus, "grok-in-pre_tool_use")?;
+            let mut next = normalize(tool, LOCAL_SESSION, external)?;
+            let envelope = "grok-compaction-context-delivery";
+            next.data.insert("source_event_id".into(), json!(envelope));
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut next,
+                Instant::now() + Duration::from_secs(5),
+                Some(envelope),
+            )
+            .await?;
+            let output = adapter.translate_response("pre_tool_use", response)?;
+            assert_eq!(output["continue"], json!(true));
+            assert_eq!(
+                output["hookSpecificOutput"]["additionalContext"],
+                json!(CONTEXT)
+            );
+            Ok(())
+        },
+    )
+}
+
 fn set_agy_checkout(payload: &mut Value, root: &str) -> Result<()> {
     for key in ["artifactDirectoryPath", "transcriptPath"] {
         let path = payload[key].as_str().context("recorded AGY path")?;
@@ -1479,12 +1751,11 @@ impl Observers for ReplayPorts {
         session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult> {
         Box::pin(async move {
-            assert_eq!(event.event_type, HookEventType::AfterAgent);
             assert_eq!(session_id, Some(LOCAL_SESSION));
             self.steps
                 .lock()
                 .unwrap()
-                .push(ReplayStep::LifecycleObservation(kind));
+                .push(ReplayStep::LifecycleObservation(event.event_type, kind));
             ObserverResult::Unchanged
         })
     }
@@ -1592,10 +1863,22 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
             assert_eq!(
                 std::mem::take(&mut *fixture.steps.lock().unwrap()),
                 [
-                    ReplayStep::LifecycleObservation(ObservationKind::Interrupt),
-                    ReplayStep::LifecycleObservation(ObservationKind::TaskBindings),
-                    ReplayStep::LifecycleObservation(ObservationKind::Plan),
-                    ReplayStep::LifecycleObservation(ObservationKind::ClaimedTasks),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::Interrupt,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::TaskBindings,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::Plan,
+                    ),
+                    ReplayStep::LifecycleObservation(
+                        HookEventType::AfterAgent,
+                        ObservationKind::ClaimedTasks,
+                    ),
                     ReplayStep::EventHandler(HookEventType::AfterAgent),
                     ReplayStep::Broadcast(HookEventType::AfterAgent),
                 ]
@@ -1846,6 +2129,7 @@ async fn dispatch_grok_startup_replay(
         handlers: composition.handlers,
         grok: &grok,
         rules: composition.rules,
+        discovery: None,
         observers: composition.observers,
         webhooks: composition.webhooks,
     };

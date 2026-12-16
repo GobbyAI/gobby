@@ -100,7 +100,64 @@ pub trait WakeTerminal: Send {
     fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect>;
 }
 
+/// A validated answer to an interactive terminal prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttentionAnswer {
+    Option(i64),
+    Text(String),
+    Key(AttentionKey),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttentionKey {
+    Enter,
+    Escape,
+    Tab,
+    Up,
+    Down,
+}
+
+pub enum ResponseTargetError {
+    NoTerminal,
+    MachineNotFound,
+    MachineNotOwned,
+    Unavailable,
+}
+
+pub enum ResponseWrite {
+    Delivered,
+    Refused { node_code: Option<String> },
+    Indeterminate,
+}
+
+/// The resolved terminal, held under its write guard with its ownership verified.
+pub trait ResponseTerminal: Send + Sync {
+    fn is_remote(&self) -> bool;
+    /// Capture this local terminal and fingerprint it with the entry's provider detector.
+    fn fingerprint(&self) -> BoxFut<'_, Result<String, ResponseTargetError>>;
+    /// Submit with attention origin and the supplied action key. Node writes guard the
+    /// fingerprint before changing the remote composer.
+    fn write<'a>(
+        &'a self,
+        action_key: &'a str,
+        fingerprint: &'a str,
+        answer: &'a AttentionAnswer,
+    ) -> BoxFut<'a, ResponseWrite>;
+    /// Refresh a retired local episode from the guarded terminal.
+    fn redetect(&self) -> BoxFut<'_, ()>;
+}
+
 pub trait AttentionHost: Send + Sync {
+    /// Resolve only this entry's session or run terminal. Check ownership against the
+    /// verified caller before returning the guarded target or capturing any output.
+    fn response_terminal<'a>(
+        &'a self,
+        _entry: &'a crate::attention::AttentionState,
+        _caller: &'a gobby_core::admission::Caller,
+    ) -> BoxFut<'a, Result<Box<dyn ResponseTerminal + 'a>, ResponseTargetError>> {
+        Box::pin(async { Err(ResponseTargetError::Unavailable) })
+    }
+
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>>;
     fn lock_terminal<'a>(
         &'a self,

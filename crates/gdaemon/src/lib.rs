@@ -21,6 +21,7 @@ pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
 pub mod hook_activation_reconcile;
+pub mod hook_deferred_activation;
 pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_fact_reads;
@@ -48,6 +49,8 @@ pub mod pane_detection;
 pub mod periodic;
 mod retention;
 pub mod serve;
+#[cfg(unix)]
+pub mod session_terminals;
 pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod sessions_windows;
@@ -58,6 +61,8 @@ pub mod state;
 mod state_services;
 #[cfg(unix)]
 mod terminal_tools;
+#[cfg(unix)]
+pub mod transcript_mirror_ops;
 pub mod tree_adoption;
 pub mod ui_serving;
 pub mod voice_audio;

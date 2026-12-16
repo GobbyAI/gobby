@@ -9,6 +9,7 @@ use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::{EffectiveAgentDefinition, read_named_agent_definition_in};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::{CloseRefusal, row_error};
@@ -88,11 +89,14 @@ pub(super) async fn resolve(
 
 /// `_evaluate_close`'s scope step (`_lifecycle_close.py:79-96`): only a session's own enabled
 /// installed definition declares a close scope (the operator's `default` fallback declares
-/// none), and a closed task is past it. `Some` is Python's refusal text.
+/// none), and a closed task is past it. `Some` is Python's refusal text. With `fence`, an
+/// assigned-only scope holds the caller's assignment until the transaction ends (see
+/// [`assigned_task`]); a run write already in flight refuses the close as changed, to retry.
 pub(crate) async fn close_scope_refusal(
     tx: &Transaction<'_>,
     task_id: Uuid,
     session_id: Option<Uuid>,
+    fence: bool,
 ) -> Result<Option<String>, CloseRefusal> {
     let session = match session_id {
         Some(id) => Session::read(tx, id).await?,
@@ -111,23 +115,49 @@ pub(crate) async fn close_scope_refusal(
     if task.closed {
         return Ok(None);
     }
-    Ok(task
-        .refusal(tx, session.id, &resolved.agent["task_close_scope"])
-        .await?)
+    task.refusal(tx, session.id, &resolved.agent["task_close_scope"], fence)
+        .await
+        .map_err(|error| {
+            if lock_unavailable(&error) {
+                CloseRefusal::Stale(task_id.to_string())
+            } else {
+                error.into()
+            }
+        })
+}
+
+/// Whether a `NOWAIT` lock found its row held.
+fn lock_unavailable(error: &TransactionError) -> bool {
+    matches!(error, TransactionError::Server(error)
+        if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE))
 }
 
 /// `task_scope_refusal` (`tasks/lifecycle_access.py:41-57`) for `scope`, a normalized
-/// `AgentTaskScope`. A missing task is the caller's to refuse.
+/// `AgentTaskScope`. A missing task is the caller's to refuse. An assigned-only scope holds
+/// the caller's assignment until the transaction ends (see [`assigned_task`]); a run write
+/// already in flight fails the transaction with `LOCK_NOT_AVAILABLE`, logged here.
 pub(crate) async fn task_scope_refusal(
     tx: &Transaction<'_>,
     task_id: Uuid,
     session_id: Uuid,
     scope: &Value,
 ) -> Result<Option<String>, TransactionError> {
-    match ScopedTask::read(tx, task_id).await? {
-        Some(task) => task.refusal(tx, session_id, scope).await,
-        None => Ok(None),
-    }
+    let Some(task) = ScopedTask::read(tx, task_id).await? else {
+        return Ok(None);
+    };
+    task.refusal(tx, session_id, scope, true)
+        .await
+        .inspect_err(|error| {
+            if lock_unavailable(error) {
+                tracing::warn!(
+                    target: "gobby.tasks",
+                    sqlstate = SqlState::LOCK_NOT_AVAILABLE.code(),
+                    %task_id,
+                    %session_id,
+                    "a run write held the caller's assignment during a scoped write"
+                );
+            }
+        })
 }
 
 /// The task fields a declared task scope reads.
@@ -167,9 +197,10 @@ impl ScopedTask {
         tx: &Transaction<'_>,
         session: Uuid,
         scope: &Value,
+        fence: bool,
     ) -> Result<Option<String>, TransactionError> {
         let assigned = if scope["assigned_only"] == true {
-            assigned_task(tx, session).await?
+            assigned_task(tx, session, fence).await?
         } else {
             None
         };
@@ -178,10 +209,28 @@ impl ScopedTask {
 }
 
 /// `LocalAgentRunManager.get_by_session`: the task of the session's newest active run.
+///
+/// With `fence`, the answer holds until the transaction ends. Every run write that could change
+/// it either references the session row, taking its key-share lock (a repoint, an insert, or a
+/// deferred check at commit), or updates one of the session's runs. So the session row is
+/// share-locked, waiting out an in-flight heartbeat, then upgraded to `FOR UPDATE`, and the
+/// session's runs of every status are share-locked, all before the read. The upgrade and the
+/// run lock never wait: two fenced transactions of one caller would deadlock on the upgrade, so
+/// a held lock fails with `LOCK_NOT_AVAILABLE` instead.
 async fn assigned_task(
     tx: &Transaction<'_>,
     session: Uuid,
+    fence: bool,
 ) -> Result<Option<Uuid>, TransactionError> {
+    if fence {
+        for lock in [
+            "SELECT 1 FROM sessions WHERE id = $1 FOR SHARE",
+            "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
+            "SELECT 1 FROM agent_runs WHERE child_session_id = $1 FOR SHARE NOWAIT",
+        ] {
+            tx.query(lock, &[&session]).await?;
+        }
+    }
     let row = tx
         .query_opt(
             "SELECT task_id FROM agent_runs

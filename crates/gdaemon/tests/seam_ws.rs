@@ -692,7 +692,11 @@ impl BridgeFixture {
             state.native_ws = native;
             let mut families = FAMILIES.to_vec();
             families.push(family);
-            let routes = BTreeMap::from([(family.name().to_owned(), backend)]);
+            // The fixture supplies the terminal_attach claimant for these bridge tests.
+            let routes = BTreeMap::from([
+                (family.name().to_owned(), backend),
+                ("terminal_ws".to_owned(), RouteBackend::Proxy),
+            ]);
             let table = RouteTable::new(&families, &routes, &state);
             FrontDoor::new(state, table)
         })

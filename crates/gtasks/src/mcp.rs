@@ -18,6 +18,8 @@ mod isoformat;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_reindex;
+mod ops_write;
 mod scope;
 mod tools;
 mod write;
@@ -42,8 +44,8 @@ use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 
-pub use listing::compact_page;
 pub use closure::CloseCandidateServices;
+pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
@@ -73,7 +75,9 @@ pub enum Slot {
     TasksCommits,
     TasksAttestations,
     OpsExpansion,
+    OpsAffectedFilesWrite,
     OpsAffectedFiles,
+    OpsArtifactsWrite,
     OpsArtifacts,
     OpsReindex,
     OpsDoctor,
@@ -314,8 +318,31 @@ pub fn observed_files_candidate_fragments(
     vec![observed_files::fragment(pool, git, current_machine)]
 }
 
+/// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
+    ops_write::fragments(pool, current_machine)
+}
+
+/// The dormant `reindex_tasks` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::OpsReindex,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool,
+            build: ops_reindex::tools,
+        }),
+    }]
+}
+
 /// Dormant close and evidence writes for explicit candidate composition.
-pub fn close_candidate_fragments(pool: Arc<Pool>, services: CloseCandidateServices) -> Vec<Fragment> {
+pub fn close_candidate_fragments(
+    pool: Arc<Pool>,
+    services: CloseCandidateServices,
+) -> Vec<Fragment> {
     let services = Arc::new(services);
     vec![
         Fragment {

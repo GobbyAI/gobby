@@ -8,15 +8,17 @@ use uuid::Uuid;
 
 use crate::admission::AdmissionPolicy;
 use crate::attestations::{AttestationRefusal, record_attestation};
-use crate::close::{CloseRefusal, validate_reason};
 use crate::close::envelope::{
-    CloseEnvelope, ForeignClosePaths, finalize_close_envelope_with_ownership,
-    prepare_close_envelope_with_ownership,
+    CloseEnvelope, ForeignClosePaths, finalize, prepare_close_envelope_with_ownership,
 };
 use crate::close::repair::{RepairRefusal, RepairRequest, repair_closed_candidate};
+use crate::close::{CloseRefusal, validate_reason};
 use crate::closure::ClosureEvaluator;
 
-use super::{Arguments, TASKS_DESCRIPTION, TASKS_SERVER, evidence, pool_failure, raised, recorded, scope, tool};
+use super::{
+    Arguments, TASKS_DESCRIPTION, TASKS_SERVER, evidence, pool_failure, raised, recorded, scope,
+    tool,
+};
 
 /// Local daemon dependencies for the dormant MCP close candidate.
 pub struct CloseCandidateServices {
@@ -34,7 +36,11 @@ pub(super) struct Attestations {
 
 impl ToolFamily for Attestations {
     fn server(&self) -> ToolServer {
-        ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, attestations(&self.pool, &self.policy))
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            attestations(&self.pool, &self.policy),
+        )
     }
 }
 
@@ -45,7 +51,11 @@ pub(super) struct Lifecycle {
 
 impl ToolFamily for Lifecycle {
     fn server(&self) -> ToolServer {
-        ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, lifecycle(&self.pool, &self.services))
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            lifecycle(&self.pool, &self.services),
+        )
     }
 }
 
@@ -72,13 +82,21 @@ fn lifecycle(pool: &Arc<Pool>, services: &Arc<CloseCandidateServices>) -> Vec<To
 
 fn verified_session(context: &ToolContext) -> Option<(&str, &str)> {
     let (session, project) = match context.caller.as_ref()? {
-        ToolCaller::Session { session_id, project_id, .. }
-        | ToolCaller::Agent { session_id, project_id, .. } => (session_id.as_str(), project_id.as_str()),
+        ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        } => (session_id.as_str(), project_id.as_str()),
         _ => return None,
     };
     (context.session_id.as_deref() == Some(session)
         && context.project_id.as_deref() == Some(project))
-        .then_some((session, project))
+    .then_some((session, project))
 }
 
 fn close_response(task: &str, preview: bool, diagnostic: bool) -> Value {
@@ -112,11 +130,25 @@ fn close_refusal(response: Value, error: &CloseRefusal) -> Value {
     match error {
         CloseRefusal::Transaction(_) => {
             tracing::warn!(target: "gobby.tasks", %error, "close storage failed");
-            refuse(response, error.code(), "Task storage is temporarily unavailable.")
+            refuse(
+                response,
+                error.code(),
+                "Task storage is temporarily unavailable.",
+            )
         }
-        CloseRefusal::Blocked(decision) => refuse(response, error.code(), decision.blockers.join("; ")),
-        CloseRefusal::Stale(_) => refuse(response, error.code(), "Task, evidence or policy changed since preview; retry close_task."),
-        CloseRefusal::CrossProject => refuse(response, "invalid_session", "Close requires a same-project session."),
+        CloseRefusal::Blocked(decision) => {
+            refuse(response, error.code(), decision.blockers.join("; "))
+        }
+        CloseRefusal::Stale(_) => refuse(
+            response,
+            error.code(),
+            "Task, evidence or policy changed since preview; retry close_task.",
+        ),
+        CloseRefusal::CrossProject => refuse(
+            response,
+            "invalid_session",
+            "Close requires a same-project session.",
+        ),
         _ => refuse(response, error.code(), error),
     }
 }
@@ -136,7 +168,11 @@ async fn close(
         return Ok(close_refusal(response, &error));
     }
     let Some((session, project)) = verified_session(&context) else {
-        return Ok(refuse(response, "no_session_context", "close_task requires an active session."));
+        return Ok(refuse(
+            response,
+            "no_session_context",
+            "close_task requires an active session.",
+        ));
     };
     let task_id = {
         let client = pool.get().await.map_err(pool_failure)?;
@@ -164,10 +200,18 @@ async fn close(
     };
     let snapshot = &prepared.snapshot;
     let already_closed = snapshot.task["state"]["is_closed"] == true;
-    if let Some(commits) = snapshot.facts.get("commit_shas").or_else(|| snapshot.task.get("commits")) {
+    if let Some(commits) = snapshot
+        .facts
+        .get("commit_shas")
+        .or_else(|| snapshot.task.get("commits"))
+    {
         response["commit_shas"] = commits.clone();
     }
-    if let Some(candidate) = snapshot.facts.get("candidate_commit_sha").or_else(|| snapshot.task.get("closed_commit_sha")) {
+    if let Some(candidate) = snapshot
+        .facts
+        .get("candidate_commit_sha")
+        .or_else(|| snapshot.task.get("closed_commit_sha"))
+    {
         response["candidate_commit_sha"] = candidate.clone();
     }
     if already_closed && request.expected_closure_revision.is_none() {
@@ -180,7 +224,10 @@ async fn close(
         response["facts"] = json!(snapshot.facts);
     }
     let evaluator = services.evaluator.as_ref();
-    let decision = match evaluator.evaluate(snapshot, &prepared.agent, &prepared.rules).await {
+    let decision = match evaluator
+        .evaluate(snapshot, &prepared.agent, &prepared.rules)
+        .await
+    {
         Ok(decision) => decision,
         Err(error) => {
             tracing::warn!(target: "gobby.tasks", %error, "close policy evaluation failed");
@@ -190,7 +237,11 @@ async fn close(
     response["blocking_reasons"] = json!(decision.blockers);
     response["policy_revision"] = json!(decision.policy_revision);
     response["snapshot_revision"] = json!(decision.snapshot_revision);
-    if request.expected_closure_revision.is_some_and(|expected| expected != decision.snapshot_revision) || already_closed {
+    if request
+        .expected_closure_revision
+        .is_some_and(|expected| expected != decision.snapshot_revision)
+        || already_closed
+    {
         return Ok(close_refusal(response, &CloseRefusal::Stale(task_id)));
     }
     if !decision.allowed {
@@ -205,9 +256,16 @@ async fn close(
         expected_closure_revision: Some(&decision.snapshot_revision),
         ..request
     };
-    match finalize_close_envelope_with_ownership(
-        &pool, &bound, evaluator, services.publisher.as_deref(), ownership,
-    ).await {
+    match finalize(
+        &pool,
+        &bound,
+        evaluator,
+        services.publisher.as_deref(),
+        Some(ownership),
+        arguments.str("changes_summary").unwrap_or_default(),
+    )
+    .await
+    {
         Ok(closed) => {
             response["closed"] = json!(true);
             if !closed.closed_ancestors.is_empty() {
@@ -216,7 +274,9 @@ async fn close(
                         response["closed_ancestors"] = json!(summaries);
                     }
                     Ok(_) => {}
-                    Err(error) => tracing::warn!(target: "gobby.tasks", %error, "closed ancestor summaries unavailable"),
+                    Err(error) => {
+                        tracing::warn!(target: "gobby.tasks", %error, "closed ancestor summaries unavailable")
+                    }
                 }
             }
             Ok(response)
@@ -227,19 +287,24 @@ async fn close(
 
 async fn closed_ancestor_summaries(pool: &Pool, ids: &[String]) -> Result<Vec<Value>, ToolError> {
     let client = pool.get().await.map_err(pool_failure)?;
-    let rows = client.query(
-        "SELECT t.id::text, t.seq_num, t.title
+    let rows = client
+        .query(
+            "SELECT t.id::text, t.seq_num, t.title
            FROM unnest($1::text[]) WITH ORDINALITY AS ids(id, position)
            JOIN tasks t ON t.id = ids.id::uuid ORDER BY ids.position",
-        &[&ids],
-    ).await.map_err(raised)?;
-    rows.iter().map(|row| {
-        let id: &str = row.try_get(0).map_err(raised)?;
-        let seq: Option<i32> = row.try_get(1).map_err(raised)?;
-        let title: &str = row.try_get(2).map_err(raised)?;
-        let reference = seq.map_or_else(|| id.to_owned(), |seq| format!("#{seq}"));
-        Ok(json!({"id": id, "ref": reference, "title": title}))
-    }).collect()
+            &[&ids],
+        )
+        .await
+        .map_err(raised)?;
+    rows.iter()
+        .map(|row| {
+            let id: &str = row.try_get(0).map_err(raised)?;
+            let seq: Option<i32> = row.try_get(1).map_err(raised)?;
+            let title: &str = row.try_get(2).map_err(raised)?;
+            let reference = seq.map_or_else(|| id.to_owned(), |seq| format!("#{seq}"));
+            Ok(json!({"id": id, "ref": reference, "title": title}))
+        })
+        .collect()
 }
 
 async fn repair(
@@ -248,18 +313,24 @@ async fn repair(
     context: ToolContext,
     arguments: Arguments<RepairClosedCandidate>,
 ) -> Result<Value, ToolError> {
-    let refusal = |message: String| json!({
-        "success": false,
-        "error": "closed_candidate_repair_refused",
-        "message": message,
-    });
+    let refusal = |message: String| {
+        json!({
+            "success": false,
+            "error": "closed_candidate_repair_refused",
+            "message": message,
+        })
+    };
     let Some((caller, _)) = verified_session(&context) else {
-        return Ok(refusal("A task, original close review and active caller are required.".into()));
+        return Ok(refusal(
+            "A task, original close review and active caller are required.".into(),
+        ));
     };
     let request = RepairRequest {
         task_id: arguments.str("task_id").unwrap_or_default(),
         review_id: arguments.str("review_id").unwrap_or_default(),
-        expected_closed_commit_sha: arguments.str("expected_closed_commit_sha").unwrap_or_default(),
+        expected_closed_commit_sha: arguments
+            .str("expected_closed_commit_sha")
+            .unwrap_or_default(),
         reason: arguments.str("reason").unwrap_or_default(),
         project_path: arguments.str("project_path"),
         preview: arguments.bool("preview").unwrap_or(true),
@@ -278,14 +349,16 @@ fn storage_error(error: &impl std::fmt::Display) -> ToolError {
 
 fn attestations(pool: &Arc<Pool>, policy: &Arc<dyn AdmissionPolicy>) -> Vec<ToolDefinition> {
     let policy = Arc::clone(policy);
-    vec![tool::<RecordAttestation, _, _>(
-        pool,
-        "record_attestation",
-        ATTESTATION_DESCRIPTION,
-        ATTESTATION_BRIEF,
-        move |pool, context, arguments| attest(pool, Arc::clone(&policy), context, arguments),
-    )
-    .input_schema_title("AttestationSubmission")]
+    vec![
+        tool::<RecordAttestation, _, _>(
+            pool,
+            "record_attestation",
+            ATTESTATION_DESCRIPTION,
+            ATTESTATION_BRIEF,
+            move |pool, context, arguments| attest(pool, Arc::clone(&policy), context, arguments),
+        )
+        .input_schema_title("AttestationSubmission"),
+    ]
 }
 
 async fn attest(
@@ -314,14 +387,23 @@ async fn attest(
 }
 
 const CLOSE_DESCRIPTION: &str = "Close a task when its active definition's selected task_close rules allow it. Rules evaluate authenticated attestations and task facts. commit_sha optionally links a commit atomically with closure. preview=true evaluates the same policy without changing task state and returns policy and snapshot revisions.";
-recorded!(CloseTask, r####"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference (#N, path, or UUID)."},"reason":{"type":"string","minLength":1,"maxLength":120,"default":"done"},"changes_summary":{"type":"string"},"superseded_by":{"type":"string","minLength":1,"description":"Optional related task ref or commit SHA, exposed to closure policy."},"commit_sha":{"type":"string","minLength":1},"project_path":{"type":"string"},"preview":{"type":"boolean","default":false},"expected_closure_revision":{"type":"string","description":"Require this snapshot_revision from an earlier preview."},"response_detail":{"type":"string","enum":["concise","diagnostic"],"default":"concise"}},"required":["task_id"],"additionalProperties":false}"####);
+recorded!(
+    CloseTask,
+    r####"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference (#N, path, or UUID)."},"reason":{"type":"string","minLength":1,"maxLength":120,"default":"done"},"changes_summary":{"type":"string"},"superseded_by":{"type":"string","minLength":1,"description":"Optional related task ref or commit SHA, exposed to closure policy."},"commit_sha":{"type":"string","minLength":1},"project_path":{"type":"string"},"preview":{"type":"boolean","default":false},"expected_closure_revision":{"type":"string","description":"Require this snapshot_revision from an earlier preview."},"response_detail":{"type":"string","enum":["concise","diagnostic"],"default":"concise"}},"required":["task_id"],"additionalProperties":false}"####
+);
 const CLOSE_BRIEF: &str = "Close a task when its active definition's selected task_close rules allow it. Requires: task_id";
 
 const REPAIR_DESCRIPTION: &str = "Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed VALID close review. Defaults to read-only preview. Apply preserves closure, review evidence and all links, and records a transactional lifecycle audit.";
-recorded!(RepairClosedCandidate, r####"{"type":"object","properties":{"task_id":{"type":"string"},"review_id":{"type":"string"},"expected_closed_commit_sha":{"type":"string"},"reason":{"type":"string","minLength":20},"project_path":{"type":"string"},"preview":{"type":"boolean","default":true}},"required":["task_id","review_id","expected_closed_commit_sha","reason"],"additionalProperties":false}"####);
+recorded!(
+    RepairClosedCandidate,
+    r####"{"type":"object","properties":{"task_id":{"type":"string"},"review_id":{"type":"string"},"expected_closed_commit_sha":{"type":"string"},"reason":{"type":"string","minLength":20},"project_path":{"type":"string"},"preview":{"type":"boolean","default":true}},"required":["task_id","review_id","expected_closed_commit_sha","reason"],"additionalProperties":false}"####
+);
 const REPAIR_BRIEF: &str = "Correct a CLOSED/VALID task's commit marker to the exact full candidate from its original completed ";
 
 const ATTESTATION_DESCRIPTION: &str = "Append authenticated task evidence.";
-recorded!(RecordAttestation, r####"{"$defs":{"EvidenceReference":{"additionalProperties":false,"properties":{"scheme":{"maxLength":128,"minLength":1,"title":"Scheme","type":"string"},"value":{"maxLength":8192,"minLength":1,"title":"Value","type":"string"}},"required":["scheme","value"],"title":"EvidenceReference","type":"object"},"JsonValue":{}},"additionalProperties":false,"description":"Bound new requests without imposing new size limits on historical evidence.","properties":{"kind":{"maxLength":128,"minLength":1,"title":"Kind","type":"string"},"result":{"maxLength":128,"minLength":1,"title":"Result","type":"string"},"summary":{"maxLength":65536,"minLength":1,"title":"Summary","type":"string"},"evidence":{"additionalProperties":{"$ref":"#/$defs/JsonValue"},"title":"Evidence","type":"object"},"reference":{"anyOf":[{"$ref":"#/$defs/EvidenceReference"},{"type":"null"}],"default":null},"supersedes_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Supersedes Id"},"idempotency_key":{"anyOf":[{"maxLength":128,"minLength":1,"type":"string"},{"type":"null"}],"default":null,"title":"Idempotency Key"},"task_id":{"type":"string","minLength":1}},"required":["kind","result","summary","task_id"],"title":"AttestationSubmission","type":"object"}"####);
+recorded!(
+    RecordAttestation,
+    r####"{"$defs":{"EvidenceReference":{"additionalProperties":false,"properties":{"scheme":{"maxLength":128,"minLength":1,"title":"Scheme","type":"string"},"value":{"maxLength":8192,"minLength":1,"title":"Value","type":"string"}},"required":["scheme","value"],"title":"EvidenceReference","type":"object"},"JsonValue":{}},"additionalProperties":false,"description":"Bound new requests without imposing new size limits on historical evidence.","properties":{"kind":{"maxLength":128,"minLength":1,"title":"Kind","type":"string"},"result":{"maxLength":128,"minLength":1,"title":"Result","type":"string"},"summary":{"maxLength":65536,"minLength":1,"title":"Summary","type":"string"},"evidence":{"additionalProperties":{"$ref":"#/$defs/JsonValue"},"title":"Evidence","type":"object"},"reference":{"anyOf":[{"$ref":"#/$defs/EvidenceReference"},{"type":"null"}],"default":null},"supersedes_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Supersedes Id"},"idempotency_key":{"anyOf":[{"maxLength":128,"minLength":1,"type":"string"},{"type":"null"}],"default":null,"title":"Idempotency Key"},"task_id":{"type":"string","minLength":1}},"required":["kind","result","summary","task_id"],"title":"AttestationSubmission","type":"object"}"####
+);
 const ATTESTATION_BRIEF: &str =
     "Append authenticated task evidence. Requires: kind, result, summary, task_id";

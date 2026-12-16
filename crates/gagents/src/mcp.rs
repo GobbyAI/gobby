@@ -1,6 +1,7 @@
-//! Typed MCP checkout deletion entry point.
+//! Typed MCP checkout entry point.
 
 use crate::{
+    checkout_queries,
     deletion::{self, Kind, Options, Outcome},
     effects::LocalRemovalSurface,
 };
@@ -12,7 +13,7 @@ use gobby_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Delete a recorded checkout belonging to the validated project.
+/// Read or delete a recorded checkout belonging to the validated project.
 pub async fn call(
     context: &FamilyContext,
     project: Uuid,
@@ -21,6 +22,11 @@ pub async fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
+    if let Some(result) =
+        checkout_queries::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
     let kind = match (server, tool) {
         ("gobby-worktrees", "delete_worktree") => Kind::Worktree,
         ("gobby-clones", "delete_clone") => Kind::Clone,
