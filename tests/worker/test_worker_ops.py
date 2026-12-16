@@ -404,6 +404,8 @@ def test_op_table_at_this_head() -> None:
         "terminate_terminal",
         "resize_terminal",
         "terminal_inventory_processes",
+        "workspace_spawns_in_flight",
+        "terminal_spawns_in_doubt",
         "terminal_operator_write",
         "send_keys_target_refusal",
         "recipient_policy",

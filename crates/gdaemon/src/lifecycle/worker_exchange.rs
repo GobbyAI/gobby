@@ -55,7 +55,7 @@ pub const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
 const SCHEDULE_OP: &str = "periodic.schedule";
 const START_OP: &str = "periodic.start";
 const POLL_OP: &str = "periodic.poll";
-const READ_ONLY_OPS: &[&str] = &[];
+const READ_ONLY_OPS: &[&str] = &["workspace_spawns_in_flight", "terminal_spawns_in_doubt"];
 
 /// The exchange's request to the supervisor to replace `generation`'s worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
