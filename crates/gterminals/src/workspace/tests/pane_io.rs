@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::repository::Terminal;
@@ -17,31 +18,31 @@ const TERMINAL: &str = "a3110000-0000-4000-8000-000000000016";
 const OTHER_PROJECT: &str = "a3110000-0000-4000-8000-00000000002b";
 const PRIVATE_CAPTURE_ERROR: &str = "private-capture-sentinel";
 
-#[derive(Debug, PartialEq, Eq)]
-struct Snapshot {
-    text: &'static str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Snapshot<'a> {
+    text: &'a str,
     truncated: bool,
     dropped_bytes: Option<u64>,
     total_bytes: Option<u64>,
 }
 
-const WAITING: Snapshot = Snapshot {
+const WAITING: Snapshot<'static> = Snapshot {
     text: "waiting",
     truncated: false,
     dropped_bytes: None,
     total_bytes: None,
 };
-const READY: Snapshot = Snapshot {
+const READY: Snapshot<'static> = Snapshot {
     text: "ready",
     truncated: true,
     dropped_bytes: Some(15),
     total_bytes: Some(20),
 };
 
-type Capture = Result<Snapshot, &'static str>;
+type Capture<'a> = Result<Snapshot<'a>, &'static str>;
 
-impl From<Snapshot> for PaneSnapshot {
-    fn from(snapshot: Snapshot) -> Self {
+impl From<Snapshot<'_>> for PaneSnapshot {
+    fn from(snapshot: Snapshot<'_>) -> Self {
         Self {
             text: snapshot.text.into(),
             truncated: snapshot.truncated,
@@ -55,14 +56,14 @@ fn id(value: &str) -> Uuid {
     value.parse().unwrap()
 }
 
-struct Script {
-    captures: Mutex<VecDeque<Capture>>,
+struct Script<'a> {
+    captures: Mutex<VecDeque<Capture<'a>>>,
     calls: Mutex<Vec<(Uuid, i64)>>,
     sleeps: Mutex<Vec<Duration>>,
 }
 
-impl Script {
-    fn new(captures: impl IntoIterator<Item = Capture>) -> Self {
+impl<'a> Script<'a> {
+    fn new(captures: impl IntoIterator<Item = Capture<'a>>) -> Self {
         Self {
             captures: Mutex::new(captures.into_iter().collect()),
             calls: Mutex::new(Vec::new()),
@@ -84,7 +85,7 @@ impl Script {
     }
 }
 
-impl PaneCapture for Script {
+impl PaneCapture for Script<'_> {
     async fn capture(&self, terminal: Uuid, lines: i64) -> Result<PaneSnapshot, PaneCaptureError> {
         self.calls.lock().unwrap().push((terminal, lines));
         self.captures
@@ -105,7 +106,7 @@ async fn bounded<T>(call: impl Future<Output = T>) -> T {
 
 async fn run_read(
     fixture: &Fixture,
-    script: &Script,
+    script: &Script<'_>,
     project: &str,
     lines: Option<i64>,
 ) -> Result<PaneSnapshot, PaneIoError> {
@@ -122,7 +123,7 @@ async fn run_read(
 
 async fn run_wait(
     fixture: &Fixture,
-    script: &Script,
+    script: &Script<'_>,
     pattern: &str,
     timeout: f64,
 ) -> Result<PaneWaitResult, PaneIoError> {
@@ -277,5 +278,74 @@ async fn pane_wait_rejects_invalid_inputs_without_capture() -> anyhow::Result<()
     }
     script.assert_calls(&[]);
     assert_eq!(script.elapsed(), Duration::ZERO);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct WaitDialectCase {
+    name: String,
+    pattern: String,
+    text: String,
+    python_match: Option<bool>,
+    native_refusal: Option<String>,
+}
+
+fn wait_dialect_cases() -> Vec<WaitDialectCase> {
+    serde_json::from_str(include_str!("pane_wait_dialect.json")).unwrap()
+}
+
+#[tokio::test]
+async fn pane_wait_matches_python_dialect_and_preserves_snapshot() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    for case in wait_dialect_cases()
+        .into_iter()
+        .filter(|case| case.native_refusal.is_none())
+    {
+        let python_match = case
+            .python_match
+            .expect("supported case compiles in Python");
+        let snapshot = Snapshot {
+            text: &case.text,
+            ..READY
+        };
+        let script = Script::new([Ok(snapshot)]);
+        assert_eq!(
+            run_wait(&fixture, &script, &case.pattern, 0.0).await,
+            Ok(PaneWaitResult {
+                matched: python_match,
+                reason: if python_match {
+                    PaneWaitState::Matched
+                } else {
+                    PaneWaitState::Timeout
+                },
+                snapshot: Some(snapshot.into()),
+            }),
+            "{}",
+            case.name,
+        );
+        script.assert_calls(&[200]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pane_wait_refuses_unsupported_dialect_before_capture() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    for case in wait_dialect_cases() {
+        let Some(refusal) = case.native_refusal else {
+            continue;
+        };
+        let script = Script::new([Ok(Snapshot {
+            text: &case.text,
+            ..READY
+        })]);
+        let result = run_wait(&fixture, &script, &case.pattern, 0.0).await;
+        assert!(
+            matches!(&result, Err(error) if error.code == "invalid_op" && error.reason.contains(&refusal)),
+            "{} should refuse {refusal} at admission, got {result:?}",
+            case.name,
+        );
+        script.assert_calls(&[]);
+    }
     Ok(())
 }
