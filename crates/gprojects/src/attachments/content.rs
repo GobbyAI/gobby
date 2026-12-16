@@ -58,7 +58,15 @@ pub async fn serve(
         Err(refusal) => return refusal.into_response(),
     };
     let served = match found {
-        Ok(attachment) => read(root, &parts.headers, &attachment).await,
+        Ok(attachment) => {
+            read(
+                root,
+                &parts.headers,
+                &attachment,
+                services.attachment_layout(),
+            )
+            .await
+        }
         Err(refused) => Err(refused),
     };
     served.unwrap_or_else(Refused::into_response)
@@ -84,8 +92,9 @@ async fn read(
     root: Option<PathBuf>,
     headers: &HeaderMap,
     attachment: &StoredAttachment,
+    namespace: super::namespace::AttachmentNamespace,
 ) -> Result<Response<Body>, Refused> {
-    let locator = attachment.locator();
+    let locator = namespace.storage_path(attachment.locator());
     let OpenFile {
         home,
         file,

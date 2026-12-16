@@ -149,6 +149,9 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hooks_activation_reconcile.rs"]
+mod hooks_activation_reconcile;
+
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 

@@ -8,6 +8,7 @@ mod checkout_git;
 #[cfg(unix)]
 mod checkout_paths;
 mod checkout_write;
+mod compare;
 mod errors;
 pub mod files_owner;
 pub mod inventory;
@@ -23,12 +24,14 @@ pub mod user_document;
 pub mod verification;
 
 use std::net::SocketAddr;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
-use axum::http::{Request, Response};
+use axum::http::{Request, Response, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
 use gobby_core::admission::BrowserScope;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
@@ -36,9 +39,57 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 pub use services::ProjectServices;
 
+/// Namespace states used by the isolated activation rehearsal.
+#[derive(Clone, Copy)]
+pub enum ProjectsNamespace {
+    /// Both names are available over the pre-relocation layout for prepared verification.
+    Prepared,
+    /// The first wave serves the existing routes only.
+    Legacy,
+    /// The hub namespace owns attachments and USER.md still has its old alias.
+    Hub,
+    /// The old USER.md alias has been retired as well.
+    HubOnly,
+}
+
+#[derive(PartialEq, Eq)]
+enum RouteDisposition {
+    Serve,
+    PassThrough,
+    Retired,
+}
+
+impl ProjectsNamespace {
+    fn disposition(self, row: &inventory::RouteRow) -> RouteDisposition {
+        let path = row.path;
+        match self {
+            Self::Legacy if path.starts_with("/api/hub/") => RouteDisposition::PassThrough,
+            Self::Hub | Self::HubOnly if path.starts_with(attachments::PATH) => {
+                RouteDisposition::Retired
+            }
+            Self::HubOnly if path == user_document::PATH => RouteDisposition::Retired,
+            _ => RouteDisposition::Serve,
+        }
+    }
+
+    fn attachment_layout(self) -> attachments::namespace::AttachmentNamespace {
+        use attachments::namespace::AttachmentNamespace;
+        match self {
+            Self::Prepared | Self::Legacy => AttachmentNamespace::Legacy,
+            Self::Hub | Self::HubOnly => AttachmentNamespace::Canonical,
+        }
+    }
+}
+
 /// The paths the family owns. `/api/chat/attachments` is narrower than `/api/chat`, so a
 /// later chat family keeps the rest of `/api/chat`.
-const PREFIXES: &[&str] = &["/api/projects", "/api/files", "/api/chat/attachments"];
+const PREFIXES: &[&str] = &[
+    "/api/projects",
+    "/api/files",
+    attachments::PATH,
+    attachments::HUB_PATH,
+    user_document::HUB_PATH,
+];
 
 /// Every row the family claims.
 static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
@@ -61,7 +112,8 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
 /// is Proxy, under which no row is consulted. Its browser scope governs only claimed
 /// requests, so the scope changes no other traffic.
 pub struct ProjectsFamily {
-    services: OnceLock<ProjectServices>,
+    services: LazyLock<Arc<OnceLock<ProjectServices>>>,
+    namespace: ProjectsNamespace,
 }
 
 /// The one Projects family the daemon registers.
@@ -77,8 +129,14 @@ impl ProjectsFamily {
     /// A family whose service state no start hook has built yet. The daemon registers one
     /// static; a test may build a fresh family for each door it starts.
     pub const fn new() -> Self {
+        Self::with_namespace(ProjectsNamespace::Prepared)
+    }
+
+    /// Selects an explicit namespace state for the isolated activation rehearsal.
+    pub const fn with_namespace(namespace: ProjectsNamespace) -> Self {
         Self {
-            services: OnceLock::new(),
+            services: LazyLock::new(|| Arc::new(OnceLock::new())),
+            namespace,
         }
     }
 
@@ -98,11 +156,47 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        let mut router = Router::new();
+        for row in inventory::ROUTES.iter().filter(|row| row.method == "GET") {
+            if streaming_content(row) {
+                continue;
+            }
+            let services = Arc::clone(&self.services);
+            let namespace = self.namespace;
+            router = router.route(
+                row.path,
+                get(move |request: Request<Body>| async move {
+                    match serve(namespace, services.get(), request).await {
+                        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+                        Err(response) => *response,
+                    }
+                }),
+            );
+        }
+        router
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        scope::route(&parts.method, parts.uri.path()).is_some_and(|row| {
+            !streaming_content(row)
+                && self.namespace.disposition(row) != RouteDisposition::PassThrough
+        })
+    }
+
+    fn check_proxied<'a>(
+        &'a self,
+        parts: &'a Parts,
+        request: &'a [u8],
+        status: StatusCode,
+        response: &'a [u8],
+    ) -> BoxFut<'a, gobby_core::route_family::ProxiedCheck> {
+        Box::pin(compare::check_proxied(
+            self.services(),
+            parts,
+            request,
+            status,
+            response,
+        ))
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -120,29 +214,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            let path = request.uri().path();
-            if path.starts_with(attachments::PATH) {
-                return attachments::serve(self.services(), request)
-                    .await
-                    .map_err(|response| *response);
-            }
-            if path == projects::FILES_PATH || path.starts_with(projects::PATH) {
-                return projects::serve(self.services(), request)
-                    .await
-                    .map_err(|response| *response);
-            }
-            Err(match path {
-                user_document::PATH => user_document::serve(self.services(), request).await,
-                checkout_files::TREE_PATH
-                | checkout_files::READ_PATH
-                | checkout_files::IMAGE_PATH
-                | checkout_files::STATUS_PATH
-                | checkout_files::DIFF_PATH => {
-                    checkout_files::serve(self.services(), request).await
-                }
-                checkout_write::PATH => checkout_write::serve(self.services(), request).await,
-                _ => admission_endpoint::serve(self.services(), request).await,
-            })
+            serve(self.namespace, self.services(), request)
+                .await
+                .map_err(|response| *response)
         })
     }
 
@@ -150,9 +224,57 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
     /// Compare entry; a later start keeps the first state.
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
-            self.services
-                .get_or_init(|| ProjectServices::from_context(ctx));
+            self.services.get_or_init(|| {
+                ProjectServices::from_context_with_attachment_layout(
+                    ctx,
+                    self.namespace.attachment_layout(),
+                )
+            });
             Ok(())
         })
     }
+}
+
+fn streaming_content(row: &inventory::RouteRow) -> bool {
+    row.method == "GET"
+        && attachments::attachment_suffix(row.path).is_some()
+        && row.path.ends_with("/content")
+}
+
+async fn serve(
+    namespace: ProjectsNamespace,
+    services: Option<&ProjectServices>,
+    request: Request<Body>,
+) -> Result<Request<Body>, Box<Response<Body>>> {
+    let path = request.uri().path();
+    if let Some(row) = scope::route(request.method(), path) {
+        match namespace.disposition(row) {
+            RouteDisposition::Serve => {}
+            RouteDisposition::PassThrough => return Ok(request),
+            RouteDisposition::Retired => {
+                return Err(Box::new(user_document::reply(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({"detail": "Not Found"}),
+                )));
+            }
+        }
+    }
+    if attachments::attachment_suffix(path).is_some() {
+        return attachments::serve(services, request).await;
+    }
+    if path == projects::FILES_PATH || path.starts_with(projects::PATH) {
+        return projects::serve(services, request).await;
+    }
+    Err(Box::new(match path {
+        user_document::PATH | user_document::HUB_PATH => {
+            user_document::serve(services, request).await
+        }
+        checkout_files::TREE_PATH
+        | checkout_files::READ_PATH
+        | checkout_files::IMAGE_PATH
+        | checkout_files::STATUS_PATH
+        | checkout_files::DIFF_PATH => checkout_files::serve(services, request).await,
+        checkout_write::PATH => checkout_write::serve(services, request).await,
+        _ => admission_endpoint::serve(services, request).await,
+    }))
 }
