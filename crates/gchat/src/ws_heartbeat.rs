@@ -1,7 +1,7 @@
 //! Shared WebSocket chat runtime state and its heartbeat claim.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use chrono::{DateTime, Utc};
 use gobby_core::admission::Caller;
@@ -12,11 +12,20 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
+use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
+
 const HEARTBEAT: &str = "heartbeat";
-const CLAIMS: &[WsClaim] = &[WsClaim {
-    message_type: HEARTBEAT,
-    schedule: |_| WsSchedule::OnLoop,
-}];
+const CLAIMS: &[WsClaim] = &[
+    WsClaim {
+        message_type: HEARTBEAT,
+        schedule: |_| WsSchedule::OnLoop,
+    },
+    config_claim("set_agent"),
+    config_claim("set_mode"),
+    config_claim("set_project"),
+    config_claim("set_provider"),
+    config_claim("set_worktree"),
+];
 
 /// The stored identity and activity of an open web chat conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,64 +36,71 @@ pub struct LiveConversation {
 }
 
 #[derive(Default)]
-struct ChatState {
-    conversations: HashMap<String, LiveConversation>,
-    connections: HashMap<WsConnectionId, String>,
+pub(crate) struct ChatState {
+    pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
+    pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
+    pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
+    pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
+    pub(crate) unsettled_modes: HashSet<String>,
+}
+
+pub(crate) struct ChatBinding {
+    pub(crate) conversation_id: String,
+    pub(crate) project_id: Option<String>,
 }
 
 /// Single owner of live conversations and per-connection chat bindings.
 #[derive(Default)]
 pub struct ChatRuntime {
     state: Mutex<ChatState>,
+    pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
 }
 
 impl ChatRuntime {
-    fn state(&self) -> MutexGuard<'_, ChatState> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, ChatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Store a newly opened conversation without replacing an existing binding.
     pub fn register_conversation(&self, id: String, conversation: LiveConversation) {
-        self.state().conversations.entry(id).or_insert(conversation);
+        self.register_configured_conversation(id, conversation, LiveConfig::default());
     }
 
     pub fn conversation(&self, id: &str) -> Option<LiveConversation> {
-        self.state().conversations.get(id).cloned()
+        self.state()
+            .conversations
+            .get(id)
+            .map(|(live, _)| live.clone())
     }
 
-    /// Return the associated conversation and its project from the same state snapshot.
+    /// Return the associated conversation and its known project.
     pub fn connection_conversation(&self, connection: WsConnectionId) -> Option<(String, String)> {
         let state = self.state();
-        let id = state.connections.get(&connection)?;
-        let conversation = state.conversations.get(id)?;
-        Some((id.clone(), conversation.project_id.clone()))
+        let binding = state.connections.get(&connection)?;
+        Some((binding.conversation_id.clone(), binding.project_id.clone()?))
     }
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
-        let Some(conversation) = state.conversations.get_mut(id) else {
+        let Some((conversation, _)) = state.conversations.get_mut(id) else {
             return;
         };
-        let permitted = match &connection.caller {
-            Caller::BrowserConfined(scope) => {
-                scope.project_id == conversation.project_id
-                    && scope
-                        .session_id
-                        .as_deref()
-                        .is_none_or(|session_id| session_id == conversation.session_id)
-            }
-            Caller::Agent(scope) => {
-                scope.project_id == conversation.project_id
-                    && scope.session_id == conversation.session_id
-            }
-            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => true,
-            _ => false,
-        };
-        if !permitted {
+        if !caller_permits(
+            &connection.caller,
+            Some(&conversation.project_id),
+            Some(&conversation.session_id),
+        ) {
             return;
         }
         conversation.last_activity = Utc::now();
-        state.connections.insert(connection.id, id.to_owned());
+        let project_id = conversation.project_id.clone();
+        state.connections.insert(
+            connection.id,
+            ChatBinding {
+                conversation_id: id.to_owned(),
+                project_id: Some(project_id),
+            },
+        );
     }
 }
 
@@ -100,13 +116,37 @@ impl WsClaimPort for ChatRuntime {
         frame: Value,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            if message_type == HEARTBEAT
-                && let Some(id) = frame.get("conversation_id").and_then(Value::as_str)
-            {
-                self.refresh_activity(connection, id);
+            if message_type == HEARTBEAT {
+                if let Some(id) = frame.get("conversation_id").and_then(Value::as_str) {
+                    self.refresh_activity(connection, id);
+                }
+                Ok(())
+            } else {
+                self.handle_configuration(connection, message_type, &frame)
+                    .await
             }
-            Ok(())
         })
+    }
+}
+
+pub(crate) fn caller_permits(
+    caller: &Caller,
+    project: Option<&str>,
+    session: Option<&str>,
+) -> bool {
+    match caller {
+        Caller::BrowserConfined(scope) => {
+            project == Some(scope.project_id.as_str())
+                && scope
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|id| session == Some(id))
+        }
+        Caller::Agent(scope) => {
+            project == Some(scope.project_id.as_str()) && session == Some(scope.session_id.as_str())
+        }
+        Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => true,
+        _ => false,
     }
 }
 
