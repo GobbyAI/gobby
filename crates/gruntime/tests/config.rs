@@ -640,16 +640,18 @@ async fn config_patch_enforces_endpoint_probe_evidence() -> Result<()> {
             // Without a wire_api in the request, the stored one decides and the endpoint is named.
             (revision, json!({"ai.generation.endpoints.fixture.model": "other"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
                 Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+            // An unset key is reported at its own path.
             (revision, json!({}), json!(["ai.generation.endpoints.fixture.wire_api"]), StatusCode::UNPROCESSABLE_ENTITY,
-                Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+                Some(probe_required(&unprobed("fixture"), &["values", "ai", "generation", "endpoints", "fixture", "wire_api"], &activate("fixture")))),
             // A requested wire_api is reported at its request path.
             (revision, json!({"ai": {"generation": {"endpoints": {"plain": {"wire_api": "responses"}}}}}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
                 Some(probe_required(&unprobed("plain"), &["values", "ai", "generation", "endpoints", "plain", "wire_api"], &activate("plain")))),
             // Both guards apply; the unprobed one runs first on PATCH.
             (revision, json!({"ai.generation.endpoints.fixture.probed_model": "forged"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
                 Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+            // A dotted request key is reported as the one segment it was sent as.
             (revision, json!({"ai.generation.endpoints.plain.probed_model": "forged"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
-                Some(probe_required(&forged("probed_model", "plain"), &["values", "ai", "generation", "endpoints", "plain", "probed_model"], &activate("plain")))),
+                Some(probe_required(&forged("probed_model", "plain"), &["values", "ai.generation.endpoints.plain.probed_model"], &activate("plain")))),
         ];
         for (expected, values, unset, status, body) in refusals {
             let response = call(&family, native_patch(expected, values.clone(), unset.clone())?).await;
@@ -660,6 +662,18 @@ async fn config_patch_enforces_endpoint_probe_evidence() -> Result<()> {
             }
             assert_eq!(document_store(&pool).await?, before);
         }
+        // Of two forged fields, the first in request order is named.
+        let mut request = native_patch(revision, json!({}), json!([]))?;
+        *request.body_mut() = Body::from(format!(
+            r#"{{"expected_revision": {revision}, "unset": [], "values": {{"ai.generation.endpoints.plain.probed_tools": true, "ai.generation.endpoints.plain.input_modalities": ["text"]}}}}"#
+        ));
+        let response = call(&family, request).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            json_body(response).await,
+            probe_required(&forged("probed_tools", "plain"), &["values", "ai.generation.endpoints.plain.probed_tools"], &activate("plain")),
+        );
+        assert_eq!(document_store(&pool).await?, before);
 
         // Unchanged evidence and an explicit default leave the evidence in place.
         for values in [
@@ -723,6 +737,26 @@ async fn config_document_write_enforces_endpoint_probe_evidence() -> Result<()> 
             let response = call(&family, import(revision, &content)?).await;
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{content}");
             assert_eq!(json_body(response).await, body, "{content}");
+            assert_eq!(document_store(&pool).await?, before);
+            // Compare mode dry-runs the same guards against Python's refusal.
+            let mut altered = body.clone();
+            altered["error"]["message"] = json!("Wrong diagnostic");
+            for (python, verdict) in [
+                (body, ProxiedCheck::Verified),
+                (altered, ProxiedCheck::Mismatch("/error".into())),
+            ] {
+                let (parts, request) = import(revision, &content)?.into_parts();
+                let request = request.collect().await?.to_bytes();
+                let checked = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+                    &family,
+                    &parts,
+                    &request,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &serde_json::to_vec(&python)?,
+                )
+                .await;
+                assert_eq!(checked, verdict, "{content}");
+            }
             assert_eq!(document_store(&pool).await?, before);
         }
 
