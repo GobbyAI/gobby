@@ -1,16 +1,211 @@
 //! `GET /api/agents/runs`, Python's `list_agent_runs` and `load_agent_runs`
 //! (src/gobby/servers/routes/agents.py:641-711), dormant until the agents family activates.
+//!
+//! The runs are the ones [`run_list_in`] selects, newest first; each is then projected from
+//! its stored row in the same snapshot, as Python's list query does
+//! (src/gobby/storage/agents/_selectors.py:30-165, 209-226), with the child session's usage
+//! merged in (`_batch_load_session_info`, agents.py:76-121).
+
+use std::{collections::HashMap, num::NonZeroUsize};
 
 use axum::{
     body::Body,
-    http::{Response, StatusCode},
+    http::{Response, StatusCode, header},
 };
-use gobby_core::postgres_pool::Pool;
+use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_core::{
+    domain_error::{DomainError, DomainErrorClass, http},
+    postgres_pool::{Pool, TransactionError},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    run_reads::run_list_in,
+    runs::{RunReadError, RunStatus, store::HubRuns},
+};
+
+/// Python's `limit: int = Query(50, ge=1, le=200)`.
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
+
+/// The listed columns of each selected run. The live counts follow Python's: an active run
+/// counts from its child session, from its parent when it has no child row, then from its
+/// own stored count. The usage object is NULL when the child row is missing.
+const LISTED: &str = "SELECT ar.id,
+       jsonb_build_object(
+           'run_id', ar.id, 'id', ar.id, 'session_id', ar.child_session_id,
+           'parent_session_id', ar.parent_session_id, 'machine_id', ar.machine_id,
+           'child_session_id', ar.child_session_id, 'claimed_session_id', ar.claimed_session_id,
+           'workflow_name', ar.workflow_name, 'agent_name', ar.agent_name,
+           'provider', ar.provider, 'model', ar.model, 'is_local', COALESCE(ar.is_local, FALSE),
+           'requested_reasoning_effort', ar.requested_reasoning_effort,
+           'effective_reasoning_effort', ar.effective_reasoning_effort,
+           'reasoning_required', ar.reasoning_required, 'reasoning_status', ar.reasoning_status,
+           'reasoning_message', ar.reasoning_message, 'status', ar.status,
+           'tool_calls_count', CASE WHEN ar.status IN ('queued', 'pending', 'running')
+               THEN COALESCE(child_s.tool_call_count,
+                             CASE WHEN child_s.id IS NULL THEN parent_s.tool_call_count END,
+                             ar.tool_calls_count, 0)
+               ELSE COALESCE(ar.tool_calls_count, 0) END,
+           'turns_used', CASE WHEN ar.status IN ('queued', 'pending', 'running')
+               THEN COALESCE(child_s.turn_count,
+                             CASE WHEN child_s.id IS NULL THEN parent_s.turn_count END,
+                             ar.turns_used, 0)
+               ELSE COALESCE(ar.turns_used, 0) END,
+           'task_id', ar.task_id, 'pid', ar.pid, 'terminal_id', ar.terminal_id,
+           'worktree_id', ar.worktree_id, 'clone_id', ar.clone_id,
+           'terminal_reason', ar.terminal_reason, 'capture_id', ar.capture_id,
+           'capture_revision', ar.capture_revision,
+           'pending_terminal_action', ar.pending_terminal_action,
+           'pending_terminal_reason', ar.pending_terminal_reason) AS listed,
+       ar.timeout_seconds::text::float8, ar.started_at, ar.completed_at, ar.created_at,
+       ar.updated_at,
+       ar.termination_requested_at,
+       CASE WHEN child_s.id IS NOT NULL THEN jsonb_build_object(
+           'usage_input_tokens', child_s.usage_input_tokens,
+           'usage_output_tokens', child_s.usage_output_tokens,
+           'usage_cache_creation_tokens', child_s.usage_cache_creation_tokens,
+           'usage_cache_read_tokens', child_s.usage_cache_read_tokens,
+           'git_branch', child_s.git_branch) END AS usage
+FROM agent_runs ar
+LEFT JOIN sessions child_s ON child_s.id = ar.child_session_id
+LEFT JOIN sessions parent_s ON parent_s.id = ar.parent_session_id
+WHERE ar.id = ANY($1)";
+
+/// The timestamp columns after `listed`, in `LISTED`'s order.
+const TIMESTAMPS: [(usize, &str); 5] = [
+    (3, "started_at"),
+    (4, "completed_at"),
+    (5, "created_at"),
+    (6, "updated_at"),
+    (7, "termination_requested_at"),
+];
+
+struct ListQuery {
+    /// `None` when no status filters; `Some(None)` for a status no run can hold.
+    status: Option<Option<RunStatus>>,
+    project: Option<Uuid>,
+    limit: NonZeroUsize,
+}
 
 /// Answers the run list for the request's query string.
 pub async fn list_runs(pool: &Pool, query: Option<&str>) -> Response<Body> {
-    let _ = (pool, query);
-    let mut response = Response::new(Body::from("{}"));
-    *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+    let query = match ListQuery::parse(query) {
+        Ok(query) => query,
+        Err(error) => return respond(http::parts(&error)),
+    };
+    let runs = match query.status {
+        Some(None) => Ok(Vec::new()),
+        status => listed(pool, status.flatten(), query.project, query.limit).await,
+    };
+    match runs {
+        Ok(runs) => respond((
+            StatusCode::OK,
+            json!({"status": "success", "count": runs.len(), "runs": runs}),
+        )),
+        // Python's `HTTPException(500, detail="Internal server error")` (agents.py:683-685).
+        Err(_) => respond(http::parts(&DomainError::new(
+            DomainErrorClass::Internal,
+            "Internal server error",
+        ))),
+    }
+}
+
+impl ListQuery {
+    /// FastAPI keeps the last value of a repeated scalar query key.
+    fn parse(query: Option<&str>) -> Result<Self, DomainError> {
+        let (mut status, mut project, mut limit) = (None, None, None);
+        for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            match key.as_ref() {
+                "status" => status = Some(value.into_owned()),
+                "project_id" => project = Some(value.into_owned()),
+                "limit" => limit = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        let limit = match limit {
+            None => DEFAULT_LIMIT,
+            Some(text) => text
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+                .ok_or_else(|| invalid("limit must be an integer from 1 to 200"))?,
+        };
+        let project = match project.filter(|text| !text.is_empty()) {
+            None => None,
+            Some(text) => {
+                Some(Uuid::parse_str(&text).map_err(|_| invalid("project_id must be a UUID"))?)
+            }
+        };
+        Ok(Self {
+            status: status
+                .filter(|text| !text.is_empty())
+                .map(|text| RunStatus::parse(&text)),
+            project,
+            limit: NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN),
+        })
+    }
+}
+
+fn invalid(message: &str) -> DomainError {
+    DomainError::new(DomainErrorClass::Validation, message)
+}
+
+/// The selected runs projected in list order. The limit is also the batch size.
+async fn listed(
+    pool: &Pool,
+    status: Option<RunStatus>,
+    project: Option<Uuid>,
+    limit: NonZeroUsize,
+) -> Result<Vec<Value>, RunReadError> {
+    pool.read_snapshot(async |tx| {
+        let selected = run_list_in(tx, &HubRuns, status, project, limit.get(), limit).await?;
+        let ids: Vec<Uuid> = selected.iter().map(|joined| joined.run.id).collect();
+        let mut rows = HashMap::new();
+        for row in tx.query(LISTED, &[&ids]).await? {
+            let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
+            rows.insert(id, projection(&row)?);
+        }
+        Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
+    })
+    .await
+}
+
+fn projection(row: &tokio_postgres::Row) -> Result<Value, TransactionError> {
+    let Value::Object(mut listed) = row.try_get::<_, Value>(1)? else {
+        return Ok(Value::Null);
+    };
+    // The REAL's shortest decimal text, as the run detail reads it (runs/store.rs:32), so a
+    // stored 0.1 lists as 0.1 and never as its widened binary value.
+    let timeout: Option<f64> = row.try_get(2)?;
+    listed.insert("timeout_seconds".into(), json!(timeout));
+    for (index, key) in TIMESTAMPS {
+        let time: Option<DateTime<Utc>> = row.try_get(index)?;
+        listed.insert(key.into(), json!(time.map(|time| timestamp(&time))));
+    }
+    if let Some(Value::Object(usage)) = row.try_get::<_, Option<Value>>(8)? {
+        listed.extend(usage);
+    }
+    Ok(Value::Object(listed))
+}
+
+/// The UTC form Python's response renders: `Z`, with microseconds only when nonzero.
+fn timestamp(time: &DateTime<Utc>) -> String {
+    let precision = if time.timestamp_subsec_nanos() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    time.to_rfc3339_opts(precision, true)
+}
+
+fn respond((status, body): (StatusCode, Value)) -> Response<Body> {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
     response
 }

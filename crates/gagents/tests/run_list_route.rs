@@ -255,6 +255,18 @@ async fn a_listed_run_carries_its_stored_columns_and_never_its_detail_fields() -
     for key in ["prompt", "result", "error", "resume_metadata_json"] {
         assert_eq!(done.get(key), None, "key {key}");
     }
+    // A REAL with no exact binary form lists as its stored decimal, as the run detail does.
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE agent_runs SET timeout_seconds = 0.1 WHERE id = $1",
+            &[&DONE],
+        )
+        .await?;
+    let runs = fixture.runs(None).await?;
+    assert_eq!(run(&runs, DONE)["timeout_seconds"], json!(0.1));
     Ok(())
 }
 

@@ -1,10 +1,12 @@
-//! Native checkout DELETE route claims, dormant unless explicitly activated.
+//! Native checkout DELETE and agents run list route claims, dormant unless explicitly
+//! activated.
 
 use crate::{
     admission::agent_http_admission_class,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
+    run_list_route::list_runs,
 };
 use axum::{
     Router,
@@ -80,14 +82,39 @@ impl Drop for CheckoutsFamily {
     }
 }
 
+const AGENT_CLAIMS: &[RouteClaim] = &[RouteClaim {
+    method: Some(Method::GET),
+    path: PathMatch::Exact("/api/agents/runs"),
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::Any,
+}];
+
 /// The agents family, declared and not registered.
 ///
-/// It implements no route family yet, so the daemon serves every agents route through the
-/// proxy. The agents rows add its routes, claims and registration.
-pub struct AgentsFamily;
+/// It declares one claim, the run list, which serves only once the family is registered
+/// and Native; until then the daemon serves every agents route through the proxy. The
+/// agents rows add its other routes and claims and its registration.
+pub struct AgentsFamily {
+    context: Mutex<Option<FamilyContext>>,
+}
 
 /// The one agents family.
-pub static AGENTS: AgentsFamily = AgentsFamily;
+pub static AGENTS: AgentsFamily = AgentsFamily::new();
+
+impl AgentsFamily {
+    pub const fn new() -> Self {
+        Self {
+            context: Mutex::new(None),
+        }
+    }
+}
+impl Default for AgentsFamily {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
     fn name(&self) -> &'static str {
@@ -98,6 +125,46 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
     }
     fn router(&self) -> Router<S> {
         Router::new()
+    }
+    fn claims(&self, parts: &Parts) -> bool {
+        AGENT_CLAIMS
+            .iter()
+            .any(|c| c.matches(&parts.method, parts.uri.path(), false))
+    }
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        AGENT_CLAIMS
+    }
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            *self.context.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+            Ok(())
+        })
+    }
+    fn serve_claim<'a>(
+        &'a self,
+        _state: &'a S,
+        _peer: SocketAddr,
+        request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async move {
+            let (parts, _) = request.into_parts();
+            if let Err(refusal) = agent_http_admission_class(&parts) {
+                return Err(refusal.into_response());
+            }
+            let pool = self
+                .context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(FamilyContext::serve_pool);
+            let Some(pool) = pool else {
+                return Err(response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"detail": "hub unavailable"}),
+                ));
+            };
+            Err(list_runs(&pool, parts.uri.query()).await)
+        })
     }
 }
 
