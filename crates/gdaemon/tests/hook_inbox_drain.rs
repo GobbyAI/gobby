@@ -22,14 +22,17 @@ use std::{
 use gobby_core::{
     hook_ledger::Ledger,
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, TransactionError},
     recovery_step::DrainFields,
     route_family::BoxFut,
 };
 use gobby_daemon::{
-    hook_inbox_drain::{DispatchOutcome, HubInboxDrain, ReplayDispatch},
+    hook_inbox_drain::{
+        CheckedSession, DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
+    },
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
 };
+use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -194,6 +197,7 @@ impl ReplayDispatch for Dispatches {
         &'a self,
         envelope_id: &'a str,
         _envelope: &'a Value,
+        _binding: ReplayBinding,
     ) -> BoxFut<'a, DispatchOutcome> {
         self.calls.lock().unwrap().push(envelope_id.to_owned());
         if let Some((path, bytes)) = &self.replace_with {
@@ -483,16 +487,32 @@ fn unknown_session_reaches_the_ordinary_dispatch() {
     assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
+/// A capable hook that names its session only through the terminal context, which the replay
+/// fence reads and the pending-delivery carrier lookup does not, so no read inside the replay
+/// decision waits on the session's row.
+fn hook_by_context(session: &str) -> Value {
+    let mut envelope = hook(session);
+    envelope["headers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("X-Gobby-Session-Id");
+    envelope["input_data"]["terminal_context"] = json!({"gobby_session_id": session});
+    envelope
+}
+
 /// A session that matched on the hub and then leaves it is refused by the drain's own
 /// admission recheck before the seam: the replay fence can still answer admissible. The move
-/// is held uncommitted until the pass waits on that session's row, then committed.
+/// is held uncommitted until the pass waits on that session's row, then committed. A second
+/// hub session's envelope of the same shape, never moved, still dispatches.
 #[test]
 fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
     let inbox = Inbox::new();
     let id = residue_id("moved");
-    let path = inbox.put(&id, &hook(LOCAL));
+    let path = inbox.put(&id, &hook_by_context(LOCAL));
+    let control = residue_id("stays");
+    let control_path = inbox.put(&control, &hook_by_context(LOCAL_TWO));
     let before = inode(&path);
     let url = hub._run.url().to_owned();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -549,14 +569,110 @@ fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
     );
     drop(finished);
     let waited = holder.join().expect("the mover");
-    assert!(
-        pass.dispatched.is_empty(),
-        "no dispatch once the session left"
+    assert_eq!(
+        pass.dispatched,
+        vec![control],
+        "only the session that stayed is dispatched"
     );
+    assert!(!control_path.exists(), "the settled control is unlinked");
     assert!(waited, "the pass rechecked the session under its row lock");
     assert_eq!(inode(&path), before, "the envelope is retained in place");
     assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
-    assert_eq!(pass.fields, fields(0, 1, 0, 0));
+    assert_eq!(pass.fields, fields(1, 1, 0, 0));
+}
+
+/// Moves the bound session off the hub after the drain's recheck, then admits through the
+/// hook mutation fence with the binding it was handed, as the dispatch contract requires.
+struct MovesThenFences {
+    pool: Arc<Pool>,
+    bindings: Mutex<Vec<ReplayBinding>>,
+    effects: Mutex<Vec<String>>,
+}
+
+impl ReplayDispatch for MovesThenFences {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        _envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        Box::pin(async move {
+            self.bindings.lock().unwrap().push(binding);
+            let Some((session, scope)) = binding.mutation_scope() else {
+                return DispatchOutcome::Failed;
+            };
+            self.pool
+                .transaction::<_, TransactionError, _>(None, async |tx| {
+                    tx.execute(
+                        "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                        &[&uuid(FOREIGN), &session],
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .expect("move the session off the hub");
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&self.pool, &status, None, binding.hub_machine);
+            match rows
+                .backfill_terminal_context_in_scope(session, scope, None)
+                .await
+                .expect("the fence reads the session")
+            {
+                Some(_) => {
+                    self.effects.lock().unwrap().push(envelope_id.to_owned());
+                    DispatchOutcome::Settled
+                }
+                None => DispatchOutcome::BindingChanged,
+            }
+        })
+    }
+}
+
+/// A session that leaves the hub after the drain's recheck and before dispatch admission is
+/// refused by the hook mutation fence holding the binding the drain handed over: no effect,
+/// and the envelope stays in place, unmarked.
+#[test]
+fn session_leaving_the_hub_after_the_recheck_is_refused_at_dispatch_admission() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("moved-late");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let before = inode(&path);
+    let dispatch = Arc::new(MovesThenFences {
+        pool: hub.pool.clone(),
+        bindings: Mutex::default(),
+        effects: Mutex::default(),
+    });
+    let drain = HubInboxDrain::new(
+        hub.pool.clone(),
+        uuid(HUB),
+        inbox.path(),
+        dispatch.clone(),
+        no_acks(),
+    );
+    let drained = runtime
+        .block_on(drain.drain_once(HORIZON_MS))
+        .expect("the pass returns its fields");
+    assert_eq!(
+        *dispatch.bindings.lock().unwrap(),
+        vec![ReplayBinding {
+            hub_machine: uuid(HUB),
+            session: Some(CheckedSession {
+                id: uuid(LOCAL),
+                project_id: uuid(PROJECT),
+            }),
+        }],
+        "the drain hands over the session it checked"
+    );
+    assert!(
+        dispatch.effects.lock().unwrap().is_empty(),
+        "the fence refuses before any effect"
+    );
+    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
+    assert_eq!(drained, fields(0, 1, 0, 0));
 }
 
 /// A receipt id that is not a UUID is kept in place without an acknowledgment: it is not
