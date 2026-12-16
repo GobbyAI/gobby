@@ -9,10 +9,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
+use futures_util::StreamExt;
 use gobby_core::admission::{AgentClaims, Caller, ObjectScope, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+use gobby_projects::ProjectsNamespace;
 use gobby_projects::attachments::cleanup::{
     AttachmentOwner, CleanupOutcome, CleanupScope, remove_owned_attachment,
 };
@@ -178,15 +180,64 @@ async fn content_matches_python() {
     let family = fixture
         .start(None, configured_limits(), Some(Arc::clone(&pool)))
         .await;
+    check_content_fixture(&family, &pool, &attachment, "/api/chat/attachments").await;
+}
 
-    let mut range = attachment.content(Caller::BreakGlass);
+#[tokio::test]
+async fn canonical_content_matches_python_streaming() {
+    let (_database, pool) = database().await.expect("the isolated test hub is required");
+    let fixture = Fixture::new();
+    let mut attachment = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let legacy_root = fixture.files.join("_personal/attachments");
+    let canonical_root = fixture.files.join("attachments");
+    fs::rename(&legacy_root, &canonical_root).unwrap();
+    attachment.path = canonical_root.join(attachment.path.strip_prefix(legacy_root).unwrap());
+    let family = fixture
+        .start_in_namespace(
+            ProjectsNamespace::Hub,
+            configured_limits(),
+            Arc::clone(&pool),
+        )
+        .await;
+    check_content_fixture(&family, &pool, &attachment, "/api/hub/chat/attachments").await;
+}
+
+async fn assert_stream(response: Response<Body>, mut expected: &[u8]) {
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        let (prefix, suffix) = expected
+            .split_at_checked(chunk.len())
+            .expect("stream exceeds fixture");
+        assert_eq!(chunk.as_ref(), prefix);
+        expected = suffix;
+    }
+    assert!(expected.is_empty(), "stream ended short of the fixture");
+}
+
+async fn check_content_fixture(
+    family: &dyn RouteFamily<()>,
+    pool: &Pool,
+    attachment: &Attachment,
+    prefix: &str,
+) {
+    let content = || {
+        request(
+            Method::GET,
+            &format!("{prefix}/{}/content", attachment.id),
+            Body::empty(),
+            Caller::BreakGlass,
+        )
+    };
+
+    let mut range = content();
     range
         .headers_mut()
         .insert(header::RANGE, "bytes=2-5".parse().unwrap());
     range
         .headers_mut()
         .insert(header::IF_RANGE, LAST_MODIFIED.parse().unwrap());
-    let response = serve(&family, range).await;
+    let response = serve(family, range).await;
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-5/16");
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
@@ -198,9 +249,9 @@ async fn content_matches_python() {
     assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
     assert_eq!(response.headers()[header::LAST_MODIFIED], LAST_MODIFIED);
     assert_eq!(response.headers()[header::ETAG], ETAG);
-    assert_eq!(body(response).await, &BYTES[2..6]);
+    assert_stream(response, &BYTES[2..6]).await;
 
-    let mut conditional = attachment.content(Caller::BreakGlass);
+    let mut conditional = content();
     conditional
         .headers_mut()
         .insert(header::IF_NONE_MATCH, ETAG.parse().unwrap());
@@ -210,32 +261,32 @@ async fn content_matches_python() {
     conditional
         .headers_mut()
         .insert(header::IF_RANGE, "\"stale\"".parse().unwrap());
-    let response = serve(&family, conditional).await;
+    let response = serve(family, conditional).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "16");
     assert!(response.headers().get(header::CONTENT_RANGE).is_none());
-    assert_eq!(body(response).await, BYTES);
+    assert_stream(response, BYTES).await;
 
-    let mut malformed = attachment.content(Caller::BreakGlass);
+    let mut malformed = content();
     malformed
         .headers_mut()
         .insert(header::RANGE, "items=2-5".parse().unwrap());
-    let response = serve(&family, malformed).await;
+    let response = serve(family, malformed).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body(response).await, b"Only support bytes range");
+    assert_stream(response, b"Only support bytes range").await;
 
-    let mut unsatisfiable = attachment.content(Caller::BreakGlass);
+    let mut unsatisfiable = content();
     unsatisfiable
         .headers_mut()
         .insert(header::RANGE, "bytes=16-".parse().unwrap());
-    let response = serve(&family, unsatisfiable).await;
+    let response = serve(family, unsatisfiable).await;
     assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */16");
-    assert!(body(response).await.is_empty());
+    assert_stream(response, b"").await;
 
     fs::remove_file(&attachment.path).unwrap();
     assert_eq!(
-        json_response(serve(&family, attachment.content(Caller::BreakGlass)).await).await,
+        json_response(serve(family, content()).await).await,
         (
             StatusCode::NOT_FOUND,
             json!({"detail": "Attachment content not found"})
@@ -251,7 +302,7 @@ async fn content_matches_python() {
         .await
         .unwrap();
     assert_eq!(
-        json_response(serve(&family, attachment.content(Caller::BreakGlass)).await).await,
+        json_response(serve(family, content()).await).await,
         (
             StatusCode::NOT_FOUND,
             json!({"detail": "Attachment not found"})
