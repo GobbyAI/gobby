@@ -990,6 +990,49 @@ async fn memory_write_policy_requires_a_live_supported_classification() {
 }
 
 #[tokio::test]
+async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let call_context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    call_context
+        .authorized_scope
+        .set(scope)
+        .expect("set scope once");
+    let call = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(801))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    };
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal),
+        classified_call: call.clone(),
+    };
+    call_context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+    let bound = bind_native_dispatch(&inbound, &call_context, &call, Some(&policy))
+        .await
+        .expect("evaluate exact call")
+        .expect("bind verified caller");
+    let tool_context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(expected_caller(&caller)),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    let result = memory_write_policy(&tool_context, &call).map(|_| ());
+    assert_eq!(result, Ok(()), "exact visible-global policy is accepted");
+}
+
+#[tokio::test]
 async fn the_memory_write_adapter_applies_the_bound_call_to_the_memory_family() {
     let hub = Hub::open().await.expect("isolated test hub");
     let project = PROJECT.parse::<Uuid>().expect("fixture project UUID");
