@@ -23,6 +23,8 @@ pub mod step_state_fixtures;
 #[path = "driver_hub/stop_analysis.rs"]
 mod stop_analysis;
 mod support;
+#[path = "driver_hub/unclaimed_work.rs"]
+mod unclaimed_work;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
