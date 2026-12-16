@@ -10,6 +10,10 @@ mod bootstrap_mode;
 #[path = "bootstrap_run_modes.rs"]
 mod bootstrap_run_modes;
 
+#[cfg(unix)]
+#[path = "checkout_paths_below.rs"]
+mod checkout_paths_below;
+
 #[path = "child_layout.rs"]
 mod child_layout;
 
@@ -60,6 +64,9 @@ mod session_variables;
 
 #[path = "terminal_output.rs"]
 mod terminal_output;
+
+#[path = "tool_chat_commands.rs"]
+mod tool_chat_commands;
 
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;

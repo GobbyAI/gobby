@@ -1,5 +1,6 @@
 //! Workspace-private chat conversation storage and route family.
 
+pub mod acp_lifecycle;
 mod admission;
 mod attachment_view;
 mod cleanup;

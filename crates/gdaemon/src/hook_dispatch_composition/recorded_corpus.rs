@@ -111,6 +111,7 @@ struct ReplayPorts {
     staged_suggestions: Mutex<Vec<(String, Vec<String>)>>,
     rule_error: Mutex<Option<DriverError>>,
     webhook_response: Mutex<Option<HookResponse>>,
+    grok_compaction_rule_context: Mutex<Vec<ContextPart>>,
     steps: Mutex<Vec<ReplayStep>>,
 }
 
@@ -481,10 +482,16 @@ impl TerminalChecks for ReplayPorts {
 impl ResponseObservers for ReplayPorts {
     fn enrich<'a>(
         &'a self,
-        _: &'a HookEvent,
+        event: &'a HookEvent,
         _: &'a mut HookResponse,
-        _: &'a [ContextPart],
+        workflow_context: &'a [ContextPart],
     ) -> BoxFut<'a, Result<(), DispatchError>> {
+        if event.source == SessionSource::Grok && event.event_type == HookEventType::PostCompact {
+            self.grok_compaction_rule_context
+                .lock()
+                .unwrap()
+                .extend_from_slice(workflow_context);
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -1602,6 +1609,130 @@ fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
+    use HookEventType::PostCompact;
+    use ReplayStep::{Broadcast, EventHandler, Pass};
+
+    const CONTEXT: &str = "Recover the fixture context after compaction.";
+    let corpus = handler_corpus()?;
+    let mut row = recorded_case(&corpus, "grok-post-compact")?.clone();
+    row["rules"] = json!([{
+        "name": "fixture-compaction-context",
+        "priority": 10,
+        "event": "post_compact",
+        "effects": [{"type": "inject_context", "template": CONTEXT}]
+    }]);
+    with_replay_lifecycle(
+        &row,
+        |fixture| fixture,
+        async |composition, fixture, checkout, pool| {
+            let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+            let hook = row["hook_type"].as_str().context("recorded hook type")?;
+            let external = row["payload"]["sessionId"]
+                .as_str()
+                .context("recorded Grok session")?;
+            let adapter = GrokAdapter::new(EpochScope::Local);
+            let local = LocalCheckout::default();
+            let mut backend = ScriptedCheckout::default();
+            let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+            let mut normalize =
+                |record: &Value, session: Uuid, external: &str| -> Result<HookEvent> {
+                    let hook = record["hook_type"].as_str().context("recorded hook type")?;
+                    let mut payload = record["payload"].clone();
+                    payload["cwd"] = json!(root);
+                    payload["workspaceRoot"] = json!(root);
+                    payload["machine_id"] = json!(HUB);
+                    payload["sessionId"] = json!(external);
+                    adapter
+                        .translate_event(
+                            &AdapterDelivery {
+                                source: "grok",
+                                hook_type: hook,
+                                key: None,
+                                platform_session_id: Some(session.to_string()),
+                                enqueued_at: None,
+                                input_data: payload,
+                            },
+                            &mut reads,
+                            None,
+                        )?
+                        .context("the recorded Grok event translates")
+                };
+            let mut manager = HookManager::default();
+            let mut foreign = normalize(&row, FOREIGN_SESSION, FOREIGN_EXTERNAL)?;
+            assert!(matches!(
+                dispatch(composition, &mut manager, &mut foreign).await,
+                Err(DispatchError::CallerScopeRefused)
+            ));
+            assert!(fixture.steps.lock().unwrap().is_empty());
+
+            let mut event = normalize(&row, LOCAL_SESSION, external)?;
+            assert_eq!(event.event_type, PostCompact);
+            let response = dispatch(composition, &mut manager, &mut event).await?;
+            let output = adapter.translate_response(hook, response)?;
+            assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+            assert_eq!(
+                std::mem::take(&mut *fixture.steps.lock().unwrap()),
+                [
+                    EventHandler(PostCompact),
+                    Pass(PostCompact),
+                    Broadcast(PostCompact)
+                ]
+            );
+            assert!(
+                fixture
+                    .grok_compaction_rule_context
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, text)| text == CONTEXT),
+                "the native pass produced the fixture context"
+            );
+
+            let queued: Option<String> = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT (SELECT variables->'grok_pending_turn_context'->0->>'text'
+                             FROM session_variables WHERE session_id = $1)",
+                    &[&LOCAL_SESSION],
+                )
+                .await?
+                .try_get(0)?;
+            assert_eq!(
+                queued.as_deref(),
+                Some(CONTEXT),
+                "the admitted Grok PostCompact response queues native rule context"
+            );
+
+            let adapter_corpus: Value = serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/contracts/adapters/cases/grok.json"
+            )))?;
+            let tool = recorded_case(&adapter_corpus, "grok-in-pre_tool_use")?;
+            let mut next = normalize(tool, LOCAL_SESSION, external)?;
+            let envelope = "grok-compaction-context-delivery";
+            next.data.insert("source_event_id".into(), json!(envelope));
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut next,
+                Instant::now() + Duration::from_secs(5),
+                Some(envelope),
+            )
+            .await?;
+            let output = adapter.translate_response("pre_tool_use", response)?;
+            assert_eq!(output["continue"], json!(true));
+            assert_eq!(
+                output["hookSpecificOutput"]["additionalContext"],
+                json!(CONTEXT)
+            );
+            Ok(())
+        },
+    )
 }
 
 fn set_agy_checkout(payload: &mut Value, root: &str) -> Result<()> {
