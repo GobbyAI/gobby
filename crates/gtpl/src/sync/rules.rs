@@ -61,6 +61,13 @@ pub struct DispositionReport {
 
 /// Publish rules from the one embedded asset tree.
 pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
+    sync_embedded_rules_with_extractor(pool, |_| Vec::new()).await
+}
+
+pub(super) async fn sync_embedded_rules_with_extractor(
+    pool: &Pool,
+    extract: RegexExtractor,
+) -> RuleSyncReport {
     let mut report = RuleSyncReport::default();
     let mut files = Vec::new();
     for (relative_path, bytes) in bundled_rule_files(BUNDLED.under(RULES_ROOT)) {
@@ -85,7 +92,7 @@ pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
             authoritative: true,
         },
         report,
-        |_| Vec::new(),
+        extract,
     )
     .await
 }
