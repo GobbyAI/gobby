@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::ports::ProjectScope;
 
 /// Python's `TERMINAL_SESSION_STATUSES`.
-const TERMINAL_STATUSES: [&str; 2] = ["expired", "deleted"];
+pub const TERMINAL_STATUSES: [&str; 2] = ["expired", "deleted"];
 
 /// Follow a session's parents within the caller's transaction. A session is never
 /// its own ancestor, so that case answers before any read. From each unseen node
