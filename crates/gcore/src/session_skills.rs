@@ -8,11 +8,23 @@ use crate::postgres_pool::{Pool, Transaction, TransactionError};
 /// The number of distinct skills a session used, as Python counts them. With a project, a
 /// session outside that project counts nothing.
 pub async fn skills_used(
-    _pool: &Pool,
-    _session_id: Uuid,
-    _project_id: Option<Uuid>,
+    pool: &Pool,
+    session_id: Uuid,
+    project_id: Option<Uuid>,
 ) -> Result<i64, DomainError> {
-    Ok(0)
+    pool.transaction(None, async |tx| {
+        let row = tx
+            .query_one(
+                "SELECT COUNT(DISTINCT skill_name) FROM session_skills WHERE session_id = $1
+                 AND ($2::uuid IS NULL OR EXISTS
+                      (SELECT 1 FROM sessions WHERE id = $1 AND project_id = $2))",
+                &[&session_id, &project_id],
+            )
+            .await?;
+        row.try_get(0).map_err(TransactionError::from)
+    })
+    .await
+    .map_err(DomainError::internal)
 }
 
 /// Record new skill usage in first-seen order and return the number inserted.
