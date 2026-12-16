@@ -1,10 +1,7 @@
-#[path = "../src/spawn_initial_variables.rs"]
-pub mod spawn_initial_variables;
-
-use serde_json::{Map, json};
-use spawn_initial_variables::{
+use gobby_agents::spawn_initial_variables::{
     SpawnLocalContext, SpawnVariableFacts, SpawnVariableReasoning, build_initial_variables,
 };
+use serde_json::{Map, json};
 
 #[test]
 fn projects_supplied_launch_facts_over_defaults() {
