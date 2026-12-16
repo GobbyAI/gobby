@@ -8,9 +8,12 @@ use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat}
 use gobby_ai::llm::tool_chat::droid::{
     DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
 };
+use gobby_ai::llm::tool_chat::grok::{
+    GrokToolChatOutcome, GrokToolChatOutput, GrokToolChatSessionLog, run_grok_tool_chat,
+};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
-    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolPolicy, ToolSchema,
 };
 use serde_json::{Value, json};
 
@@ -507,6 +510,50 @@ async fn droid_style_terminates_on_disabled_native_interactions() {
         assert_eq!(refusal["error"]["code"], -32000);
         assert!(requests.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn grok_style_matches_python() {
+    let policy = ToolPolicy {
+        cli: "gcode".into(),
+        tools: vec!["search".into(), "grep".into()],
+        allow_mutation: false,
+    };
+    let expected_policy = policy.clone();
+    let result = run_grok_tool_chat(policy, |policy| async move {
+        assert_eq!(policy, expected_policy);
+        let update = |title| {
+            json!({"method":"session/update", "params":{"update":{
+                "sessionUpdate":"tool_call", "title":title,
+            }}})
+            .to_string()
+        };
+        Ok(GrokToolChatOutput {
+            result: json!({"text":"  Found A.  ", "sessionId":"fixture", "stopReason":"EndTurn"})
+                .to_string(),
+            session_log: Some(GrokToolChatSessionLog {
+                session_id: "fixture".into(),
+                signals: Some(json!({"toolCallCount":9, "turnCount":3}).to_string()),
+                updates: vec![
+                    "malformed".into(),
+                    update("gcode search"),
+                    update("gcode grep"),
+                    update("gcode search"),
+                ],
+            }),
+        })
+    })
+    .await;
+    assert_eq!(
+        result.ok(),
+        Some(GrokToolChatOutcome {
+            text: "Found A.".into(),
+            stop_reason: Some(StopReason::Completed),
+            tool_use_count: 3,
+            tools: [("gcode grep".into(), 1), ("gcode search".into(), 2)].into(),
+            turns: Some(3),
+        })
+    );
 }
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
