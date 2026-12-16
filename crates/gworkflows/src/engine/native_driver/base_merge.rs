@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::time::Instant;
 
+use gobby_core::hook_ledger::EpochScope;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -29,13 +30,20 @@ const PATCH_PATH_HEADERS: [&str; 4] = [
 ];
 const PATCH_MARKERS: [&str; 3] = ["*** Begin Patch", "*** End Patch", "*** End of File"];
 
+/// The session asking to merge, its admitted project, and the machine its delivery came from.
+#[derive(Clone, Copy)]
+pub(super) struct Merger {
+    pub(super) session_id: Uuid,
+    pub(super) project_id: Uuid,
+    pub(super) origin: EpochScope,
+}
+
 /// Called once, before the lifecycle can rewrite any part of this input.
 pub(super) async fn conflicted_write(
     store: &impl DriverStore,
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     event: &HookEvent,
-    session_id: Uuid,
-    project_id: Uuid,
+    merger: Merger,
     deadline: Instant,
 ) -> Option<()> {
     let data = &event.data;
@@ -67,9 +75,9 @@ pub(super) async fn conflicted_write(
         return None;
     }
 
-    let branches = branch_revisions(store, session_id, project_id, &root).await?;
+    let branch = merge_branch(store, checkout, merger, &root, deadline).await?;
     let merge_head = checkout_revision(checkout, &root, "MERGE_HEAD", deadline)?;
-    is_branch_tip(checkout, &root, &branches, &merge_head, deadline)?;
+    is_branch_tip(checkout, &root, &branch, &merge_head, deadline)?;
 
     let conflicted = conflicted_paths(checkout, &root, deadline)?;
     let mut conflicted_file =
@@ -94,8 +102,7 @@ pub(super) async fn git_step(
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     event: &HookEvent,
     sent: &Map<String, Value>,
-    session_id: Uuid,
-    project_id: Uuid,
+    merger: Merger,
     deadline: Instant,
 ) -> Option<()> {
     let data = &event.data;
@@ -146,7 +153,7 @@ pub(super) async fn git_step(
         return None;
     }
 
-    let branches = branch_revisions(store, session_id, project_id, &root).await?;
+    let branch = merge_branch(store, checkout, merger, &root, deadline).await?;
     let Some(merge_head) = checkout_revision(checkout, &root, "MERGE_HEAD", deadline) else {
         let GitOperation::Merge(reference) = call.operation else {
             return None;
@@ -157,12 +164,12 @@ pub(super) async fn git_step(
         }
         let commit = format!("{reference}^{{commit}}");
         let commit = checkout_revision(checkout, &root, &commit, deadline)?;
-        is_branch_tip(checkout, &root, &branches, &commit, deadline)?;
+        is_branch_tip(checkout, &root, &branch, &commit, deadline)?;
         let status = ["status", "--porcelain", "--untracked-files=no"];
         let status = checkout_git(checkout, &root, status, deadline)?;
         return status.trim_ascii().is_empty().then_some(());
     };
-    is_branch_tip(checkout, &root, &branches, &merge_head, deadline)?;
+    is_branch_tip(checkout, &root, &branch, &merge_head, deadline)?;
     match call.operation {
         GitOperation::Merge(_) => None,
         GitOperation::MergeAbort => Some(()),
@@ -198,33 +205,48 @@ pub(super) async fn git_step(
     }
 }
 
-/// The two branches this session may merge into the checkout, as revisions.
-async fn branch_revisions(
+/// The branch this session may merge into the checkout at `root`, as a revision: the one its
+/// task's main checkout has checked out, which is both integration and landing target
+/// (`land_commit.py:153-159`, `base_merge_commits.py:131-140`). The main checkout is read on
+/// the delivering machine.
+async fn merge_branch(
     store: &impl DriverStore,
-    session_id: Uuid,
-    project_id: Uuid,
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    merger: Merger,
     root: &Path,
-) -> Option<[String; 2]> {
-    let branches = store
-        .base_merge_branches(session_id, project_id, root)
+    deadline: Instant,
+) -> Option<String> {
+    let Merger {
+        session_id,
+        project_id,
+        origin,
+    } = merger;
+    let registered = store
+        .base_merge_checkout(session_id, project_id, root, origin)
         .await?;
-    Some([
-        branch_revision(&branches.integration)?,
-        branch_revision(&branches.landing)?,
-    ])
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = checkout_git(checkout, &registered, args, deadline)?;
+    let common = Path::new(py_strip(std::str::from_utf8(&common).ok()?));
+    let main = common.parent().filter(|_| common.is_absolute())?;
+    let head = checkout_git(
+        checkout,
+        main,
+        ["symbolic-ref", "--quiet", "HEAD"],
+        deadline,
+    )?;
+    let head = py_strip(std::str::from_utf8(&head).ok()?);
+    branch_revision(head.strip_prefix("refs/heads/")?)
 }
 
-/// Both branches must resolve, and one of them must be at `commit`.
+/// The branch must resolve, and be at `commit`.
 fn is_branch_tip(
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     root: &Path,
-    [integration, landing]: &[String; 2],
+    branch: &str,
     commit: &str,
     deadline: Instant,
 ) -> Option<()> {
-    let integration = checkout_revision(checkout, root, integration, deadline)?;
-    let landing = checkout_revision(checkout, root, landing, deadline)?;
-    (commit == integration || commit == landing).then_some(())
+    (checkout_revision(checkout, root, branch, deadline)? == commit).then_some(())
 }
 
 /// The paths one NUL-separated `git diff` lists, from the checkout root.
