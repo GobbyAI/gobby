@@ -1,0 +1,210 @@
+use anyhow::Result;
+use gobby_agents::activation::ActivationOutcome;
+use gobby_agents::session_start_activation::{
+    VerifiedSessionStartActivation, reconcile_session_start_activation,
+};
+use gobby_agents::workspaces::definition_binding::WorkspaceRebind;
+use gobby_core::postgres_pool::Pool;
+use gobby_workflows::event::SessionSource;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::db::{MACHINE, OTHER, PROJECT, SESSION, put_variables, stored_variables, with_db};
+use super::definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
+
+const CONFIGURED: &str = "fixture-session-start-configured";
+const RETAINED: &str = "fixture-session-start-retained";
+const SPAWNED: &str = "fixture-session-start-spawned";
+
+fn admitted() -> VerifiedSessionStartActivation {
+    VerifiedSessionStartActivation {
+        session_id: SESSION,
+        project_id: Some(PROJECT),
+        machine_id: MACHINE,
+        source: SessionSource::Codex,
+    }
+}
+
+fn workspace() -> FixtureDefinitionWorkspaceBinding {
+    FixtureDefinitionWorkspaceBinding::new([Ok(WorkspaceRebind {
+        dir: "/fixture/session-start".into(),
+        receipt: "fixture-session-start-receipt".into(),
+    })])
+}
+
+async fn configure_default(pool: &Pool, name: &str) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)",
+            &[&json!(name).to_string()],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn seed_definition(pool: &Pool, name: &str) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    let body = json!({"provider": "inherit", "surfaces": ["persona"], "prompts": {
+        "persona": "Fixture SessionStart persona."
+    }});
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+             VALUES ($1, $2, true, $3, 'custom')",
+            &[&id, &name, &body],
+        )
+        .await?;
+    Ok(id)
+}
+
+async fn assert_applied(pool: &Pool, agent: &str, definition_id: Uuid) -> Result<Value> {
+    let binding = workspace();
+    let outcome = reconcile_session_start_activation(pool, &binding, admitted()).await?;
+    assert!(
+        matches!(outcome, Some(ActivationOutcome::Applied { .. })),
+        "{outcome:?}"
+    );
+    let variables = stored_variables(pool).await?;
+    assert_eq!(variables["_agent_type"], agent);
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT definition_id, session_project_id FROM session_agent_definition_bindings
+             WHERE session_id = $1",
+            &[&SESSION],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Uuid>(0), definition_id);
+    assert_eq!(row.get::<_, Option<Uuid>>(1), Some(PROJECT));
+    assert!(
+        matches!(&binding.take_calls()[..], [BindingCall::Rebind(request)]
+        if request.session_id == SESSION.to_string()
+            && request.project_id == PROJECT.to_string() && request.seq_num == 9)
+    );
+    Ok(variables)
+}
+
+#[test]
+fn session_start_applies_the_configured_definition() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        let definition_id = seed_definition(&pool, CONFIGURED).await?;
+        assert_applied(&pool, CONFIGURED, definition_id).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn session_start_retains_the_existing_named_identity() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let definition_id = seed_definition(&pool, RETAINED).await?;
+        put_variables(&pool, &json!({"_agent_type": RETAINED})).await?;
+        assert_applied(&pool, RETAINED, definition_id).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn session_start_derives_spawned_identity_from_the_bound_run() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let definition_id = seed_definition(&pool, SPAWNED).await?;
+        let run = Uuid::new_v4();
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     agent_name, provider, prompt)
+             VALUES ($1, $2, $3, $4, $5, 'codex', 'fixture request')",
+                &[&run, &MACHINE, &OTHER, &SESSION, &SPAWNED],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $2, agent_depth = 1 WHERE id = $1",
+                &[&SESSION, &run],
+            )
+            .await?;
+        drop(client);
+        let variables = assert_applied(&pool, SPAWNED, definition_id).await?;
+        assert_eq!(variables["is_spawned_agent"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn session_start_holds_an_unavailable_retained_identity() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let before = json!({"_agent_type": RETAINED});
+        put_variables(&pool, &before).await?;
+        let binding = workspace();
+        assert_eq!(
+            reconcile_session_start_activation(&pool, &binding, admitted()).await?,
+            Some(ActivationOutcome::Held {
+                status: "definition_unavailable",
+                current: Some(RETAINED.into()),
+            }),
+        );
+        assert_eq!(stored_variables(&pool).await?, before);
+        assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn session_start_explicitly_disabled_returns_unbound() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, "none").await?;
+        let binding = workspace();
+        assert_eq!(
+            reconcile_session_start_activation(&pool, &binding, admitted()).await?,
+            None
+        );
+        assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn session_start_refuses_a_mismatched_local_context() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let binding = workspace();
+        let before = json!({"fixture_unchanged": true});
+        put_variables(&pool, &before).await?;
+        for input in [
+            VerifiedSessionStartActivation {
+                machine_id: Uuid::nil(),
+                ..admitted()
+            },
+            VerifiedSessionStartActivation {
+                project_id: None,
+                ..admitted()
+            },
+            VerifiedSessionStartActivation {
+                source: SessionSource::Claude,
+                ..admitted()
+            },
+        ] {
+            assert_eq!(
+                reconcile_session_start_activation(&pool, &binding, input).await?,
+                Some(ActivationOutcome::Held {
+                    status: "session_context_mismatch",
+                    current: None
+                }),
+            );
+        }
+        assert_eq!(stored_variables(&pool).await?, before);
+        assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
