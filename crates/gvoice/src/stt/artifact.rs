@@ -1,5 +1,10 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+/// Admit an absolute byte locator on the approved HTTPS host without making a request.
+pub fn admit_byte_locator(_locator: &str) -> Option<reqwest::Url> {
+    None
+}
+
 /// The Whisper artifact to resolve.
 pub enum ArtifactRequest<'a> {
     /// Resolve an exact model name from `voice.whisper_model_size`.
