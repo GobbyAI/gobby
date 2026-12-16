@@ -297,6 +297,50 @@ pub async fn enter_wait(
     .map_err(|error| error.0)
 }
 
+/// Tool activity accompanying confirmed provider work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumedTool {
+    Start,
+    Finish,
+}
+
+/// Apply a resolution to one exact wait.
+pub async fn resolve_wait(
+    _pool: &Pool,
+    session_id: Uuid,
+    _token: &str,
+    _resolution: WaitResolution,
+    _evidence: TurnEvidence,
+    _status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    Ok(TurnTransition {
+        applied: false,
+        session_id,
+        generation: 0,
+        status: None,
+        reason: None,
+        queued_prompt_adopted: false,
+    })
+}
+
+/// Confirm resumed provider work.
+pub async fn resumed_work(
+    _pool: &Pool,
+    session_id: Uuid,
+    _evidence: TurnEvidence,
+    _tool: Option<ResumedTool>,
+    _status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    Ok(TurnTransition {
+        applied: false,
+        session_id,
+        generation: 0,
+        status: None,
+        reason: None,
+        queued_prompt_adopted: false,
+    })
+}
+
 struct TurnWriteError(DomainError);
 
 impl From<DomainError> for TurnWriteError {
