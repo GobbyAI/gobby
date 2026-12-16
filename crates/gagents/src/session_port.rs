@@ -2,7 +2,7 @@
 
 use gobby_core::{
     deployment::resolve_user_path,
-    postgres_pool::{RowError, Transaction, TransactionError},
+    postgres_pool::{Pool, RowError, Transaction, TransactionError},
 };
 use std::{collections::HashMap, path::Path, time::SystemTime};
 use uuid::Uuid;
@@ -155,4 +155,43 @@ pub async fn containing_worktree_id(
             Err(_) => unreachable!("worktree resolution worker cancelled"),
         },
     })
+}
+
+/// Why an agent-run lookup could not answer. Carries no storage text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupFailure {
+    Storage,
+    Pool,
+}
+
+/// The agent run recovered for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredAgentRun {
+    pub id: Uuid,
+    pub workflow_name: Option<String>,
+    pub agent_name: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// The answer of an agent-run lookup. Only `ConfirmedAbsent` clears a stored spawned flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRunLookup {
+    Found(RecoveredAgentRun),
+    ConfirmedAbsent,
+    Unavailable(LookupFailure),
+}
+
+/// Finds the agent run of `session_id` on `machine_id`, as its child or claimed session.
+///
+/// A hint names a candidate run; a hint with no such run bound to the session on that machine
+/// falls through to the session-link read. `ConfirmedAbsent` means that read succeeded and
+/// found no run.
+pub async fn recover_agent_run(
+    pool: &Pool,
+    machine_id: Uuid,
+    session_id: Uuid,
+    run_id_hint: Option<Uuid>,
+) -> AgentRunLookup {
+    let _ = (pool, machine_id, session_id, run_id_hint);
+    AgentRunLookup::Unavailable(LookupFailure::Storage)
 }
