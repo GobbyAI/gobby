@@ -187,7 +187,8 @@ where
 /// Whether the close pool has a backend waiting on a heavyweight lock of `event`.
 fn close_waits_on(event: &str) -> String {
     format!(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = '{WRITE_APP}'
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                         AND application_name = '{WRITE_APP}'
                          AND wait_event_type = 'Lock' AND wait_event = '{event}')"
     )
 }

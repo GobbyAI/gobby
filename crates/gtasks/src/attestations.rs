@@ -4,6 +4,7 @@
 //! every check here follows in order and in words. The claim flow it advances is not ported.
 
 use chrono::{DateTime, SubsecRound, Utc};
+use gobby_core::admission::py_strip;
 use gobby_core::json::{Json, Style, dumps};
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
@@ -203,7 +204,7 @@ fn payload_refusal(submission: &Map<String, Value>) -> Option<&'static str> {
         submission
             .get(key)
             .and_then(Value::as_str)
-            .is_none_or(|text| text.trim().is_empty())
+            .is_none_or(|text| py_strip(text).is_empty())
     };
     if ["kind", "result", "summary"].into_iter().any(blank) {
         return Some("kind, result and summary require non-whitespace content");
