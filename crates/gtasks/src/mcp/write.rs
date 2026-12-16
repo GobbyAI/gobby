@@ -26,6 +26,7 @@ use crate::write::{WriteError, claims, ops};
 
 recorded!(ClaimTask, CLAIM_TASK_SCHEMA);
 recorded!(LinkTaskToSession, LINK_TASK_TO_SESSION_SCHEMA);
+recorded!(ReopenTask, REOPEN_TASK_SCHEMA);
 recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
 recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
@@ -245,6 +246,13 @@ pub(super) fn claim_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<To
             LINK_TASK_TO_SESSION_DESCRIPTION,
             LINK_TASK_TO_SESSION_BRIEF,
             move |pool, context, args| link_task_to_session(pool, current_machine, context, args),
+        ),
+        tool::<ReopenTask, _, _>(
+            pool,
+            "reopen_task",
+            REOPEN_TASK_DESCRIPTION,
+            REOPEN_TASK_BRIEF,
+            |_, _, _| async { Ok::<Value, ToolError>(json!({})) },
         ),
     ]
 }
