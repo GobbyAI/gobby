@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -237,20 +237,98 @@ pub struct ClaimedIsolation {
 /// worktree or clone path is then left out, so it still spends one of the 50. Nothing
 /// here touches the filesystem.
 pub async fn claimed_isolations(
-    _client: &impl GenericClient,
-    _session: Uuid,
+    client: &impl GenericClient,
+    session: Uuid,
 ) -> Result<Vec<ClaimedIsolation>, Error> {
-    Ok(Vec::new())
+    let order = crate::query::hierarchy_page(
+        client,
+        "",
+        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t
+         WHERE t.claimed_by_session_id = $1",
+        &[&session],
+        50,
+        0,
+    )
+    .await?;
+    let rows = client
+        .query(
+            "SELECT t.id, t.project_id, a.worktree_path, a.worktree_id, a.clone_path,
+                    a.clone_id, a.base_commit_sha
+             FROM tasks t JOIN task_artifacts a ON a.task_id = t.id
+             WHERE t.id = ANY($1)",
+            &[&order],
+        )
+        .await?;
+    let mut by_task = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let (kind, path, workspace_id) = if let Some(path) = present(row.try_get(2)?) {
+            (IsolationKind::Worktree, path, row.try_get(3)?)
+        } else if let Some(path) = present(row.try_get(4)?) {
+            (IsolationKind::Clone, path, row.try_get(5)?)
+        } else {
+            continue;
+        };
+        let task_id: Uuid = row.try_get(0)?;
+        by_task.insert(
+            task_id,
+            ClaimedIsolation {
+                task_id,
+                project_id: row.try_get(1)?,
+                kind,
+                path,
+                workspace_id,
+                base_commit_sha: present(row.try_get(6)?),
+            },
+        );
+    }
+    Ok(order.iter().filter_map(|id| by_task.remove(id)).collect())
+}
+
+/// Python's `or` treats an empty string as absent.
+fn present(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
 }
 
 /// The tip the newest landing receipt on `branch` in `project` recorded, as
 /// `tasks/close_receipts.py::latest_landed_tip` returns it.
 pub async fn latest_landed_tip(
-    _client: &impl GenericClient,
-    _project: Uuid,
-    _branch: &str,
+    client: &impl GenericClient,
+    project: Uuid,
+    branch: &str,
 ) -> Result<Option<String>, Error> {
+    // json.dumps(branch): the prefilter only narrows; the decoded facts decide.
+    let needle = gobby_core::json::quote(branch, true);
+    let rows = client
+        .query(
+            "SELECT c.body FROM task_comments c JOIN tasks t ON t.id = c.task_id
+             WHERE t.project_id = $1 AND c.author_type = 'close_receipt'
+               AND strpos(c.body, $2) > 0
+             ORDER BY c.created_at DESC, c.id DESC",
+            &[&project, &needle],
+        )
+        .await?;
+    for row in &rows {
+        let body: String = row.try_get(0)?;
+        if let Some(tip) = landed_tip(&body, branch) {
+            return Ok(Some(tip));
+        }
+    }
     Ok(None)
+}
+
+/// A non-object body or facts reads as no tip, as Python's `isinstance(dict)` checks.
+fn landed_tip(body: &str, branch: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    if body.get("kind")?.as_str()? != "landing" {
+        return None;
+    }
+    let facts = body.get("facts")?;
+    if facts.get("branch")?.as_str()? != branch {
+        return None;
+    }
+    let tip = facts.get("landed_tip")?.as_str()?;
+    let sha = tip.len() == 40 && tip.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    sha.then(|| tip.to_owned())
 }
 
 /// Task IDs linked to the session, newest link first, for claimed-task context.

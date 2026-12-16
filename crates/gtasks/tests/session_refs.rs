@@ -533,7 +533,7 @@ fn latest_landed_tip_matches_close_receipts() -> Result<()> {
         // Python writes receipts with json.dumps' ASCII escapes and prefilters on the same
         // escaped text, so a newer receipt whose body carries the raw UTF-8 is never seen.
         let escaped = format!(
-            r#"{{"kind": "landing", "facts": {{"branch": "café", "landed_tip": "{old}"}}}}"#
+            r#"{{"kind": "landing", "facts": {{"branch": "caf\u00e9", "landed_tip": "{old}"}}}}"#
         );
         add_receipt(&client, ROOT, receipt, &escaped, "2026-03-01T00:00:00Z").await?;
         add_receipt(
