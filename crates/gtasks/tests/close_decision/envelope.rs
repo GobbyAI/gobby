@@ -3,6 +3,7 @@ use std::process::Command;
 
 use anyhow::{Result, ensure};
 use gobby_core::family::{FramePublisher, PublishRefused};
+use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_tasks::close::envelope::{
     CloseEnvelope, finalize_close_envelope, prepare_close_envelope,
 };
@@ -60,6 +61,62 @@ fn envelope<'a>() -> CloseEnvelope<'a> {
         superseded_by: None,
         expected_closure_revision: None,
     }
+}
+
+#[test]
+fn close_fences_a_distinct_claimants_missing_ledger_through_the_write() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let claimant = OPERATOR.parse()?;
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2 WHERE id = $1::text::uuid",
+                &[&CHILD, &claimant],
+            )
+            .await?;
+        assert!(
+            client
+                .query_opt(
+                    "SELECT 1 FROM session_variables WHERE session_id = $1",
+                    &[&claimant],
+                )
+                .await?
+                .is_none()
+        );
+        let [key]: [String; 1] = advisory_lock_keys(&SessionVariableMutation {
+            session_id: claimant,
+        })
+        .try_into()
+        .expect("one session ledger key");
+        // At the exact write boundary, the first ledger insert must still be excluded.
+        client
+            .batch_execute(&format!(
+                r"
+            CREATE FUNCTION assert_claimant_ledger_fenced() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE owner_key bigint := hashtext('{key}');
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid()
+                     AND locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'
+                     AND objsubid = 1 AND classid = ((owner_key >> 32) & 4294967295)::oid
+                     AND objid = (owner_key & 4294967295)::oid
+                ) THEN
+                    RAISE EXCEPTION 'claimant ledger is writable during close';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER assert_claimant_ledger_fenced BEFORE UPDATE OF closed_at ON tasks
+            FOR EACH ROW WHEN (OLD.id = '{CHILD}' AND NEW.closed_at IS NOT NULL)
+            EXECUTE FUNCTION assert_claimant_ledger_fenced();
+        "
+            ))
+            .await?;
+        let outcome =
+            finalize_close_envelope(&pool, &envelope(), &Scripted::allowing(), None).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(closed(&client, CHILD).await?.0);
+        Ok(())
+    })
 }
 
 #[test]

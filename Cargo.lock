@@ -3228,6 +3228,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tower-service",
  "tracing",
  "uuid",

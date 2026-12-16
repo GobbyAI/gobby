@@ -1,13 +1,23 @@
 //! The explicit close entry point shared by preview and finalization.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
-use gobby_core::postgres_pool::Pool;
-use serde_json::Map;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{CloseRefusal, CloseRequest, Closed, PreparedClosure, close_task, prepare_closure};
+use super::envelope_git::Git;
+use super::{
+    CloseRefusal, CloseRequest, Closed, PreparedClosure, commit_close, prepare_with_git, row_error,
+};
 use crate::closure::ClosureEvaluator;
+use crate::detail::{CLOSE_RECEIPTS, close_receipt_rows};
+use crate::git::{CheckoutScope, lexical_normal, require_root, resolve_task_repo_path};
+use crate::mcp::notify_parent;
+use crate::write::claims::ParentNotice;
 
 /// Close input after the front door resolves the task and authenticated caller.
 pub struct CloseEnvelope<'a> {
@@ -21,25 +31,13 @@ pub struct CloseEnvelope<'a> {
     pub expected_closure_revision: Option<&'a str>,
 }
 
-impl CloseEnvelope<'_> {
-    fn request(&self) -> CloseRequest {
-        CloseRequest {
-            task_id: self.task_id.to_owned(),
-            session_id: self.session_id.map(str::to_owned),
-            reason: self.reason.to_owned(),
-            facts: Map::new(),
-            prospective_commits: None,
-            expected_closure_revision: self.expected_closure_revision.map(str::to_owned),
-        }
-    }
-}
-
 /// Capture the effective inputs of a close without mutating the task.
 pub async fn prepare_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    prepare_closure(pool, &envelope.request()).await
+    let observed = hydrate(pool, envelope).await?;
+    prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
 /// Evaluate and commit an admitted explicit close.
@@ -47,7 +45,728 @@ pub async fn finalize_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
     evaluator: &dyn ClosureEvaluator,
-    _publisher: Option<&dyn FramePublisher>,
+    publisher: Option<&dyn FramePublisher>,
 ) -> Result<Closed, CloseRefusal> {
-    close_task(pool, &envelope.request(), evaluator).await
+    let observed = hydrate(pool, envelope).await?;
+    let request = &observed.request;
+    let closed = commit_close(
+        pool,
+        request,
+        evaluator,
+        observed.evidence.as_ref(),
+        async || {
+            if observed != hydrate(pool, envelope).await? {
+                return Err(CloseRefusal::Stale(request.task_id.clone()));
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    let Some(closed) = closed else {
+        return Ok(Closed {
+            task_id: request.task_id.clone(),
+            closed_ancestors: Vec::new(),
+        });
+    };
+    if let Some(publisher) = publisher {
+        for task in closed
+            .closed_ancestors
+            .iter()
+            .chain(std::iter::once(&closed.task_id))
+        {
+            publish_close(pool, publisher, task).await;
+        }
+    }
+    Ok(closed)
+}
+
+async fn publish_close(pool: &Pool, publisher: &dyn FramePublisher, task: &str) {
+    let Ok(task_id) = Uuid::parse_str(task) else {
+        return;
+    };
+    let Ok(client) = pool.get().await else { return };
+    let Ok(Some(row)) = client
+        .query_opt("SELECT seq_num FROM tasks WHERE id = $1", &[&task_id])
+        .await
+    else {
+        return;
+    };
+    drop(client);
+    let Ok(number) = row.try_get::<_, Option<i32>>(0) else {
+        return;
+    };
+    notify_parent(
+        pool,
+        publisher,
+        task_id,
+        ParentNotice {
+            state: "closed".to_owned(),
+            reference: number.map_or_else(|| task.to_owned(), |number| format!("#{number}")),
+            event_id: None,
+        },
+    )
+    .await;
+}
+
+struct Inputs {
+    repo: Option<PathBuf>,
+    integration_checkout: Option<PathBuf>,
+    task_worktree: Option<PathBuf>,
+    linked: Vec<String>,
+    variables: Value,
+    attribution_owner: Option<Uuid>,
+    attribution_checkouts: BTreeMap<String, AttributedCheckout>,
+    receipts: Value,
+    closed: bool,
+    revision: Option<String>,
+}
+
+async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, CloseRefusal> {
+    let client = pool.get().await.map_err(TransactionError::from)?;
+    let task = Uuid::parse_str(envelope.task_id)
+        .map_err(|_| CloseRefusal::NotFound(envelope.task_id.into()))?;
+    let session = envelope
+        .session_id
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| CloseRefusal::SnapshotUnavailable("invalid closing session"))?;
+    let row = client
+        .query_opt(
+            "SELECT t.project_id::text, t.commits, t.closed_at IS NOT NULL, s.machine_id::text,
+                v.variables, s.project_id::text, t.updated_at::text,
+                COALESCE(t.claimed_by_session_id, s.id)
+         FROM tasks t
+         LEFT JOIN sessions s ON s.id = $2
+         LEFT JOIN session_variables v ON v.session_id = COALESCE(t.claimed_by_session_id, s.id)
+         WHERE t.id = $1",
+            &[&task, &session],
+        )
+        .await
+        .map_err(row_error)?
+        .ok_or_else(|| CloseRefusal::NotFound(envelope.task_id.into()))?;
+    let closed = row.try_get(2).map_err(row_error)?;
+    if closed {
+        return Ok(Inputs {
+            repo: None,
+            integration_checkout: None,
+            task_worktree: None,
+            linked: Vec::new(),
+            variables: Value::Null,
+            attribution_owner: None,
+            attribution_checkouts: BTreeMap::new(),
+            receipts: Value::Null,
+            closed,
+            revision: None,
+        });
+    }
+    let project: String = row.try_get(0).map_err(row_error)?;
+    let caller_project: Option<String> = row.try_get(5).map_err(row_error)?;
+    if caller_project
+        .as_ref()
+        .is_some_and(|value| value != &project)
+    {
+        return Err(CloseRefusal::CrossProject);
+    }
+    let machine: Option<String> = row.try_get(3).map_err(row_error)?;
+    if machine
+        .as_deref()
+        .is_some_and(|value| value != envelope.machine_id)
+    {
+        return Err(CloseRefusal::RemoteSession);
+    }
+    let path = envelope
+        .project_path
+        .map(|path| {
+            path.to_str().ok_or_else(|| {
+                CloseRefusal::InvalidProjectPath("project_path is not valid UTF-8".to_owned())
+            })
+        })
+        .transpose()?;
+    let checkout_scope = CheckoutScope {
+        task_id: envelope.task_id,
+        project_id: &project,
+        current_machine: envelope.machine_id,
+        caller_machine: machine.as_deref(),
+        project_path: path,
+    };
+    let repo = match resolve_task_repo_path(&client, &checkout_scope)
+        .await
+        .map_err(row_error)?
+    {
+        Ok(repo) => Some(repo),
+        Err(error) if path.is_some() || envelope.commit_sha.is_some() => {
+            return Err(CloseRefusal::InvalidProjectPath(error.to_string()));
+        }
+        Err(_) => None,
+    };
+    let integration_checkout = if path.is_none() {
+        repo.clone()
+    } else {
+        require_root(&client, &project, envelope.machine_id)
+            .await
+            .map_err(row_error)?
+            .ok()
+            .map(PathBuf::from)
+    };
+    let task_worktree = if path.is_none() {
+        let artifact: Option<String> = client
+            .query_opt(
+                "SELECT worktree_path FROM task_artifacts WHERE task_id = $1",
+                &[&task],
+            )
+            .await
+            .map_err(row_error)?
+            .map(|row| row.try_get(0))
+            .transpose()
+            .map_err(row_error)?
+            .flatten();
+        match artifact.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => resolve_task_repo_path(
+                &client,
+                &CheckoutScope {
+                    project_path: Some(path),
+                    ..checkout_scope
+                },
+            )
+            .await
+            .map_err(row_error)?
+            .ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let linked: Option<Value> = row.try_get(1).map_err(row_error)?;
+    let linked = linked
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| CloseRefusal::SnapshotUnavailable("invalid linked commit list"))?
+        .unwrap_or_default();
+    let variables = row
+        .try_get::<_, Option<Value>>(4)
+        .map_err(row_error)?
+        .unwrap_or_default();
+    let mut attribution_checkouts = BTreeMap::new();
+    if let Some(checkouts) = variables["task_edited_file_checkouts"][envelope.task_id].as_object() {
+        for root in checkouts.keys().filter(|root| !root.is_empty()) {
+            let checkout = resolve_task_repo_path(
+                &client,
+                &CheckoutScope {
+                    project_path: Some(root),
+                    ..checkout_scope
+                },
+            )
+            .await
+            .map_err(row_error)?
+            .ok();
+            let normalized = checkout.as_deref().unwrap_or_else(|| Path::new(root));
+            let normalized = lexical_normal(normalized);
+            let canonical = normalized.to_str().unwrap_or(root);
+            let row = client
+                .query_one(
+                    "WITH owners AS (
+                    SELECT task_id FROM worktrees WHERE project_id::text = $1
+                      AND machine_id::text = $2 AND status <> 'deleting'
+                      AND worktree_path IN ($3, $4)
+                    UNION ALL
+                    SELECT task_id FROM clones WHERE project_id::text = $1
+                      AND machine_id::text = $2 AND status <> 'cleanup'
+                      AND clone_path IN ($3, $4)
+                 )
+                 SELECT (SELECT count(*) FROM owners),
+                    (SELECT t.id::text FROM owners o JOIN tasks t ON t.id = o.task_id
+                     WHERE t.task_type <> 'epic'
+                       AND NOT EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id = t.id)
+                     LIMIT 1),
+                    (EXISTS (SELECT 1 FROM worktrees WHERE worktree_path IN ($3, $4)
+                       AND (project_id::text = $1 OR machine_id::text <> $2))
+                     OR EXISTS (SELECT 1 FROM project_checkouts WHERE project_id::text = $1
+                       AND machine_id::text = $2 AND root_path IN ($3, $4)))",
+                    &[&project, &envelope.machine_id, &root, &canonical],
+                )
+                .await
+                .map_err(row_error)?;
+            let owners: i64 = row.try_get(0).map_err(row_error)?;
+            let owner: Option<String> = row.try_get(1).map_err(row_error)?;
+            let registered: bool = row.try_get(2).map_err(row_error)?;
+            let belongs_to_other_claim = owners == 1
+                && owner.as_deref().is_some_and(|owner| {
+                    owner != envelope.task_id && variables["claimed_tasks"].get(owner).is_some()
+                });
+            let has_git = normalized.join(".git").exists();
+            let evidence = if belongs_to_other_claim || (!has_git && !registered) {
+                AttributedCheckout::Ignore
+            } else if let Some(path) = checkout.filter(|_| has_git) {
+                AttributedCheckout::Inspect(path)
+            } else {
+                AttributedCheckout::Unavailable
+            };
+            attribution_checkouts.insert(root.clone(), evidence);
+        }
+    }
+    let receipts = close_receipt_rows(
+        &client
+            .query(CLOSE_RECEIPTS, &[&envelope.task_id])
+            .await
+            .map_err(row_error)?,
+    )
+    .map_err(row_error)?;
+    Ok(Inputs {
+        repo,
+        integration_checkout,
+        task_worktree,
+        linked,
+        variables,
+        attribution_owner: row.try_get(7).map_err(row_error)?,
+        attribution_checkouts,
+        receipts,
+        closed,
+        revision: row.try_get(6).map_err(row_error)?,
+    })
+}
+
+async fn hydrate(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Observation, CloseRefusal> {
+    let input = inputs(pool, envelope).await?;
+    let mut request = CloseRequest {
+        task_id: envelope.task_id.to_owned(),
+        session_id: envelope.session_id.map(str::to_owned),
+        reason: envelope.reason.to_owned(),
+        facts: serde_json::Map::new(),
+        prospective_commits: None,
+        expected_closure_revision: envelope.expected_closure_revision.map(str::to_owned),
+    };
+    super::validate(&request)?;
+    if input.closed {
+        return Ok(Observation {
+            request,
+            evidence: None,
+        });
+    }
+    let mut unique = HashSet::new();
+    let mut linked: Vec<_> = input
+        .linked
+        .into_iter()
+        .filter(|sha| unique.insert(sha.clone()))
+        .collect();
+    let backend = DaemonGit::new();
+    let mut repo = input.repo.as_deref().map(|root| Git {
+        backend: &backend,
+        root,
+    });
+    if let Some(root) = &input.task_worktree
+        && (!linked.is_empty() || envelope.commit_sha.is_some())
+    {
+        let worktree = Git {
+            backend: &backend,
+            root,
+        };
+        let mut reachable = true;
+        for revision in linked.iter().map(String::as_str).chain(envelope.commit_sha) {
+            let Some(resolved) = worktree.commit(revision).await else {
+                reachable = false;
+                break;
+            };
+            if !worktree.ancestor(&resolved, "HEAD").await {
+                reachable = false;
+                break;
+            }
+        }
+        if reachable {
+            repo = Some(worktree);
+        }
+    }
+    let candidate = match (envelope.commit_sha, repo.as_ref()) {
+        (Some(revision), Some(repo)) => {
+            let full = repo
+                .commit(revision)
+                .await
+                .ok_or(CloseRefusal::InvalidCommit)?;
+            extend_linked(repo, &mut linked, &full).await?;
+            Some(full)
+        }
+        (Some(_), None) => return Err(CloseRefusal::InvalidCommit),
+        (None, Some(repo)) => match linked.last() {
+            Some(last) => repo.commit(last).await,
+            None => None,
+        },
+        (None, None) => None,
+    };
+    let mut scope = None;
+    let mut landed = false;
+    let mut delivered = false;
+    let mut resolved = Vec::new();
+    let main_root = if let Some(root) = &input.integration_checkout {
+        Git {
+            backend: &backend,
+            root,
+        }
+        .main_root()
+        .await
+    } else {
+        None
+    };
+    let main = main_root.as_deref().map(|root| Git {
+        backend: &backend,
+        root,
+    });
+    if let Some(repo) = &repo {
+        for revision in &linked {
+            if let Some(sha) = repo.commit(revision).await {
+                resolved.push(sha);
+            }
+        }
+        let tip = if let Some(main) = &main {
+            match main.text(&["symbolic-ref", "--quiet", "HEAD"]).await {
+                Some(branch) if branch.starts_with("refs/heads/") => main.commit(&branch).await,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let complete = resolved.len() == linked.len() && !linked.is_empty();
+        if let Some(candidate) = candidate.as_deref() {
+            delivered = complete && all_ancestors(repo, &resolved, candidate).await;
+            if complete {
+                let (scope_repo, scope_tip) = match (&main, &tip) {
+                    (Some(main), Some(tip)) => (main, tip.as_str()),
+                    _ => (repo, candidate),
+                };
+                scope =
+                    candidate_paths(scope_repo, scope_tip, &resolved, candidate, &input.receipts)
+                        .await;
+            }
+        }
+        if let Some((main, tip)) = main.as_ref().zip(tip.as_deref()) {
+            landed = complete && all_ancestors(main, &resolved, tip).await;
+        }
+    }
+    let attribution = inspect_attribution(
+        envelope.task_id,
+        &input.variables,
+        &input.attribution_checkouts,
+        &backend,
+        repo.as_ref(),
+        &resolved,
+        linked.len(),
+    )
+    .await;
+    request.facts = json!({
+        "superseded_by": envelope.superseded_by,
+        "repository_available": repo.is_some(),
+        "commit_shas": linked,
+        "candidate_commit_sha": candidate,
+        "candidate_covers_linked_commits": delivered,
+        "attribution_complete": attribution.complete,
+        "task_files_clean": attribution.complete && attribution.dirty.is_empty() && attribution.unavailable.is_empty(),
+        "dirty_checkouts": attribution.dirty,
+        "unavailable_checkouts": attribution.unavailable,
+        "integration_ancestry": landed,
+        "candidate_paths_available": scope.is_some(),
+        "candidate_paths": scope.unwrap_or_default(),
+    }).as_object().cloned().expect("literal object");
+    if envelope.commit_sha.is_some() {
+        request.prospective_commits = Some(linked);
+    }
+    let admitted = super::version_receipts::admitted(main.as_ref(), &input.receipts).await;
+    Ok(Observation {
+        request,
+        evidence: Some(GitEvidence {
+            revision: input.revision,
+            caller: envelope
+                .session_id
+                .and_then(|session| Uuid::parse_str(session).ok()),
+            attribution_owner: input.attribution_owner,
+            attribution_variables: attribution_state(&input.variables, envelope.task_id),
+            attribution_checkouts: input.attribution_checkouts,
+            raw_receipts: input.receipts,
+            admitted,
+        }),
+    })
+}
+
+async fn extend_linked(
+    repo: &Git<'_>,
+    linked: &mut Vec<String>,
+    full: &str,
+) -> Result<(), CloseRefusal> {
+    let same = |sha: &String| full.starts_with(sha.as_str()) || sha.starts_with(full);
+    if !linked.iter().any(same) {
+        let short = repo
+            .text(&["rev-parse", "--short", full])
+            .await
+            .ok_or(CloseRefusal::InvalidCommit)?;
+        linked.push(short);
+        return Ok(());
+    }
+    if linked.last().is_some_and(|last| !same(last)) {
+        for other in linked.iter().filter(|sha| !same(sha)) {
+            let Some(other) = repo.commit(other).await else {
+                return Ok(());
+            };
+            if !repo.ancestor(&other, full).await {
+                return Ok(());
+            }
+        }
+        linked.sort_by_key(same);
+    }
+    Ok(())
+}
+
+async fn all_ancestors(repo: &Git<'_>, linked: &[String], tip: &str) -> bool {
+    for sha in linked {
+        if !repo.ancestor(sha, tip).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn candidate_paths(
+    repo: &Git<'_>,
+    tip: &str,
+    linked: &[String],
+    candidate: &str,
+    receipts: &Value,
+) -> Option<BTreeSet<String>> {
+    let mut paths = BTreeSet::new();
+    for mut sha in linked
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(candidate))
+        .collect::<BTreeSet<_>>()
+    {
+        let mut base = repo.text(&["merge-base", tip, sha]).await?;
+        if base == sha {
+            let original = receipts
+                .as_array()?
+                .iter()
+                .find(|row| row[1] == sha || row[3]["landed_tip"] == sha)
+                .and_then(|row| Some((row[1].as_str()?, row[3]["integration_base"].as_str()?)))
+                .filter(|(_, base)| super::envelope_git::full_sha(base));
+            if let Some((source, original)) = original {
+                if !super::envelope_git::full_sha(source) {
+                    return None;
+                }
+                sha = source;
+                base = repo.text(&["merge-base", original, sha]).await?;
+            } else {
+                let names = repo
+                    .run(&[
+                        "diff-tree",
+                        "--root",
+                        "--first-parent",
+                        "--diff-merges=first-parent",
+                        "-r",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        "--no-commit-id",
+                        sha,
+                    ])
+                    .await?;
+                paths.extend(path_set(&names)?);
+                continue;
+            }
+        }
+        let names = repo
+            .run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                &base,
+                sha,
+            ])
+            .await?;
+        paths.extend(path_set(&names)?);
+    }
+    Some(paths)
+}
+
+fn path_set(names: &str) -> Option<BTreeSet<String>> {
+    names
+        .split_terminator('\0')
+        .map(|name| {
+            (!name.is_empty()
+                && Path::new(name)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))))
+            .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Attribution {
+    complete: bool,
+    dirty: BTreeMap<String, BTreeSet<String>>,
+    unavailable: Vec<String>,
+}
+
+#[derive(Clone, PartialEq)]
+enum AttributedCheckout {
+    Inspect(PathBuf),
+    Ignore,
+    Unavailable,
+}
+
+fn strings(value: &Value) -> BTreeSet<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|path| {
+            !path.is_empty()
+                && Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn attribution_state(variables: &Value, task: &str) -> Value {
+    json!([
+        variables["task_edited_files"][task],
+        variables["task_edited_file_checkouts"][task],
+        variables["task_edited_file_checkouts_history"][task],
+        variables["claimed_tasks"],
+    ])
+}
+
+async fn inspect_attribution(
+    task: &str,
+    variables: &Value,
+    validated: &BTreeMap<String, AttributedCheckout>,
+    backend: &DaemonGit,
+    repo: Option<&Git<'_>>,
+    linked: &[String],
+    linked_count: usize,
+) -> Attribution {
+    let raw = strings(&variables["task_edited_files"][task]);
+    let live = &variables["task_edited_file_checkouts"][task];
+    let history = &variables["task_edited_file_checkouts_history"][task];
+    let recorded: BTreeSet<_> = [live, history]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|checkouts| checkouts.values().flat_map(strings))
+        .collect();
+    let mut result = Attribution {
+        complete: raw.is_subset(&recorded),
+        ..Attribution::default()
+    };
+    let mut checkouts: BTreeMap<_, _> = live
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(root, paths)| (root.clone(), strings(paths)))
+        .filter(|(_, paths)| !paths.is_empty())
+        .collect();
+    if let Some(repo) = repo
+        && raw.is_empty()
+        && checkouts.is_empty()
+        && linked_count > 0
+        && linked.len() == linked_count
+    {
+        let mut paths = BTreeSet::new();
+        for sha in linked {
+            let Some(names) = repo
+                .run(&[
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-z",
+                    "-r",
+                    sha,
+                ])
+                .await
+                .and_then(|names| path_set(&names))
+            else {
+                return result;
+            };
+            paths.extend(names);
+        }
+        checkouts.insert(repo.root.to_string_lossy().into_owned(), paths);
+    }
+    for (root, paths) in checkouts {
+        let checkout = match validated.get(&root) {
+            Some(AttributedCheckout::Inspect(path)) => Some(path.as_path()),
+            Some(AttributedCheckout::Ignore) => continue,
+            Some(AttributedCheckout::Unavailable) => None,
+            None => repo
+                .map(|repo| repo.root)
+                .filter(|selected| *selected == Path::new(&root)),
+        };
+        let Some(checkout) = checkout else {
+            result.unavailable.push(root);
+            continue;
+        };
+        let checkout = Git {
+            backend,
+            root: checkout,
+        };
+        match checkout.dirty_paths(&paths).await {
+            Some(dirty) if !dirty.is_empty() => {
+                result.dirty.insert(root, dirty);
+            }
+            Some(_) => {}
+            None => result.unavailable.push(root),
+        }
+    }
+    result
+}
+
+#[derive(PartialEq)]
+struct Observation {
+    request: CloseRequest,
+    evidence: Option<GitEvidence>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct GitEvidence {
+    revision: Option<String>,
+    caller: Option<Uuid>,
+    attribution_owner: Option<Uuid>,
+    attribution_variables: Value,
+    attribution_checkouts: BTreeMap<String, AttributedCheckout>,
+    raw_receipts: Value,
+    admitted: Vec<Value>,
+}
+
+impl GitEvidence {
+    pub(super) async fn check(
+        &self,
+        tx: &Transaction<'_>,
+        task_id: &str,
+    ) -> Result<Vec<Value>, CloseRefusal> {
+        let row = tx
+            .query_one(
+                "SELECT t.updated_at::text, COALESCE(t.claimed_by_session_id, s.id), v.variables
+                 FROM tasks t
+                 LEFT JOIN sessions s ON s.id = $2
+                 LEFT JOIN session_variables v ON v.session_id = COALESCE(t.claimed_by_session_id, s.id)
+                 WHERE t.id = $1::text::uuid",
+                &[&task_id, &self.caller],
+            )
+            .await?;
+        let revision: Option<String> = row.try_get(0).map_err(row_error)?;
+        let owner: Option<Uuid> = row.try_get(1).map_err(row_error)?;
+        let variables = row
+            .try_get::<_, Option<Value>>(2)
+            .map_err(row_error)?
+            .unwrap_or_default();
+        let receipts =
+            close_receipt_rows(&tx.query(CLOSE_RECEIPTS, &[&task_id]).await?).map_err(row_error)?;
+        if revision != self.revision
+            || receipts != self.raw_receipts
+            || owner != self.attribution_owner
+            || attribution_state(&variables, task_id) != self.attribution_variables
+        {
+            return Err(CloseRefusal::Stale(task_id.to_owned()));
+        }
+        Ok(self.admitted.clone())
+    }
 }
