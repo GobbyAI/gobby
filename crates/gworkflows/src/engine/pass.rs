@@ -30,9 +30,10 @@ use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
 };
-use super::eval_context::{TASK_VARIABLE_DEFAULTS, is_fact_name};
+use super::mcp_injection_cache::InlineMcp;
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
+use context::{context_map, named};
 
 #[path = "pass/config_patch.rs"]
 pub(super) mod config_patch;
@@ -52,6 +53,9 @@ mod tool_outcomes_tests;
 #[cfg(test)]
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
+
+#[path = "pass/context.rs"]
+mod context;
 
 pub mod tool_scope;
 
@@ -84,6 +88,11 @@ pub trait HelperHost: Send + Sync {
 
     /// Supplies the current UTC instant for rule evaluation.
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
+
+    /// The inline `mcp_call` port. Without one every call is deferred to the caller.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        None
+    }
 
     /// A name the host does not bind must fail, never answer a default.
     fn call<'a>(
@@ -634,84 +643,6 @@ fn combined_condition(rule: Option<&str>, effect: Option<&str>) -> Option<Json> 
         (Some(rule), None) => Some(Json::from(rule)),
         (Some(rule), Some(effect)) => Some(json!({"rule": rule, "effect": effect})),
     }
-}
-
-/// The names a condition or template reads: the variables flattened, then the facts, then the
-/// owed variables, then `variables`, `event`, `tool_input`, `source` and `project`. No variable
-/// answers for a fact.
-fn context_map(
-    input: &PassInput<'_>,
-    facts: &Map<String, Json>,
-    variables: &Map<String, Json>,
-) -> Map<String, Json> {
-    let mut context = variables.clone();
-    context.retain(|name, _| !is_fact_name(name));
-    context.extend(
-        facts
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    context.extend(task_variables(facts));
-    for name in ["variables", "event", "tool_input", "source", "project"] {
-        context.insert(
-            name.to_owned(),
-            named(input, facts, variables, name).unwrap_or(Json::Null),
-        );
-    }
-    context
-}
-
-fn task_variables(facts: &Map<String, Json>) -> impl Iterator<Item = (String, Json)> + '_ {
-    TASK_VARIABLE_DEFAULTS
-        .into_iter()
-        .map(|(name, default)| (name.to_owned(), task_variable(facts, name, default)))
-}
-
-fn task_variable(facts: &Map<String, Json>, name: &str, default: bool) -> Json {
-    facts
-        .get(name)
-        .and_then(Json::as_bool)
-        .unwrap_or(default)
-        .into()
-}
-
-/// One name of [`context_map`].
-fn named(
-    input: &PassInput<'_>,
-    facts: &Map<String, Json>,
-    variables: &Map<String, Json>,
-    name: &str,
-) -> Option<Json> {
-    if let Some((_, default)) = TASK_VARIABLE_DEFAULTS.iter().find(|(key, _)| *key == name) {
-        return Some(task_variable(facts, name, *default));
-    }
-    Some(match name {
-        "variables" => Json::Object(
-            variables
-                .clone()
-                .into_iter()
-                .chain(task_variables(facts))
-                .collect(),
-        ),
-        "event" => json!({
-            "event_type": input.event_type,
-            "data": input.data,
-            "metadata": input.metadata,
-            "source": null,
-        }),
-        "tool_input" => Json::Object(
-            super::selection::tool_input(input.data)
-                .cloned()
-                .unwrap_or_default(),
-        ),
-        "source" => Json::Null,
-        "project" => variables.get("project").cloned().unwrap_or(Json::Null),
-        other => match facts.get(other) {
-            Some(fact) => fact.clone(),
-            None if is_fact_name(other) => return None,
-            None => variables.get(other)?.clone(),
-        },
-    })
 }
 
 struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {

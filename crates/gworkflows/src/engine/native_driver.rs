@@ -21,6 +21,7 @@ use super::driver::{
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
+use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
     AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
@@ -153,6 +154,12 @@ pub trait PassRunner: Send {
     /// Lend the delivery's fact reads and its admitted project path, None when empty, on any
     /// event and without resolving a checkout path. None when the caller lent no reads.
     fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        None
+    }
+
+    /// Lend the host's inline MCP port, whose late results an allowed hook with model context
+    /// delivers. None when no port is bound.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
         None
     }
 
