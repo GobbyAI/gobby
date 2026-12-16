@@ -495,6 +495,12 @@ pub(super) async fn dispatch_rest(
     }
     drop(encoded);
     let dispatched = match backend.send(leg.proxy, request).await {
+        Err(CompatError::Unavailable) => {
+            return RestAnswer {
+                result: Value::Null,
+                form: RestForm::BackendUnavailable,
+            };
+        }
         Ok(Proxied::Answered(answer)) => return RestAnswer::answered(answer),
         Ok(Proxied::Dispatched(dispatched)) => *dispatched,
         // An endpoint that failed unexpectedly is the route's own unexpected error.
@@ -581,6 +587,8 @@ pub enum RestForm {
     Answered,
     /// An unexpected endpoint failure.
     InternalError,
+    /// The compatibility endpoint was unreachable before dispatch.
+    BackendUnavailable,
 }
 
 impl RestAnswer {
