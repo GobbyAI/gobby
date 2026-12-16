@@ -22,11 +22,16 @@ const RUN_STATE: &str = "SELECT jsonb_build_object(
        'moved', updated_at > to_timestamp(42))::text
      FROM agent_runs WHERE id = $1";
 
-/// Seeds the run and another one, each with its own child session on the machine.
+/// Seeds the ended run and another ended one, each bound to its own child session on the
+/// machine.
 fn seeded() -> Fixture {
+    seeded_as("success")
+}
+
+fn seeded_as(status: &str) -> Fixture {
     let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    fixture.seed_run(OTHER_RUN, "running", None);
+    fixture.seed_run(RUN, status, None);
+    fixture.seed_run(OTHER_RUN, "success", None);
     fixture
 }
 
@@ -89,9 +94,57 @@ fn clone_state(fixture: &Fixture) -> Value {
 }
 
 fn release_this_clone(fixture: &Fixture, expected: Uuid) -> bool {
+    release_clone_as(fixture, MACHINE, expected)
+}
+
+fn release_clone_as(fixture: &Fixture, machine: Uuid, expected: Uuid) -> bool {
     released(fixture, None, async |tx| {
-        release_clone(tx, MACHINE, CLONE, expected).await
+        release_clone(tx, machine, RUN, CLONE, expected).await
     })
+}
+
+fn release_worktrees_as(fixture: &Fixture, machine: Uuid) -> u64 {
+    released(fixture, None, async |tx| {
+        release_session_worktrees(tx, machine, RUN, session_for(RUN)).await
+    })
+}
+
+fn seed_worktree(fixture: &Fixture, holder: Uuid) {
+    execute(
+        fixture,
+        &format!(
+            "INSERT INTO worktrees
+               (id, project_id, machine_id, worktree_path, agent_session_id, updated_at)
+             VALUES (gen_random_uuid(), '10000000-0000-0000-0000-000000000001', '{MACHINE}',
+                     'synthetic-worktree-{holder}', '{holder}', to_timestamp(42))"
+        ),
+    );
+}
+
+fn held_worktrees(fixture: &Fixture, holder: Uuid) -> i64 {
+    count(
+        fixture,
+        &format!(
+            "SELECT count(*) FROM worktrees
+             WHERE agent_session_id = '{holder}' AND updated_at = to_timestamp(42)"
+        ),
+    )
+}
+
+/// Seeds a worktree and the clone for the run's session, then checks that neither the
+/// worktree nor the clone release frees anything.
+fn assert_nothing_freed(fixture: &Fixture) {
+    let holder = session_for(RUN);
+    seed_worktree(fixture, holder);
+    seed_clone(fixture, holder);
+
+    assert_eq!(release_worktrees_as(fixture, MACHINE), 0);
+    assert!(!release_this_clone(fixture, holder));
+    assert_eq!(held_worktrees(fixture, holder), 1);
+    assert_eq!(
+        clone_state(fixture),
+        json!({"holder": holder, "moved": false})
+    );
 }
 
 fn clear(fixture: &Fixture, run_id: Uuid) -> bool {
@@ -129,7 +182,8 @@ fn release_session_worktrees_frees_every_worktree_the_session_holds() {
                      'synthetic-worktree-other', '{other}', to_timestamp(42));"
         ),
     );
-    let release = async |tx: &Transaction<'_>| release_session_worktrees(tx, MACHINE, holder).await;
+    let release =
+        async |tx: &Transaction<'_>| release_session_worktrees(tx, MACHINE, RUN, holder).await;
 
     assert_eq!(released(&fixture, None, release), 51);
     assert_eq!(
@@ -376,5 +430,164 @@ fn delete_step_instances_removes_only_the_ended_sessions_instance() {
         1
     );
     assert_eq!(released(&fixture, Some(&lock), delete), 0);
+    fixture.teardown();
+}
+
+#[test]
+fn releases_free_a_session_that_ended_before_its_run_recorded_it() {
+    let fixture = seeded();
+    let holder = session_for(RUN);
+    execute(
+        &fixture,
+        &format!("UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"),
+    );
+    seed_worktree(&fixture, holder);
+    seed_clone(&fixture, holder);
+
+    assert_eq!(release_worktrees_as(&fixture, MACHINE), 1);
+    assert!(release_this_clone(&fixture, holder));
+    assert_eq!(held_worktrees(&fixture, holder), 0);
+    assert_eq!(
+        clone_state(&fixture),
+        json!({"holder": null, "moved": true})
+    );
+    fixture.teardown();
+}
+
+#[test]
+fn releases_leave_a_live_run_untouched() {
+    let fixture = seeded_as("running");
+    seed_metadata(
+        &fixture,
+        RUN,
+        &format!("'{{\"spawn_lease_run_id\": \"{RUN}\"}}'::jsonb"),
+    );
+    let retained = SandboxRetention {
+        violation_path: None,
+        settings_path: Some(SETTINGS.into()),
+    };
+
+    assert_nothing_freed(&fixture);
+    assert!(!clear(&fixture, RUN));
+    assert!(!record(&fixture, &retained, None));
+    assert_eq!(
+        run_state(&fixture, RUN),
+        json!({"metadata": {"spawn_lease_run_id": RUN}, "moved": false})
+    );
+    fixture.teardown();
+}
+
+#[test]
+fn releases_free_nothing_for_another_machine() {
+    let fixture = seeded();
+    let holder = session_for(RUN);
+    let elsewhere = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0002);
+    seed_worktree(&fixture, holder);
+    seed_clone(&fixture, holder);
+
+    assert_eq!(release_worktrees_as(&fixture, elsewhere), 0);
+    assert!(!release_clone_as(&fixture, elsewhere, holder));
+    assert_eq!(held_worktrees(&fixture, holder), 1);
+    assert_eq!(
+        clone_state(&fixture),
+        json!({"holder": holder, "moved": false})
+    );
+    fixture.teardown();
+}
+
+#[test]
+fn releases_free_nothing_for_a_session_bound_to_another_run() {
+    let fixture = seeded();
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET agent_run_id = '{OTHER_RUN}' WHERE id = '{}'",
+        session_for(RUN)
+    ));
+
+    assert_nothing_freed(&fixture);
+    fixture.teardown();
+}
+
+#[test]
+fn releases_free_nothing_when_the_run_recorded_another_child() {
+    let fixture = seeded();
+    execute(
+        &fixture,
+        &format!(
+            "UPDATE agent_runs SET child_session_id = '{}' WHERE id = '{RUN}'",
+            session_for(OTHER_RUN)
+        ),
+    );
+
+    assert_nothing_freed(&fixture);
+    fixture.teardown();
+}
+
+#[test]
+fn clear_spawn_lease_keeps_a_marker_naming_another_run() {
+    let fixture = seeded();
+    seed_metadata(
+        &fixture,
+        RUN,
+        &format!("'{{\"spawn_lease_run_id\": \"{OTHER_RUN}\"}}'::jsonb"),
+    );
+
+    assert!(!clear(&fixture, RUN));
+    assert_eq!(
+        run_state(&fixture, RUN),
+        json!({"metadata": {"spawn_lease_run_id": OTHER_RUN}, "moved": false})
+    );
+    fixture.teardown();
+}
+
+/// How long the delete waits on the step instance lock before PostgreSQL refuses it.
+const STEP_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '200ms'";
+
+#[test]
+fn delete_step_instances_takes_the_step_lock_itself() {
+    let fixture = seeded();
+    let holder = session_for(RUN);
+    execute(
+        &fixture,
+        &format!(
+            "INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
+             VALUES (gen_random_uuid(), '{holder}', 'synthetic-release-agent', '{{}}'::jsonb);"
+        ),
+    );
+    let key = StepInstanceMutation::new(holder).keys().remove(0);
+    let url = fixture.database.url().to_owned();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, release_word) = std::sync::mpsc::channel::<()>();
+    let rival = std::thread::spawn(move || {
+        let mut client = connect_readwrite_without_grant(&url).expect("rival connection");
+        let mut tx = client.transaction().expect("rival transaction");
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+            .expect("rival takes the step instance lock");
+        held.send(()).expect("signal the held lock");
+        release_word.recv().expect("wait for the release word");
+        tx.commit().expect("rival releases the step instance lock");
+    });
+    holding.recv().expect("rival holds the lock");
+
+    let pool = fixture.pool("gobby-gdaemon-release");
+    let blocked = runtime().block_on(pool.transaction(None, async |tx| {
+        tx.execute(STEP_LOCK_WAIT, &[]).await?;
+        delete_step_instances(tx, holder).await
+    }));
+    let code = match &blocked {
+        Err(TransactionError::Server(error)) => error.code().cloned(),
+        _ => None,
+    };
+    release.send(()).expect("tell the rival to release");
+    rival.join().expect("rival thread");
+
+    assert_eq!(
+        code,
+        Some(tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "the delete waited on the rival's step instance lock: {blocked:?}"
+    );
+    let deleted = released(&fixture, None, async |tx| {
+        delete_step_instances(tx, holder).await
+    });
+    assert_eq!(deleted, 1);
     fixture.teardown();
 }

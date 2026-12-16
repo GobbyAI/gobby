@@ -18,24 +18,28 @@ pub struct SandboxRetention {
     pub settings_path: Option<String>,
 }
 
-/// Frees every worktree the session holds on the machine, and reports how many.
+/// Frees every worktree the session holds on the machine once `run_id`, the run the
+/// session is bound to, has ended, and reports how many.
 pub async fn release_session_worktrees(
     tx: &Transaction<'_>,
     machine_id: Uuid,
+    run_id: Uuid,
     session_id: Uuid,
 ) -> Result<u64, TransactionError> {
-    let _ = (tx, machine_id, session_id);
+    let _ = (tx, machine_id, run_id, session_id);
     Ok(0)
 }
 
-/// Frees the clone while `expected_session_id` still holds it.
+/// Frees the clone while `expected_session_id` still holds it, once `run_id`, the run
+/// that session is bound to, has ended.
 pub async fn release_clone(
     tx: &Transaction<'_>,
     machine_id: Uuid,
+    run_id: Uuid,
     clone_id: Uuid,
     expected_session_id: Uuid,
 ) -> Result<bool, TransactionError> {
-    let _ = (tx, machine_id, clone_id, expected_session_id);
+    let _ = (tx, machine_id, run_id, clone_id, expected_session_id);
     Ok(false)
 }
 
