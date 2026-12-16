@@ -22,3 +22,4 @@ uuid = "1"
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["rt"] }
+tempfile = "3"

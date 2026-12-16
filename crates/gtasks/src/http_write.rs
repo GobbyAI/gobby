@@ -1,11 +1,12 @@
-//! The task writes over HTTP: `POST /api/tasks`, `DELETE /api/tasks/{id}`, the
+//! The task writes over HTTP: `POST /api/tasks`, `PATCH` and `DELETE /api/tasks/{id}`, the
 //! dependency edge routes and comment create and delete
-//! (`servers/routes/tasks.py:305-332,394-417`, `tasks_dependency_routes.py:23-29,160-186`,
+//! (`servers/routes/tasks.py:305-332,345-392,394-417`, `tasks_dependency_routes.py:23-29,160-186`,
 //! `tasks_comment_routes.py:74-185`).
 //!
-//! Python's routes call storage directly, with no session protection policy. A
-//! committed create or delete publishes its `task_created` or `task_deleted` frame.
-//! A delete closes the parent it vacated through the family's bound closure evaluator.
+//! Python's routes call storage directly, with no session protection policy. A committed
+//! create, update or delete publishes its `task_created`, `task_updated` or `task_deleted`
+//! frame. An update or delete closes the parent it vacated through the family's bound closure
+//! evaluator.
 
 use std::time::SystemTime;
 
@@ -34,6 +35,7 @@ use crate::write::comments::{
 use crate::write::create::{NewTask, create_task};
 use crate::write::crud::{DeleteMode, WriteWithCloseError, delete_task_with_close};
 use crate::write::dependencies::{DependencyType, add_dependency, remove_dependency};
+use crate::write::update::{TaskPatch, UpdateCheck, update_checked_with_close, validated};
 
 /// The `detail` of a route's own `except Exception` (`tasks.py:330-332,415-417`).
 fn route_internal(error: impl std::fmt::Display) -> Failure {
@@ -177,6 +179,134 @@ pub(super) async fn delete(
             publish_task_event(publisher.as_ref(), "task_deleted", &task["id"], payload);
         }
         Ok(json!({"deleted": true, "id": id(&task)}))
+    };
+    answer(write.await)
+}
+
+/// `TaskUpdateRequest`'s declared fields (`tasks.py:86-115`); any other is an extra.
+const UPDATE_FIELDS: [&str; 10] = [
+    "title",
+    "description",
+    "priority",
+    "task_type",
+    "labels",
+    "parent_task_id",
+    "category",
+    "validation_criteria",
+    "implementation_domain",
+    "affected_files",
+];
+
+/// `PATCH /api/tasks/{id}` (`tasks.py:345-392`). The body binds first (400), then the task
+/// resolves (404), then extras are refused (400). A body that sets no field answers the task
+/// unchanged and publishes nothing. Labels are refused until the labels pair. The update is
+/// committed before its `task_updated` frame is published; a failure after the commit keeps
+/// the update, answers the route's 500 and publishes nothing. With no bound evaluator the
+/// route refuses before any read or write, as delete does.
+pub(super) async fn update(
+    State(handles): State<Handles>,
+    Path(reference): Path<String>,
+    parts: Parts,
+    body: Bytes,
+) -> Response<Body> {
+    let pool = &handles.pool;
+    let write = async {
+        let evaluator = handles.closure.as_deref().ok_or(Failure::Unavailable)?;
+        let mut body = JsonBody::of(&body)?;
+        let extras = body.extras(&UPDATE_FIELDS);
+        let set = UPDATE_FIELDS
+            .iter()
+            .any(|field| body.fields.contains_key(*field));
+        let labels = body.fields.contains_key("labels");
+        let title = body.string("title", true);
+        let description = body.string("description", true);
+        let priority = body.nullable_int("priority");
+        let task_type = body.nullable_task_type();
+        // Bound only for its validation error: a present `labels` is refused below.
+        let _ = body.strings("labels");
+        let parent_task_id = body.string("parent_task_id", true);
+        let category = body.string("category", true);
+        let validation_criteria = body.string("validation_criteria", true);
+        let implementation_domain = body.domain();
+        let affected_files = body.list("affected_files");
+        body.finish()?;
+
+        let client = connect(pool).await?;
+        let mut task = admitted_task(&client, &parts, &reference, StatusCode::NOT_FOUND).await?;
+        if !extras.is_empty() {
+            return Err(Failure::value_error(
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported task field(s): {}.", extras.join(", ")),
+            ));
+        }
+        if labels {
+            return Err(Failure::value_error(
+                StatusCode::BAD_REQUEST,
+                "PATCH /api/tasks/{id} cannot change labels yet.".into(),
+            ));
+        }
+        if !set {
+            super::add_owner_refs(&client, std::slice::from_mut(&mut task)).await;
+            return Ok(task);
+        }
+        let null_title = matches!(title, Some(None));
+        let patch = TaskPatch {
+            title: title.flatten(),
+            description,
+            parent_task_id,
+            priority,
+            validation_criteria,
+            category,
+            task_type,
+            implementation_domain,
+            affected_files,
+            ..TaskPatch::default()
+        };
+        // A null title fails storage's NOT NULL after its field checks, which Python answers
+        // with the route's 500. Its parent checks, which need the transaction, are not run here.
+        if null_title {
+            return Err(match validated(&patch) {
+                Err(error) => Failure::value_error(StatusCode::BAD_REQUEST, error.to_string()),
+                Ok(_) => route_internal("a null task title"),
+            });
+        }
+        // A confined caller reaches a new parent only in its own project (ruling 50).
+        let check = UpdateCheck {
+            confined_project: confined(&parts)?.map(str::to_owned),
+            ..UpdateCheck::default()
+        };
+        let store = pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
+        update_checked_with_close(store, id(&task), &patch, &check, evaluator)
+            .await
+            .map_err(|error| match error {
+                WriteWithCloseError::Write(WriteError::Invalid(message)) => {
+                    Failure::value_error(StatusCode::BAD_REQUEST, message)
+                }
+                WriteWithCloseError::Write(missing @ WriteError::NotFound(_)) => {
+                    Failure::value_error(StatusCode::NOT_FOUND, missing.to_string())
+                }
+                other => route_internal(other),
+            })?;
+        let updated = Uuid::parse_str(id(&task)).map_err(route_internal)?;
+        let client = connect(pool).await?;
+        let reader: &Client = &client;
+        let mut task = hydrate(reader, &[updated])
+            .await
+            .map_err(route_internal)?
+            .pop()
+            .map(|(full, _)| full)
+            .ok_or_else(|| route_internal("the updated task did not read back"))?;
+        super::add_owner_refs(reader, std::slice::from_mut(&mut task)).await;
+        if let Some(publisher) = &handles.publisher {
+            publish_task_event(
+                publisher.as_ref(),
+                "task_updated",
+                &task["id"],
+                task.clone(),
+            );
+        }
+        Ok(task)
     };
     answer(write.await)
 }
@@ -433,7 +563,8 @@ async fn resolve_in(
 }
 
 /// A JSON request body read as FastAPI binds a pydantic model, collecting every
-/// field error before answering 422.
+/// field error. A refusal answers the `Validation` class's 400 with FastAPI's `detail` list
+/// unchanged, where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
 struct JsonBody {
     fields: Map<String, Value>,
     errors: Vec<Value>,
@@ -441,11 +572,10 @@ struct JsonBody {
 
 impl JsonBody {
     fn of(bytes: &[u8]) -> Result<Self, Failure> {
-        let unprocessable = |error: Value| {
-            Failure::Detail(StatusCode::UNPROCESSABLE_ENTITY, Value::Array(vec![error]))
-        };
+        let invalid =
+            |error: Value| Failure::Detail(StatusCode::BAD_REQUEST, Value::Array(vec![error]));
         if bytes.is_empty() {
-            return Err(unprocessable(json!({
+            return Err(invalid(json!({
                 "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
             })));
         }
@@ -455,13 +585,13 @@ impl JsonBody {
                 fields,
                 errors: Vec::new(),
             }),
-            Some(other) => Err(unprocessable(json!({
+            Some(other) => Err(invalid(json!({
                 "type": "model_attributes_type",
                 "loc": ["body"],
                 "msg": "Input should be a valid dictionary or object to extract fields from",
                 "input": other,
             }))),
-            None => Err(unprocessable(json!({
+            None => Err(invalid(json!({
                 "type": "json_invalid",
                 "loc": ["body", 0],
                 "msg": "JSON decode error",
@@ -578,6 +708,49 @@ impl JsonBody {
         }
     }
 
+    /// The body's fields outside `declared`, sorted (`model_extra` under `extra="allow"`).
+    fn extras(&self, declared: &[&str]) -> Vec<String> {
+        let mut extras: Vec<String> = self
+            .fields
+            .keys()
+            .filter(|key| !declared.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        extras.sort();
+        extras
+    }
+
+    /// `int | None`: a null is `Some(None)`.
+    fn nullable_int(&mut self, name: &str) -> Option<Option<i64>> {
+        match self.fields.get(name)? {
+            Value::Null => Some(None),
+            _ => self.int(name).map(Some),
+        }
+    }
+
+    /// `task_type: str | None` whose validator passes a null through.
+    fn nullable_task_type(&mut self) -> Option<Option<String>> {
+        match self.fields.get("task_type")? {
+            Value::Null => Some(None),
+            _ => self.task_type().map(Some),
+        }
+    }
+
+    /// `list[str]` with a default: a null is refused.
+    fn list(&mut self, name: &str) -> Option<Vec<String>> {
+        if self.fields.get(name) == Some(&Value::Null) {
+            self.refuse(
+                "list_type",
+                json!(["body", name]),
+                "Input should be a valid list",
+                &Value::Null,
+                None,
+            );
+            return None;
+        }
+        self.strings(name).flatten()
+    }
+
     /// `task_type: str = "task"` with its `validate_task_type` field validator.
     fn task_type(&mut self) -> Option<String> {
         // Absent takes the default; a present null is refused as a non-string.
@@ -649,7 +822,7 @@ impl JsonBody {
             return Ok(());
         }
         Err(Failure::Detail(
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             Value::Array(self.errors),
         ))
     }

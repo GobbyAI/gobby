@@ -94,7 +94,9 @@ impl TerminalBinding for SessionTerminals {
                 return;
             }
             let previous = holder.map(|holder| holder.session_id);
-            let _refused_or_failed = self
+            // A cleared pane label goes unannounced: no native publisher of Python's
+            // `pane.renamed` broadcast exists yet, and activation waits on one.
+            let _outcome = self
                 .pool
                 .transaction(None, async |tx| -> Result<_, RepositoryError> {
                     session_binding::bind_session(tx, terminal, session_id, project_id, previous)

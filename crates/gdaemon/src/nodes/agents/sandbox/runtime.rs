@@ -26,8 +26,8 @@ use std::{
 /// Managed SRT release the Rust side pins. Equals `SRT_RELEASE.version` in Python.
 pub const SRT_VERSION: &str = super::verify::SRT_RELEASE.version;
 
-const SRT_SETTINGS_RELATIVE_PATH: &str = "assets/settings.json";
-const SRT_VIOLATIONS_RELATIVE_PATH: &str = "logs/violations.jsonl";
+pub(super) const SRT_SETTINGS_RELATIVE_PATH: &str = "assets/settings.json";
+pub(super) const SRT_VIOLATIONS_RELATIVE_PATH: &str = "logs/violations.jsonl";
 const PS_SHIM_ENV: &str = "GOBBY_PS_SHIM";
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(90);
 

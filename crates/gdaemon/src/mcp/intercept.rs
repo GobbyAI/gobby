@@ -583,34 +583,40 @@ pub(super) async fn policy_route(
         }
         Ok(Ok(PolicyOutcome::Allow)) => Ok((call, Target::Proxy)),
         Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
+        Ok(Ok(PolicyOutcome::NativeRewrite { call, scope }))
+            if native(&call.server, &call.tool) =>
+        {
+            context
+                .authorize_native_rewrite(&call, *scope)
+                .map(|()| (call, Target::Native))
+                .map_err(|_| call_tool::failure("policy evaluation refused"))
+        }
         Ok(Ok(PolicyOutcome::Rewrite {
             server,
             tool,
             arguments,
         })) => {
-            if native(&server, &tool) {
+            let (arguments, target) = if native(&server, &tool) {
                 let mut merged = call.arguments;
                 merged.extend(arguments);
-                let call = CanonicalCall {
-                    server,
-                    tool,
-                    arguments: merged,
-                };
-                return Ok((call, Target::Native));
-            }
-            if !proxy {
+                (merged, Target::Native)
+            } else if proxy {
+                (arguments, Target::Proxy)
+            } else {
                 return Err(call_tool::failure(format!(
                     "policy rewrote the call to {server}:{tool}, which is not served natively"
                 )));
-            }
+            };
             let call = CanonicalCall {
                 server,
                 tool,
                 arguments,
             };
-            Ok((call, Target::Proxy))
+            Ok((call, target))
         }
-        Ok(Err(PolicyError::Refused)) => Err(call_tool::failure("policy evaluation refused")),
+        Ok(Ok(PolicyOutcome::NativeRewrite { .. })) | Ok(Err(PolicyError::Refused)) => {
+            Err(call_tool::failure("policy evaluation refused"))
+        }
         Ok(Err(PolicyError::Unavailable)) | Err(_) => {
             Err(call_tool::failure("policy evaluation unavailable"))
         }
