@@ -274,7 +274,7 @@ fn replay_mount(native_mount: bool) {
 }
 
 #[test]
-fn recorded_gateway_cases_replay_on_the_default_mount() {
+fn recorded_gateway_cases_replay_on_the_proxy_mount() {
     replay_mount(false);
 }
 
