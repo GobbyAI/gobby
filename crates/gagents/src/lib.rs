@@ -10,6 +10,7 @@ pub mod admission;
 pub mod apply_definition;
 pub mod apply_persona;
 pub mod attention;
+pub mod attention_family;
 pub mod blocked_run;
 pub mod capture;
 pub mod checkout_reads;
