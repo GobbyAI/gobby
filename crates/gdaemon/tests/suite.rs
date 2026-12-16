@@ -71,6 +71,9 @@ mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
 
+#[path = "ag4_checkouts_read.rs"]
+mod ag4_checkouts_read;
+
 #[path = "suite/ag4_tree_adoption.rs"]
 mod ag4_tree_adoption;
 
