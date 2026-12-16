@@ -3164,6 +3164,7 @@ name = "gobby-skills"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "fancy-regex",
  "gobby-core",
  "gobby-test-support",

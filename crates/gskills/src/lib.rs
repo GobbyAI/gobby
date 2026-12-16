@@ -1,6 +1,7 @@
 //! Dormant Skills registry for gdaemon.
 
 pub mod delivery;
+pub mod family;
 pub mod files;
 pub mod local;
 pub mod materialize;
