@@ -286,7 +286,7 @@ struct WaitDialectCase {
     name: String,
     pattern: String,
     text: String,
-    python_match: bool,
+    python_match: Option<bool>,
     native_refusal: Option<String>,
 }
 
@@ -301,6 +301,9 @@ async fn pane_wait_matches_python_dialect_and_preserves_snapshot() -> anyhow::Re
         .into_iter()
         .filter(|case| case.native_refusal.is_none())
     {
+        let python_match = case
+            .python_match
+            .expect("supported case compiles in Python");
         let snapshot = Snapshot {
             text: &case.text,
             ..READY
@@ -309,8 +312,8 @@ async fn pane_wait_matches_python_dialect_and_preserves_snapshot() -> anyhow::Re
         assert_eq!(
             run_wait(&fixture, &script, &case.pattern, 0.0).await,
             Ok(PaneWaitResult {
-                matched: case.python_match,
-                reason: if case.python_match {
+                matched: python_match,
+                reason: if python_match {
                     PaneWaitState::Matched
                 } else {
                     PaneWaitState::Timeout

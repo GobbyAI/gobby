@@ -33,8 +33,8 @@ impl WorkspaceMcp {
     }
 
     /// Compose the family from the same context that serves workspace WebSockets.
-    pub fn from_context(_context: &gobby_core::family::FamilyContext) -> Self {
-        Self::new(None)
+    pub fn from_context(context: &gobby_core::family::FamilyContext) -> Self {
+        Self::new(context.extension::<WorkspaceOps>())
     }
 }
 
