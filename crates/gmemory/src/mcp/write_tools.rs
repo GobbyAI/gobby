@@ -222,11 +222,29 @@ async fn delete(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
     let id = resolve_id(store, scope, &request.memory_id).await?;
     let previous = store
-        .delete_reaching(id, Reach::GobbyGlobals(scope.project()))
+        .delete_reaching(id, delete_reach(scope, false))
         .await
         .map_err(|error| store_failure(&request.memory_id, error))?;
     projection::purge_deleted(store, id, &previous).await;
     Ok(json!({"success":true}))
+}
+
+fn delete_reach(scope: &ToolScope, _restrict: bool) -> Reach {
+    Reach::GobbyGlobals(scope.project())
+}
+
+#[test]
+fn restricted_delete_selects_the_callers_project_for_the_transaction() {
+    let project = Uuid::from_u128(1);
+    let scope = ToolScope {
+        confined: true,
+        current_project: Some(project),
+        session_id: Some(Uuid::from_u128(2)),
+    };
+    assert!(matches!(
+        delete_reach(&scope, true),
+        Reach::Owner(Some(owner)) if owner == project
+    ));
 }
 
 /// Port of `restore_memory` (memory_write.py:444-475).
