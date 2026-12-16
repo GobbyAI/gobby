@@ -121,6 +121,11 @@ pub trait Observers: Send + Sync {
     ) -> BoxFut<'a, ObserverResult> {
         self.observe(ObservationKind::Commit, event, variables, session_id)
     }
+
+    /// The declared TDD skill name (`ObserverReads::tdd_skill`); None when none is declared.
+    fn tdd_skill(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The native observers over an injected read seam.

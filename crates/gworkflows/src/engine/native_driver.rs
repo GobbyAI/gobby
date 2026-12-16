@@ -186,14 +186,25 @@ pub trait DriverLifecycle: Send + Sync {
     fn enforces_tools(&self) -> bool {
         false
     }
+
+    /// The declared name of the skill a claimed task needing TDD adds, from the lifecycle's
+    /// observer reads; None when it declares none.
+    fn tdd_skill(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
 /// whether the event reconciles claims through the projection (state_manager.py:562-567).
+/// `tdd_skill` is the declared name the extra-skill refresh adds (task_claim_projection.py:96).
+/// `inherited_active_task_id` is a predecessor's selection (:77-83), which only a successor
+/// handoff supplies; event merges carry None.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimMerge {
     pub reconcile: bool,
     pub observed_claim_task_id: Option<String>,
+    pub tdd_skill: Option<String>,
+    pub inherited_active_task_id: Option<String>,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -584,6 +595,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
                 ),
                 observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+                tdd_skill: None,
+                inherited_active_task_id: None,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)
