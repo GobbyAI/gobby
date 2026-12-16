@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
+use crate::ws_turn::turn_claim;
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -34,6 +35,10 @@ const CLAIMS: &[WsClaim] = &[
     decision_claim("ask_user_response"),
     decision_claim("tool_approval_response"),
     decision_claim("plan_approval_response"),
+    turn_claim("chat_message"),
+    turn_claim("stop_chat"),
+    turn_claim("clear_chat"),
+    turn_claim("delete_chat"),
 ];
 
 /// The stored identity and activity of an open web chat conversation.
