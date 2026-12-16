@@ -946,10 +946,6 @@
             "brief": "Switch the current session's persona prompt and skills live, preserving its seat. Requires: agent"
           },
           {
-            "name": "check_runbook_seats",
-            "brief": "Read-only runbook seat guard, the runbook's first step. Requires: requested, catalogue, workspace"
-          },
-          {
             "name": "send_message",
             "brief": "Send a durable message to global, project, parent, session, or agent."
           },

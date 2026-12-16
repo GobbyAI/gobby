@@ -25,7 +25,7 @@
       "success": true,
       "total_servers": 30,
       "connected_servers": 21,
-      "cached_tools": 322,
+      "cached_tools": 321,
       "server_health": {
         "gobby-decisions": {
           "state": "connected",
