@@ -6,6 +6,7 @@ pub mod cwd_marker_checkout;
 mod initialize;
 #[cfg(unix)]
 mod metadata_lock;
+pub mod purge;
 mod read;
 mod repository;
 mod update;
