@@ -327,7 +327,14 @@ fn snapshot_reads_global_and_per_row_revisions_with_json_nulls() {
     let run = start_run_database(&guard).expect("start an isolated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
     SchemaRunner::new(&mut client, "public")
-        .and_then(|mut runner| runner.apply())
+        .and_then(|runner| {
+            runner
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()
+        })
         .expect("apply the schema");
     client
         .batch_execute(
@@ -388,7 +395,14 @@ fn check_python_lifecycle_binding(
     let run = start_run_database(&guard).expect("start an isolated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
     SchemaRunner::new(&mut client, "public")
-        .and_then(|mut runner| runner.apply())
+        .and_then(|runner| {
+            runner
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()
+        })
         .expect("apply the schema");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

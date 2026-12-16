@@ -188,6 +188,10 @@ pub(super) async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
             .unwrap();
         SchemaRunner::new(&mut client, "public")
             .unwrap()
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
             .apply()
             .unwrap();
         database

@@ -446,7 +446,14 @@ impl StageDb {
         let mut client =
             connect_readwrite_without_grant(run.url()).expect("run database connection");
         SchemaRunner::new(&mut client, "public")
-            .and_then(|mut runner| runner.apply())
+            .and_then(|runner| {
+                runner
+                    .with_catalog_lock_wait(
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    )
+                    .apply()
+            })
             .expect("test schema");
         let pool = Arc::new(
             Pool::build(

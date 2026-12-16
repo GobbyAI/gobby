@@ -1377,7 +1377,14 @@ impl Hub {
             let mut connection =
                 connect_readwrite_without_grant(run.url()).expect("a schema connection");
             SchemaRunner::new(&mut connection, "public")
-                .and_then(|mut runner| runner.apply())
+                .and_then(|runner| {
+                    runner
+                        .with_catalog_lock_wait(
+                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                        )
+                        .apply()
+                })
                 .expect("the schema applies");
             run
         })

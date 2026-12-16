@@ -33,7 +33,12 @@ impl TestDb {
         let run = tokio::task::spawn_blocking(move || -> Result<RunDatabase> {
             let run = start_run_database(&guard)?;
             let mut connection = connect_readwrite_without_grant(run.url())?;
-            SchemaRunner::new(&mut connection, "public")?.apply()?;
+            SchemaRunner::new(&mut connection, "public")?
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()?;
             Ok(run)
         })
         .await??;
