@@ -15,6 +15,11 @@ pub trait AiHost: Send + Sync {
     /// Sends one request and follows no redirect.
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>>;
 
+    /// Checks a named generation grant before consulting provider failure state.
+    fn allows_generation(&self, _config: &AiConfigSnapshot, _endpoint: &str) -> bool {
+        true
+    }
+
     /// Sends a named endpoint generation request under the snapshot that selected it.
     fn send_generation<'a>(
         &'a self,
@@ -22,8 +27,12 @@ pub trait AiHost: Send + Sync {
         _endpoint: &'a str,
         _has_key: bool,
         request: HostRequest,
-    ) -> BoxFut<'a, Result<HostResponse, TransportError>> {
-        self.send(request)
+    ) -> BoxFut<'a, Result<HostResponse, GenerationTransportError>> {
+        Box::pin(async move {
+            self.send(request)
+                .await
+                .map_err(GenerationTransportError::Hop)
+        })
     }
 
     fn run(
@@ -33,6 +42,15 @@ pub trait AiHost: Send + Sync {
     ) -> BoxFut<'_, Result<CommandOutput, CommandError>>;
     fn which(&self, name: &str) -> Option<PathBuf>;
     fn jitter(&self, low: f64, high: f64) -> f64;
+}
+
+/// Failure to establish generation authority or to complete an authorized exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GenerationTransportError {
+    /// The selected configuration has no current authority to exchange a request.
+    AuthorityRefused,
+    /// An error from the HTTP transport.
+    Hop(TransportError),
 }
 
 pub struct HostRequest {

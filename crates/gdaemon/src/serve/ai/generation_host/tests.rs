@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::post;
 use gobby_ai::AiState;
-use gobby_ai::host::{HostRequest, HostTimeouts, TransportError};
-use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
+use gobby_ai::host::{GenerationTransportError, HostRequest, HostTimeouts, TransportError};
+use gobby_ai::llm::{GenerationError, TextGenerationRequest, TextGenerationService};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_runtime::config::ActiveState;
 use serde_json::{Value, json};
@@ -62,16 +62,38 @@ fn installed_service(
 }
 
 fn publish_endpoint(source: &ServeConfigSource, api_base: &str) {
+    publish_endpoints(source, &[(ENDPOINT, api_base)], None);
+}
+
+fn publish_endpoints(
+    source: &ServeConfigSource,
+    endpoints: &[(&str, &str)],
+    configured_credential: Option<&str>,
+) {
+    let mut values = serde_json::Map::new();
+    let mut candidates = Vec::new();
+    for (name, api_base) in endpoints {
+        let prefix = format!("ai.generation.endpoints.{name}");
+        values.insert(format!("{prefix}.api_base"), json!(api_base));
+        values.insert(format!("{prefix}.model"), json!(MODEL));
+        values.insert(format!("{prefix}.protocol"), json!("openai-compatible"));
+        candidates.push(format!("endpoint:{name}/{MODEL}"));
+    }
+    values.insert(
+        "ai.generation.profile_defaults.feature_low".into(),
+        json!(candidates),
+    );
+    if let Some(credential) = configured_credential {
+        values.insert(
+            format!("ai.generation.endpoints.{ENDPOINT}.api_key"),
+            json!(credential),
+        );
+    }
     let active = ActiveState {
         revision: 1,
         document: serde_json::from_value(json!({
             "desired_values": {},
-            "active_values": {
-                "ai.generation.endpoints.synthetic-loopback.api_base": api_base,
-                "ai.generation.endpoints.synthetic-loopback.model": MODEL,
-                "ai.generation.endpoints.synthetic-loopback.protocol": "openai-compatible",
-                "ai.generation.profile_defaults.feature_low": ["endpoint:synthetic-loopback/synthetic-model"],
-            },
+            "active_values": values,
             "desired_overrides": {},
             "pending_restart_keys": [],
             "failed_live_keys": {},
@@ -136,8 +158,8 @@ async fn production_generation_refuses_ungranted_origin() {
         .await
         .expect("the ungranted origin is refused within the fixture budget");
     assert!(
-        result.is_err(),
-        "TLS authority has no grant in this binding"
+        matches!(&result, Err(GenerationError::Unavailable(_))),
+        "TLS authority has no grant in this binding: {result:?}"
     );
     assert!(
         poll_fn(|cx| Poll::Ready(listener.poll_accept(cx)))
@@ -145,6 +167,81 @@ async fn production_generation_refuses_ungranted_origin() {
             .is_pending(),
         "the ungranted origin received no connection"
     );
+}
+
+#[tokio::test]
+async fn production_generation_keeps_http_failure_classification() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (service, _, source) = installed_service(&format!("http://{local}/v1"));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(async || StatusCode::BAD_GATEWAY),
+    );
+    timeout(FIXTURE_TIMEOUT, async {
+        tokio::select! {
+            () = async {
+                for _ in 0..8 {
+                    assert_eq!(
+                        service.generate_result(request()).await,
+                        Err(GenerationError::Failed("endpoint returned HTTP 502".into()))
+                    );
+                }
+                assert!(matches!(
+                    service.generate_result(request()).await,
+                    Err(GenerationError::Failed(message)) if message.starts_with("circuit open")
+                ));
+                // Credential presence alone is enough to refuse the same HTTP grant.
+                let base = format!("http://{local}/v1");
+                for configured in ["$secret:synthetic-generation", ""] {
+                    publish_endpoints(&source, &[(ENDPOINT, &base)], Some(configured));
+                    assert!(matches!(
+                        service.generate_result(request()).await,
+                        Err(GenerationError::Unavailable(unavailable))
+                            if unavailable.provider.as_deref() == Some("endpoint:synthetic-loopback")
+                    ));
+                }
+                publish_endpoint(&source, &format!("https://{local}/v1"));
+                assert!(matches!(
+                    service.generate_result(request()).await,
+                    Err(GenerationError::Unavailable(_))
+                ));
+            } => {}
+            _ = axum::serve(listener, app) => panic!("the loopback fixture stopped early"),
+        }
+    })
+    .await
+    .expect("HTTP failures and subsequent authority refusal returned within the fixture budget");
+}
+
+#[tokio::test]
+async fn all_refused_endpoints_stay_unavailable_across_repeated_requests() {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_base = format!("https://{}/v1", first.local_addr().unwrap());
+    let second_base = format!("https://{}/v1", second.local_addr().unwrap());
+    let (service, _, source) = installed_service(&first_base);
+    let alternate = "synthetic-alternate";
+    publish_endpoints(
+        &source,
+        &[(ENDPOINT, &first_base), (alternate, &second_base)],
+        None,
+    );
+    timeout(FIXTURE_TIMEOUT, async {
+        for _ in 0..9 {
+            let error = service.generate_result(request()).await.unwrap_err();
+            let GenerationError::Unavailable(unavailable) = error else {
+                panic!("expected unavailable after both endpoint grants were refused: {error:?}");
+            };
+            let message = unavailable.message();
+            assert!(message.contains(ENDPOINT));
+            assert!(message.contains(alternate));
+        }
+    })
+    .await
+    .expect("unavailable requests finished within the fixture budget");
+    assert_no_connection(&first).await;
+    assert_no_connection(&second).await;
 }
 
 #[tokio::test]
@@ -166,16 +263,20 @@ async fn generation_authority_checks_origin_credentials_and_snapshot() {
         },
     };
     let auth = HeaderMap::from_iter([(header::AUTHORIZATION, "fixture".parse().unwrap())]);
-    for (origin, has_key, headers) in [
-        (wrong_base.as_str(), false, HeaderMap::new()),
-        (base.as_str(), true, HeaderMap::new()),
-        (base.as_str(), false, auth),
+    let refused = || GenerationTransportError::AuthorityRefused;
+    let wrong_origin = GenerationTransportError::Hop(TransportError::Other(
+        crate::ai_transport::REFUSED_DESTINATION.into(),
+    ));
+    for (origin, has_key, headers, expected) in [
+        (wrong_base.as_str(), false, HeaderMap::new(), wrong_origin),
+        (base.as_str(), true, HeaderMap::new(), refused()),
+        (base.as_str(), false, auth, refused()),
     ] {
         let result = state
             .host()
             .send_generation(&snapshot, ENDPOINT, has_key, request(origin, headers))
             .await;
-        assert!(matches!(result, Err(TransportError::Other(_))));
+        assert_eq!(result.unwrap_err(), expected);
     }
 
     publish_endpoint(&source, &base);
@@ -183,7 +284,7 @@ async fn generation_authority_checks_origin_credentials_and_snapshot() {
         .host()
         .send_generation(&snapshot, ENDPOINT, false, request(&base, HeaderMap::new()))
         .await;
-    assert!(matches!(result, Err(TransportError::Other(_))));
+    assert_eq!(result.unwrap_err(), refused());
     assert_no_connection(&allowed).await;
     assert_no_connection(&other).await;
 }
@@ -218,7 +319,7 @@ async fn generation_cancels_exchange_when_its_snapshot_is_replaced() {
     })
     .await
     .expect("snapshot replacement cancels the exchange before any HTTP response");
-    assert!(result.is_err());
+    assert!(matches!(result, Err(GenerationError::Unavailable(_))));
 }
 
 async fn assert_no_connection(listener: &TcpListener) {
