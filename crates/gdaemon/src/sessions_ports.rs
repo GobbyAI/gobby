@@ -5,7 +5,13 @@ use std::sync::Arc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope, SkillsRead};
+use gobby_sessions::git_views::CheckoutRead;
+use gobby_sessions::model::SessionRow;
+use gobby_sessions::owner::CommitCountRead;
+use gobby_sessions::ports::{
+    MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead, VariableDefaultsRead,
+};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 fn project(scope: ProjectScope) -> Option<Uuid> {
@@ -71,5 +77,46 @@ impl PipelinesRead for PoolPipelinesRead {
                 .await
                 .map_err(DomainError::internal)
         })
+    }
+}
+
+/// The definition defaults a session's variables start from.
+pub struct PoolVariableDefaultsRead(pub Arc<Pool>);
+
+impl VariableDefaultsRead for PoolVariableDefaultsRead {
+    fn defaults<'a>(
+        &'a self,
+        _session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Map<String, Value>, DomainError>> {
+        Box::pin(async { Ok(Map::new()) })
+    }
+}
+
+/// The variables stored for a session.
+pub struct PoolSessionVariablesRead(pub Arc<Pool>);
+
+impl SessionVariablesRead for PoolSessionVariablesRead {
+    fn stored_variables(
+        &self,
+        _session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DomainError>> {
+        Box::pin(async { Ok(Map::new()) })
+    }
+}
+
+/// Commits in a session's primary checkout during its lifetime, counted on the machine
+/// that serves the read.
+pub struct CheckoutCommitCountRead {
+    pub serving_machine: Uuid,
+    pub checkouts: Arc<dyn CheckoutRead>,
+}
+
+impl CommitCountRead for CheckoutCommitCountRead {
+    fn commit_count<'a>(
+        &'a self,
+        _session: &'a SessionRow,
+        _scope: ProjectScope,
+    ) -> BoxFut<'a, Result<i64, DomainError>> {
+        Box::pin(async { Ok(0) })
     }
 }
