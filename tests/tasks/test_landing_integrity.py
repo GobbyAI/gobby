@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.tasks import LocalTaskManager
-from gobby.storage.worktrees import LocalWorktreeManager, WorktreeStatus
+from gobby.storage.worktrees import LocalWorktreeManager, Worktree, WorktreeStatus
 from gobby.tasks.close_receipts import LANDING, list_close_receipts
 from gobby.tasks.landing_policy import write_freeze
 from tests.fixtures.landing_case import LandingCase, make_landing_case
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
@@ -171,3 +173,59 @@ async def test_landing_marks_bound_worktree(
         assert again is not None
         assert (replay["already_landed"], replay["worktree_merged"]) == (True, True)
         assert again.merged_at == marked.merged_at
+
+
+@pytest.mark.parametrize("delete_row", [False, True], ids=["release", "delete"])
+async def test_landing_worktree_write_leaves_loop_free_during_removal(
+    case: LandingCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_row: bool
+) -> None:
+    sha = case.candidate("lane", {"docs/change.md": "land me\n"})
+    task = case.reviewed(sha)
+    tree = tmp_path / "task-tree"
+    case.git("worktree", "add", str(tree), "lane")
+    worktrees = LocalWorktreeManager(case.db)
+    row = worktrees.create(
+        case.project_id,
+        "old-lane" if delete_row else "lane",
+        str(tree),
+        base_branch="trunk",
+        task_id=task.id,
+    )
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    release = Event()
+
+    def hold_removal_guard() -> bool:
+        with worktrees.lock_for_removal(row.id) as locked_row:
+            assert locked_row is not None
+            loop.call_soon_threadsafe(locked.set)
+            # Bound the wait even if landing blocks the event loop.
+            loop_progressed = release.wait(timeout=5)
+            if delete_row:
+                assert worktrees.delete(row.id)
+            return loop_progressed
+
+    update = LocalWorktreeManager.update
+
+    def signal_worktree_write(
+        manager: LocalWorktreeManager, worktree_id: str, **fields: object
+    ) -> Worktree | None:
+        if worktree_id == row.id:
+            loop.call_soon_threadsafe(release.set)
+        return update(manager, worktree_id, **fields)
+
+    monkeypatch.setattr(LocalWorktreeManager, "update", signal_worktree_write)
+    holder = asyncio.create_task(asyncio.to_thread(hold_removal_guard))
+    try:
+        await asyncio.wait_for(locked.wait(), timeout=5)
+        result = await case.land(task, sha)
+    finally:
+        release.set()
+        loop_progressed = await holder
+
+    assert loop_progressed, "Landing blocked the event loop while the removal guard was held"
+    assert result["landed"] is True, result
+    assert "error" not in result
+    assert result["worktree_merged"] is (not delete_row)
+    if delete_row:
+        assert worktrees.get(row.id) is None
