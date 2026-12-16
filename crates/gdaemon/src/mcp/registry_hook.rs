@@ -150,6 +150,13 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    if let Some(home) = deps.services.get::<TemplatesHome>() {
+        families.push(gobby_templates::mcp::family(
+            Arc::clone(&deps.pool),
+            gobby_workflows::condition::regex_specs::cap_patterns,
+            home.0.clone(),
+        ));
+    }
     families.push(gobby_workflows::registry::contribute_session_tools(
         Arc::clone(&deps.pool),
         sessions::definition_capabilities(Arc::clone(&deps.pool)),

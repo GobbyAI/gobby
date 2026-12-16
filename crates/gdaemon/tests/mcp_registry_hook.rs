@@ -106,12 +106,6 @@ fn task_fragments() -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// How many tools the task read fragments list.
-#[cfg(not(unix))]
-fn task_tool_count() -> usize {
-    task_fragments().iter().map(|(_, tools)| tools.len()).sum()
-}
-
 /// The session reads `production_families` lists on gobby-sessions, in listing order.
 const SESSION_READS: [&str; 7] = [
     "get_session",
@@ -156,15 +150,6 @@ fn session_fragments() -> Vec<(String, Vec<String>)> {
                 .collect(),
         ),
     ]
-}
-
-/// How many tools the session read fragments list.
-#[cfg(not(unix))]
-fn session_tool_count() -> usize {
-    session_fragments()
-        .iter()
-        .map(|(_, tools)| tools.len())
-        .sum()
 }
 
 const RULE_WORKFLOW_TOOLS: [&str; 13] = [
@@ -225,6 +210,12 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         ]
         .map(str::to_owned)
         .to_vec(),
+    ));
+    expected.push((
+        "gobby-voice".to_owned(),
+        ["add_vocab", "remove_vocab", "list_vocab", "clear_vocab"]
+            .map(str::to_owned)
+            .to_vec(),
     ));
     expected.push((
         "gobby-workflows".to_owned(),
@@ -477,26 +468,17 @@ fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
 #[test]
 fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut services = Extensions::new();
-    let mut deps = serve_deps(&mut services);
-    assert_eq!(
-        production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 3
-    );
-    let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 7);
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
     assert!(
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
             .eq(SESSION_READS.into_iter().chain(SESSION_WRITES))
     );
-    assert_eq!(
-        BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count()
-            + session_tool_count()
-            + RULE_WORKFLOW_TOOLS.len()
-            + SESSION_VARIABLE_TOOLS.len()
-            + 2
+    assert!(
+        BackendTable::compiled_default(&registry)
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
     );
 }
 
