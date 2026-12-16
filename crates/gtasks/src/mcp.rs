@@ -17,6 +17,7 @@ mod isoformat;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_write;
 mod scope;
 mod tools;
 mod write;
@@ -71,7 +72,9 @@ pub enum Slot {
     TasksCommits,
     TasksAttestations,
     OpsExpansion,
+    OpsAffectedFilesWrite,
     OpsAffectedFiles,
+    OpsArtifactsWrite,
     OpsArtifacts,
     OpsReindex,
     OpsDoctor,
@@ -313,9 +316,9 @@ pub fn observed_files_candidate_fragments(
 }
 
 /// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
-/// registry until activation. It contributes no tool yet.
-pub fn annotation_candidate_fragments(_pool: Arc<Pool>, _current_machine: Uuid) -> Vec<Fragment> {
-    Vec::new()
+/// registry until activation.
+pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
+    ops_write::fragments(pool, current_machine)
 }
 
 /// Dormant task evidence reads for explicit composition.

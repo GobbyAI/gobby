@@ -20,6 +20,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_core::write_fence::WriteFence;
 use gobby_tasks::mcp::{annotation_candidate_fragments, compose, read_fragments, write_fragments};
+use gobby_tasks::write::annotations::append_description_section;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
@@ -925,19 +926,7 @@ fn a_claim_committed_during_the_write_refuses_it() -> Result<()> {
                 let registry = Arc::clone(&registry);
                 async move { call(&registry, session_context(CALLER, PROJECT), tool, args).await }
             });
-            let started = Instant::now();
-            let mut waiting = false;
-            while !waiting && started.elapsed() < Duration::from_secs(5) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                waiting = client
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE application_name = $1 AND wait_event_type = 'Lock')",
-                        &[&APPLICATION],
-                    )
-                    .await?
-                    .get(0);
-            }
+            let waiting = lock_waiters(&client, 1).await?;
             client.batch_execute("COMMIT").await?;
             let answer = pending.await??;
             ensure!(waiting, "{tool} never waited on the task row: {answer}");
@@ -950,6 +939,83 @@ fn a_claim_committed_during_the_write_refuses_it() -> Result<()> {
                 )
                 .await?;
         }
+        Ok(())
+    })
+}
+
+/// Wait up to five seconds until `count` of the tools' connections to this test's database wait
+/// on a lock. `client` may be inside the row holder's transaction, whose activity snapshot is
+/// kept until cleared, so each poll clears it first.
+async fn lock_waiters(client: &Client, count: i64) -> Result<bool> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        client
+            .execute("SELECT pg_stat_clear_snapshot()", &[])
+            .await?;
+        let waiting: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = $1
+                   AND wait_event_type = 'Lock'",
+                &[&APPLICATION],
+            )
+            .await?
+            .get(0);
+        if waiting >= count {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(false)
+}
+
+/// A claimed append and an unclaimed append to one task take their locks in one order, so both
+/// land. The claimed append queues first on the held task row; had it taken the row before the
+/// lifecycle lock the unclaimed append holds, the two would deadlock and one would abort.
+#[test]
+fn claimed_and_unclaimed_appends_to_one_task_both_land() -> Result<()> {
+    with_database_url(async |client, url| {
+        seed_project(&client).await?;
+        let pool = pool(&url)?;
+        let registry = candidate(&pool)?;
+        client
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM tasks WHERE id = '{OPEN}' FOR UPDATE"
+            ))
+            .await?;
+        let claimed = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let args = json!({"task_id": "#1", "heading": "Claimed", "body": "One."});
+            async move {
+                let context = session_context(CALLER, PROJECT);
+                call(&registry, context, "append_description_section", args).await
+            }
+        });
+        let claimed_waits = lock_waiters(&client, 1).await?;
+        let unclaimed = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { append_description_section(&pool, OPEN, "Unclaimed", "Two.").await }
+        });
+        let both_wait = lock_waiters(&client, 2).await?;
+        client.batch_execute("COMMIT").await?;
+        let claimed = claimed.await??;
+        let unclaimed = unclaimed.await?;
+        ensure!(
+            claimed_waits && both_wait,
+            "the appends never queued on the task"
+        );
+        assert_eq!(
+            claimed,
+            json!({"ok": true, "task_id": OPEN, "appended": true})
+        );
+        assert!(matches!(unclaimed, Ok(true)), "{unclaimed:?}");
+        let description = annotations(&client, OPEN).await?["description"].clone();
+        let description = description.as_str().context("description")?;
+        assert!(
+            description.contains("## Claimed\nOne.\n")
+                && description.contains("## Unclaimed\nTwo.\n"),
+            "{description}"
+        );
         Ok(())
     })
 }
