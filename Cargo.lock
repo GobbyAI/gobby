@@ -2672,6 +2672,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-projects",
+ "gobby-sessions",
  "gobby-test-support",
  "percent-encoding",
  "serde",
