@@ -73,6 +73,11 @@ fn assert_unrecorded(changes: &Map<String, Value>, case: &str) {
         let value = changes.get(key).and_then(Value::as_str).unwrap_or_default();
         assert_eq!(value, "", "{case}: {key}");
     }
+    let conditions = changes.get("_last_blocked_recovery_conditions");
+    assert!(
+        conditions.is_none() || conditions == Some(&json!([])),
+        "{case}: _last_blocked_recovery_conditions"
+    );
     assert!(
         !changes.contains_key("_last_blocked_scopes"),
         "{case}: no agent scope"

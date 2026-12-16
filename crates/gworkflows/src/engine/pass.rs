@@ -430,7 +430,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                         acknowledge_variable: None,
                         delivery: Delivery::Eager,
                         recovery_when: None,
-                        retry_limit: false,
+                        retry_limit: rule.body.retry_limit,
                     });
                 }
             }
@@ -521,7 +521,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                 Delivery::Eager
             },
             recovery_when: delivery.then(|| metadata.recovery_when.clone()).flatten(),
-            retry_limit: false,
+            retry_limit: rule.body.retry_limit,
         })
     }
 
