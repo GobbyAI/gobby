@@ -237,8 +237,9 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
 pub(super) fn claim_candidate(
     pool: &Arc<Pool>,
     current_machine: Uuid,
-    _publisher: Option<Arc<dyn FramePublisher>>,
+    publisher: Option<Arc<dyn FramePublisher>>,
 ) -> Vec<ToolDefinition> {
+    let escalate_publisher = publisher.clone();
     vec![
         tool::<ClaimTask, _, _>(
             pool,
@@ -266,9 +267,13 @@ pub(super) fn claim_candidate(
             "escalate_task",
             ESCALATE_TASK_DESCRIPTION,
             ESCALATE_TASK_BRIEF,
-            move |pool, context, args: Arguments<EscalateTask>| async move {
-                let call = (args.str("task_id"), args.str("reason"));
-                escalation(pool, current_machine, context, call, Direction::Escalate).await
+            move |pool, context, args: Arguments<EscalateTask>| {
+                let publisher = escalate_publisher.clone();
+                async move {
+                    let call = (args.str("task_id"), args.str("reason"));
+                    let direction = Direction::Escalate;
+                    escalation(pool, current_machine, context, call, direction, publisher).await
+                }
             },
         ),
         tool::<DeEscalateTask, _, _>(
@@ -276,9 +281,13 @@ pub(super) fn claim_candidate(
             "de_escalate_task",
             DE_ESCALATE_TASK_DESCRIPTION,
             DE_ESCALATE_TASK_BRIEF,
-            move |pool, context, args: Arguments<DeEscalateTask>| async move {
-                let call = (args.str("task_id"), args.str("reason"));
-                escalation(pool, current_machine, context, call, Direction::DeEscalate).await
+            move |pool, context, args: Arguments<DeEscalateTask>| {
+                let publisher = publisher.clone();
+                async move {
+                    let call = (args.str("task_id"), args.str("reason"));
+                    let direction = Direction::DeEscalate;
+                    escalation(pool, current_machine, context, call, direction, publisher).await
+                }
             },
         ),
     ]
@@ -518,6 +527,7 @@ async fn escalation(
     context: ToolContext,
     (reference, reason): (Option<&str>, Option<&str>),
     direction: Direction,
+    publisher: Option<Arc<dyn FramePublisher>>,
 ) -> Result<Value, ToolError> {
     let tool = direction.tool();
     let Some(ToolCaller::Session {
@@ -575,10 +585,13 @@ async fn escalation(
     };
     let task_ref = |seq: Option<i32>| seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
     match outcome {
-        Ok(
-            claims::EscalationOutcome::Applied(claims::ParentNotice::Unavailable)
-            | claims::EscalationOutcome::ClaimReleased,
-        ) => Ok(json!({})),
+        Ok(claims::EscalationOutcome::Applied(notice)) => {
+            if let Some(publisher) = &publisher {
+                notify_parent(&pool, publisher.as_ref(), task, notice).await;
+            }
+            Ok(json!({}))
+        }
+        Ok(claims::EscalationOutcome::ClaimReleased) => Ok(json!({})),
         Ok(claims::EscalationOutcome::ClaimConflict { owner, seq }) => Ok(json!({
             "success": false,
             "status": "error",
@@ -620,6 +633,52 @@ async fn escalation(
         Err(WriteError::NotFound(_)) => Ok(unresolved(format!("Task {reference} not found"))),
         Err(error) => Err(write_failure(error)),
     }
+}
+
+/// `notify_parent_on_task_state_change` (`tasks/_notifications.py:17-75`) once the transition
+/// committed: the parent session of the task's newest pending or running agent run gets a
+/// `task_progress` frame. Python's notice is best effort, so any failure sends nothing.
+pub(crate) async fn notify_parent(
+    pool: &Pool,
+    publisher: &dyn FramePublisher,
+    task: Uuid,
+    notice: claims::ParentNotice,
+) {
+    let Ok(client) = pool.get().await else {
+        return;
+    };
+    let Ok(Some(row)) = client
+        .query_opt(
+            "SELECT id::text, parent_session_id::text FROM agent_runs
+             WHERE task_id = $1 AND status IN ('pending', 'running')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&task],
+        )
+        .await
+    else {
+        return;
+    };
+    drop(client);
+    let (Ok(run), Ok(Some(parent))) = (
+        row.try_get::<_, String>(0),
+        row.try_get::<_, Option<String>>(1),
+    ) else {
+        return;
+    };
+    let mut frame = json!({
+        "type": "task_event",
+        "event": "task_progress",
+        "task_id": task.to_string(),
+        "timestamp": crate::model::isoformat(chrono::Utc::now()),
+        "state": notice.state,
+        "ref": notice.reference,
+        "parent_session_id": parent,
+        "run_id": run,
+    });
+    if let Some(event_id) = notice.event_id {
+        frame["event_id"] = json!(event_id);
+    }
+    let _refused = publisher.publish_frames(&frame, vec![frame.to_string()]);
 }
 
 async fn link_task_to_session(
