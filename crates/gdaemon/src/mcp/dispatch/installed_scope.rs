@@ -200,6 +200,25 @@ async fn resolve_installed_scope_from_hub(
     .await
 }
 
+async fn evaluate_installed_scope_from_hub(
+    driver: &PassDriver,
+    pool: Arc<Pool>,
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
+) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
+    let snapshot = resolve_installed_scope_from_hub(Arc::clone(&pool), session).await?;
+    let source = HubRuleSource::new(Arc::clone(&pool));
+    evaluate_with_current_binding(
+        driver,
+        &source,
+        snapshot,
+        session,
+        call,
+        async move |admitted| resolve_installed_scope_from_hub(pool, admitted).await,
+    )
+    .await
+}
+
 #[derive(PartialEq, Eq)]
 struct DefinitionBinding {
     id: String,
@@ -623,7 +642,9 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
     const UNBOUND: Uuid = Uuid::from_u128(810);
     const STALE_BINDING: Uuid = Uuid::from_u128(811);
     const SHADOWED_BINDING: Uuid = Uuid::from_u128(812);
+    const PROJECT_RULE: Uuid = Uuid::from_u128(813);
     const DEFINITION_NAME: &str = "fixture-run-definition";
+    const RULE_NAME: &str = "fixture-hub-scope-rule";
 
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -701,6 +722,7 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
                 "name": DEFINITION_NAME,
                 "prompts": {"agent": "Fixture prompt"},
                 "workflows": {
+                    "rules": [RULE_NAME],
                     "rule_selectors": {},
                     "variables": {"_audience": audience}
                 }
@@ -720,6 +742,23 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
                 &CHILD, &PARENT, &PROJECT, &PROJECT_DEFINITION, &STALE_BINDING, &OTHER_PROJECT,
                 &GLOBAL_DEFINITION, &SHADOWED_BINDING,
             ],
+        )
+        .await?;
+        let rule = json!({
+            "event": "before_tool",
+            "audience": "fixture-project-audience",
+            "effects": [{
+                "type": "set_tool_scope",
+                "scope": "restrict",
+                "mcp_tools": ["fixture-server:fixture-echo"],
+                "when": "tool_input.get('intent') == 'fixture'"
+            }]
+        });
+        tx.execute(
+            "INSERT INTO rule_definitions
+                 (id, project_id, name, priority, definition_json, enabled, source)
+             VALUES ($1, $2, $3, 10, $4, true, 'project')",
+            &[&PROJECT_RULE, &PROJECT, &RULE_NAME, &rule],
         )
         .await?;
         Ok(())
@@ -764,5 +803,34 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
             "binding for session {session_id} in project {project_id} must fail closed"
         );
     }
+
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let revision = HubRuleSource::new(Arc::clone(&pool)).revisions().await?;
+    let session = AdmittedScopeSession {
+        session_id: CHILD,
+        project_id: PROJECT,
+        is_spawned_agent: true,
+    };
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    assert_eq!(
+        evaluate_installed_scope_from_hub(&driver, pool, session, call.clone()).await,
+        Ok(Some(AdmittedScopeDecision {
+            session,
+            call,
+            decision: ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: PROJECT_RULE,
+                revision,
+            },
+        })),
+        "the admitted project's installed rule must produce the composed decision"
+    );
     Ok(())
 }

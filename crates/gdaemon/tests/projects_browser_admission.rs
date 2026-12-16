@@ -117,6 +117,10 @@ const OBJECT_GETS: &[(&str, &str)] = &[
         "/api/chat/attachments/{attachment_id}/content",
         "attachment",
     ),
+    (
+        "/api/hub/chat/attachments/{attachment_id}/content",
+        "attachment",
+    ),
 ];
 
 /// What the family serves a class B confined caller on `row`: every non-GET row is refused.

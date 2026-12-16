@@ -24,6 +24,7 @@ use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
+use gobby_skills::family::SKILLS;
 use gobby_source::SOURCE_CONTROL;
 use gobby_templates::http::TemplatesFamily;
 use gobby_voice::VOICE;
@@ -75,6 +76,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &RULES,
     &RUNTIME_SIGNED,
     &SESSIONS,
+    &SKILLS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
     &TEMPLATES,
