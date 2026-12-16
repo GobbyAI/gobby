@@ -32,6 +32,9 @@ pub(crate) async fn check_proxied(
         return projects::check_soft_delete_proxied(services, parts, status, response).await;
     }
     if parts.method == Method::POST {
+        if path == attachments::PATH {
+            return attachments::check_upload(services, parts, status, response).await;
+        }
         #[cfg(unix)]
         if path == crate::checkout_write::PATH {
             return crate::checkout_write::check_proxied(

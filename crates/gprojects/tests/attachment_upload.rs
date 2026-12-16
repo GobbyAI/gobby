@@ -349,7 +349,64 @@ async fn upload_matches_python() {
     let family = fixture
         .start(None, configured_limits(), Some(Arc::clone(&pool)))
         .await;
-    check_upload_fixture(&family, &fixture, &pool, UPLOAD, "_personal/attachments").await;
+    let id = check_upload_fixture(&family, &fixture, &pool, UPLOAD, "_personal/attachments").await;
+    assert!(uuid::Uuid::parse_str(&id).is_ok());
+}
+
+#[tokio::test]
+async fn compare_verifies_attachment_upload_without_replaying() {
+    use gobby_core::route_family::ProxiedCheck;
+
+    let (_database, pool) = database().await.expect("the isolated test hub is required");
+    let fixture = Fixture::new();
+    let family = fixture
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let routes: &dyn RouteFamily<()> = &family;
+    let body = multipart("pixel.png", "image/png", PNG);
+    let (status, answer) =
+        reply(routes, upload(Body::from(body.clone()), Caller::BreakGlass)).await;
+    assert_eq!(status, StatusCode::OK, "PNG upload: {answer}");
+    assert_eq!(attachment_count(&pool).await, 1);
+    let files = stored_files(&fixture.files);
+    assert_eq!(files.len(), 1);
+    let stored = &files[0];
+    assert_eq!(fs::read(stored).unwrap(), PNG);
+
+    let (parts, _) = upload(Body::empty(), Caller::BreakGlass).into_parts();
+    let refused = routes
+        .check_proxied(&parts, &body, StatusCode::PAYLOAD_TOO_LARGE, b"{}")
+        .await;
+    assert!(matches!(refused, ProxiedCheck::Skipped), "{refused:?}");
+
+    let response = serde_json::to_vec(&answer).unwrap();
+    let check = routes.check_proxied(&parts, &body, status, &response).await;
+    assert!(
+        matches!(check, ProxiedCheck::Verified),
+        "POST {UPLOAD}: {check:?}"
+    );
+    assert_eq!(attachment_count(&pool).await, 1);
+    assert_eq!(stored_files(&fixture.files), files);
+    assert_eq!(fs::read(stored).unwrap(), PNG);
+
+    let mut wrong = answer;
+    wrong["size_bytes"] = json!(PNG.len() + 1);
+    let wrong = serde_json::to_vec(&wrong).unwrap();
+    let check = routes.check_proxied(&parts, &body, status, &wrong).await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "wrong reply: {check:?}"
+    );
+
+    fs::write(stored, &PNG[..PNG.len() - 1]).unwrap();
+    let check = routes.check_proxied(&parts, &body, status, &response).await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "wrong stored size: {check:?}"
+    );
+    assert_eq!(attachment_count(&pool).await, 1);
+    assert_eq!(stored_files(&fixture.files), files);
+    assert_eq!(fs::read(stored).unwrap(), &PNG[..PNG.len() - 1]);
 }
 
 #[tokio::test]
