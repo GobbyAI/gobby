@@ -231,3 +231,131 @@ fn select_vllm(requested: &str, served: &[String]) -> Result<String, ProbeRefusa
         .then(|| requested.to_owned())
         .ok_or(ProbeRefusal::VllmModelNotServed)
 }
+
+#[cfg(test)]
+mod epoch_tests {
+    use std::future::{Future, pending};
+    use std::path::PathBuf;
+    use std::task::{Context, Poll, Waker};
+
+    use gobby_runtime::config::ActiveState;
+    use gobby_runtime::secrets::SecretError;
+    use serde_json::json;
+
+    use super::*;
+    use crate::EndpointHealthHttp;
+    use crate::config::SecretSource;
+    use crate::host::{AiHost, CommandError, CommandOutput, HostResponse, TransportError};
+
+    #[derive(Default)]
+    struct PendingProbe(Arc<()>);
+
+    impl AiHost for PendingProbe {
+        fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            let in_flight = Arc::clone(&self.0);
+            Box::pin(async move {
+                let _in_flight = in_flight;
+                pending().await
+            })
+        }
+
+        fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+            panic!("a health probe uses no subprocess")
+        }
+
+        fn which(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+
+        fn jitter(&self, low: f64, _: f64) -> f64 {
+            low
+        }
+    }
+
+    impl EndpointHealthHttp for PendingProbe {
+        fn send(
+            &self,
+            _: Arc<AiConfigSnapshot>,
+            request: HostRequest,
+        ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            AiHost::send(self, request)
+        }
+    }
+
+    impl SecretSource for PendingProbe {
+        fn open_sealed<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+            panic!("a keyless health probe opens no binding")
+        }
+
+        fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+            panic!("a keyless health probe reads no secret")
+        }
+    }
+
+    fn snapshot(revision: i64) -> Arc<AiConfigSnapshot> {
+        let document = serde_json::from_value(json!({
+            "active_values": {
+                "ai.embeddings.model": "synthetic-embed",
+                "ai.embeddings.dim": 2,
+                "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
+                "ai.generation.endpoints.synthetic.api_base": "http://127.0.0.1:9/v1",
+                "ai.generation.endpoints.synthetic.model": "synthetic-model",
+            },
+            "active_bindings": {}, "desired_values": {}, "desired_bindings": {},
+            "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
+        }))
+        .expect("synthetic active state document");
+        Arc::new(
+            AiConfigSnapshot::from_active(ActiveState { revision, document }, "fixture")
+                .expect("valid synthetic configuration"),
+        )
+    }
+
+    fn probe_after_epoch_change(
+        next: Option<Arc<AiConfigSnapshot>>,
+    ) -> (Poll<Option<ProbeOutcome>>, usize) {
+        let snapshot = snapshot(1);
+        let keys = RandomState::new();
+        let target = project(&snapshot, &keys).pop().expect("synthetic target");
+        if let Some(ref replacement) = next {
+            assert!(projects(replacement, &keys, &target), "target is unchanged");
+        }
+        let (publisher, config) = watch::channel(Some(snapshot));
+        let host = Arc::new(PendingProbe::default());
+        let state =
+            AiState::with_endpoint_health_http(config, host.clone(), host.clone(), host.clone());
+        let mut probe = std::pin::pin!(probe(&state, &keys, target));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(probe.as_mut().poll(&mut context).is_pending());
+        assert_eq!(Arc::strong_count(&host.0), 2, "request is in flight");
+
+        publisher.send_replace(next);
+
+        let outcome = probe.as_mut().poll(&mut context);
+        (outcome, Arc::strong_count(&host.0))
+    }
+
+    #[test]
+    fn replacing_epoch_retires_probe_for_unchanged_target() {
+        let (outcome, held) = probe_after_epoch_change(Some(snapshot(2)));
+        assert!(
+            matches!(outcome, Poll::Ready(None)),
+            "retired probe returned no outcome"
+        );
+        assert_eq!(held, 1, "retired request was dropped");
+    }
+
+    #[test]
+    fn clearing_epoch_retires_in_flight_health_probe() {
+        let (outcome, held) = probe_after_epoch_change(None);
+        assert!(
+            matches!(outcome, Poll::Ready(None)),
+            "retired probe returned no outcome"
+        );
+        assert_eq!(held, 1, "retired request was dropped");
+    }
+}

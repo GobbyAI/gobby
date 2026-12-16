@@ -18,6 +18,7 @@ pub mod switch;
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use tokio::sync::watch;
 
 pub use families::{AI, AiFamily, DormantFamily};
@@ -25,7 +26,7 @@ pub use providers::{PROVIDERS, ProvidersFamily};
 pub use switch::AI_EMBEDDING_SWITCH;
 
 use config::{AiConfigSnapshot, SecretSource};
-use host::AiHost;
+use host::{AiHost, HostRequest, HostResponse, TransportError};
 use local_context::LocalContextService;
 use providers::version_gate::VersionGate;
 
@@ -34,6 +35,15 @@ use providers::version_gate::VersionGate;
 pub struct LocalStore {
     pub pool: Arc<Pool>,
     pub machine_id: String,
+}
+
+/// A sender for endpoint-health probes with the snapshot used to build the request.
+pub trait EndpointHealthHttp: Send + Sync {
+    fn send(
+        &self,
+        snapshot: Arc<AiConfigSnapshot>,
+        request: HostRequest,
+    ) -> BoxFut<'_, Result<HostResponse, TransportError>>;
 }
 
 /// The shared state of the AI family: the published configuration, the secret source and the
@@ -57,6 +67,16 @@ impl AiState {
         host: Arc<dyn AiHost>,
     ) -> Arc<AiState> {
         Self::with_serve_pool(config, secrets, host, None)
+    }
+
+    /// Constructs shared AI state with an explicit endpoint-health sender.
+    pub fn with_endpoint_health_http(
+        config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+        _health_http: Arc<dyn EndpointHealthHttp>,
+    ) -> Arc<Self> {
+        Self::new(config, secrets, host)
     }
 
     /// Construct family state with the daemon's optional local observation store.
