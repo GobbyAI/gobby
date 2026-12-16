@@ -14,7 +14,7 @@ use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project_metadata;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -188,6 +188,73 @@ async fn patch_matches_python() {
     let (row, bytes) = project.snapshot().await;
     assert_eq!(row["name"], "Renamed fixture");
     assert_eq!(bytes, malformed);
+}
+
+#[tokio::test]
+async fn compare_verifies_project_updates_without_replaying() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let path = format!("/api/projects/{PROJECT}");
+    let routes: &dyn RouteFamily<()> = &project.routes;
+
+    for (method, payload, changed, incorrect) in [
+        (
+            Method::PUT,
+            json!({"approval_rules": []}),
+            "approval_rules",
+            json!(["mcp__fixture__read"]),
+        ),
+        (
+            Method::PATCH,
+            json!({"name": "Compare fixture", "validation_detection": {"enabled": false}}),
+            "name",
+            json!("Different fixture"),
+        ),
+    ] {
+        let (status, answer) = project.send(method.clone(), payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+        assert_eq!(answer["id"], PROJECT);
+        assert_eq!(answer[changed], payload[changed]);
+        let snapshot = project.snapshot().await;
+        let marker: Value = serde_json::from_slice(&snapshot.1).unwrap();
+        if method == Method::PUT {
+            assert!(marker.get("tool_approvals").is_none());
+        } else {
+            assert_eq!(snapshot.0["name"], payload["name"]);
+            assert_eq!(
+                marker["validation_detection"],
+                answer["validation_detection"]
+            );
+            assert_eq!(marker["validation_detection"]["enabled"], false);
+        }
+
+        let mut request = request(method.clone(), &path, Body::empty(), Caller::BreakGlass);
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let (parts, _) = request.into_parts();
+        let request_bytes = serde_json::to_vec(&payload).unwrap();
+        let good_bytes = serde_json::to_vec(&answer).unwrap();
+        let check = routes
+            .check_proxied(&parts, &request_bytes, status, &good_bytes)
+            .await;
+        assert!(
+            matches!(check, ProxiedCheck::Verified),
+            "{method} {path}: {check:?}"
+        );
+
+        let mut wrong = answer;
+        wrong[changed] = incorrect;
+        let wrong_bytes = serde_json::to_vec(&wrong).unwrap();
+        let check = routes
+            .check_proxied(&parts, &request_bytes, status, &wrong_bytes)
+            .await;
+        assert!(
+            matches!(check, ProxiedCheck::Mismatch(_)),
+            "{method} {path}: {check:?}"
+        );
+        assert_eq!(project.snapshot().await, snapshot);
+    }
 }
 
 #[tokio::test]
