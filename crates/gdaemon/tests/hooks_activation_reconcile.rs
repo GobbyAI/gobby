@@ -26,6 +26,7 @@ use gobby_daemon::hook_activation_reconcile::{
     ReconcileOutcome, ReconcileReason, RecoveredAgentRun, SessionStartActivation, TerminalPickup,
     TerminalPickupBackfill, VerifiedSessionStart,
 };
+use gobby_sessions::variables::StepInstanceMutation;
 use gobby_test_support::database::RunDatabase;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -345,7 +346,8 @@ impl Recorder {
             let open: i64 = client
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE application_name = $1 AND xact_start IS NOT NULL",
+                     WHERE datname = current_database()
+                       AND application_name = $1 AND xact_start IS NOT NULL",
                     &[&APPLICATION],
                 )?
                 .get(0);
@@ -405,13 +407,15 @@ impl AgentRunRecovery for Recorder {
 impl TerminalPickupBackfill for Recorder {
     fn backfill(
         &self,
+        machine_id: Uuid,
+        project_id: Uuid,
         session_id: Uuid,
         pickup: TerminalPickup,
     ) -> BoxFut<'_, Result<bool, DomainError>> {
         Box::pin(async move {
             self.observe(session_id, None).await;
             self.record(format!(
-                "backfill {session_id} {} {:?} {:?}",
+                "backfill {machine_id} {project_id} {session_id} {} {:?} {:?}",
                 pickup.agent_run_id, pickup.workflow_name, pickup.original_prompt
             ));
             Ok(self.backfill_changes)
@@ -777,7 +781,9 @@ fn a_recovered_run_backfills_terminal_pickup_and_marks_the_session_spawned() -> 
         [
             lookup_line(HUB, SESSION, None),
             format!(
-                "backfill {} {} {:?} {:?}",
+                "backfill {} {} {} {} {:?} {:?}",
+                uuid(HUB),
+                uuid(PROJECT),
                 uuid(SESSION),
                 uuid(RUN),
                 Some("fixture-flow"),
@@ -874,15 +880,50 @@ fn the_admitted_machine_bounds_every_seam() -> Result<()> {
     assert_eq!(recorder.log(), [lookup_line(NODE, SESSION, None)]);
     assert_eq!(variables(&mut hub.client, SESSION)?, baseline());
 
-    // No hook scope, as the gateway calls with a stored session: the stored machine.
-    body(&reconcile, HookEventType::BeforeTool, SESSION, None)?;
-    assert_eq!(
-        recorder.log(),
-        [
-            lookup_line(NODE, SESSION, None),
-            lookup_line(NODE, SESSION, None)
-        ]
-    );
+    // No hook scope: the stored row never supplies its own machine, so nothing is admitted.
+    let unscoped = body(&reconcile, HookEventType::BeforeTool, SESSION, None)?;
+    assert_eq!(unscoped, refusal(ReconcileReason::ScopeUnavailable));
+    assert_eq!(recorder.log(), [lookup_line(NODE, SESSION, None)]);
+    assert_eq!(variables(&mut hub.client, SESSION)?, baseline());
+    Ok(())
+}
+
+/// A refusal: nothing changed and nothing reported missing.
+fn refusal(reason: ReconcileReason) -> ReconcileOutcome {
+    ReconcileOutcome {
+        changed: false,
+        missing: Vec::new(),
+        reason,
+    }
+}
+
+#[test]
+fn a_hook_without_machine_scope_or_project_is_refused_before_any_seam_or_write() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    // Admitted, this hub session start would look up a run, activate and write the repair.
+    seed_session(&mut hub.client, SESSION, HUB, "claude", "active", json!({}))?;
+    let recorder = Arc::new(Recorder::new(&hub));
+    let reconcile = reconcile(&hub, &recorder)?;
+    let start = event(HookEventType::SessionStart);
+    let unscoped = runtime().block_on(reconcile.reconcile_body(
+        &start,
+        uuid(SESSION),
+        Some(uuid(PROJECT)),
+        None,
+    ));
+    let projectless = runtime().block_on(reconcile.reconcile_body(
+        &start,
+        uuid(SESSION),
+        None,
+        Some(EpochScope::Local),
+    ));
+
+    assert_eq!(unscoped, Ok(refusal(ReconcileReason::ScopeUnavailable)));
+    assert_eq!(projectless, Ok(refusal(ReconcileReason::ScopeUnavailable)));
+    assert!(recorder.log().is_empty(), "{:?}", recorder.log());
+    assert_eq!(variables(&mut hub.client, SESSION)?, Map::new());
     Ok(())
 }
 
@@ -938,7 +979,7 @@ fn active_rule_names_follow_the_stored_definition() -> Result<()> {
     seed_definition(
         &mut hub.client,
         EXPLICIT,
-        json!({"rules": ["fixture-reconcile-untagged"]}),
+        json!({"rules": ["fixture-reconcile-untagged"], "rule_selectors": {"include": []}}),
         None,
     )?;
     let identity = |agent: &str| {
@@ -1113,5 +1154,88 @@ fn the_composite_runs_the_transcript_activation_first_then_the_body_even_after_i
         ]
     );
     assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
+    Ok(())
+}
+
+/// How long the final write must stay pending while another transaction holds the session's
+/// step lock. An unblocked final write against the isolated hub commits well inside it, so a
+/// write still pending at its end is waiting on the lock.
+const HELD: Duration = Duration::from_secs(2);
+
+#[test]
+fn the_final_write_waits_for_the_session_step_lock() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    // A current pipeline session reaches the final write with no step recovery before it.
+    let current = Value::Object(repaired_default());
+    seed_session(&mut hub.client, SESSION, HUB, "pipeline", "active", current)?;
+    let recorder = Arc::new(Recorder::new(&hub));
+    let reconcile = reconcile(&hub, &recorder)?;
+    let event = event(HookEventType::SessionStart);
+    let lock = StepInstanceMutation::new(uuid(SESSION));
+    let (waited, outcome) = runtime().block_on(async {
+        let mut pending = std::pin::pin!(reconcile.reconcile_body(
+            &event,
+            uuid(SESSION),
+            Some(uuid(PROJECT)),
+            Some(EpochScope::Local),
+        ));
+        let held = pending.as_mut();
+        let waited = hub
+            .pool
+            .transaction(Some(&lock), async move |_txn| -> Result<bool> {
+                Ok(tokio::time::timeout(HELD, held).await.is_err())
+            })
+            .await?;
+        anyhow::Ok((waited, pending.await))
+    })?;
+
+    ensure!(
+        waited,
+        "the final write committed while another transaction held the session's step lock"
+    );
+    assert_eq!(
+        outcome.map_err(|error| anyhow!("the reconcile body failed: {error:?}"))?,
+        ReconcileOutcome {
+            changed: false,
+            missing: Vec::new(),
+            reason: ReconcileReason::Current,
+        }
+    );
+    assert!(recorder.log().is_empty(), "{:?}", recorder.log());
+    Ok(())
+}
+
+#[test]
+fn a_pipeline_session_without_identity_takes_no_default_identity_or_tool_policy() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    // A pipeline never activates, so nothing settles its identity.
+    seed_session(
+        &mut hub.client,
+        SESSION,
+        HUB,
+        "pipeline",
+        "active",
+        json!({}),
+    )?;
+    let recorder = Arc::new(Recorder::new(&hub));
+    let outcome = body(
+        &reconcile(&hub, &recorder)?,
+        HookEventType::SessionStart,
+        SESSION,
+        Some(EpochScope::Local),
+    )?;
+
+    assert_eq!(outcome.reason, ReconcileReason::ActivationIncomplete);
+    assert!(
+        outcome.missing.iter().any(|key| key == "_agent_type"),
+        "{:?}",
+        outcome.missing
+    );
+    assert_eq!(recorder.log(), [lookup_line(HUB, SESSION, None)]);
+    assert_eq!(variables(&mut hub.client, SESSION)?, baseline());
     Ok(())
 }
