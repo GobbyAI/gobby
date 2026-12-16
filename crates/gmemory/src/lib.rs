@@ -1,5 +1,6 @@
 //! Native memory route family.
 
+pub mod background;
 mod backup;
 mod config;
 pub mod graph;

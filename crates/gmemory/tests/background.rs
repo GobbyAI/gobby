@@ -1,6 +1,7 @@
 //! Memory recovery tests using the native route family's admission and recovery contracts.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -9,8 +10,13 @@ use std::{
 use axum::{
     Json, Router,
     extract::Path,
-    http::Request,
+    http::{HeaderMap, Request, StatusCode},
     routing::{get, post, put},
+};
+use gobby_ai::{
+    AiState,
+    config::{AiConfigSnapshot, SecretSource},
+    host::{AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError},
 };
 use gobby_core::{
     admission::{Admission, Caller},
@@ -29,10 +35,13 @@ use gobby_core::{
     recovery_step::{
         RecoveryProgress, RecoveryRegistry, RecoverySlot, StepInput, StepOutput, StepTiming,
     },
-    route_family::RouteFamily,
+    route_family::{BoxFut, RouteFamily},
     schema::{SchemaRunner, schema_identity},
 };
-use gobby_memory::MemoryFamily;
+use gobby_memory::{
+    MemoryFamily, background::run_graph_queue_fixture, graph::maintenance_queue_fixture,
+};
+use gobby_runtime::{config::ActiveState, secrets::SecretError};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     falkor_store::{ISOLATED_FALKOR_PORT, isolated_falkor},
@@ -642,5 +651,298 @@ async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
             false,
             "keep"
         ]])
+    );
+}
+
+enum QueueReply {
+    CompleteWithStaleSuccessor,
+    Malformed,
+    Retryable,
+    Empty,
+}
+
+struct QueueHost {
+    pool: Arc<Pool>,
+    replies: Mutex<VecDeque<QueueReply>>,
+}
+
+impl AiHost for QueueHost {
+    fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            let reply = self
+                .replies
+                .lock()
+                .expect("queue generation replies")
+                .pop_front()
+                .expect("unexpected graph generation request");
+            let content = match reply {
+                QueueReply::CompleteWithStaleSuccessor => {
+                    self.pool
+                        .get()
+                        .await
+                        .expect("queue database connection")
+                        .execute(
+                            "UPDATE memories SET graph_processed = true, graph_status = 'completed'
+                             WHERE id = 'a6000000-0000-4000-8000-000000000006'",
+                            &[],
+                        )
+                        .await
+                        .expect("complete the next selected row before its turn");
+                    r#"{"entities":[]}"#
+                }
+                QueueReply::Malformed => "{invalid fixture response",
+                QueueReply::Retryable => {
+                    return Err(TransportError::Connect(
+                        "synthetic graph model outage".into(),
+                    ));
+                }
+                QueueReply::Empty => r#"{"entities":[]}"#,
+            };
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: json!({"choices": [{"message": {"content": content}}]})
+                    .to_string()
+                    .into(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("graph queue must use the synthetic generation endpoint")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct QueueSecrets;
+
+impl SecretSource for QueueSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("synthetic queue endpoint is keyless")
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+fn queue_context(
+    pool: Arc<Pool>,
+    progress: RecoveryProgress,
+    lease: watch::Receiver<LeaseState>,
+    host: Arc<QueueHost>,
+) -> FamilyContext {
+    let values = json!({
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": 9,
+        "databases.falkordb.password": "synthetic-unused-queue-password",
+        "databases.falkordb.graph_name": "unused_queue_graph",
+        "knowledge_graph_queue.batch_size": 3,
+        "knowledge_graph_queue.max_deterministic_attempts": 2,
+        "memory.kg.candidates": ["endpoint:queue-fixture/queue-model"],
+        "ai.generation.endpoints.queue-fixture.api_base": "http://127.0.0.1:9/v1",
+        "ai.generation.endpoints.queue-fixture.model": "queue-model",
+        "ai.generation.endpoints.queue-fixture.protocol": "openai-compatible"
+    });
+    let document = serde_json::from_value(json!({
+        "active_values": values,
+        "active_bindings": {},
+        "desired_values": {},
+        "desired_bindings": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {}
+    }))
+    .expect("queue active settings");
+    let ai = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 0,
+            document,
+        },
+        "memory-queue-test",
+    )
+    .expect("queue endpoint snapshot");
+    let (_, ai_config) = watch::channel(Some(Arc::new(ai)));
+    let mut extensions = Extensions::new();
+    extensions.insert_shared(AiState::new(ai_config, Arc::new(QueueSecrets), host));
+    extensions.insert(progress);
+    let (config_publisher, config) = config_channel(ConfigEpoch {
+        revision: 0,
+        active_values: Arc::new(values.as_object().expect("queue settings").clone()),
+    });
+    FamilyContext::new(ContextParts {
+        publisher: Arc::new(NoPublisher),
+        backend: None,
+        lease: Some(lease),
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+}
+
+async fn queue_states(pool: &Pool) -> Vec<(String, bool, i32)> {
+    pool.get()
+        .await
+        .expect("queue database connection")
+        .query(
+            "SELECT graph_status, graph_processed, graph_attempts FROM memories ORDER BY created_at",
+            &[],
+        )
+        .await
+        .expect("read queue status")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+#[tokio::test]
+async fn graph_queue_matches_python() {
+    let database = database().await;
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-memory-graph-queue-test".into(),
+                acquire_timeout: Duration::from_secs(2),
+            },
+        )
+        .expect("build isolated graph queue pool"),
+    );
+    pool.get()
+        .await
+        .expect("queue database connection")
+        .batch_execute(
+            "INSERT INTO projects (id, name) VALUES
+                ('a6000000-0000-4000-8000-000000000001', 'Queue fixture');
+             INSERT INTO memories
+                (id, project_id, content, rationale, created_at, deleted_at, graph_processed, graph_status)
+             VALUES
+                ('a6000000-0000-4000-8000-000000000005', 'a6000000-0000-4000-8000-000000000001',
+                 'Deleted', 'Queue fixture', '2020-01-01', '2020-02-01', false, 'pending'),
+                ('a6000000-0000-4000-8000-000000000004', 'a6000000-0000-4000-8000-000000000001',
+                 'Oldest live', 'Queue fixture', '2020-01-02', NULL, false, 'pending'),
+                ('a6000000-0000-4000-8000-000000000006', 'a6000000-0000-4000-8000-000000000001',
+                 'Stale selection', 'Queue fixture', '2020-01-03', NULL, false, 'pending'),
+                ('a6000000-0000-4000-8000-000000000003', 'a6000000-0000-4000-8000-000000000001',
+                 'Deterministic', 'Queue fixture', '2020-01-04', NULL, false, 'pending'),
+                ('a6000000-0000-4000-8000-000000000002', 'a6000000-0000-4000-8000-000000000001',
+                 'Retryable', 'Queue fixture', '2020-01-05', NULL, false, 'pending');
+             INSERT INTO prompts (id, name, content, variables, scope) VALUES
+                (gen_random_uuid(), 'memory/extract_entities', '{{ content }}', '{}', 'global'),
+                (gen_random_uuid(), 'memory/extract_relations', '{{ content }}', '{}', 'global'),
+                (gen_random_uuid(), 'memory/delete_relations', 'No stale relations.', '{}', 'global');",
+        )
+        .await
+        .expect("seed scoped queue rows and prompts");
+    let host = Arc::new(QueueHost {
+        pool: Arc::clone(&pool),
+        replies: Mutex::new(VecDeque::from([
+            QueueReply::CompleteWithStaleSuccessor,
+            QueueReply::Malformed,
+            QueueReply::Malformed,
+            QueueReply::Retryable,
+            QueueReply::Empty,
+        ])),
+    });
+    let progress = RecoveryProgress::new();
+    let (lease, lease_state) = watch::channel(LeaseState::Active);
+    let context = queue_context(
+        Arc::clone(&pool),
+        progress.clone(),
+        lease_state,
+        Arc::clone(&host),
+    );
+    let (_, queue) = maintenance_queue_fixture(&context).expect("construct graph queue");
+    let pending = ("pending".to_owned(), false, 0);
+    let completed = ("completed".to_owned(), true, 0);
+    let pass = || run_graph_queue_fixture(&context, &queue);
+
+    progress.begin_attempt(1);
+    progress.succeed(1, RecoverySlot::CoreServices);
+    assert_eq!(pass().await.expect("pass before repair"), 0);
+    assert_eq!(queue_states(&pool).await, vec![pending.clone(); 5]);
+
+    progress.succeed(1, SLOT);
+    assert_eq!(
+        pass().await.expect("oldest live batch"),
+        1,
+        "the repaired spawn completes its oldest live queued memory"
+    );
+    assert_eq!(
+        queue_states(&pool).await,
+        [
+            pending.clone(),
+            completed.clone(),
+            completed.clone(),
+            ("pending".into(), false, 1),
+            pending.clone()
+        ]
+    );
+    assert_eq!(pass().await.expect("strike and transient batch"), 0);
+    let failed = ("failed".to_owned(), true, 2);
+    assert_eq!(
+        queue_states(&pool).await,
+        [
+            pending.clone(),
+            completed.clone(),
+            completed.clone(),
+            failed.clone(),
+            pending.clone()
+        ]
+    );
+
+    progress.begin_attempt(2);
+    assert_eq!(pass().await.expect("prior spawn cannot admit the queue"), 0);
+    progress.succeed(2, RecoverySlot::CoreServices);
+    progress.succeed(2, SLOT);
+    assert_eq!(pass().await.expect("retry the pending memory"), 1);
+    assert_eq!(
+        queue_states(&pool).await,
+        [
+            pending,
+            completed.clone(),
+            completed.clone(),
+            failed,
+            completed
+        ]
+    );
+
+    pool.get()
+        .await
+        .expect("queue database connection")
+        .execute(
+            "UPDATE memories SET graph_processed = false, graph_status = 'pending'
+             WHERE id = 'a6000000-0000-4000-8000-000000000002'",
+            &[],
+        )
+        .await
+        .expect("enqueue one memory before lease loss");
+    lease.send_replace(LeaseState::Lost);
+    assert_eq!(
+        pass().await.expect("inactive lease cannot run the queue"),
+        0
+    );
+    assert!(
+        host.replies
+            .lock()
+            .expect("queue generation replies")
+            .is_empty()
     );
 }
