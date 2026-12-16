@@ -405,7 +405,16 @@ fn compact_value_to_json(value: RedisValue) -> anyhow::Result<Value> {
         8 => unsupported_marker("node", marker, value),
         9 => unsupported_marker("path", marker, value),
         11 => unsupported_marker("point", marker, value),
-        12 => unsupported_marker("vec32", marker, value),
+        12 => Value::Array(
+            redis_array(value)?
+                .into_iter()
+                .map(|element| {
+                    Ok(Number::from_f64(redis_f64(element)?)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        ),
         _ => unsupported_marker("unknown", marker, value),
     })
 }

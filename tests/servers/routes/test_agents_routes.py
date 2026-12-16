@@ -1650,7 +1650,6 @@ class TestUpdateDefinitionNestedFields:
             "read_all_agent_workspaces",
             "required_review_capabilities",
             "respect_task_protections",
-            "resumable_team_agents",
             "reviews",
             "send_message_targets",
             "spawnable_agents",
@@ -1703,7 +1702,6 @@ class TestUpdateDefinitionNestedFields:
             ("task_step_writes", ["implementation"]),
             ("capabilities", ["land_tasks"]),
             ("spawner_capabilities", ["fixture-authority"]),
-            ("resumable_team_agents", ["fixture-worker"]),
         ],
     )
     @pytest.mark.parametrize("method", ["post", "put"])

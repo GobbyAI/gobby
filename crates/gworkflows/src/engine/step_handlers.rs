@@ -78,6 +78,8 @@ pub(super) async fn run(
         input,
         variables,
         arguments,
+        output: None,
+        phase: Phase::Handler,
         no_event: Map::new(),
         calls_helpers: false,
     };
@@ -129,8 +131,14 @@ pub(super) async fn run(
     })
 }
 
+enum Phase<'a> {
+    Handler,
+    Transition,
+    Exit(&'a str),
+}
+
 /// What a handler's expressions read: no event and no variable by its bare name.
-struct HandlerScope<'a, 'c> {
+pub(super) struct HandlerScope<'a, 'c> {
     host: &'a dyn HelperHost,
     /// The only answer to a checkout helper. The host would read the first argument's directories.
     checkout: Option<&'c mut (dyn CheckoutHelpers + 'c)>,
@@ -138,18 +146,87 @@ struct HandlerScope<'a, 'c> {
     /// The session's variables under the step instance's, with the writes so far.
     variables: Map<String, Json>,
     arguments: Map<String, Json>,
+    output: Option<&'a Json>,
+    phase: Phase<'a>,
     no_event: Map<String, Json>,
     /// A `when` calls the rule helpers; a value calls `skill_loaded` alone.
     calls_helpers: bool,
 }
 
-impl HandlerScope<'_, '_> {
+impl<'a, 'c> HandlerScope<'a, 'c> {
+    pub(super) fn completion(
+        host: &'a dyn HelperHost,
+        checkout: Option<&'c mut dyn CheckoutHelpers>,
+        input: EnforcementInput<'a>,
+        workflow_variables: &Map<String, Json>,
+        arguments: Map<String, Json>,
+        output: Option<&'a Json>,
+    ) -> Self {
+        let mut variables = input.variables.clone();
+        variables.extend(workflow_variables.clone());
+        Self {
+            host,
+            checkout,
+            input,
+            variables,
+            arguments,
+            output: Some(output.unwrap_or(&Json::Null)),
+            phase: Phase::Handler,
+            no_event: Map::new(),
+            calls_helpers: false,
+        }
+    }
+
+    pub(super) fn set(&mut self, name: String, value: Json) {
+        self.variables.insert(name, value);
+    }
+
+    pub(super) async fn workflow_condition(
+        &mut self,
+        source: &str,
+        exit_step: Option<&'a str>,
+    ) -> Result<bool, DriverError> {
+        self.phase = exit_step.map_or(Phase::Transition, Phase::Exit);
+        let result = self.condition_text(source, false).await;
+        self.phase = Phase::Handler;
+        result
+    }
+
+    pub(super) fn successful_variable(&self) -> Option<(String, Json)> {
+        let name = self
+            .arguments
+            .get("name")
+            .filter(|name| truthy(Some(name)))
+            .or_else(|| self.arguments.get("variable"))?
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        let value = self
+            .output
+            .and_then(|result| {
+                result
+                    .get("value")
+                    .or_else(|| result.get("result")?.get("value"))
+            })
+            .or_else(|| self.arguments.get("value"))
+            .cloned()
+            .unwrap_or_default();
+        Some((name.to_owned(), value))
+    }
+
     /// Whether a `when` holds. One that cannot be evaluated holds for a block only
     /// (`templating.py:359-395`).
-    async fn condition(&mut self, when: &Json, block: bool) -> Result<bool, DriverError> {
+    pub(super) async fn condition(
+        &mut self,
+        when: &Json,
+        block: bool,
+    ) -> Result<bool, DriverError> {
         let Some(source) = when.as_str() else {
             return Ok(block);
         };
+        self.condition_text(source, block).await
+    }
+
+    async fn condition_text(&mut self, source: &str, block: bool) -> Result<bool, DriverError> {
         self.calls_helpers = true;
         let functions = FunctionSet::with_builtins(rule_functions);
         let value = self.evaluate(source, &functions).await?;
@@ -157,7 +234,10 @@ impl HandlerScope<'_, '_> {
     }
 
     /// The value to store, or `None` when its expression cannot be evaluated.
-    async fn value(&mut self, value: Option<&Json>) -> Result<Option<Json>, DriverError> {
+    pub(super) async fn value(
+        &mut self,
+        value: Option<&Json>,
+    ) -> Result<Option<Json>, DriverError> {
         let source = match value {
             Some(Json::String(text))
                 if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) =>
@@ -192,6 +272,14 @@ impl HandlerScope<'_, '_> {
 
 impl Scope for HandlerScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {
+        match self.phase {
+            Phase::Transition if name != "vars" => return None,
+            Phase::Exit(step) if name == "current_step" => {
+                return Value::from_json(&step.into()).ok();
+            }
+            Phase::Exit(_) if !matches!(name, "vars" | "variables") => return None,
+            _ => {}
+        }
         let json = match name {
             "session_id" => self
                 .input
@@ -199,6 +287,7 @@ impl Scope for HandlerScope<'_, '_> {
                 .map_or(Json::Null, |id| id.to_string().into()),
             "vars" | "variables" => Json::Object(self.variables.clone()),
             "tool_input" => Json::Object(self.arguments.clone()),
+            "tool_output" => return self.output.and_then(|output| Value::from_json(output).ok()),
             _ => return None,
         };
         Value::from_json(&json).ok()

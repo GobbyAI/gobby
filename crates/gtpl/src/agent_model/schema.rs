@@ -353,7 +353,6 @@ pub(super) static AGENT_BODY: Model = Model {
             Absent::EmptyList,
             FieldCheck::SpawnWildcard,
         ),
-        field("resumable_team_agents", Ty::List(&STR), Absent::EmptyList),
         field("reviews", Ty::List(&STR), Absent::EmptyList),
         field("blocked_tools", Ty::List(&STR), Absent::EmptyList),
         field("blocked_mcp_tools", Ty::List(&STR), Absent::EmptyList),

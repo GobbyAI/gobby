@@ -898,7 +898,10 @@ impl Fixture {
             .expect("the claim fixture pool")
             .with_fence(gobby_core::write_fence::WriteFence::new("claim-fixture", 1));
             families.extend(gobby_tasks::mcp::compose(
-                gobby_tasks::mcp::claim_candidate_fragments(Arc::new(pool)),
+                gobby_tasks::mcp::claim_candidate_fragments(
+                    Arc::new(pool),
+                    AGENT_MACHINE.parse().expect("fixture machine UUID"),
+                ),
             ));
         }
         let registry = ToolRegistry::new(families).expect("the fixture family composes");

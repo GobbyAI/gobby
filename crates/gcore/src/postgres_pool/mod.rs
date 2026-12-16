@@ -170,15 +170,20 @@ impl Pool {
         .await;
     }
 
+    /// Reserve fence capacity before a connection checkout.
+    pub(crate) async fn project_fence_permit(&self) -> Result<OwnedSemaphorePermit, PoolError> {
+        Arc::clone(&self.project_fence_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| PoolError::Closed)
+    }
+
     /// Reserve a fence slot before checkout, leaving capacity for ordinary work.
     pub(crate) async fn project_fence_session(
         &self,
     ) -> Result<(DedicatedSession, OwnedSemaphorePermit), PoolError> {
         tokio::time::timeout(self.acquire_timeout, async {
-            let slot = Arc::clone(&self.project_fence_slots)
-                .acquire_owned()
-                .await
-                .map_err(|_| PoolError::Closed)?;
+            let slot = self.project_fence_permit().await?;
             let session = self.dedicated_session().await?;
             Ok((session, slot))
         })

@@ -13,6 +13,7 @@ mod config_patch;
 pub mod config_write;
 mod conninfo;
 pub mod embedding_switch;
+mod endpoint_evidence;
 mod grant;
 mod handshake;
 pub mod json;

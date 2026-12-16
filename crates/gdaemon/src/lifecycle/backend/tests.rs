@@ -453,6 +453,7 @@ async fn assert_admission_resets_on_exit(
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert!(writer.worker_serving(generation));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
         assert!(admission.snapshot().opened_worker_live);
         // A lifecycle claim entering now, while admission reads Open.
@@ -754,6 +755,7 @@ async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<
     writer.bound(round);
     writer.carry_set(round, true, None);
     assert!(writer.slot_ok(round, RecoverySlot::DeadHandoffResume));
+    assert!(writer.worker_serving(round));
     assert_eq!(admission.snapshot().state, AdmissionState::Open);
     let (mut backend, descendant) = spawn_with_descendant(
         &home,
@@ -844,6 +846,7 @@ async fn observe_armed_stop_drain(
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert!(writer.worker_serving(generation));
         if let Some(armed) = armed {
             let armed = home.path().join(armed);
             while !armed.exists() {
@@ -1980,8 +1983,6 @@ mod gate {
             observer: Arc<Session>,
             lease_name: String,
         },
-        /// Records whether the worker has started, by its marker file.
-        ObserveWorker(PathBuf),
         /// Signals `entered`, then never finishes.
         Hold(Arc<Notify>),
         /// The real gate over `token`, paused before its first termination when `pause` is set,
@@ -2051,14 +2052,6 @@ mod gate {
                             .and_then(|row| row.try_get::<_, String>(0).ok())
                             .unwrap_or_default();
                         self.log.push(format!("gate after {last}"));
-                        Ok(())
-                    }
-                    Script::ObserveWorker(marker) => {
-                        self.log.push(if marker.exists() {
-                            "gate after a worker started"
-                        } else {
-                            "gate before any worker"
-                        });
                         Ok(())
                     }
                     Script::Hold(entered) => {
@@ -2318,37 +2311,39 @@ mod gate {
     async fn gate_runs_before_first_worker_spawn() -> anyhow::Result<()> {
         hub_case(async |hub| {
             let (lease, _) = held_lease(hub).await?;
-            let marker = hub.home.path().join("worker-started");
-            let command = serde_json::to_string(&[
-                "/bin/sh",
-                "-c",
-                r#"touch "$0"; exec sleep 30"#,
-                &marker.to_string_lossy(),
-            ])?;
             let log = Log::default();
-            let gate = ScriptedGate::new(&log, Script::ObserveWorker(marker.clone()));
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let command = r#"["/bin/sh","-c","exec sleep 30"]"#;
             let supervisor =
-                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, &command)
-                    .with_gate(gate.clone());
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, command)
+                    .with_gate(gate);
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, None);
-            let started = marker.clone();
+            let (release_spawn, held) = watch::channel(true);
+            let parked = Arc::new(Notify::new());
+            supervisor.spawn_hold = Some(ExitReadHold {
+                held,
+                parked: Arc::clone(&parked),
+            });
+            let mut at_spawn = None;
 
-            let exit = run_beside(&mut supervisor, stopped, async move {
-                let until = Instant::now() + Duration::from_secs(10);
-                while !started.exists() && Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+            let exit = run_beside(&mut supervisor, stopped, async {
+                if timeout(Duration::from_secs(10), parked.notified())
+                    .await
+                    .is_ok()
+                {
+                    at_spawn = Some(log.entries());
                 }
                 stop.send_replace(true);
+                release_spawn.send_replace(false);
             })
             .await;
 
-            assert!(marker.exists(), "the worker started");
+            let at_spawn = at_spawn.expect("the first worker spawned");
             assert_eq!(
-                log.entries().first().map(String::as_str),
-                Some("gate before any worker"),
-                "the gate runs before the first worker spawn: {:?}",
-                log.entries()
+                at_spawn.first().map(String::as_str),
+                Some("gate"),
+                "the gate runs before the first worker spawn: {at_spawn:?}"
             );
             assert_eq!(describe(&exit), "Stopped");
             Ok(())
@@ -2729,13 +2724,8 @@ mod gate {
                 if hub.terminate_own_lease_session(&lease_name).await.is_err() {
                     return;
                 }
-                let until = Instant::now() + Duration::from_secs(5);
-                while hub.lease_holders().await.is_ok_and(|held| !held.is_empty())
-                    && Instant::now() < until
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                // A stand-in contender takes the lease, which upserts deployment_runtime.
+                // The server has confirmed termination, so the contender can take the lease.
+                // Successful acquisition upserts deployment_runtime.
                 if let Ok(mut next) = hub.lease()
                     && next.try_acquire().await.is_ok_and(|acquired| acquired)
                 {
@@ -2782,95 +2772,101 @@ mod gate {
 
     #[tokio::test]
     async fn stop_during_gate_drops_the_lease_with_the_transaction() -> anyhow::Result<()> {
-        assert_gate_drops_transaction(false).await
+        hub_case(async |hub| {
+            let exit = stop_gate_and_check_cleanup(hub, false).await?;
+            assert_eq!(exit, SupervisorExit::Stopped);
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
     async fn stop_request_during_gate_admits_nothing() -> anyhow::Result<()> {
-        assert_gate_drops_transaction(true).await
-    }
-
-    async fn assert_gate_drops_transaction(committed: bool) -> anyhow::Result<()> {
         hub_case(async |hub| {
-            let predecessor = hub.predecessor("predecessor").await?;
-            let (lease, _) = held_lease(hub).await?;
-            let states = lease.lock_as("test").await.subscribe();
-            let pause = Arc::new(GatePause::at(PausePoint::Start));
-            let log = Log::default();
-            let gate = ScriptedGate::new(
-                &log,
-                Script::Real {
-                    token: hub.token.clone(),
-                    pause: Some(Arc::clone(&pause)),
-                    answered: Arc::default(),
-                },
-            );
-            let supervisor =
-                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
-                    .without_child()
-                    .with_gate(gate.clone());
-            let control = supervisor.stop_control();
-            let (stop, stopped) = watch::channel(false);
-            let mut supervisor = recording(supervisor, &log, None);
-            let reached = AtomicUsize::new(0);
-
-            let observe = async {
-                assert!(
-                    timeout(Duration::from_secs(10), pause.reached())
-                        .await
-                        .is_ok(),
-                    "the gate reached its pause"
-                );
-                reached.fetch_add(1, Ordering::SeqCst);
-                if committed {
-                    commit_gate_stop(&control);
-                } else {
-                    stop.send_replace(true);
-                }
-            };
-            let (exit, ()) = tokio::join!(
-                timeout(Duration::from_secs(12), supervisor.run(stopped)),
-                observe
-            );
-            assert!(exit.is_ok(), "the stop cancelled the held gate transaction");
-            let exit = exit.expect("gate ended");
-
-            assert_eq!(
-                reached.load(Ordering::SeqCst),
-                1,
-                "the gate reached its pause"
-            );
-            assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
-            assert_eq!(describe(&exit), "Stopped");
-            let key = terminal_fence_key(&hub.token);
-            let until = Instant::now() + Duration::from_secs(5);
-            let (mut fence, mut held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
-            while (!fence.is_empty() || !held.is_empty()) && Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                (fence, held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
-            }
-            assert_eq!(
-                fence,
-                Vec::<i32>::new(),
-                "the fence lock ended with the transaction"
-            );
-            assert_eq!(
-                held,
-                Vec::<i32>::new(),
-                "the lease lock ended with its session"
-            );
-            assert_ne!(
-                *states.borrow(),
-                LeaseState::Active,
-                "the lease no longer reads Active"
-            );
-            assert!(
-                hub.alive(predecessor.pid).await?,
-                "nothing was severed by the dropped gate"
-            );
+            let exit = stop_gate_and_check_cleanup(hub, true).await?;
+            assert_eq!(exit, SupervisorExit::Stopped);
             Ok(())
         })
         .await
+    }
+
+    async fn stop_gate_and_check_cleanup(hub: &Hub, committed: bool) -> Result<SupervisorExit> {
+        let predecessor = hub.predecessor("predecessor").await?;
+        let (lease, _) = held_lease(hub).await?;
+        let states = lease.lock_as("test").await.subscribe();
+        let pause = Arc::new(GatePause::at(PausePoint::Start));
+        let log = Log::default();
+        let gate = ScriptedGate::new(
+            &log,
+            Script::Real {
+                token: hub.token.clone(),
+                pause: Some(Arc::clone(&pause)),
+                answered: Arc::default(),
+            },
+        );
+        let supervisor =
+            supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                .without_child()
+                .with_gate(gate.clone());
+        let control = supervisor.stop_control();
+        let (stop, stopped) = watch::channel(false);
+        let mut supervisor = recording(supervisor, &log, None);
+        let reached = AtomicUsize::new(0);
+
+        let observe = async {
+            assert!(
+                timeout(Duration::from_secs(10), pause.reached())
+                    .await
+                    .is_ok(),
+                "the gate reached its pause"
+            );
+            reached.fetch_add(1, Ordering::SeqCst);
+            if committed {
+                commit_gate_stop(&control);
+            } else {
+                stop.send_replace(true);
+            }
+        };
+        let (exit, ()) = tokio::join!(
+            timeout(Duration::from_secs(12), supervisor.run(stopped)),
+            observe
+        );
+        assert!(exit.is_ok(), "the stop cancelled the held gate transaction");
+        let exit = exit.expect("gate ended");
+
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            1,
+            "the gate reached its pause"
+        );
+        assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+        let key = terminal_fence_key(&hub.token);
+        let until = Instant::now() + Duration::from_secs(5);
+        let (mut fence, mut held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
+        while (!fence.is_empty() || !held.is_empty()) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (fence, held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
+        }
+        assert_eq!(
+            fence,
+            Vec::<i32>::new(),
+            "the fence lock ended with the transaction"
+        );
+        assert_eq!(
+            held,
+            Vec::<i32>::new(),
+            "the lease lock ended with its session"
+        );
+        assert_ne!(
+            *states.borrow(),
+            LeaseState::Active,
+            "the lease no longer reads Active"
+        );
+        assert!(
+            hub.alive(predecessor.pid).await?,
+            "nothing was severed by the dropped gate"
+        );
+        exit
     }
 }
 

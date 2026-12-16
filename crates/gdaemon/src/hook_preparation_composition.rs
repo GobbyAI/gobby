@@ -11,7 +11,7 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::processor::Processor;
+use gobby_sessions::{ports::AutomaticTerminalRepair, processor::Processor};
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
@@ -26,6 +26,7 @@ pub struct ComposedPreparationOwner<'a> {
     sessions: HookPreparationOwner<'a>,
     remaining: &'a dyn PreparationOwner,
     receipt_inbox: Option<&'a Path>,
+    automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -34,6 +35,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             sessions,
             remaining,
             receipt_inbox: None,
+            automatic_terminal_repair: None,
         }
     }
 
@@ -45,6 +47,15 @@ impl<'a> ComposedPreparationOwner<'a> {
     /// Bind the shared transcript processor for verified local associations.
     pub fn with_processor(mut self, processor: &'a Processor) -> Self {
         self.sessions.attach_processor(processor);
+        self
+    }
+
+    /// Supply the owner of automatic native terminal repair.
+    pub fn with_automatic_terminal_repair(
+        mut self,
+        repair: &'a dyn AutomaticTerminalRepair,
+    ) -> Self {
+        self.automatic_terminal_repair = Some(repair);
         self
     }
 }
@@ -109,6 +120,20 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
         self.remaining.reconcile(event)
+    }
+
+    fn repair_codex_seat<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        session: &'a BoundSession,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        let Some(repair) = self.automatic_terminal_repair else {
+            return self.remaining.repair_codex_seat(event, session);
+        };
+        Box::pin(async move {
+            self.sessions.repair_codex_seat(session, repair).await?;
+            Ok(None)
+        })
     }
 
     fn record_post_compact<'a>(
@@ -185,6 +210,18 @@ mod tests {
     const STALE: Uuid = Uuid::from_u128(106);
     const STOP: Uuid = Uuid::from_u128(107);
     const END: Uuid = Uuid::from_u128(108);
+
+    #[derive(Default)]
+    struct RecordedTerminalRepair(Mutex<Vec<SessionRow>>);
+
+    impl AutomaticTerminalRepair for RecordedTerminalRepair {
+        fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(session.clone());
+                Ok(())
+            })
+        }
+    }
 
     #[derive(Default)]
     struct RemainingEffects {
@@ -445,6 +482,7 @@ mod tests {
             .prepare(
                 &mut event,
                 EpochScope::Local,
+                None,
                 Instant::now() + Duration::from_secs(5),
             )
             .await;
@@ -646,6 +684,142 @@ mod tests {
                         Some(status.to_owned()),
                         Some(json!({"cwd": "/fixture/new"})),
                     ))
+                );
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn dormant_preparation_repairs_the_recovered_codex_seat_after_revival() -> anyhow::Result<()> {
+        let database = database()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let pool = Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-codex-seat-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?;
+                seed(&pool).await?;
+                let remote_machine = Uuid::from_u128(110);
+                let remote_session = Uuid::from_u128(111);
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "UPDATE sessions SET source = 'codex' WHERE id IN ($1, $2)",
+                        &[&STOP, &END],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO machines (id, owner_user_id)
+                         SELECT $1, owner_user_id FROM machines WHERE id = $2",
+                        &[&remote_machine, &MACHINE],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, status, session_type)
+                         VALUES ($1, $2, $3, 'codex', $4, 'active', 'terminal')",
+                        &[
+                            &remote_session,
+                            &remote_session.to_string(),
+                            &remote_machine,
+                            &PROJECT,
+                        ],
+                    )
+                    .await?;
+                drop(client);
+
+                let status: StatusSink = Arc::new(|_| {});
+                let rows = HookRows::new(&pool, &status, None, MACHINE);
+                let coordinator = SessionCoordinator::default();
+                let sessions = HookPreparationOwner::new(
+                    &pool,
+                    &rows,
+                    &coordinator,
+                    MACHINE,
+                    PassProject::Project(PROJECT),
+                );
+                let remaining = RemainingEffects {
+                    allow: true,
+                    ..Default::default()
+                };
+                let repair = RecordedTerminalRepair::default();
+                let owner = ComposedPreparationOwner::new(sessions, &remaining)
+                    .with_automatic_terminal_repair(&repair);
+                let machine = MACHINE.to_string();
+                let preparation = CoordinatedPreparation {
+                    coordinator: &coordinator,
+                    hub_machine: &machine,
+                    owner: &owner,
+                    terminal: &GateChecks,
+                    managed: &GateChecks,
+                    refs: None,
+                };
+
+                for (id, kind, scope) in [
+                    (
+                        remote_session,
+                        HookEventType::Stop,
+                        EpochScope::Remote(remote_machine),
+                    ),
+                    (END, HookEventType::SessionEnd, EpochScope::Local),
+                    (LIVE, HookEventType::Stop, EpochScope::Local),
+                ] {
+                    let mut control = event(id, kind);
+                    control.source = SessionSource::Codex;
+                    control.machine_id = Some(scope.machine().unwrap_or(MACHINE).to_string());
+                    control.metadata.remove("_platform_session_id");
+                    assert!(
+                        preparation
+                            .prepare(
+                                &mut control,
+                                scope,
+                                None,
+                                Instant::now() + Duration::from_secs(5)
+                            )
+                            .await?
+                            .is_none()
+                    );
+                    assert_eq!(control.metadata["_platform_session_id"], json!(id));
+                    assert!(repair.0.lock().unwrap().is_empty());
+                }
+
+                let mut recovered = event(STOP, HookEventType::Stop);
+                recovered.metadata.remove("_platform_session_id");
+                assert!(
+                    preparation
+                        .prepare(
+                            &mut recovered,
+                            EpochScope::Local,
+                            None,
+                            Instant::now() + Duration::from_secs(5)
+                        )
+                        .await?
+                        .is_none()
+                );
+                assert_eq!(recovered.metadata["_platform_session_id"], json!(STOP));
+                let calls = repair.0.into_inner().unwrap();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "repair must receive the recovered Codex row"
+                );
+                let repaired = &calls[0];
+                assert_eq!(repaired.id, STOP);
+                assert_eq!(repaired.machine_id, MACHINE);
+                assert_eq!(repaired.project_id, PROJECT);
+                assert_eq!(repaired.source, "codex");
+                assert_eq!(repaired.status.as_deref(), Some("active"));
+                assert_eq!(
+                    repaired.terminal_context,
+                    Some(json!({"cwd": "/fixture/new"}))
                 );
                 Ok(())
             })

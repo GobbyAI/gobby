@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::DispatchError;
+use crate::sessions::preparation::{CachedProjectSession, SessionCandidate};
 
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 
@@ -15,6 +16,8 @@ const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 pub struct ProjectSession {
     pub machine_id: Option<String>,
     pub project_id: Option<String>,
+    /// The validated registration-cache row, when returned by the cache read.
+    pub cached_candidate: Option<SessionCandidate>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +74,7 @@ pub enum ProjectSource {
 pub struct ProjectResolution {
     pub project: PassProject,
     pub source: ProjectSource,
+    pub cached_session: Option<CachedProjectSession>,
 }
 
 pub fn resolve_project<'a>(
@@ -131,12 +135,19 @@ pub fn resolve_project<'a>(
             return apply(event, Some(project), source);
         }
         if !event.session_id.is_empty() {
-            if let Some(project) = bound_project(
+            if let Some((project, candidate)) = bound_project_row(
                 reads.cached_session(event).await,
                 &machine,
                 "Failed to read hook session cache",
             )? {
-                return apply(event, Some(project), ProjectSource::ExistingSession);
+                let mut resolved = apply(event, Some(project), ProjectSource::ExistingSession)?;
+                if let PassProject::Project(project_id) = resolved.project {
+                    resolved.cached_session = candidate.map(|candidate| CachedProjectSession {
+                        project_id,
+                        candidate,
+                    });
+                }
+                return Ok(resolved);
             }
             if let Some(project) = bound_project(
                 reads.active_session(event).await,
@@ -229,6 +240,14 @@ fn bound_project(
     machine: &str,
     failure_message: &str,
 ) -> Result<Option<String>, DispatchError> {
+    Ok(bound_project_row(read, machine, failure_message)?.map(|(project, _)| project))
+}
+
+fn bound_project_row(
+    read: Result<Option<ProjectSession>, DispatchError>,
+    machine: &str,
+    failure_message: &str,
+) -> Result<Option<(String, Option<SessionCandidate>)>, DispatchError> {
     let row = match read {
         Ok(Some(row)) => row,
         Ok(None) => return Ok(None),
@@ -241,7 +260,10 @@ fn bound_project(
     if machine.is_empty() || row.machine_id.as_deref() != Some(machine) {
         return Ok(None);
     }
-    Ok(nonempty(row.project_id.as_deref()).map(str::to_owned))
+    Ok(row
+        .project_id
+        .filter(|project| !project.is_empty())
+        .map(|project| (project, row.cached_candidate)))
 }
 
 fn apply(
@@ -267,7 +289,11 @@ fn apply(
             PassProject::GlobalOnly
         }
     };
-    Ok(ProjectResolution { project, source })
+    Ok(ProjectResolution {
+        project,
+        source,
+        cached_session: None,
+    })
 }
 
 pub(super) fn pin_project(event: &mut HookEvent, project: Uuid) -> PassProject {

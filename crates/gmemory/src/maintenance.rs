@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use self::{jobs::Jobs, qdrant::Vectors, reindex::Reindex};
+use super::clustering;
 use crate::{
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
@@ -430,6 +431,42 @@ pub(super) async fn fixture_tool(
         }
         "reindex_embeddings" => Some(service.reindex(None).await),
         "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
+        "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
         _ => None,
+    }
+}
+
+impl Maintenance {
+    async fn recluster_fixture(&self, arguments: &Value) -> Value {
+        let Some(graph) = self.store.settings().graph_store() else {
+            return json!({"success": false, "error": "Knowledge graph service not available"});
+        };
+        let project = match arguments.get("project_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+                Some(project) => Some(project),
+                None => return json!({"success": false, "error": "Invalid project ID"}),
+            },
+        };
+        // The dormant fixture can override the production config to exercise the parameter matrix.
+        let values = self.context.config_epoch().active_values;
+        let settings = clustering::Settings::new(
+            arguments
+                .get("min_cluster_size")
+                .or_else(|| values.get("memory.cluster_min_cluster_size")),
+            arguments
+                .get("min_samples")
+                .or_else(|| values.get("memory.cluster_min_samples")),
+        );
+        let result = match settings {
+            Ok(settings) => {
+                clustering::recluster(self.store.shared_pool(), graph, project, settings).await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(report) => report,
+            Err(error) => json!({"success": false, "error": error.to_string()}),
+        }
     }
 }

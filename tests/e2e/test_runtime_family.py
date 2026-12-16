@@ -10,12 +10,14 @@ assertion that waits on unlanded work, with its owner; `docs/port/record.md` mir
 """
 
 import base64
+import contextlib
 import dataclasses
 import functools
 import hmac
 import json
 import os
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -53,21 +55,19 @@ BACKEND_DOWN_CASE = (
     Path(__file__).resolve().parents[1] / "contracts" / "http" / "front_door_backend_down.json"
 )
 # Every 6.3.1 and 6.3.2 assertion this module does not make yet, and the leaf that owes it.
-UNMET_ASSERTIONS = {
-    "6.3.1 verified: POST /api/config/secrets": "5.10.4 secret_save.rs (#25969)",
-    "6.3.1 verified: DELETE /api/config/secrets/{name}": "5.2.4 secret_routes.rs (#25969)",
-    "6.3.1 verified: PUT and DELETE /api/config/prompts/{path}": "5.4.6 prompts.rs (#25969)",
-    "6.3.1 verified: POST /api/config/validation-detection/preview": (
-        "5.16.3 validation_preview.rs (#25969)"
-    ),
-    "6.3.1 verified: PUT /api/config/generation-endpoints/{name}/activate": (
-        "5.14.1-5.14.4 activation route and activation.rs (#25969)"
-    ),
-    "6.3.1 match and verified: config schema, values, template, ui-settings, "
-    "tool-approvals, export, import, PATCH": "5.5.5 and 5.12.5 (A1-CONFIG #25968)",
-    "6.3.2 200 with the backend killed: config schema, values, template, ui-settings, "
-    "tool-approvals": "A1-CONFIG #25968",
-}
+UNMET_ASSERTIONS: dict[str, str] = {}
+TEMPLATE = "/api/config/template"
+PREVIEW = "/api/config/validation-detection/preview"
+FIXTURES = Path(__file__).resolve().parents[2] / "crates" / "gruntime" / "tests" / "fixtures"
+PROBE_FAKES = FIXTURES / "probe_fakes.py"
+ACTIVATION_CORPUS = FIXTURES / "endpoint_activation_corpus.json"
+# A recorded success: the fake answers the text, JSON and image probes Python sends.
+ACTIVATION_CASE = "tool_chat_false"
+ENDPOINT = "e2e"
+ACTIVATE = f"/api/config/generation-endpoints/{ENDPOINT}/activate"
+SECRET = "e2e_runtime_family"
+# A public key that every config accepts; the value differs from its default.
+PATCHED = {"logging.backup_count": 6}
 
 
 @pytest.fixture(autouse=True)
@@ -249,13 +249,76 @@ def _native_reads(client: httpx.Client, home: Path, prompt: str) -> dict[str, in
         grant = GrantBundle.model_validate(handshake.json()["grant"])
         presented = client.get("/api/runtime/config", headers=_grant_headers(grant, operator))
         statuses["GET /api/runtime/config"] = presented.status_code
-    for path in (
+    for path in _read_paths(prompt):
+        statuses[f"GET {path}"] = client.get(path, headers=operator).status_code
+    return statuses
+
+
+def _read_paths(prompt: str) -> tuple[str, ...]:
+    return (
         "/api/config/effective",
         "/api/config/prompts",
         f"/api/config/prompts/{prompt}",
         "/api/config/secrets",
-    ):
-        statuses[f"GET {path}"] = client.get(path, headers=operator).status_code
+        "/api/config/schema",
+        "/api/config/values",
+        TEMPLATE,
+        "/api/config/ui-settings",
+        "/api/config/tool-approvals/global",
+    )
+
+
+def _activation_case() -> dict[str, Any]:
+    cases = json.loads(ACTIVATION_CORPUS.read_text())["cases"]
+    return dict(next(case for case in cases if case["name"] == ACTIVATION_CASE))
+
+
+@contextlib.contextmanager
+def _fake_endpoint(directory: Path) -> Iterator[str]:
+    """The recorded activation case's fake chat endpoint, by base URL."""
+    directory.mkdir()
+    (directory / "scenario.json").write_text(json.dumps(_activation_case()["scenario"]))
+    server = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(PROBE_FAKES), "serve", str(directory)]
+    )
+    try:
+        port = directory / "port"
+        wait_for_condition(port.exists, timeout=30.0, description="the fake endpoint's port")
+        yield f"http://127.0.0.1:{port.read_text().strip()}"
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+
+
+def _writes(client: httpx.Client, home: Path, prompt: str, base: str) -> dict[str, int]:
+    """The runtime family's writes with a native verifier at this commit, by status."""
+    operator = daemon_auth_headers(home)
+    statuses: dict[str, int] = {}
+
+    def revision() -> int:
+        values = client.get("/api/config/values", headers=operator)
+        assert values.status_code == 200, values.text
+        return int(values.json()["revision"])
+
+    def send(method: str, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
+        response = client.request(method, path, headers=operator, json=body)
+        statuses[f"{method} {path}"] = response.status_code
+        return response
+
+    template = client.get(TEMPLATE, headers=operator)
+    assert template.status_code == 200, template.text
+    content = template.json()["content"]
+    send("PUT", TEMPLATE, {"expected_revision": revision(), "content": content})
+    exported = send("POST", "/api/config/export").json()["content"]
+    send("POST", "/api/config/import", {"expected_revision": revision(), "content": exported})
+    send("PATCH", "/api/config/values", {"expected_revision": revision(), "values": PATCHED})
+    send("POST", "/api/config/secrets", {"name": SECRET, "value": "e2e-synthetic-value"})
+    send("DELETE", f"/api/config/secrets/{SECRET}")
+    send("PUT", f"/api/config/prompts/{prompt}", {"content": "An e2e override."})
+    send("DELETE", f"/api/config/prompts/{prompt}")
+    send("POST", PREVIEW, {"command": "pytest"})
+    activation = json.loads(_activation_case()["request"]["text"].replace("{base}", base))
+    send("PUT", ACTIVATE, {**activation, "expected_revision": revision()})
     return statuses
 
 
@@ -357,17 +420,19 @@ def _typed_backend_down(response: httpx.Response) -> bool:
 
 
 def test_compare_mode_records_zero_mismatches(
-    daemon_instance: DaemonInstance, managed: ManagedRun
+    daemon_instance: DaemonInstance, managed: ManagedRun, tmp_path: Path
 ) -> None:
-    """6.3.1 at this commit: the natively served reads match; handshake and challenge verify."""
+    """6.3.1: every read matches; handshake, challenge and every write verify."""
     home = daemon_instance.gobby_home
     _route_runtime(daemon_instance, "compare")
-    with _client(daemon_instance) as client:
+    with _client(daemon_instance) as client, _fake_endpoint(tmp_path / "endpoint") as base:
         prompt = _first_prompt(client, home)
         statuses = _native_reads(client, home, prompt)
         challenge = _managed_challenge(client, managed)
+        writes = _writes(client, home, prompt, base)
     assert set(statuses.values()) == {200}, statuses
     assert challenge == (200, True)
+    assert set(writes.values()) == {200}, writes
 
     log = home / "logs" / "front-door-compare.jsonl"
     records = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
@@ -375,11 +440,9 @@ def test_compare_mode_records_zero_mismatches(
     assert recorded == {
         ("runtime", "POST", HANDSHAKE, "verified"),
         ("runtime", "GET", "/api/runtime/config", "match"),
-        ("runtime", "GET", "/api/config/effective", "match"),
-        ("runtime", "GET", "/api/config/prompts", "match"),
-        ("runtime", "GET", f"/api/config/prompts/{prompt}", "match"),
-        ("runtime", "GET", "/api/config/secrets", "match"),
+        *(("runtime", "GET", path, "match") for path in _read_paths(prompt)),
         ("runtime", "POST", CHALLENGE, "verified"),
+        *(("runtime", *write.split(" ", 1), "verified") for write in writes),
     }, records
     report = subprocess.run(
         [daemon_instance.command[0], "compare-report"],
@@ -392,7 +455,7 @@ def test_compare_mode_records_zero_mismatches(
 
 
 def test_native_routes_survive_backend_kill(daemon_instance: DaemonInstance) -> None:
-    """6.3.2 at this commit: the native set serves 200 with the backend killed."""
+    """6.3.2: every native read serves 200 with the backend killed."""
     home = daemon_instance.gobby_home
     _route_runtime(daemon_instance, "native")
     with _client(daemon_instance) as client:
@@ -405,10 +468,7 @@ def test_native_routes_survive_backend_kill(daemon_instance: DaemonInstance) -> 
     assert set(statuses) == {
         f"POST {HANDSHAKE}",
         "GET /api/runtime/config",
-        "GET /api/config/effective",
-        "GET /api/config/prompts",
-        f"GET /api/config/prompts/{prompt}",
-        "GET /api/config/secrets",
+        *(f"GET {path}" for path in _read_paths(prompt)),
     }, statuses
     assert set(statuses.values()) == {200}, statuses
     assert _typed_backend_down(sessions), sessions.text

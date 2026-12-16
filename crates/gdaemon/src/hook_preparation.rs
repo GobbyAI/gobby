@@ -19,6 +19,7 @@ use gobby_ingress::{
 };
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcripts::paths::{
     TranscriptFolders, find_hook_transcript_replacement, usable_hook_transcript,
@@ -29,7 +30,7 @@ use gobby_workflows::{
         driver::{DriverError, PassProject},
         tool_class::ToolClassPolicy,
     },
-    event::{HookEvent, HookEventType, HookResponse},
+    event::{HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -202,6 +203,29 @@ impl<'a> HookPreparationOwner<'a> {
             })
             .await
             .map_err(storage_unavailable)
+    }
+
+    pub(crate) async fn repair_codex_seat(
+        &self,
+        session: &BoundSession,
+        repair: &dyn AutomaticTerminalRepair,
+    ) -> Result<(), DispatchError> {
+        let PassProject::Project(project_id) = self.project else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let id =
+            Uuid::parse_str(&session.row().id).map_err(|_| DispatchError::CallerScopeRefused)?;
+        let row = self
+            .rows
+            .get(id)
+            .await
+            .map_err(storage_unavailable)?
+            .filter(|row| row.machine_id == self.hub_machine && row.project_id == project_id)
+            .ok_or(DispatchError::CallerScopeRefused)?;
+        if row.source == SessionSource::Codex.as_str() && row.session_type == "terminal" {
+            repair.repair(&row).await.map_err(storage_unavailable)?;
+        }
+        Ok(())
     }
 
     async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {

@@ -9,7 +9,16 @@ use gobby_sessions::variables::StepInstanceMutation;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::{ActiveStepRead, DriverError, HookEventType, LifecycleContext, State};
+use crate::engine::receipt_effects::{
+    PENDING_STEP_TRANSITION_NOTICE as PENDING_NOTICE, StepTransitionNotice,
+};
+
+use super::{
+    ActiveStepRead, CheckoutHelpers, DriverError, EnforcementInput, HookEventType,
+    LifecycleContext, PassRunner, State, StepCompletion, truthy,
+};
+
+mod completion;
 
 /// Read the active step from the session owner on the hub.
 pub struct HubActiveStepRead {
@@ -23,6 +32,21 @@ impl HubActiveStepRead {
 }
 
 impl ActiveStepRead for HubActiveStepRead {
+    fn complete<'a>(
+        &'a self,
+        input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
+    ) -> BoxFut<'a, Result<StepCompletion, DriverError>> {
+        Box::pin(completion::apply(&self.pool, input, checkout))
+    }
+
+    fn pending_notices(
+        self: Arc<Self>,
+        session_id: Uuid,
+    ) -> BoxFut<'static, Result<Vec<StepTransitionNotice>, DriverError>> {
+        Box::pin(async move { completion::pending_notices(&self.pool, session_id).await })
+    }
+
     fn read<'a>(
         &'a self,
         session_id: Uuid,
@@ -42,6 +66,45 @@ impl ActiveStepRead for HubActiveStepRead {
                 .map_err(read_error)
         })
     }
+}
+
+pub(super) async fn complete(
+    reader: Option<&dyn ActiveStepRead>,
+    context: &LifecycleContext<'_>,
+    data: &Map<String, Value>,
+    state: &mut State,
+    pass: &mut dyn PassRunner,
+) -> Result<Option<String>, DriverError> {
+    let event = context.event;
+    let Some(reader) = reader.filter(|_| {
+        context.is_spawned_agent
+            && event.event_type == HookEventType::AfterTool
+            && !truthy(event.metadata.get("_mcp_proxy_duplicate_after_tool"))
+    }) else {
+        return Ok(None);
+    };
+    let result = reader
+        .complete(
+            EnforcementInput::new(context, data, &state.vars),
+            pass.checkout(),
+        )
+        .await?;
+    state.absorb(result.changes);
+    Ok(result.notice)
+}
+
+pub(super) fn direct_after_tool(event: &super::HookEvent) -> bool {
+    event.event_type == HookEventType::AfterTool
+        && truthy(event.metadata.get("_mcp_proxy_direct_after_tool"))
+}
+
+pub(super) fn can_deliver_notice(context: &LifecycleContext<'_>) -> bool {
+    context.supports_model_context
+        && matches!(
+            context.event.event_type,
+            HookEventType::BeforeAgent | HookEventType::BeforeTool | HookEventType::AfterTool
+        )
+        && !direct_after_tool(context.event)
 }
 
 pub(in crate::engine) fn read_error(error: TransactionError) -> DriverError {

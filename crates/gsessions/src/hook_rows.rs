@@ -1,7 +1,10 @@
 //! Storage boundary for the hook session manager.
 
+mod preparation_reads;
 mod registration;
 mod transcript;
+
+pub use preparation_reads::CompactSelection;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -288,26 +291,7 @@ impl<'a> HookRows<'a> {
         &self,
         query: HookExternalSession<'_>,
     ) -> Result<Option<Uuid>, DomainError> {
-        let session_type = query.session_type.unwrap_or("terminal");
-        let Some(id) = self.cached_id(query, session_type) else {
-            return Ok(None);
-        };
-        if self.get(id).await?.is_some_and(|row| {
-            row.external_id == query.external_id
-                && row.source == query.source
-                && query
-                    .project_id
-                    .is_none_or(|project| project == row.project_id)
-                && row.session_type == session_type
-                && cacheable(&row)
-        }) {
-            return Ok(Some(id));
-        }
-        self.mappings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|_, (cached, _)| *cached != id);
-        Ok(None)
+        Ok(self.cached_session_row(query).await?.map(|row| row.id))
     }
 
     pub async fn lookup_session_id(

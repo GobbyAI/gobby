@@ -1298,7 +1298,9 @@ def test_pending_marker_expires_from_its_creation_time(session_db: HubDatabase) 
 
 
 @pytest.mark.parametrize("later_input", [None, "draft", "submitted", "gap", "interrupt"])
-@pytest.mark.parametrize(("source", "command"), [("codex", "/compact"), ("droid", "/compress")])
+@pytest.mark.parametrize(
+    ("source", "command"), [("codex", "/compact"), ("claude", "/compact"), ("droid", "/compress")]
+)
 def test_confirmed_compact_accounts_for_submit_before_continuation(
     session_db: HubDatabase,
     composer_ledger: ComposerLedger,
@@ -1307,6 +1309,12 @@ def test_confirmed_compact_accounts_for_submit_before_continuation(
     command: str,
 ) -> None:
     target = "compact-submit-terminal"
+    if source in {"claude", "droid"}:
+        command += (
+            " Gobby saved a structured handoff. Skip the recap. Keep only essential user "
+            "instructions, active holds and unsaved state. If the handoff is unavailable, "
+            "stay paused."
+        )
     composer_ledger.record_spawn(target, "")
     composer_ledger.observe_write(
         target, origin="daemon", kind="text", payload=f"{command}\r", submit=True
@@ -1325,6 +1333,7 @@ def test_confirmed_compact_accounts_for_submit_before_continuation(
     observed: list[str] = []
 
     def schedule(*args: Any, **kwargs: Any) -> bool:
+        assert args[1] == build_handoff_continue_prompt()
         observed.append(composer_ledger.read(target).state)
         return True
 
@@ -1343,8 +1352,14 @@ def test_confirmed_compact_accounts_for_submit_before_continuation(
             pending_session_id=SESSION_ID,
             target_session=SimpleNamespace(id=SESSION_ID, source=source),
         )
+        repeated = consume_and_schedule_handoff_compact_continuation(
+            session_db,
+            pending_session_id=SESSION_ID,
+            target_session=SimpleNamespace(id=SESSION_ID, source=source),
+        )
 
     assert scheduled is True
+    assert repeated is False
     expected = (
         "blocked" if later_input in {"gap", "interrupt"} else "draft" if later_input else "empty"
     )
@@ -1567,7 +1582,9 @@ def test_reload_directive_normalized() -> None:
     """The typed trigger is one paste line and requires pull-only recovery."""
     prompt = build_handoff_continue_prompt()
 
-    assert "get_handoff()" in prompt
+    assert prompt.count("get_handoff()") == 1
+    assert "required during a restart or cutover hold" in prompt
+    assert "keep other held task work paused" in prompt
     assert "set_handoff" in prompt
     assert "cancelled" in prompt
     assert "context pressure" in prompt
