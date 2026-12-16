@@ -76,7 +76,7 @@ pub struct HarnessOptions {
     pub configure: Option<Configure>,
     /// Alternate worker bootstrap for cases that instrument the Python worker.
     pub backend_script: Option<&'static str>,
-    /// Serves `/mcp` through the native gateway mount instead of the compiled default.
+    /// Serves `/mcp` through the Native mount. The alternate fixture uses Proxy.
     pub native_mount: bool,
     /// Adds the fixture stdio server through the MCP add route while the harness starts, which
     /// connects it, instead of seeding a row that the first request connects lazily.
@@ -1552,7 +1552,7 @@ fn run_rust_daemon() -> ! {
     let mount = if std::env::var(MOUNT_VARIABLE).as_deref() == Ok("1") {
         GatewayMount::Native
     } else {
-        GatewayMount::default()
+        GatewayMount::Proxy
     };
     let native_tools: Vec<ToolKey> = std::env::var(NATIVE_TOOLS_VARIABLE)
         .unwrap_or_default()
