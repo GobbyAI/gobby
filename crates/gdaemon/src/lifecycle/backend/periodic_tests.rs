@@ -11,6 +11,8 @@
 
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
+#[path = "periodic_tests/skills_retention.rs"]
+mod skills_retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
