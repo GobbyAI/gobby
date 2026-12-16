@@ -17,6 +17,7 @@ use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
+use crate::closure::ClosureEvaluator;
 use crate::{AssignmentNotifierPort, http};
 
 const PREFIX: &str = "/api/tasks";
@@ -59,6 +60,11 @@ impl TasksFamily {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The evaluator for the family's close and implicit ancestor writes.
+    pub fn closure_evaluator(&self) -> Option<Arc<dyn ClosureEvaluator>> {
+        None
     }
 }
 

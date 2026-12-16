@@ -1,6 +1,7 @@
 //! Dormant closure-policy contract shared by the Tasks and rule families.
 
 use std::fmt;
+use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
 use serde::{Deserialize, Serialize};
@@ -80,3 +81,6 @@ pub trait ClosureEvaluator: Send + Sync {
         rules: &'a [Value],
     ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>>;
 }
+
+/// A closure evaluator supplied by the daemon through the family context.
+pub struct ClosureEvaluatorPort(pub Arc<dyn ClosureEvaluator>);
