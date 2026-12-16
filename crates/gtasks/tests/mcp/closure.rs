@@ -177,6 +177,245 @@ fn record_attestation_requires_a_writer_and_appends_one_correction() -> Result<(
 }
 
 #[test]
+fn closing_session_is_linked_once() -> Result<()> {
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        for _ in 0..2 {
+            let closed = call_close_tool(
+                &registry,
+                "close_task",
+                LINK_CALLER,
+                json!({"task_id": LINK_TASK}),
+            )
+            .await?;
+            assert_eq!(closed["closed"], true, "{closed}");
+        }
+        let links: Vec<String> = client
+            .query(
+                "SELECT session_id::text FROM session_tasks
+                 WHERE task_id = $1::text::uuid AND action = 'closed'",
+                &[&LINK_TASK],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(links, [LINK_CALLER]);
+        Ok(())
+    })
+}
+
+#[test]
+fn close_queues_review_on_the_pre_close_owner_lineage() -> Result<()> {
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        client
+            .execute(
+                "UPDATE tasks SET category = 'manual' WHERE id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?;
+        let response = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "changes_summary": "  Verify the completed setup.  "}),
+        )
+        .await?;
+        assert_eq!(response["closed"], true, "{response}");
+        let pending: Value = client
+            .query_one(
+                "SELECT COALESCE((SELECT variables->'_memory_pending_task_reviews'
+                   FROM session_variables WHERE session_id = $1::text::uuid), '[]'::jsonb)",
+                &[&LINK_OWNER],
+            )
+            .await?
+            .get(0);
+        assert_eq!(pending.as_array().map(Vec::len), Some(1), "{pending}");
+        assert_eq!(pending[0]["task_id"], LINK_TASK);
+        assert_eq!(pending[0]["task_ref"], "#1");
+        assert_eq!(pending[0]["changes_summary"], "Verify the completed setup.");
+        Ok(())
+    })
+}
+
+#[test]
+fn close_cleans_only_the_former_owners_finished_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let variables = json!({
+            "task_claimed": true,
+            "active_task_id": LINK_TASK,
+            "claimed_tasks": {(LINK_TASK): {}, (LINK_OTHER_TASK): {}},
+            "task_edited_files": {(LINK_TASK): ["old.rs"], (LINK_OTHER_TASK): ["keep.rs"]},
+            "task_edited_file_checkouts": {(LINK_TASK): {}, (LINK_OTHER_TASK): {}},
+            "task_edited_file_times": {(LINK_TASK): {}, (LINK_OTHER_TASK): {}},
+            "task_live_edit_starts": {(LINK_TASK): {}, (LINK_OTHER_TASK): {}},
+            "task_edited_checkout_times": {(LINK_TASK): {"history": 1}},
+            "task_edited_checkout_hashes": {(LINK_TASK): {"history": "fixture"}},
+        });
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[&LINK_OWNER, &variables],
+            )
+            .await?;
+        let response = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK}),
+        )
+        .await?;
+        assert_eq!(response["closed"], true, "{response}");
+        let after: Value = client
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&LINK_OWNER],
+            )
+            .await?
+            .get(0);
+        assert_eq!(after["task_claimed"], true);
+        assert_eq!(after["active_task_id"], Value::Null);
+        for key in [
+            "claimed_tasks",
+            "task_edited_files",
+            "task_edited_file_checkouts",
+            "task_edited_file_times",
+            "task_live_edit_starts",
+        ] {
+            assert!(after[key].get(LINK_TASK).is_none(), "{key}: {after}");
+            assert_eq!(after[key][LINK_OTHER_TASK], variables[key][LINK_OTHER_TASK]);
+        }
+        for key in ["task_edited_checkout_times", "task_edited_checkout_hashes"] {
+            assert_eq!(after[key], variables[key]);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn terminal_epic_archives_its_plan_once() -> Result<()> {
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let checkout = CloseCheckout::create()?;
+        checkout.git(&["commit", "--allow-empty", "-m", "Fixture base"])?;
+        let plan = ".gobby/plans/fixture.md";
+        let completed = ".gobby/plans/completed/fixture.md";
+        fs::create_dir_all(checkout.0.join(".gobby/plans"))?;
+        fs::write(checkout.0.join(plan), "# Fixture plan\n")?;
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().expect("fixture path")],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE tasks SET task_type = 'epic' WHERE id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_kind, state, root_task_ref)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'fixture', $2, 'implementation', 'active', '#1')",
+                &[&LINK_PROJECT, &plan],
+            )
+            .await?;
+        for _ in 0..2 {
+            let response = call_close_tool(
+                &registry,
+                "close_task",
+                LINK_CALLER,
+                json!({"task_id": LINK_TASK}),
+            )
+            .await?;
+            assert_eq!(response["closed"], true, "{response}");
+        }
+        let row = client
+            .query_one(
+                "SELECT state, plan_path, archived_at IS NOT NULL FROM plans
+                 WHERE project_id = $1::text::uuid AND plan_id = 'fixture'",
+                &[&LINK_PROJECT],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "archived");
+        assert_eq!(row.get::<_, String>(1), completed);
+        assert!(row.get::<_, bool>(2));
+        assert!(!checkout.0.join(plan).exists());
+        assert_eq!(fs::read_to_string(checkout.0.join(completed))?, "# Fixture plan\n");
+        Ok(())
+    })
+}
+
+#[test]
+fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let preview = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "preview": true}),
+        )
+        .await?;
+        assert_eq!(preview["can_close"], true, "{preview}");
+        let refused = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "expected_closure_revision": "stale-fixture"}),
+        )
+        .await?;
+        assert_eq!(refused["error"], "close_state_changed", "{refused}");
+        let row = client
+            .query_one(
+                "SELECT closed_at IS NULL, claimed_by_session_id::text,
+                        NOT EXISTS (SELECT 1 FROM session_tasks WHERE task_id = tasks.id)
+                 FROM tasks WHERE id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?;
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, String>(1), LINK_OWNER);
+        assert!(row.get::<_, bool>(2));
+        Ok(())
+    })
+}
+
+async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
+    seed_guarded_links(client).await?;
+    seed_link_claim_grant(client).await?;
+    client
+        .execute(
+            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+             WHERE name = 'claim-link-fixture'",
+            &[&json!({"respect_task_protections": false})],
+        )
+        .await?;
+    let token = "task-mcp-close-effects-test";
+    client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture')",
+            &[&token],
+        )
+        .await?;
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-gtasks-mcp-close-effects-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(token, 1));
+    Ok(registry(candidate_fragments(Arc::new(pool)))?)
+}
+
+#[test]
 fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
