@@ -21,7 +21,9 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver};
+use gobby_daemon::lifecycle::worker_exchange::{
+    ExchangeClient, ExchangeDriver, Request as ExchangeRequest,
+};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::mcp::authority::{DaemonOwnedAuthority, EffectAuthority};
 use gobby_daemon::mcp::dispatch::CallContext;
@@ -33,8 +35,10 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_policy;
 use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey};
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::periodic::PeriodicRequest;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
@@ -224,10 +228,19 @@ impl InternalCall for Internal {
     }
 }
 
+#[derive(Default)]
+struct PolicyHolds {
+    periodic_started: Notify,
+    release_periodic: Notify,
+    pass_started: Notify,
+    release_pass: Notify,
+}
+
 #[derive(Clone)]
 struct Worker {
     frames: Arc<Mutex<Vec<Value>>>,
     reply: Value,
+    holds: Arc<Mutex<Option<Arc<PolicyHolds>>>>,
 }
 
 impl WorkerChannel for Worker {
@@ -237,11 +250,31 @@ impl WorkerChannel for Worker {
             .lock()
             .expect("worker frames")
             .push(frame["body"].clone());
+        let holds = self.holds.lock().expect("policy holds").clone();
+        let mut result = self.reply.clone();
+        if let Some(holds) = holds {
+            match frame["body"]["op"].as_str() {
+                Some("periodic.schedule") => {
+                    holds.periodic_started.notify_one();
+                    holds.release_periodic.notified().await;
+                    result = json!({});
+                }
+                Some(POLICY_OP) => {
+                    let arguments = &frame["body"]["params"]["request"]["caller"]["arguments"];
+                    if arguments["input"] == "slow" {
+                        holds.pass_started.notify_one();
+                        holds.release_pass.notified().await;
+                    }
+                    result["arguments"] = arguments.clone();
+                }
+                _ => {}
+            }
+        }
         Ok(json!({
             "protocol_version": 1,
             "generation": frame["generation"],
             "operation_id": frame["operation_id"],
-            "result": self.reply,
+            "result": result,
         })
         .to_string()
         .into_bytes())
@@ -302,6 +335,7 @@ impl Fixture {
         let worker = Worker {
             frames: Arc::default(),
             reply,
+            holds: Arc::default(),
         };
         let (driver, client) = exchange(worker.clone(), 7);
         let (publish, current) = watch::channel(Some(client));
@@ -410,8 +444,18 @@ impl Fixture {
         params: Value,
         credential: impl FnOnce(Probe) -> Probe,
     ) -> Value {
+        self.rpc_with_id(json!(2), method, params, credential).await
+    }
+
+    async fn rpc_with_id(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        credential: impl FnOnce(Probe) -> Probe,
+    ) -> Value {
         let probe = credential(Probe::post(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": method, "params": params,
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         })));
         let answered = send(&self.door, &probe).await;
         assert_eq!(answered.status, 200, "{answered:?}");
@@ -421,7 +465,7 @@ impl Fixture {
             .find_map(|line| line.strip_prefix("data: "))
             .expect("SSE data");
         let decoded: Value = serde_json::from_str(data).expect("JSON-RPC response");
-        assert_eq!(decoded["id"], 2);
+        assert_eq!(decoded["id"], id);
         assert!(decoded["result"].is_object(), "{decoded}");
         decoded["result"].clone()
     }
@@ -461,6 +505,86 @@ fn allow() -> Value {
 
 fn lease() -> (String, String) {
     (CALLER_SESSION.into(), format!("{SERVER}:{TOOL}"))
+}
+
+#[tokio::test]
+async fn independent_policy_passes_finish_while_a_pass_and_periodic_exchange_are_held() {
+    let door = Door {
+        database_url: std::env::var("DATABASE_URL").expect("isolated policy test database"),
+        ..Door::default()
+    };
+    let fixture = Arc::new(Fixture::with(GatewayMount::Native, allow(), door).await);
+    let holds = Arc::new(PolicyHolds::default());
+    *fixture.worker.holds.lock().expect("policy holds") = Some(Arc::clone(&holds));
+    let periodic = fixture
+        .publish
+        .borrow()
+        .as_ref()
+        .expect("current exchange")
+        .try_request(ExchangeRequest::Periodic(PeriodicRequest::Schedule {
+            generation: 7,
+            bound_natives: Vec::new(),
+        }))
+        .expect("queued periodic exchange");
+
+    let budget = Duration::from_secs(3);
+    tokio::time::timeout(budget, holds.periodic_started.notified())
+        .await
+        .expect("periodic exchange started");
+    let slow_fixture = Arc::clone(&fixture);
+    let slow = tokio::spawn(async move { policy_echo(&slow_fixture, "slow").await });
+    let fast_fixture = Arc::clone(&fixture);
+    let mut fast = tokio::spawn(async move {
+        let mut calls = JoinSet::new();
+        for index in 0..8 {
+            let fixture = Arc::clone(&fast_fixture);
+            calls.spawn(async move {
+                let input = format!("fast-{index}");
+                policy_echo(&fixture, &input).await
+            });
+        }
+        while let Some(call) = calls.join_next().await {
+            call.expect("independent policy call");
+        }
+    });
+
+    let observed = tokio::time::timeout(budget, async {
+        holds.pass_started.notified().await;
+        (&mut fast).await
+    })
+    .await;
+    holds.release_pass.notify_one();
+    holds.release_periodic.notify_one();
+    periodic.await.expect("periodic exchange completed");
+    slow.await.expect("slow policy call completed");
+    if observed.is_err() {
+        fast.await.expect("independent policy calls drained");
+    }
+    assert!(
+        matches!(observed, Ok(Ok(()))),
+        "independent calls must finish while the slow policy pass and periodic exchange are held: {observed:?}"
+    );
+}
+
+async fn policy_echo(fixture: &Fixture, input: &str) {
+    let result = fixture
+        .rpc_with_id(
+            json!(input),
+            "tools/call",
+            json!({
+                "name": "call_tool", "arguments": {
+                    "server_name": SERVER, "tool_name": TOOL, "session_id": CALLER_REF,
+                    "arguments": {"input": input},
+                },
+            }),
+            |probe| probe,
+        )
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let echo: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("echo text"))
+            .expect("echo object");
+    assert_eq!(echo, json!({"echo": input}));
 }
 
 #[tokio::test]
