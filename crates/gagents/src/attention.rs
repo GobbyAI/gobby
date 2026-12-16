@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -265,6 +266,15 @@ struct StoreInner {
 }
 
 impl AttentionStore {
+    /// Build attention storage for a runtime that supplies a frame publisher.
+    pub fn with_frame_publisher(
+        pool: Pool,
+        clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
+        _publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        Self::new(pool, clock, |_| Box::pin(async {}))
+    }
+
     /// `publish` receives complete agent-event frames in cursor order.
     pub fn new(
         pool: Pool,
