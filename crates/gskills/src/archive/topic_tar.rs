@@ -13,6 +13,12 @@ const MAX_EXPANDED: u64 = 40 * 1024 * 1024;
 const MIN_RATIO_BYTES: u64 = 1024 * 1024;
 const MAX_RATIO: u64 = 100;
 const MAX_SKILL_DOCUMENT: u64 = 256 * 1024;
+// A member's parent prefixes are each kept as a separate string, so path bytes grow with
+// length times depth. Capping the normalized path at 1,024 bytes and 32 components holds
+// all retained path text to at most MAX_MEMBERS * 32 * 1,024 bytes (16 MiB), whatever
+// names a GNU or PAX extended header supplies, well above real repository layouts.
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_PATH_COMPONENTS: usize = 32;
 
 struct InvalidArchive(&'static str);
 
@@ -152,6 +158,7 @@ fn safe_path(path: &str) -> Result<Vec<&str>, InvalidArchive> {
         return Err(InvalidArchive("unsafe archive path"));
     }
     let mut parts = Vec::new();
+    let mut normalized = 0;
     for part in path.split('/') {
         match part {
             "" | "." => {}
@@ -159,7 +166,14 @@ fn safe_path(path: &str) -> Result<Vec<&str>, InvalidArchive> {
             part if cfg!(windows) && part.contains(['\\', ':']) => {
                 return Err(InvalidArchive("unsafe archive path"));
             }
-            part => parts.push(part),
+            part => {
+                // Joined length, counting a separator before every component but the first.
+                normalized += part.len() + usize::from(!parts.is_empty());
+                if parts.len() == MAX_PATH_COMPONENTS || normalized > MAX_PATH_BYTES {
+                    return Err(InvalidArchive("archive path cap exceeded"));
+                }
+                parts.push(part);
+            }
         }
     }
     Ok(parts)

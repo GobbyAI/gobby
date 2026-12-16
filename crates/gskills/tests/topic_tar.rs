@@ -144,3 +144,23 @@ fn topic_tar_counts_unselected_files_for_expansion_ratio() -> anyhow::Result<()>
     assert_validation(&compress(tar)?, "archive expansion ratio exceeded");
     Ok(())
 }
+
+#[test]
+fn topic_tar_rejects_gnu_extended_names_past_path_caps() -> anyhow::Result<()> {
+    let deep = format!("repo-snapshot/{}marker", "d/".repeat(32));
+    let long = format!("repo-snapshot/{}", "x".repeat(1024));
+    for name in [deep, long] {
+        let mut tar = Vec::new();
+        member(&mut tar, "", SKILL_PATH, b'0', SKILL);
+        member(
+            &mut tar,
+            "",
+            "././@LongLink",
+            b'L',
+            format!("{name}\0").as_bytes(),
+        );
+        member(&mut tar, "", "repo-snapshot/placeholder", b'0', b"");
+        assert_validation(&compress(tar)?, "archive path cap exceeded");
+    }
+    Ok(())
+}
