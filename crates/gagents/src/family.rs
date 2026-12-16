@@ -3,7 +3,7 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_queries,
+    checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
@@ -46,7 +46,20 @@ const CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    sync_claim("/api/source-control/worktrees/{}/sync"),
+    sync_claim("/api/source-control/clones/{}/sync"),
 ];
+
+const fn sync_claim(path: &'static str) -> RouteClaim {
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Template(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
 
 const fn read_claim(path: &'static str) -> RouteClaim {
     RouteClaim {
@@ -277,6 +290,12 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
                 json!({"detail":error.detail().cloned().unwrap_or_else(|| json!(error.message()))}),
             ),
         };
+    }
+    if parts.method == Method::POST
+        && let Some((status, body)) =
+            checkout_sync::http(ctx, caller, path, parts.uri.query()).await
+    {
+        return response(status, body);
     }
     let (kind, id) = if let Some(id) = path.strip_prefix("/api/source-control/worktrees/") {
         (CheckoutKind::Worktree, id)
