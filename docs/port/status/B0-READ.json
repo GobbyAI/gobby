@@ -96,5 +96,17 @@
       "status": "done",
       "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
     }
+  ],
+  "must_settle": [
+    {
+      "item": "B0-WRITE claim overlap",
+      "settled_by": "the B0 cut",
+      "detail": "TasksFamily::claims (crates/gtasks/src/family.rs:139-144) claims the task write routes as well as the four owned GETs, so setting the family's default_backend to native also moves the writes. The cut must settle the B0-WRITE overlap before it flips the activation profile (tests/contracts/fixtures/b0_read/activation.json)."
+    },
+    {
+      "item": "Native-mount unavailable-backend answer",
+      "settled_by": "GW-2, before any native gateway mount goes live",
+      "detail": "With Python down on the native gateway mount, a tool on a Proxy entry answers 200 with a BACKEND_UNAVAILABLE tool error (crates/gdaemon/src/mcp/proxy_backend.rs:295 error_answer), while the same tool on a Compare entry answers the front door's typed 503 (crates/gdaemon/src/mcp/rest.rs:543 resolve_context, its unavailable arm at :569-571). The compiled default mount, Proxy, answers 503, and the B0 activation proof compares Compare against that mount."
+    }
   ]
 }

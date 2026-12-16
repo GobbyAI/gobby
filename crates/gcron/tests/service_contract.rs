@@ -537,3 +537,113 @@ async fn check_mcp_output() -> Result<()> {
     assert_eq!(oversized.class(), DomainErrorClass::Validation);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
+    use gobby_cron::output_files::OutputFiles;
+
+    let Some(mut db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = http::Case::http("run_get_existing")?;
+    case.seed(&db).await?;
+    let run: Uuid = case.fixture["response"]["body"]["run"]["id"]
+        .as_str()
+        .context("recorded run ID")?
+        .parse()?;
+    let home = http::trusted_files_home()?;
+    let files = OutputFiles::hold(home.path())?;
+    const DEFAULT_BYTES: usize = 65_536;
+    const MAX_BYTES: usize = 1_048_576;
+    let source = [0, 0xff, b'\n', 0xfe].repeat(MAX_BYTES / 4 + 1);
+    let capture = files.capture(run, source.as_slice())?;
+
+    // Apply migration 507's nullable columns only in this per-test database.
+    db.client
+        .batch_execute(
+            "ALTER TABLE cron_runs
+                ADD COLUMN IF NOT EXISTS output_bytes_seen BIGINT,
+                ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN,
+                ADD COLUMN IF NOT EXISTS output_raw_ref TEXT",
+        )
+        .await?;
+    let bytes_seen = i64::try_from(capture.facts.bytes_seen)?;
+    assert_eq!(
+        db.client
+            .execute(
+                "UPDATE cron_runs SET output_bytes_seen = $2, output_truncated = $3,
+                    output_raw_ref = $4 WHERE id = $1",
+                &[
+                    &run,
+                    &bytes_seen,
+                    &capture.facts.truncated,
+                    &capture.facts.reference
+                ],
+            )
+            .await?,
+        1
+    );
+
+    let runtime = || mcp::Runtime {
+        files: Some(&files),
+        ..mcp::Runtime::default()
+    };
+    for (arguments, start, end) in [
+        (json!({"run_id": run}), 0, DEFAULT_BYTES),
+        (json!({"run_id": run, "length": MAX_BYTES}), 0, MAX_BYTES),
+        (
+            json!({"run_id": run, "offset": MAX_BYTES, "length": 8}),
+            MAX_BYTES,
+            source.len(),
+        ),
+    ] {
+        let reply = mcp::call_with_runtime(
+            &mut db.client,
+            case.project,
+            &Caller::BreakGlass,
+            "get_cron_run_output",
+            &arguments,
+            runtime(),
+        )
+        .await
+        .context("native tool reads committed capture")?;
+        assert_eq!(
+            reply,
+            json!({
+                "run_id": run,
+                "offset": start,
+                "data_base64": STANDARD.encode(&source[start..end]),
+                "bytes_returned": end - start,
+                "total_bytes": source.len(),
+                "next_offset": (end < source.len()).then_some(end),
+            })
+        );
+    }
+
+    for (project, arguments, expected) in [
+        (
+            case.project,
+            json!({"run_id": run, "length": MAX_BYTES + 1}),
+            DomainErrorClass::Validation,
+        ),
+        (
+            db.other_project,
+            json!({"run_id": run}),
+            DomainErrorClass::Missing,
+        ),
+    ] {
+        let error = mcp::call_with_runtime(
+            &mut db.client,
+            project,
+            &Caller::BreakGlass,
+            "get_cron_run_output",
+            &arguments,
+            runtime(),
+        )
+        .await
+        .expect_err("invalid range or foreign project must refuse");
+        assert_eq!(error.class(), expected);
+    }
+    Ok(())
+}
