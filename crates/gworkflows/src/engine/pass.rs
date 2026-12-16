@@ -370,6 +370,7 @@ impl PassDriver {
             context: Vec::new(),
             proxy_hooks: Vec::new(),
             tool_scope: None,
+            inline_blocks: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -404,6 +405,8 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
     pub(super) tool_scope: Option<ToolScope>,
+    /// Block reasons from inline `mcp_call` outcomes, made gates by the rule loop.
+    pub(super) inline_blocks: Vec<String>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -463,6 +466,20 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                 }
             } else {
                 applied |= self.apply(rule, effect).await?;
+                // evaluation.py:568-576: an inline outcome may block; later effects still apply.
+                for reason in std::mem::take(&mut self.inline_blocks) {
+                    gates.push(BlockGate {
+                        rule_name: rule.name.clone(),
+                        reason,
+                        condition: combined_condition(
+                            rule.body.when.as_deref(),
+                            effect.effect.when.as_deref(),
+                        ),
+                        acknowledge_variable: None,
+                        delivery: Delivery::Eager,
+                        recovery_when: None,
+                    });
+                }
             }
         }
         if let Some(effect) = deferred {
@@ -606,6 +623,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             session_queries: self.session_queries.as_deref_mut(),
             task_queries: self.task_queries.as_deref_mut(),
         }
+    }
+
+    /// The host's inline MCP port. Only a full pass applies non-block effects, so the
+    /// block-only replay never reaches it.
+    pub(super) fn inline_port(&self) -> Option<&'i dyn InlineMcp> {
+        self.input.host.inline_mcp()
     }
 
     /// Render a rule template; text without template syntax is returned as is. A render

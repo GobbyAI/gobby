@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::definitions::{
     DefinitionsUnavailable, Delivery, RuleDefinitionBody, RuleTriggerEvent, StoredRule,
@@ -44,6 +45,7 @@ struct ScriptedMcp {
     calls: Mutex<Vec<InlineMcpCall>>,
     late: Mutex<Vec<LateMcpResult>>,
     takes: AtomicUsize,
+    ticks: AtomicUsize,
 }
 
 impl ScriptedMcp {
@@ -81,9 +83,12 @@ impl InlineMcp for ScriptedMcp {
 
 struct Host(Option<Arc<ScriptedMcp>>);
 
+/// A template helper whose every evaluation the port's `ticks` counts.
+const TICK: &str = "fixture_tick";
+
 impl HelperHost for Host {
-    fn has_function(&self, _name: &str) -> bool {
-        false
+    fn has_function(&self, name: &str) -> bool {
+        name == TICK
     }
 
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
@@ -94,8 +99,15 @@ impl HelperHost for Host {
         self.0.as_deref().map(|port| port as &dyn InlineMcp)
     }
 
-    fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
-        Box::pin(async { Err(HelperError::Exception) })
+    fn call<'a>(&'a self, _: HelperContext<'a>, name: &'a str, _: Args) -> HelperFuture<'a> {
+        let result = match (name, &self.0) {
+            (TICK, Some(port)) => {
+                port.ticks.fetch_add(1, Ordering::SeqCst);
+                ConditionValue::from_json(&json!("tick")).map_err(|_| HelperError::Exception)
+            }
+            _ => Err(HelperError::Exception),
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -403,6 +415,37 @@ async fn calls_defer_without_a_port_or_inline_eligibility() {
     assert!(
         bound.response.context_parts.is_empty(),
         "a null result injects nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_declined_background_call_renders_its_arguments_once() {
+    // The host lends a port but does not cache this call, so it defers.
+    let port = Arc::new(ScriptedMcp::default());
+    let rows = vec![rule(
+        1,
+        "fixture-defer",
+        json!([call(
+            "later",
+            json!({
+                "arguments": {"query": "{{ fixture_tick() }}"},
+                "inject_result": true,
+                "background": true,
+            })
+        )]),
+    )];
+
+    let outcome = run(rows, Some(port.clone())).await;
+
+    assert_eq!(port.ticks.load(Ordering::SeqCst), 1);
+    assert!(port.dispatched().is_empty());
+    assert_eq!(
+        outcome.response.metadata.get("mcp_calls"),
+        Some(&json!([{
+            "server": SERVER, "tool": "later", "arguments": {"query": "tick"},
+            "background": true, "inject_result": true,
+            "block_on_failure": false, "block_on_success": false,
+        }]))
     );
 }
 
