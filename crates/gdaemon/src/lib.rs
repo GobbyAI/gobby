@@ -27,6 +27,7 @@ pub mod hook_handoff_delivery;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;
 pub mod hook_preparation_reads;
+pub mod hook_receipt_ack;
 mod hook_receipt_settlement;
 pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
