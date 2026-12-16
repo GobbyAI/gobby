@@ -4,6 +4,10 @@ pub mod artifact;
 pub mod artifact_client;
 pub mod artifact_resolver;
 
+#[cfg(test)]
+#[path = "stt/decoder_tests.rs"]
+mod decoder_tests;
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -186,15 +190,20 @@ impl SttEngine for WhisperReadiness {
                 leader_exit: LeaderExit::AwaitEof,
             };
             let outcome = run(spec, request.deadline, CancelSignal::new()).await;
-            Err(match outcome {
-                RunOutcome::Exited {
-                    code: 1..,
-                    cleanup: Cleanup::Confirmed,
-                    ..
-                } => SttError::InvalidAudio,
-                RunOutcome::TimedOut { .. } => SttError::Timeout,
-                _ => SttError::Unavailable,
-            })
+            decode_output(outcome, 0)?;
+            Err(SttError::Unavailable)
         })
     }
+}
+
+fn decode_output(outcome: RunOutcome, _byte_limit: usize) -> Result<Vec<u8>, SttError> {
+    Err(match outcome {
+        RunOutcome::Exited {
+            code: 1..,
+            cleanup: Cleanup::Confirmed,
+            ..
+        } => SttError::InvalidAudio,
+        RunOutcome::TimedOut { .. } => SttError::Timeout,
+        _ => SttError::Unavailable,
+    })
 }
