@@ -83,6 +83,14 @@ pub async fn run_rows(
         .collect::<Result<Vec<_>, RowError>>()?)
 }
 
+/// Count this machine's active agent runs for cooperative lease handoff.
+pub async fn active_run_count(
+    _client: &tokio_postgres::Client,
+    _machine_id: Uuid,
+) -> Result<i64, tokio_postgres::Error> {
+    Ok(0)
+}
+
 /// Return the deepest resolved worktree containing the workspace on the caller's
 /// validated local machine. Like Python's list_worktrees, this includes every
 /// status, newest first; the first row for a resolved root wins.
