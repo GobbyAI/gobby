@@ -6,6 +6,7 @@ pub mod cwd_marker_checkout;
 mod initialize;
 #[cfg(unix)]
 mod metadata_lock;
+pub mod purge;
 mod read;
 mod repository;
 mod update;
@@ -400,6 +401,13 @@ async fn require_owned(
 /// Python raises on a machine id that is not a UUID, so it is an internal error here too.
 fn machine_uuid(id: &str) -> Result<Uuid, Refused> {
     Uuid::parse_str(id).map_err(|_| Refused::Internal("the machine id is not a UUID".into()))
+}
+
+fn protected_project_name(name: &str) -> bool {
+    matches!(
+        name,
+        "_orphaned" | "_migrated" | "_personal" | "_global" | "gobby"
+    )
 }
 
 fn machine_refused(code: &str) -> Box<Response<Body>> {

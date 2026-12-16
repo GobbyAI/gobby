@@ -279,26 +279,14 @@ async fn apply_ordered(
 pub(super) async fn soft_delete(pool: &Pool, id: Uuid) -> Result<(), ResponseError> {
     pool.transaction(None, async |tx| {
         let name = lock_project(tx, id).await?;
-        if matches!(
-            name.as_str(),
-            "_orphaned" | "_migrated" | "_personal" | "_global" | "gobby"
-        ) {
+        if super::protected_project_name(&name) {
             return Err(Refused::detail(
                 StatusCode::FORBIDDEN,
                 &format!("Cannot delete protected project '{name}'"),
             )
             .into());
         }
-        tx.execute(
-            "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
-            &[&id],
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM project_checkouts WHERE project_id = $1",
-            &[&id],
-        )
-        .await?;
+        super::repository::archive_project(tx, id).await?;
         Ok(())
     })
     .await
