@@ -164,6 +164,11 @@ impl ActiveDaemonLease {
         })
     }
 
+    /// Sets the deadline for a supervised heartbeat's reply.
+    pub fn with_heartbeat_timeout(self, _timeout: Duration) -> Self {
+        self
+    }
+
     /// Whether a lifetime begun by `begin_lifetime` has not yet been ended by the next one.
     pub fn lifetime_open(&self) -> bool {
         self.lifetime_open

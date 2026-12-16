@@ -226,6 +226,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         daemon_port: 0,
         websocket_port: 0,
         ui_port: 0,
+        lease_heartbeat_timeout: std::time::Duration::from_secs(5),
         front_door: FrontDoorBootstrap {
             routes: routes.clone(),
             ..FrontDoorBootstrap::default()

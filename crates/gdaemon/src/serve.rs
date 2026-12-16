@@ -821,6 +821,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
             daemon_port: DEFAULT_DAEMON_PORT,
             websocket_port: DEFAULT_WEBSOCKET_PORT,
             ui_port: gobby_core::bootstrap::DEFAULT_UI_PORT,
+            lease_heartbeat_timeout: std::time::Duration::from_secs(5),
             front_door: FrontDoorBootstrap::default(),
         });
     if !bootstrap.front_door.enabled {

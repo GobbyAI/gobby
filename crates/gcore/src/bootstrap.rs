@@ -57,6 +57,7 @@ pub struct HubDatabaseBootstrap {
     pub daemon_port: u16,
     pub websocket_port: u16,
     pub ui_port: u16,
+    pub lease_heartbeat_timeout: std::time::Duration,
     pub front_door: FrontDoorBootstrap,
 }
 
@@ -264,6 +265,7 @@ pub fn parse_hub_database_bootstrap(
         daemon_port,
         websocket_port: port_field(&yaml, "websocket_port", DEFAULT_WEBSOCKET_PORT),
         ui_port: port_field(&yaml, "ui_port", DEFAULT_UI_PORT),
+        lease_heartbeat_timeout: std::time::Duration::from_secs(5),
         front_door,
     }))
 }
