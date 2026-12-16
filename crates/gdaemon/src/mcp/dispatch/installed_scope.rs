@@ -620,6 +620,77 @@ async fn admitted_installed_scope_resolution_brackets_the_effective_definition_r
     );
 }
 
+struct FixtureEffectPolicy;
+
+impl super::PreDispatch for FixtureEffectPolicy {
+    fn deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _context: &'a super::CallContext,
+        _call: &'a CanonicalCall,
+    ) -> gobby_core::route_family::BoxFut<'a, Result<super::PolicyOutcome, PolicyError>> {
+        Box::pin(async { Ok(super::PolicyOutcome::Allow) })
+    }
+}
+
+async fn bind_fixture_effect(
+    pool: &Pool,
+    policy: &dyn super::PreDispatch,
+    session: AdmittedScopeSession,
+    machine_id: Uuid,
+    call: &CanonicalCall,
+) -> anyhow::Result<Result<Option<crate::mcp::in_process::BoundDispatch>, PolicyError>> {
+    use axum::http::{HeaderMap, HeaderValue, Request};
+    use gobby_core::admission::{Admission, AgentClaims, Caller};
+
+    use crate::front_door::internal_call::VerifiedCredential;
+    use crate::mcp::authority::{AuthorizedScope, EffectAuthority};
+    use crate::mcp::in_process::bind_native_dispatch;
+
+    let session_id = session.session_id.to_string();
+    let project_id = session.project_id.to_string();
+    let mut parts = Request::new(()).into_parts().0;
+    // This fixture supplies the verified extension without using a real credential.
+    parts
+        .extensions
+        .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: session_id.clone(),
+            project_id: project_id.clone(),
+            machine_id: machine_id.to_string(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: 0,
+        })));
+    parts.extensions.insert(VerifiedCredential::Bearer {
+        authorization: HeaderValue::from_static("Bearer fixture"),
+        bound: HeaderMap::new(),
+    });
+    let authority = EffectAuthority::from_verified(&parts, pool)
+        .await
+        .map_err(|error| anyhow::anyhow!("fixture admission must resolve: {error:?}"))?;
+    let context = super::CallContext::new(&session_id, Some(project_id.clone()))
+        .with_authority(authority.clone());
+    context
+        .authorized_scope
+        .set(AuthorizedScope::new(
+            authority,
+            Some(session_id),
+            Some(project_id.clone()),
+            Some(project_id),
+        ))
+        .expect("the fixture sets the authorized scope once");
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("the fixture sets the admission deadline once");
+    Ok(bind_native_dispatch(&parts, &context, call, Some(policy)).await)
+}
+
 #[tokio::test]
 async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Result<()> {
     use std::time::Duration;
@@ -820,10 +891,10 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
         arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
     };
     assert_eq!(
-        evaluate_installed_scope_from_hub(&driver, pool, session, call.clone()).await,
+        evaluate_installed_scope_from_hub(&driver, Arc::clone(&pool), session, call.clone()).await,
         Ok(Some(AdmittedScopeDecision {
             session,
-            call,
+            call: call.clone(),
             decision: ScopeDecision {
                 scope: ToolScope::Restrict,
                 rule_id: PROJECT_RULE,
@@ -832,5 +903,45 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
         })),
         "the admitted project's installed rule must produce the composed decision"
     );
+
+    use crate::mcp::in_process::dispatch_tool_scope;
+
+    let policy = FixtureEffectPolicy;
+    let bound = bind_fixture_effect(&pool, &policy, session, MACHINE, &call)
+        .await?
+        .unwrap_or_else(|error| panic!("the verified fixture must bind: {error:?}"))
+        .expect("the gateway issues a lease for the admitted fixture");
+    assert_eq!(
+        dispatch_tool_scope(
+            bound.authority(),
+            &CHILD.to_string(),
+            &PROJECT.to_string(),
+            &call
+        ),
+        Some(ToolScope::Restrict),
+        "the planted installed rule must restrict the verified canonical effect"
+    );
+
+    let no_match = CanonicalCall {
+        tool: "fixture-no-match".into(),
+        ..call.clone()
+    };
+    let unrestricted = bind_fixture_effect(&pool, &policy, session, MACHINE, &no_match)
+        .await?
+        .unwrap_or_else(|error| panic!("a valid no-match must bind: {error:?}"))
+        .expect("a no-match may carry normal invocation identity");
+    assert_eq!(
+        dispatch_tool_scope(
+            unrestricted.authority(),
+            &CHILD.to_string(),
+            &PROJECT.to_string(),
+            &no_match
+        ),
+        None
+    );
+    assert!(matches!(
+        bind_fixture_effect(&pool, &policy, session, OTHER_PROJECT, &call).await?,
+        Err(PolicyError::Refused | PolicyError::Unavailable)
+    ));
     Ok(())
 }
