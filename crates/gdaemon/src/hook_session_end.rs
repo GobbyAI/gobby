@@ -14,7 +14,8 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
 use gobby_sessions::{
-    end_status::{EndDisposition, EndStatusOutcome},
+    end_status::{EndDisposition, EndStatusOutcome, end_session_status_in},
+    hook_rows::HookMutationScope,
     mutate::StatusSink,
     processor::Processor,
     variables::StepInstanceMutation,
@@ -95,22 +96,42 @@ pub trait ScopedSessionEndStatus: Send + Sync {
 }
 
 /// Dormant Daemon binding for the Sessions end-status owner.
-pub struct OwnerScopedSessionEndStatus;
+pub struct OwnerScopedSessionEndStatus<'a> {
+    pool: &'a Pool,
+    sink: StatusSink,
+}
 
-impl OwnerScopedSessionEndStatus {
-    pub fn new(_pool: &Pool, _sink: StatusSink) -> Self {
-        Self
+impl<'a> OwnerScopedSessionEndStatus<'a> {
+    pub fn new(pool: &'a Pool, sink: StatusSink) -> Self {
+        Self { pool, sink }
     }
 }
 
-impl ScopedSessionEndStatus for OwnerScopedSessionEndStatus {
+impl ScopedSessionEndStatus for OwnerScopedSessionEndStatus<'_> {
     fn write(
         &self,
-        _scope: SessionEndScope,
-        _session_id: Uuid,
-        _disposition: EndDisposition,
+        scope: SessionEndScope,
+        session_id: Uuid,
+        disposition: EndDisposition,
     ) -> BoxFut<'_, anyhow::Result<EndStatusOutcome>> {
-        Box::pin(async { Ok(EndStatusOutcome::NotFoundInScope) })
+        let scope = HookMutationScope {
+            machine_id: scope.machine_id,
+            project_id: scope.project_id,
+        };
+        Box::pin(async move {
+            self.pool
+                .fenced_transaction(None, async |tx| {
+                    Ok(end_session_status_in(
+                        tx,
+                        session_id,
+                        scope,
+                        disposition,
+                        std::sync::Arc::clone(&self.sink),
+                    )
+                    .await?)
+                })
+                .await
+        })
     }
 }
 
