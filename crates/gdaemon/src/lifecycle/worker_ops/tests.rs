@@ -682,3 +682,105 @@ async fn an_unanswered_unadmitted_frame_retires_nothing_before_60_s() {
     );
     assert_eq!(written.elapsed(), Duration::from_secs(60));
 }
+
+const READ_ONLY_OP: &str = "probe.read_only";
+
+impl WorkerOpClient<FakeWorker> {
+    // Before the read-only class exists, exercise the current admitted behavior.
+    async fn invoke_read_only(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.invoke(op, params, deadline).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_only_deadline_keeps_the_link_until_the_reply() {
+    let mut rig = rig([Answer::Held(json!("late")), Answer::Reply(json!("next"))]);
+    let reply = rig
+        .ops
+        .invoke_read_only(READ_ONLY_OP, json!({"query": 1}), Instant::now() + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    let first = (READ_ONLY_OP.to_owned(), json!({"query": 1}));
+    assert_eq!(rig.worker.frames(), vec![first.clone()]);
+    assert_eq!(
+        rig.retires.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    let next = spawn_invoke(&rig.ops, PROBE_OP, FAR);
+    settle().await;
+    assert!(!next.is_finished());
+    assert_eq!(
+        rig.worker.frames(),
+        vec![first],
+        "reply still owns the link"
+    );
+
+    rig.worker.release();
+    assert_eq!(next.await.unwrap(), Ok(json!("next")));
+    assert_eq!(rig.worker.ops(), vec![READ_ONLY_OP, PROBE_OP]);
+    assert_eq!(
+        rig.retires.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_only_stall_retires_the_generation_at_60_s() {
+    let mut rig = rig([Answer::Wedged]);
+    let dispatch = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_read_only(READ_ONLY_OP, json!({}), dispatch + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(rig.worker.ops(), vec![READ_ONLY_OP]);
+    tokio::time::sleep_until(dispatch + Duration::from_secs(59)).await;
+    settle().await;
+    assert_eq!(
+        rig.retires.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    let retire = tokio::time::timeout_at(dispatch + Duration::from_secs(61), rig.retires.recv())
+        .await
+        .expect("the exchange retires the wedged generation");
+    assert_eq!(
+        retire,
+        Some(Retire {
+            generation: GENERATION
+        })
+    );
+    assert_eq!(dispatch.elapsed(), Duration::from_secs(60));
+    assert_eq!(
+        rig.retires.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_only_nonmember_is_refused_without_writing_a_frame() {
+    let mut rig = rig([Answer::Reply(json!("member"))]);
+    let refused = rig
+        .ops
+        .invoke_read_only(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(refused, Err(OpError::Inadmissible));
+    assert!(rig.worker.frames().is_empty());
+
+    let member = rig
+        .ops
+        .invoke_read_only(READ_ONLY_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(member, Ok(json!("member")));
+    assert_eq!(rig.worker.ops(), vec![READ_ONLY_OP]);
+    assert_eq!(
+        rig.retires.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
