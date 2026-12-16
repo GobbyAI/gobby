@@ -60,8 +60,21 @@ impl Target {
     /// and `.` are accepted, so the path cannot climb out of `held` by its spelling, and every
     /// later open refuses a link on the way.
     pub fn below(held: &OwnedFd, relative: &Path) -> Result<Self, PathError> {
-        let _ = (held, relative);
-        Err(PathError::Unopened(Errno::NOSYS))
+        let mut named = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => named.push(name),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(PathError::Outside);
+                }
+            }
+        }
+        let root = fcntl_dupfd_cloexec(held, 0).map_err(PathError::Unopened)?;
+        Ok(Self {
+            root,
+            relative: named,
+        })
     }
 
     /// Another handle on the held root.
@@ -101,8 +114,16 @@ impl Target {
     /// Opens the regular file the path names, by the descriptor alone. A special file is refused as
     /// `Unopened(Errno::INVAL)` without waiting on it.
     pub fn open_file(self) -> Result<File, PathError> {
-        let _ = self;
-        Err(PathError::Unopened(Errno::NOSYS))
+        let (parent, name) = self.parent()?;
+        let entry = FileEntry {
+            parent,
+            name,
+            size: 0,
+        };
+        entry.open().map_err(|error| match error {
+            PathError::Unopened(Errno::NOENT | Errno::NOTDIR) => PathError::Missing,
+            error => error,
+        })
     }
 }
 
