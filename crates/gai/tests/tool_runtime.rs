@@ -206,3 +206,197 @@ fn gcode_timeout_matches_python() {
         "tool process {pid} survived timeout"
     );
 }
+
+mod endpoint {
+    use std::collections::VecDeque;
+    use std::future;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use gobby_ai::llm::endpoint_chat::run_endpoint_tool_loop;
+    use gobby_core::ai::generation::{
+        ChatMessage, StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+    };
+    use gobby_core::ai_types::AiError;
+    use serde_json::{Value, json};
+
+    struct Lookup;
+
+    impl ToolExecutor for Lookup {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            vec![ToolSchema {
+                name: "lookup".into(),
+                description: "Search the synthetic catalog".into(),
+                parameters: json!({"type": "object"}),
+            }]
+        }
+
+        fn execute(&self, call: &ToolCall) -> Result<String, ToolError> {
+            let term = call.arguments["term"]
+                .as_str()
+                .ok_or_else(|| ToolError::new("missing lookup term"))?;
+            Ok(format!("catalog result for {term}"))
+        }
+    }
+
+    fn tool_call(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": r#"{"term":"fixture"}"#}
+        })
+    }
+
+    fn completion(message: Value, finish_reason: &str) -> Value {
+        json!({
+            "model": "fixture-model",
+            "choices": [{"message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+        })
+    }
+
+    #[tokio::test]
+    async fn endpoint_tool_loop_matches_python() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let responses = Mutex::new(VecDeque::from([
+            completion(
+                json!({"role": "assistant", "content": null, "tool_calls": [tool_call("lookup-1")]}),
+                "tool_calls",
+            ),
+            completion(
+                json!({"role": "assistant", "content": "Fixture answer"}),
+                "stop",
+            ),
+        ]));
+        let send = move |body: Value| {
+            captured.lock().unwrap().push(body);
+            future::ready(Ok(responses.lock().unwrap().pop_front().unwrap()))
+        };
+
+        let outcome = run_endpoint_tool_loop(
+            send,
+            "requested-model".into(),
+            Arc::new(Lookup),
+            vec![
+                ChatMessage::system("Use the catalog."),
+                ChatMessage::user("Find the fixture."),
+            ],
+            ToolLoopLimits::default(),
+            Some(42),
+        )
+        .await;
+        assert_eq!(
+            outcome.as_ref().map(|result| result.stop_reason),
+            Ok(StopReason::Completed)
+        );
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.content.as_deref(), Some("Fixture answer"));
+        assert_eq!(outcome.observability.turns, 2);
+        assert_eq!(outcome.observability.tool_call_count, 1);
+        assert_eq!(outcome.observability.tool_names, ["lookup"]);
+        assert_eq!(outcome.total_usage.unwrap().total_tokens, Some(12));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["model"], "requested-model");
+        assert_eq!(requests[0]["max_tokens"], 42);
+        assert_eq!(requests[0]["tool_choice"], "required");
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            requests[0]["messages"][1],
+            json!({"role": "user", "content": "Find the fixture."})
+        );
+        assert_eq!(requests[1]["tool_choice"], "auto");
+        assert_eq!(
+            requests[1]["messages"][2]["tool_calls"],
+            json!([tool_call("lookup-1")])
+        );
+        assert_eq!(
+            requests[1]["messages"][3],
+            json!({"role": "tool", "tool_call_id": "lookup-1", "content": "catalog result for fixture"})
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_tool_loop_honors_limits() {
+        let defaults = ToolLoopLimits::default();
+        for (limits, reason, calls) in [
+            (
+                ToolLoopLimits {
+                    max_turns: Some(1),
+                    ..defaults
+                },
+                StopReason::MaxTurns,
+                0,
+            ),
+            (
+                ToolLoopLimits {
+                    max_tool_calls: 1,
+                    ..defaults
+                },
+                StopReason::MaxToolCalls,
+                1,
+            ),
+        ] {
+            let response = completion(
+                json!({"role": "assistant", "tool_calls": [tool_call("lookup-1"), tool_call("lookup-2")]}),
+                "tool_calls",
+            );
+            let outcome = run_endpoint_tool_loop(
+                move |_| future::ready(Ok(response.clone())),
+                "fixture-model".into(),
+                Arc::new(Lookup),
+                vec![ChatMessage::user("Find the fixture.")],
+                limits,
+                None,
+            )
+            .await;
+            assert_eq!(
+                outcome.as_ref().map(|result| result.stop_reason),
+                Ok(reason)
+            );
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.observability.turns, 1);
+            assert_eq!(outcome.observability.tool_call_count, calls);
+            assert_eq!(outcome.content, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_tool_loop_times_out() {
+        let (release, pending) = tokio::sync::oneshot::channel::<Value>();
+        let pending = Mutex::new(Some(pending));
+        let send = move |_| {
+            let reply = pending.lock().unwrap().take().unwrap();
+            async move {
+                reply.await.map_err(|_| AiError::ParseFailure {
+                    source: "fixture closed".into(),
+                })
+            }
+        };
+        let run = run_endpoint_tool_loop(
+            send,
+            "fixture-model".into(),
+            Arc::new(Lookup),
+            vec![ChatMessage::user("Find the fixture.")],
+            ToolLoopLimits {
+                loop_timeout_seconds: 1,
+                ..ToolLoopLimits::default()
+            },
+            None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.as_ref().map(|result| result.stop_reason),
+            Ok(StopReason::Timeout)
+        );
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.observability.turns, 1);
+        assert_eq!(outcome.observability.tool_call_count, 0);
+        assert_eq!(outcome.content, None);
+        assert!(release.is_closed());
+    }
+}
