@@ -7,7 +7,7 @@
 //! merged in (`_batch_load_session_info`, agents.py:76-121) and the liveness keys derived
 //! from its child, attention, coordination and subscription joins (`crate::run_liveness`).
 
-use std::{collections::HashMap, num::NonZeroUsize};
+use std::{collections::HashMap, num::NonZeroUsize, path::Path};
 
 use axum::{
     body::Body,
@@ -119,8 +119,10 @@ struct ListQuery {
     limit: NonZeroUsize,
 }
 
-/// Answers the run list for the request's query string.
-pub async fn list_runs(pool: &Pool, query: Option<&str>) -> Response<Body> {
+/// Answers the run list for the request's query string. `gobby_home` is the daemon's home
+/// directory, under which an active run's sandbox violation logs are trusted.
+pub async fn list_runs(pool: &Pool, gobby_home: &Path, query: Option<&str>) -> Response<Body> {
+    let _ = gobby_home;
     let query = match ListQuery::parse(query) {
         Ok(query) => query,
         Err(error) => return respond(http::parts(&error)),
