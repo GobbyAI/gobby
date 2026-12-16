@@ -51,6 +51,7 @@ pub mod step_recovery;
 pub mod structured_end;
 pub mod stuck;
 pub mod team;
+pub mod terminal_turn_observer;
 pub mod termination;
 pub mod turn;
 pub mod workspaces;
