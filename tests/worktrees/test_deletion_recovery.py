@@ -300,11 +300,12 @@ async def test_cancelled_before_mutation_restores_the_prior_status(
 
 
 async def test_missing_checkout_probe_refusal_restores_the_prior_status(
-    landed: tuple[Path, Path], tmp_path: Path
+    landed: tuple[Path, Path],
 ) -> None:
-    repo, _worktree = landed
+    repo, worktree = landed
+    _detach_landed(worktree)
     git = WorktreeGitManager(repo)
-    rows = _Rows(_row("wt-1", tmp_path / "never-created", status="merged", branch=None))
+    rows = _Rows(_row("wt-1", worktree, status="merged", branch=None))
 
     result = await _transaction(git, rows, _request(DeletionSurface.TEARDOWN, merged_into=None))
 

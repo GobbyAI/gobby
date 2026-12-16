@@ -229,3 +229,8 @@ async def test_landing_worktree_write_leaves_loop_free_during_removal(
     assert result["worktree_merged"] is (not delete_row)
     if delete_row:
         assert worktrees.get(row.id) is None
+        replay = await case.land(task, sha)
+        assert replay["landed"] is True, replay
+        assert replay["already_landed"] is True
+        assert replay["worktree_merged"] is False
+        assert "error" not in replay
