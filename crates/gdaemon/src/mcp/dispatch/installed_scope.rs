@@ -11,7 +11,11 @@ use gobby_workflows::definitions::{
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, HubRuleSource, RevisionVector, rule_functions,
 };
-use gobby_workflows::engine::pass::{PassDriver, tool_scope::ScopeDecision};
+use gobby_workflows::engine::pass::{
+    PassDriver,
+    tool_scope::{ScopeAudience, ScopeDecision, ScopeInput},
+};
+use gobby_workflows::matching::selectors::Selection;
 use gobby_workflows::templates::Templates;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -44,13 +48,43 @@ struct AdmittedScopeDecision {
 }
 
 async fn evaluate_installed_scope(
-    _driver: &PassDriver,
-    _source: &impl CompiledRuleSource,
-    _snapshot: InstalledScopeSnapshot,
-    _session: AdmittedScopeSession,
-    _call: CanonicalCall,
+    driver: &PassDriver,
+    source: &impl CompiledRuleSource,
+    snapshot: InstalledScopeSnapshot,
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
 ) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
-    Ok(None)
+    if snapshot.session != session {
+        return Err(PolicyError::Refused);
+    }
+    let selection = &snapshot.selection;
+    let selection = Selection {
+        name: &selection.name,
+        explicit: selection.rules.iter().map(String::as_str).collect(),
+        include: selection.include.iter().map(String::as_str).collect(),
+        exclude: selection.exclude.iter().map(String::as_str).collect(),
+    };
+    let decision = driver
+        .evaluate_tool_scope(
+            source,
+            ScopeInput {
+                project_id: snapshot.session.project_id,
+                selection: &selection,
+                audience: ScopeAudience::Verified(snapshot.audience.as_deref()),
+                is_spawned_agent: snapshot.session.is_spawned_agent,
+                revision: snapshot.revision,
+                server: &call.server,
+                tool: &call.tool,
+                arguments: &call.arguments,
+            },
+        )
+        .await
+        .map_err(|_| PolicyError::Unavailable)?;
+    Ok(decision.map(|decision| AdmittedScopeDecision {
+        session,
+        call,
+        decision,
+    }))
 }
 
 /// Projects the effective installed row already resolved for the admitted session.
@@ -294,6 +328,74 @@ async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call
                 revision,
             },
         }))
+    );
+}
+
+#[tokio::test]
+async fn installed_scope_decision_requires_current_admitted_context() {
+    let snapshot = || {
+        let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+        project_installed_scope(session, definition, revision, revision)
+            .expect("the admitted definition is available")
+    };
+    let InstalledScopeSnapshot {
+        session, revision, ..
+    } = snapshot();
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let source = FixtureRuleSource {
+        project_id: session.project_id,
+        revision,
+        rule_id: Uuid::from_u128(5),
+    };
+    let mut call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    for changed_session in [
+        AdmittedScopeSession {
+            session_id: Uuid::from_u128(6),
+            ..session
+        },
+        AdmittedScopeSession {
+            project_id: Uuid::from_u128(7),
+            ..session
+        },
+        AdmittedScopeSession {
+            is_spawned_agent: false,
+            ..session
+        },
+    ] {
+        assert_eq!(
+            evaluate_installed_scope(&driver, &source, snapshot(), changed_session, call.clone())
+                .await,
+            Err(PolicyError::Refused),
+            "a different admission context must refuse"
+        );
+    }
+
+    let stale_call = call.clone();
+    call.tool = "fixture-other-echo".into();
+    assert_eq!(
+        evaluate_installed_scope(&driver, &source, snapshot(), session, call).await,
+        Ok(None),
+        "the rule for another canonical operation must not produce a decision"
+    );
+
+    let current_source = FixtureRuleSource {
+        revision: RevisionVector {
+            rules: revision.rules + 1,
+            ..revision
+        },
+        ..source
+    };
+    assert_eq!(
+        evaluate_installed_scope(&driver, &current_source, snapshot(), session, stale_call).await,
+        Err(PolicyError::Unavailable),
+        "a stale revision must be unavailable"
     );
 }
 
