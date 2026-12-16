@@ -4,6 +4,7 @@ pub mod archive;
 pub mod delivery;
 pub mod family;
 pub mod files;
+mod http;
 pub mod hubs;
 pub mod local;
 pub mod materialize;

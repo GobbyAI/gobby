@@ -61,6 +61,8 @@ pub mod state;
 mod state_services;
 #[cfg(unix)]
 mod terminal_tools;
+#[cfg(unix)]
+pub mod transcript_mirror_ops;
 pub mod tree_adoption;
 pub mod ui_serving;
 pub mod voice_audio;
