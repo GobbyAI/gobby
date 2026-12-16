@@ -175,6 +175,7 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
             seq_num: Some(1),
             source: "claude".to_owned(),
             session_ref: None,
+            pulse_fence: None,
         }),
     });
     let published = frames.take();
