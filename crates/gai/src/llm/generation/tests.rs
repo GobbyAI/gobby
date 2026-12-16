@@ -1,0 +1,91 @@
+use std::future::{Future, poll_fn};
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use gobby_core::route_family::BoxFut;
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
+use serde_json::json;
+use tokio::sync::watch;
+
+use super::TextGenerationService;
+use crate::AiState;
+use crate::config::{AiConfigSnapshot, SecretSource};
+use crate::host::{AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError};
+
+struct UnusedIo;
+
+impl AiHost for UnusedIo {
+    fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        panic!("cold admission does not send HTTP requests")
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("cold admission does not run commands")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+impl SecretSource for UnusedIo {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("cold admission does not open bindings")
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("cold admission does not read secrets")
+    }
+}
+
+fn snapshot(revision: i64, limit: u64) -> Arc<AiConfigSnapshot> {
+    let document = serde_json::from_value(json!({
+        "desired_values": {},
+        "active_values": {"ai.generation.spawn_cold_max_concurrency": limit},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    }))
+    .expect("generation config document");
+    Arc::new(
+        AiConfigSnapshot::from_active(ActiveState { revision, document }, "cold-admission")
+            .expect("generation config snapshot"),
+    )
+}
+
+#[tokio::test]
+async fn spawn_cold_limit_follows_config_published_after_service_creation() {
+    let (publish, config) = watch::channel(None);
+    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let service = TextGenerationService::new(state);
+
+    publish.send_replace(Some(snapshot(1, 1)));
+    let first = service.acquire_spawn_cold().await.expect("first cold slot");
+    let mut second = pin!(service.acquire_spawn_cold());
+    assert!(
+        poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "the published limit of one must keep the second cold admission pending"
+    );
+
+    drop(first);
+    let _second = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("released slot wakes the waiting admission")
+        .expect("second cold slot");
+}

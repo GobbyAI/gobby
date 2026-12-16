@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_runtime::pystr::{format_g, repr};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 
 use super::adapters::codex;
@@ -18,6 +18,10 @@ use crate::config::{AiConfigSnapshot, GenerationBudgets};
 use crate::registry::{
     AdapterStyle, Capability, CapabilityBinding, CapabilityRegistry, CapabilityStatus,
 };
+
+#[cfg(test)]
+#[path = "generation/tests.rs"]
+mod tests;
 
 /// `_CIRCUIT_BREAKER_FAILURE_THRESHOLD` (_text_generation_service.py:87).
 const BREAKER_FAILURE_THRESHOLD: u32 = 8;
@@ -203,6 +207,13 @@ impl TextGenerationService {
 
     pub(super) fn state(&self) -> &AiState {
         &self.state
+    }
+
+    async fn acquire_spawn_cold(&self) -> Result<SemaphorePermit<'_>, GenerationError> {
+        self.spawn_cold
+            .acquire()
+            .await
+            .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))
     }
 
     /// `generate_result` (_text_generation_service.py:361-373): the total budget bounds the
@@ -420,8 +431,7 @@ impl TextGenerationService {
         };
         let _permit = if cold {
             Some(tokio::select! {
-                permit = self.spawn_cold.acquire() => permit
-                    .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
+                permit = self.acquire_spawn_cold() => permit?,
                 _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
             })
         } else {
