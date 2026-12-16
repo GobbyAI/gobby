@@ -24,9 +24,19 @@ pub(super) fn install(
     pool: &Arc<Pool>,
     home: &Path,
 ) -> Arc<dyn ConfigEpochSource> {
+    install_with(extensions, pool, home, Arc::new(DormantAiHost))
+}
+
+/// Installs the shared AI state over `host`. The daemon passes the dormant host; secrets stay
+/// dormant whatever host is bound.
+fn install_with(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    host: Arc<dyn AiHost>,
+) -> Arc<dyn ConfigEpochSource> {
     let (snapshots, config) = watch::channel(None);
-    let dormant = Arc::new(DormantAiHost);
-    extensions.insert(AiState::new(config, dormant.clone(), dormant));
+    extensions.insert(AiState::new(config, Arc::new(DormantAiHost), host));
     Arc::new(ServeConfigSource {
         active: ActiveConfigSource {
             pool: Arc::clone(pool),
@@ -134,33 +144,29 @@ impl SecretSource for DormantAiHost {
     }
 }
 
-// Inert shape for the tests-first binding proof.
+/// A host whose HTTP hop is a preconfigured granted transport; its process seam stays dormant.
+/// No production path binds one yet, so it exists only for the binding proof.
 #[cfg(test)]
-fn install_with(
-    extensions: &mut Extensions,
-    pool: &Arc<Pool>,
-    home: &Path,
-    _host: Arc<dyn AiHost>,
-) -> Arc<dyn ConfigEpochSource> {
-    install(extensions, pool, home)
+struct HttpAiHost {
+    http: crate::ai_transport::AiHttpTransport,
 }
 
 #[cfg(test)]
-struct HttpAiHost;
-
-#[cfg(test)]
 impl HttpAiHost {
-    fn new(_http: crate::ai_transport::AiHttpTransport) -> Self {
-        Self
+    fn new(http: crate::ai_transport::AiHttpTransport) -> Self {
+        Self { http }
     }
 
-    fn close(&self) {}
+    /// Retires the binding: requests in flight end and later ones are refused.
+    fn close(&self) {
+        self.http.close();
+    }
 }
 
 #[cfg(test)]
 impl AiHost for HttpAiHost {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
-        DormantAiHost.send(request)
+        self.http.send(request)
     }
 
     fn run(
