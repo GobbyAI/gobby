@@ -19,7 +19,6 @@ from gobby.code_index.gcode_gateway import GcodeGateway, GcodeGatewayError
 from gobby.storage.hub.protocol import HubDatabase, MainCheckoutLanding
 from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.worktrees import LocalWorktreeManager
-from gobby.utils.session_context import session_context_for_test
 from tests.fixtures.landing_case import make_landing_case
 from tests.fixtures.team_case import (
     SLUG,
@@ -49,21 +48,16 @@ async def test_runbook_admission_preserves_its_declared_tab(world: TeamWorld) ->
     task = world.case.task("A custom team tab")
     runbook = world.child(task)
     tab_title = f"Product Studio - #{task.seq_num}"
-    with session_context_for_test(runbook.id):
-        result = await world.tools.call("admit_team", {"task": task.id, "tab_title": tab_title})
-    assert result["success"], result
-    assert result["team"]["tab_title"] == tab_title
+    team = await world.admit(runbook, task, tab_title=tab_title)
+    assert team.tab_title == tab_title
     assert (await world.admit(runbook, task)).tab_title == tab_title
     replacement = world.child(task)
-    joined = await world.admit(replacement, task, team_id=result["team"]["team_id"])
+    joined = await world.admit(replacement, task, team_id=team.team_id)
     assert joined.tab_title == tab_title
     for caller in (runbook, world.child(task)):
-        with session_context_for_test(caller.id):
-            drift = await world.tools.call(
-                "admit_team",
-                {"task": task.id, "team_id": result["team"]["team_id"], "tab_title": "Other"},
-            )
-        assert drift["error_code"] == "team_binding_drift", drift
+        with pytest.raises(TeamAdmissionRefused) as drift:
+            await world.admit(caller, task, team_id=team.team_id, tab_title="Other")
+        assert drift.value.code == "team_binding_drift"
     assert (await world.admit(runbook, task)).tab_title == tab_title
 
 
@@ -83,11 +77,9 @@ async def test_replacement_binds_the_tab_of_a_team_admitted_unbound(world: TeamW
     assert team_binding(world.case.db, team.team_id) == joined
 
     for caller in (replacement, world.child(task)):
-        with session_context_for_test(caller.id):
-            drift = await world.tools.call(
-                "admit_team", {"task": task.id, "team_id": team.team_id, "tab_title": "Other"}
-            )
-        assert drift["error_code"] == "team_binding_drift", drift
+        with pytest.raises(TeamAdmissionRefused) as drift:
+            await world.admit(caller, task, team_id=team.team_id, tab_title="Other")
+        assert drift.value.code == "team_binding_drift"
     assert await world.admit(world.child(task), task, team_id=team.team_id) == joined
 
 
@@ -111,9 +103,9 @@ async def test_rerun_admission_binds_the_tab_of_its_unbound_record(
     bound = replace(team, tab_title=tab_title)
     assert await world.admit(runbook, task, tab_title=tab_title) == bound
     assert team_binding(world.case.db, team.team_id) == bound
-    with session_context_for_test(runbook.id):
-        drift = await world.tools.call("admit_team", {"task": task.id, "tab_title": "Other"})
-    assert drift["error_code"] == "team_binding_drift", drift
+    with pytest.raises(TeamAdmissionRefused) as drift:
+        await world.admit(runbook, task, tab_title="Other")
+    assert drift.value.code == "team_binding_drift"
     assert await world.admit(runbook, task) == bound
 
 
@@ -121,9 +113,9 @@ async def test_rerun_admission_binds_the_tab_of_its_unbound_record(
 async def test_team_admission_rejects_a_blank_tab(world: TeamWorld, tab_title: str) -> None:
     task = world.case.task("No blank team tab")
     runbook = world.child(task)
-    with session_context_for_test(runbook.id):
-        result = await world.tools.call("admit_team", {"task": task.id, "tab_title": tab_title})
-    assert result["error_code"] == "team_tab_invalid", result
+    with pytest.raises(TeamAdmissionRefused) as refused:
+        await world.admit(runbook, task, tab_title=tab_title)
+    assert refused.value.code == "team_tab_invalid"
     assert world.tree_ids() == []
 
 
@@ -169,17 +161,6 @@ async def test_idempotent_team_admission(world: TeamWorld) -> None:
 
     # A duplicate launch from the admitted execution returns the same team and tree.
     assert await world.admit(winner, task) == team
-    with session_context_for_test(winner.id):
-        reply = await world.tools.call("admit_team", {"task": f"#{task.seq_num}"})
-    assert reply == {
-        "success": True,
-        "team": asdict(team),
-        "task_id": task.id,
-        "branch": branch,
-        "worktree": team.worktree_id,
-        "project_path": team.worktree_path,
-        "main_project_path": str(world.case.repo),
-    }
     # The refused execution stays refused, and nothing new was created.
     with pytest.raises(TeamAdmissionRefused) as again:
         await world.admit(loser, task)
@@ -467,10 +448,5 @@ async def test_treeless_team_admits_without_a_tree(world: TeamWorld) -> None:
     assert await world.admit(first, task, checkout_mode="none") == team
     second = world.child(task)
     assert await world.admit(second, task, checkout_mode="none") == team
-    with session_context_for_test(second.id):
-        reply = await world.tools.call(
-            "admit_team", {"task": f"#{task.seq_num}", "checkout_mode": "none"}
-        )
-    assert (reply["success"], reply["team"]) == (True, asdict(team))
     assert world.task_branches() == []
     assert world.tree_ids() == []

@@ -18,7 +18,6 @@ from typing import Any
 
 from gobby.agents.model_defaults import ModelDefaults
 from gobby.agents.team_communications import recipient_admits
-from gobby.agents.team_lifecycle import seat_team
 from gobby.storage.agents import AgentRun, LocalAgentRunManager
 from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.pipelines import LocalPipelineExecutionManager
@@ -83,8 +82,6 @@ def check_runbook_seats(
     report_to: str | None = None,
     require_report_to: bool = False,
     skip_live_seats: bool = False,
-    team_id: str | None = None,
-    parent_team_id: str | None = None,
     tab_title: str | None = None,
     task: str | None = None,
     seat_models: Mapping[str, str | None] | None = None,
@@ -107,14 +104,8 @@ def check_runbook_seats(
     project. ``live`` maps each such seat to its session. With a ``task``, that covers every
     catalogue seat launched for that same task, requested or not, so a partial run reports its
     whole roster and another task's seats are never mapped. Without a task, only requested seats
-    are mapped. When several runs match a seat, the most recently created one is mapped. With
-    ``team_id``, ``live`` covers
-    every catalogue seat whose agent runs for that team, whether requested or not, so a fresh
-    reviewer's request still reports its team's live Dev Team Lead; only runs admitted to that team
-    count. With ``parent_team_id``, or a ``team_id`` admitted under a parent team, seats whose
-    agent definition declares ``team_manager`` are not launched: ``live`` maps them to the parent
-    team's live session, so a leaf pod runs under its epic's single manager. ``tab_title`` names
-    the runbook tab; with ``task`` it becomes ``<tab_title> - #<seq>``.
+    are mapped. When several runs match a seat, the most recently created one is mapped.
+    ``tab_title`` names the runbook tab; with ``task`` it becomes ``<tab_title> - #<seq>``.
     ``tab_exists`` says whether the workspace has that tab; two such tabs refuse.
     ``seat_models`` maps each seat to the model its launch takes; with it, a launching seat that
     has no model there, no ``agent_model_defaults`` entry from ``model_defaults_for``, and no model
@@ -125,18 +116,6 @@ def check_runbook_seats(
     ):
         raise RunbookSeatRefusal("report_to must be a nonempty session ref")
     seats = _requested_seats(requested, catalogue)
-    if team_id is not None:
-        team_uuid = parse_uuid_reference(team_id)
-        if team_uuid is None:
-            raise RunbookSeatRefusal(f"team {team_id} requires a full execution UUID for team_id")
-        team_id = str(team_uuid)
-    if parent_team_id is not None:
-        parent_uuid = parse_uuid_reference(parent_team_id)
-        if parent_uuid is None:
-            raise RunbookSeatRefusal(
-                f"team {parent_team_id} requires a full execution UUID for parent_team_id"
-            )
-        parent_team_id = str(parent_uuid)
     try:
         return _admit(
             stores,
@@ -145,8 +124,6 @@ def check_runbook_seats(
             caller_session_id=caller_session_id,
             workspace=workspace,
             skip_live_seats=skip_live_seats,
-            team_id=team_id,
-            parent_team_id=parent_team_id,
             tab_title=tab_title,
             task=task,
             seat_models=seat_models,
@@ -203,8 +180,6 @@ def _admit(
     caller_session_id: str,
     workspace: str,
     skip_live_seats: bool,
-    team_id: str | None,
-    parent_team_id: str | None,
     tab_title: str | None,
     task: str | None,
     seat_models: Mapping[str, str | None] | None,
@@ -237,55 +212,16 @@ def _admit(
         workspace_id=workspace_id,
     )
     _refuse_unresolved_agents(stores.definitions, project_id, seats)
-    if team_id is not None:
-        live = _live_seats(stores, session, catalogue, team_id=team_id)
-    elif skip_live_seats:
+    if skip_live_seats:
         task_ref = _launch_task(stores.tasks, execution, project_id)
         live = _live_seats(
             stores,
             session,
             catalogue if task_ref is not None else seats,
-            team_id=None,
             task=task_ref,
         )
     else:
         live = {}
-    tab_task = task
-    if team_id is not None:
-        from gobby.agents.team_admission_records import team_binding
-
-        binding = team_binding(stores.tasks.db, team_id)
-        if binding is not None:
-            tab_task = binding.task_id
-            if binding.parent_team_id is not None:
-                parent_team_id = binding.parent_team_id
-                if binding.tab_title is not None:
-                    tab_title = binding.tab_title
-                    tab_task = None  # The stored title already includes the task suffix.
-    if parent_team_id is not None:
-        # A pod's manager seats belong to its parent team: launch none, map the parent's.
-        managers = {
-            seat.name
-            for seat in catalogue
-            if (
-                resolved := resolve_agent_with_row(
-                    seat.agent, stores.tasks.db, project_id=project_id
-                )
-            )
-            is not None
-            and resolved[1].enabled
-            and resolved[0].enabled
-            and resolved[0].workflows.variables.get("team_manager") is True
-        }
-        requested_managers = {seat.name for seat in seats if seat.name in managers}
-        seats = tuple(seat for seat in seats if seat.name not in managers)
-        parent_live = _live_seats(stores, session, catalogue, team_id=parent_team_id)
-        missing = sorted(requested_managers - parent_live.keys())
-        if missing:
-            raise RunbookSeatRefusal(
-                f"parent team {parent_team_id} has no live {', '.join(missing)} seat to lead this run"
-            )
-        live.update({name: parent_live[name] for name in managers if name in parent_live})
     launch = tuple(seat.name for seat in seats if not (skip_live_seats and seat.name in live))
     if report_to is not None:
         launching = tuple(seat for seat in seats if seat.name in launch)
@@ -299,7 +235,7 @@ def _admit(
             seat_models,
             model_defaults=_policy_for(model_defaults_for, project_id),
         )
-    tab = _runbook_tab_title(stores.tasks, project_id, tab_title, tab_task)
+    tab = _runbook_tab_title(stores.tasks, project_id, tab_title, task)
     return AdmittedSeats(
         workspace_id=workspace_id,
         seats=seats,
@@ -315,7 +251,6 @@ def _live_seats(
     caller: Session,
     seats: Sequence[CatalogueSeat],
     *,
-    team_id: str | None,
     task: str | None = None,
 ) -> dict[str, str]:
     """Map each seat whose agent runs here with a live session in the project to that session.
@@ -337,10 +272,6 @@ def _live_seats(
                 and child.project_id == caller.project_id
                 and child.status in LIVE_SESSION_STATUSES
             ):
-                if team_id is not None:
-                    team = seat_team(stores.sessions.db, child.id)
-                    if team is None or team.team_id != team_id:
-                        continue
                 if task is not None and _run_task(stores, caller.project_id, run) != task:
                     continue
                 live[seat.name] = child.id

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gobby.agents.team_admission_records import TeamAdmissionRefused
+from gobby.agents.team_lifecycle import admit_team
 from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.session_models import Session
 from gobby.storage.tasks import LocalTaskManager, Task
-from gobby.utils.session_context import session_context_for_test
 from tests.fixtures.landing_case import make_landing_case
 from tests.fixtures.team_case import TITLE, TeamWorld, make_team_world
 
@@ -51,11 +53,18 @@ def world(
 async def admit(
     world: TeamWorld, caller: Session, task: Task, reviewer: str, **extra: Any
 ) -> dict[str, Any]:
-    """Call the runbook's admit_team tool as ``caller`` with a reviewer_agent input."""
-    arguments = {"task": f"#{task.seq_num}", "reviewer_agent": reviewer, **extra}
-    with session_context_for_test(caller.id):
-        reply: dict[str, Any] = await world.tools.call("admit_team", arguments)
-    return reply
+    """Admit ``caller``'s team for ``task`` with a reviewer_agent input."""
+    try:
+        team = await admit_team(
+            world.case.db,
+            caller_session_id=caller.id,
+            task=f"#{task.seq_num}",
+            reviewer_agent=reviewer,
+            **extra,
+        )
+    except TeamAdmissionRefused as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code}
+    return {"success": True, "team": asdict(team)}
 
 
 @pytest.mark.asyncio

@@ -448,7 +448,6 @@ def create_spawn_agent_registry(
                 agent,
                 project_id,
                 network=network,
-                resume_session_id=resume_session_id,
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
