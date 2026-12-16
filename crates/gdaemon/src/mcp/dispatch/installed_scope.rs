@@ -296,7 +296,7 @@ async fn admitted_installed_scope_resolution_brackets_the_effective_definition_r
 }
 
 #[tokio::test]
-async fn admitted_spawned_session_resolves_the_project_definition() -> anyhow::Result<()> {
+async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Result<()> {
     use std::time::Duration;
 
     use gobby_core::postgres::connect_readwrite_without_grant;
@@ -396,25 +396,36 @@ async fn admitted_spawned_session_resolves_the_project_definition() -> anyhow::R
             )
             .await?;
         }
+        tx.execute(
+            "INSERT INTO session_agent_definition_bindings
+                 (session_id, session_project_id, definition_id)
+             VALUES ($1, $3, $4), ($2, $3, $4)",
+            &[&CHILD, &PARENT, &PROJECT, &PROJECT_DEFINITION],
+        )
+        .await?;
         Ok(())
     })
     .await?;
 
-    let session = AdmittedScopeSession {
-        session_id: CHILD,
-        project_id: PROJECT,
-        is_spawned_agent: true,
-    };
-    let snapshot = resolve_installed_scope_from_hub(pool, session)
-        .await
-        .expect("the admitted spawned session resolves its run's installed definition");
+    for (session_id, is_spawned_agent) in [(CHILD, true), (PARENT, false)] {
+        let session = AdmittedScopeSession {
+            session_id,
+            project_id: PROJECT,
+            is_spawned_agent,
+        };
+        let snapshot = resolve_installed_scope_from_hub(Arc::clone(&pool), session)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("binding for session {session_id} must resolve: {error:?}")
+            });
 
-    assert_eq!(snapshot.session, session);
-    assert_eq!(snapshot.definition.id, PROJECT_DEFINITION.to_string());
-    assert_eq!(snapshot.selection.name, DEFINITION_NAME);
-    assert_eq!(
-        snapshot.audience.as_deref(),
-        Some("fixture-project-audience")
-    );
+        assert_eq!(snapshot.session, session);
+        assert_eq!(snapshot.definition.id, PROJECT_DEFINITION.to_string());
+        assert_eq!(snapshot.selection.name, DEFINITION_NAME);
+        assert_eq!(
+            snapshot.audience.as_deref(),
+            Some("fixture-project-audience")
+        );
+    }
     Ok(())
 }
