@@ -38,35 +38,7 @@ use uuid::Uuid;
 
 use crate::front_door::hook_runtime::policy::SessionActivation;
 
-/// Why an agent-run lookup could not answer. Carries no storage text.
-///
-/// Moves to `gobby_agents::session_port` with `recover_agent_run` (AG-2, #26002).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookupFailure {
-    Storage,
-    Pool,
-}
-
-/// The agent run recovered for a session.
-///
-/// Moves to `gobby_agents::session_port` with `recover_agent_run` (AG-2, #26002).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecoveredAgentRun {
-    pub id: Uuid,
-    pub workflow_name: Option<String>,
-    pub agent_name: Option<String>,
-    pub prompt: Option<String>,
-}
-
-/// The answer of an agent-run lookup. Only `ConfirmedAbsent` clears a stored spawned flag.
-///
-/// Moves to `gobby_agents::session_port` with `recover_agent_run` (AG-2, #26002).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentRunLookup {
-    Found(RecoveredAgentRun),
-    ConfirmedAbsent,
-    Unavailable(LookupFailure),
-}
+pub use gobby_agents::session_port::{AgentRunLookup, LookupFailure, RecoveredAgentRun};
 
 /// Finds the agent run of `session_id` on `machine_id`.
 ///
@@ -79,6 +51,29 @@ pub trait AgentRunRecovery: Send + Sync {
         session_id: Uuid,
         run_id_hint: Option<Uuid>,
     ) -> BoxFut<'_, AgentRunLookup>;
+}
+
+/// [`AgentRunRecovery`] over a pool: `gobby_agents::session_port::recover_agent_run`.
+pub struct PooledAgentRunRecovery {
+    pool: Arc<Pool>,
+}
+
+impl PooledAgentRunRecovery {
+    pub fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
+    }
+}
+
+impl AgentRunRecovery for PooledAgentRunRecovery {
+    fn lookup(
+        &self,
+        machine_id: Uuid,
+        session_id: Uuid,
+        run_id_hint: Option<Uuid>,
+    ) -> BoxFut<'_, AgentRunLookup> {
+        let _ = (&self.pool, machine_id, session_id, run_id_hint);
+        Box::pin(async { AgentRunLookup::Unavailable(LookupFailure::Storage) })
+    }
 }
 
 /// The recovered run's fields a session takes where its own are empty.

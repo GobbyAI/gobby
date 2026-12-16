@@ -152,6 +152,9 @@ mod hook_execution;
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
 
+#[path = "hooks_agent_run_recovery.rs"]
+mod hooks_agent_run_recovery;
+
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
