@@ -89,16 +89,21 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
     fixture
         .client
         .execute(
-            "INSERT INTO skills (id, name, description, content, source, metadata, deleted_at)
-         VALUES ($1, 'synthetic-restore', 'Old', 'Old', 'installed', '{\"gobby\":{}}', now()),
-                ($2, 'synthetic-override', 'User override', 'Keep me', 'installed', '{}', NULL)",
+            "INSERT INTO skills (id, name, description, content, source, metadata, deleted_at, enabled)
+         VALUES ($1, 'synthetic-restore', 'Old', 'Old', 'installed', '{\"gobby\":{}}', now(), false),
+                ($2, 'synthetic-override', 'User override', 'Keep me', 'installed', '{}', NULL, true)",
             &[&restored, &override_id],
         )
         .await?;
-    let assets: [(&str, &[u8]); 3] = [
+    let mut late_nul = vec![b'a'; 8192];
+    late_nul.push(0);
+    let assets: [(&str, &[u8]); 6] = [
         ("skills/synthetic-restore/SKILL.md", b"---\nname: synthetic-restore\ndescription: Restored asset\nmetadata:\n  gobby: {}\n---\n\nBundled body.\n"),
         ("skills/synthetic-new/SKILL.md", b"---\nname: synthetic-new\ndescription: New asset\nmetadata:\n  gobby: {}\n---\n\nNew bundled body.\n"),
         ("skills/synthetic-override/SKILL.md", b"---\nname: synthetic-override\ndescription: Bundle copy\nmetadata:\n  gobby: {}\n---\n\nBundle copy.\n"),
+        ("skills/synthetic-restore/early.txt", b"a\0b"),
+        ("skills/synthetic-restore/late.txt", &late_nul),
+        ("skills/synthetic-restore/notes.txt", b"Companion text"),
     ];
 
     fixture
@@ -107,7 +112,7 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
         .await
         .context("expected embedded Skills reconciliation to succeed")?;
     let restored_row = fixture.client.query_one(
-        "SELECT description, content, source_path, deleted_at IS NULL FROM skills WHERE id = $1",
+        "SELECT description, content, source_path, deleted_at IS NULL, enabled FROM skills WHERE id = $1",
         &[&restored],
     ).await?;
     assert_eq!(restored_row.try_get::<_, String>(0)?, "Restored asset");
@@ -122,6 +127,14 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
         "{source_path}"
     );
     assert!(restored_row.try_get::<_, bool>(3)?);
+    assert!(!restored_row.try_get::<_, bool>(4)?);
+    let files = fixture.client.query(
+        "SELECT path, content FROM skill_files WHERE skill_id = $1 AND deleted_at IS NULL ORDER BY path",
+        &[&restored],
+    ).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].try_get::<_, String>(0)?, "notes.txt");
+    assert_eq!(files[0].try_get::<_, String>(1)?, "Companion text");
     let new_row = fixture.client.query_one(
         "SELECT content, source FROM skills WHERE name = 'synthetic-new' AND deleted_at IS NULL",
         &[],
@@ -160,6 +173,8 @@ async fn project_sync_refuses_retirement_after_partial_scan_or_listing() -> Resu
     )?;
     let owned = Uuid::new_v4();
     let manual = Uuid::new_v4();
+    let restored = Uuid::new_v4();
+    let disabled = Uuid::new_v4();
     fixture
         .client
         .execute(
@@ -201,6 +216,25 @@ async fn project_sync_refuses_retirement_after_partial_scan_or_listing() -> Resu
     assert!(!fixture.retired(owned).await?);
     assert!(!fixture.retired(manual).await?);
 
+    for name in ["synthetic-restored", "synthetic-disabled"] {
+        let folder = checkout.0.join(".gobby/skills").join(name);
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            folder.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Updated project skill\n---\n\nProject body.\n"
+            ),
+        )?;
+    }
+    let folder = checkout.0.join(".gobby/skills/synthetic-restored");
+    fs::File::create(folder.join("binary.txt"))?.set_len(1024 * 1024 + 1)?;
+    fs::write(folder.join("notes.txt"), "Project companion")?;
+    fixture.client.execute(
+        "INSERT INTO skills (id, name, description, content, source, project_id, metadata, enabled, deleted_at)
+         VALUES ($1, 'synthetic-restored', 'Old', 'Old', 'project', $3, '{\"project_sync\":{\"owner\":\"gobby\"}}', false, now()),
+                ($2, 'synthetic-disabled', 'Old', 'Old', 'project', $3, '{\"project_sync\":{\"owner\":\"gobby\"}}', false, NULL)",
+        &[&restored, &disabled, &project_id],
+    ).await?;
     fixture
         .registry
         .reconcile_project_skills(project_id, &checkout.0)
@@ -208,5 +242,25 @@ async fn project_sync_refuses_retirement_after_partial_scan_or_listing() -> Resu
         .context("expected complete project Skills reconciliation to succeed")?;
     assert!(fixture.retired(owned).await?);
     assert!(!fixture.retired(manual).await?);
+    for (id, enabled) in [(restored, true), (disabled, false)] {
+        let row = fixture
+            .client
+            .query_one(
+                "SELECT description, enabled FROM skills WHERE id = $1 AND deleted_at IS NULL",
+                &[&id],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, String>(0)?, "Updated project skill");
+        assert_eq!(row.try_get::<_, bool>(1)?, enabled);
+    }
+    let file = fixture
+        .client
+        .query_one(
+            "SELECT path, content FROM skill_files WHERE skill_id = $1 AND deleted_at IS NULL",
+            &[&restored],
+        )
+        .await?;
+    assert_eq!(file.try_get::<_, String>(0)?, "notes.txt");
+    assert_eq!(file.try_get::<_, String>(1)?, "Project companion");
     Ok(())
 }
