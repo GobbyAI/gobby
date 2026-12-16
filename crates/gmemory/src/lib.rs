@@ -6,6 +6,7 @@ pub mod graph;
 mod http;
 pub mod mcp;
 mod model;
+pub mod rebuild_seam;
 pub mod search;
 pub mod session_reads;
 mod store;

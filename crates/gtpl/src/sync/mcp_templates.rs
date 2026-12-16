@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, TransactionError};
+use gobby_runtime::secrets::SecretStore;
 
 use super::BUNDLED_TAG;
 use super::revisions::pool_database_error;
@@ -190,8 +191,11 @@ async fn reconcile(
 }
 
 /// Refresh installed template instance rows from their persisted definitions.
-pub async fn refresh_template_instances(pool: &Pool) -> McpTemplateRefreshReport {
-    instances::refresh(pool).await
+pub async fn refresh_template_instances(
+    pool: &Pool,
+    store: &SecretStore,
+) -> McpTemplateRefreshReport {
+    instances::refresh(pool, store).await
 }
 
 fn collect_yaml(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {

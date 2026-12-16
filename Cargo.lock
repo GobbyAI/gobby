@@ -2672,6 +2672,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-projects",
+ "gobby-sessions",
  "gobby-test-support",
  "percent-encoding",
  "serde",
@@ -3163,6 +3164,7 @@ name = "gobby-skills"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "fancy-regex",
  "gobby-core",
  "gobby-test-support",
@@ -3223,6 +3225,7 @@ dependencies = [
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
+ "gobby-runtime",
  "gobby-test-support",
  "postgres",
  "schemars",
