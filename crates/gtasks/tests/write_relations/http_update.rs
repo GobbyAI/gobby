@@ -10,17 +10,22 @@
 //! recording.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::route_family::BoxFut;
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
 
-use super::{RecordingPublisher, family_router, with_relations};
+use super::{RecordingPublisher, bound_router, family_router, with_relations};
 
 macro_rules! update_case {
     ($name:literal, $project:literal, $peer:expr) => {
@@ -206,15 +211,26 @@ fn unmasked(recorded: &Value, actual: &Value) -> Value {
 /// One admitted API-key PATCH; a body that is not JSON is returned as text. Reads up to 8 MiB,
 /// enough for the large-body answer.
 async fn patch(router: &mut Router, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
+    let api_key = Admission::Admitted(Caller::ApiKey {
+        user_id: "update-user".into(),
+        machine_id: "update-machine".into(),
+        key_id: "update-key".into(),
+    });
+    patch_as(router, api_key, path, body).await
+}
+
+/// One PATCH under `admission`.
+async fn patch_as(
+    router: &mut Router,
+    admission: Admission,
+    path: &str,
+    body: &Value,
+) -> Result<(StatusCode, Value)> {
     let request = Request::builder()
         .method(Method::PATCH)
         .uri(path)
         .header("content-type", "application/json")
-        .extension(Admission::Admitted(Caller::ApiKey {
-            user_id: "update-user".into(),
-            machine_id: "update-machine".into(),
-            key_id: "update-key".into(),
-        }))
+        .extension(admission)
         .body(Body::from(body.to_string()))?;
     std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(router, cx)).await?;
     let response = router.call(request).await?;
@@ -358,6 +374,32 @@ fn expected_frames(case: &Value, answer: &Value) -> Vec<Value> {
     }
 }
 
+/// A synthetic closure evaluator that allows a close only when the snapshot says every child is
+/// closed, as the recordings' rules did: a vacated parent left with an open child stays open.
+struct ChildrenClosed;
+
+impl ClosureEvaluator for ChildrenClosed {
+    fn evaluate<'a>(
+        &'a self,
+        snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        let allowed = snapshot.facts.get("children_closed") == Some(&Value::Bool(true));
+        let decision = ClosureDecision {
+            allowed,
+            blockers: if allowed {
+                Vec::new()
+            } else {
+                vec!["synthetic open child".into()]
+            },
+            policy_revision: "policy".into(),
+            snapshot_revision: format!("revision-{}", snapshot.task["id"]),
+        };
+        Box::pin(async move { Ok(decision) })
+    }
+}
+
 async fn replay(
     client: &Client,
     url: &str,
@@ -371,7 +413,8 @@ async fn replay(
         before.push(table_rows(client, &table, &columns).await?);
     }
     let publisher = Arc::new(RecordingPublisher::new(url.to_owned(), "tasks"));
-    let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+    let mut router =
+        bound_router(pool, Arc::clone(&publisher), Some(Arc::new(ChildrenClosed))).await?;
     let path = recording["request"]["path"].as_str().unwrap_or_default();
     let body = unmasked(&recording["request"]["body"], &Value::Null);
     let (status, answer) = patch(&mut router, path, &body).await?;
@@ -570,6 +613,213 @@ fn patch_publishes_task_updated_after_the_update_commits() -> Result<()> {
             "published {} frames, committed {:?}",
             publications.len(),
             publications.first().map(|p| p.committed)
+        );
+        Ok(())
+    })
+}
+
+const ANCESTOR: &str = "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b0801";
+const DESCENDANT: &str = "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b0802";
+const HIERARCHY_PROJECT: &str = "4508ff1a-6a3e-52b5-bcb2-6eef05b3707d";
+
+/// The recorded ancestor and descendant, in the project their recording names.
+fn hierarchy() -> UpdateCase {
+    update_case!(
+        "tasks_http_update_descendant_parent",
+        "4508ff1a-6a3e-52b5-bcb2-6eef05b3707d",
+        None
+    )
+}
+
+/// The identity columns a refused parent change must leave alone.
+fn identity_columns() -> Vec<String> {
+    [
+        "id",
+        "project_id",
+        "parent_task_id",
+        "path_cache",
+        "updated_at",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Coordinator ruling 9bd31045, a declared difference from `_updates.py:32-72`: the self and
+/// descendant checks compare the database's identities, so a parent given in another spelling
+/// of the same UUID, uppercase or one only PostgreSQL's parser accepts, is refused with
+/// Python's texts and nothing is written. Python compares the strings as given and lets such a
+/// spelling through.
+#[test]
+fn patch_refuses_self_and_descendant_parents_in_any_uuid_spelling() -> Result<()> {
+    let case = hierarchy();
+    with_relations(async |client, pool, url| {
+        seed(&client, &case).await?;
+        let before = table_rows(&client, "tasks", &identity_columns()).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let own = "Cannot set a task as its own parent";
+        let descendant = "Cannot set a task parent to one of its descendants";
+        for (task, parent, detail) in [
+            (ANCESTOR, ANCESTOR.to_uppercase(), own),
+            (ANCESTOR, DESCENDANT.to_uppercase(), descendant),
+            (
+                ANCESTOR,
+                "{08b5d9f1-6e4c4fa0-b1c35e7f-9a1b0801}".to_owned(),
+                own,
+            ),
+            (
+                ANCESTOR,
+                "{08b5d9f1-6e4c4fa0-b1c35e7f-9a1b0802}".to_owned(),
+                descendant,
+            ),
+        ] {
+            let answer = patch(
+                &mut router,
+                &format!("/api/tasks/{task}"),
+                &json!({"parent_task_id": parent}),
+            )
+            .await?;
+            let expected = (StatusCode::BAD_REQUEST, json!({"detail": detail}));
+            ensure!(
+                answer == expected,
+                "parent {parent}: answered {answer:?}, expected {expected:?}"
+            );
+        }
+        ensure!(
+            table_rows(&client, "tasks", &identity_columns()).await? == before,
+            "a refused parent was written"
+        );
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "a refused parent published"
+        );
+        Ok(())
+    })
+}
+
+/// Source-derived (`_updates.py:122-196`): the field checks run before the parent is read, so a
+/// bad category is refused before a parent that is no UUID fails its cast.
+#[test]
+fn patch_refuses_a_bad_field_before_a_bad_parent() -> Result<()> {
+    let case = hierarchy();
+    with_relations(async |client, pool, url| {
+        seed(&client, &case).await?;
+        let before = table_rows(&client, "tasks", &identity_columns()).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let answer = patch(
+            &mut router,
+            &format!("/api/tasks/{DESCENDANT}"),
+            &json!({"category": "Bogus", "parent_task_id": "not-a-uuid"}),
+        )
+        .await?;
+        let expected = (
+            StatusCode::BAD_REQUEST,
+            json!({"detail": "Invalid category 'Bogus'. Expected one of: code, config, docs, manual, planning, refactor, research, test."}),
+        );
+        ensure!(
+            answer == expected,
+            "answered {answer:?}, expected {expected:?}"
+        );
+        ensure!(
+            table_rows(&client, "tasks", &identity_columns()).await? == before,
+            "a refused request changed a task"
+        );
+        Ok(())
+    })
+}
+
+/// Ruling 50: a caller confined to one project reaches no parent outside it. Naming another
+/// project's task answers exactly what a missing parent answers, and that task is neither
+/// locked (a lock held on it does not stall the request) nor changed. An unconfined caller
+/// keeps Python's answer and sets the parent. In the daemon the front door refuses a confined
+/// cookie on this route first (Python's recorded 403); this is the route's own confinement.
+#[test]
+fn patch_confines_a_new_parent_to_the_callers_project() -> Result<()> {
+    let case = hierarchy();
+    with_relations(async |client, pool, url| {
+        seed(&client, &case).await?;
+        let foreign_project = "6f1b1c0e-5d3a-4c1e-9a7b-2c8d4e6f0a01";
+        let foreign = "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b0901";
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{foreign_project}', 'synthetic foreign');
+                 INSERT INTO tasks (id, project_id, title, priority, task_type, review_status,
+                   category, review_fail_count, seq_num, path_cache, parent_task_id, labels,
+                   created_at, updated_at)
+                 VALUES ('{foreign}', '{foreign_project}', 'Synthetic foreign task', 2, 'task',
+                   'pending', 'docs', 0, 1, '1', NULL, '[]', '2026-01-03T00:00:00Z',
+                   '2026-01-03T00:00:00Z');"
+            ))
+            .await?;
+        let before = table_rows(&client, "tasks", &identity_columns()).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let path = format!("/api/tasks/{DESCENDANT}");
+        let body = json!({"parent_task_id": foreign});
+        let confined = || {
+            Admission::Admitted(Caller::BrowserConfined(Confinement {
+                user_id: "update-user".into(),
+                project_id: HIERARCHY_PROJECT.into(),
+                session_id: None,
+                run_id: None,
+                expires_at: i64::MAX,
+            }))
+        };
+
+        client.batch_execute("BEGIN").await?;
+        client
+            .execute(
+                "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+                &[&foreign],
+            )
+            .await?;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            patch_as(&mut router, confined(), &path, &body),
+        )
+        .await;
+        client.batch_execute("ROLLBACK").await?;
+        let answer =
+            answer.map_err(|_| anyhow!("the confined request waited on the foreign row"))??;
+        let missing = (
+            StatusCode::BAD_REQUEST,
+            json!({"detail": format!("Task {foreign} not found")}),
+        );
+        ensure!(
+            answer == missing,
+            "confined: answered {answer:?}, expected {missing:?}"
+        );
+        // A parent that exists nowhere answers the same, confined or not; unconfined, it is
+        // refused by the parent check itself.
+        let absent = "08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b09ff";
+        let absent_body = json!({"parent_task_id": absent});
+        let expected = (
+            StatusCode::BAD_REQUEST,
+            json!({"detail": format!("Task {absent} not found")}),
+        );
+        for answer in [
+            patch_as(&mut router, confined(), &path, &absent_body).await?,
+            patch(&mut router, &path, &absent_body).await?,
+        ] {
+            ensure!(
+                answer == expected,
+                "a missing parent answered {answer:?}, expected {expected:?}"
+            );
+        }
+        ensure!(
+            table_rows(&client, "tasks", &identity_columns()).await? == before,
+            "a confined refusal changed a task"
+        );
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "a confined refusal published"
+        );
+
+        let (status, task) = patch(&mut router, &path, &body).await?;
+        ensure!(
+            status == StatusCode::OK && task["parent_task_id"] == foreign,
+            "unconfined: answered {status} {task}"
         );
         Ok(())
     })

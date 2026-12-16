@@ -556,7 +556,8 @@ fn update_task_rewrites_escalation_reason_only_on_an_escalated_task() -> Result<
 
 /// Every plain field the tool takes is written in one call: validation criteria stripped, the
 /// declared file scope replaced (`_updates.py:75-286`, `_update_facade.py:26-137`), and an
-/// empty `parent_task_id` clears the parent (`_crud.py:544-559`).
+/// empty `parent_task_id` clears the parent (`_crud.py:544-559`). The cleared parent is
+/// vacated, so its close walk needs the armed pool.
 #[test]
 fn update_task_writes_every_plain_field() -> Result<()> {
     with_database_url(async |url, client| {
@@ -575,7 +576,7 @@ fn update_task_writes_every_plain_field() -> Result<()> {
                 &[&UPDATE_CHILD],
             )
             .await?;
-        let registry = update_registry(&url, &Vacated::new(true))?;
+        let registry = armed_update_registry(&client, &url, &Vacated::new(true)).await?;
         assert_eq!(
             registry
                 .call(
