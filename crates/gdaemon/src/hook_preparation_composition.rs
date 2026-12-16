@@ -50,6 +50,14 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
+    #[cfg(test)]
+    fn with_activity_pulse(
+        self,
+        _pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    ) -> Self {
+        self
+    }
+
     /// Supply the owner of automatic native terminal repair.
     pub fn with_automatic_terminal_repair(
         mut self,
@@ -160,6 +168,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 pub(crate) use tests::test_processor;
 
 #[cfg(test)]
+mod activity_machine_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         path::PathBuf,
@@ -203,12 +214,12 @@ mod tests {
 
     use super::*;
 
-    const MACHINE: Uuid = Uuid::from_u128(102);
-    const PROJECT: Uuid = Uuid::from_u128(103);
+    pub(super) const MACHINE: Uuid = Uuid::from_u128(102);
+    pub(super) const PROJECT: Uuid = Uuid::from_u128(103);
     const MANAGED_RUN: Uuid = Uuid::from_u128(104);
-    const LIVE: Uuid = Uuid::from_u128(105);
+    pub(super) const LIVE: Uuid = Uuid::from_u128(105);
     const STALE: Uuid = Uuid::from_u128(106);
-    const STOP: Uuid = Uuid::from_u128(107);
+    pub(super) const STOP: Uuid = Uuid::from_u128(107);
     const END: Uuid = Uuid::from_u128(108);
 
     #[derive(Default)]
@@ -224,9 +235,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RemainingEffects {
+    pub(super) struct RemainingEffects {
         calls: Mutex<Vec<PreparationEffect>>,
-        allow: bool,
+        pub(super) allow: bool,
     }
 
     impl StartupRegistration for RemainingEffects {
@@ -298,7 +309,7 @@ mod tests {
         }
     }
 
-    struct GateChecks;
+    pub(super) struct GateChecks;
 
     impl TerminalChecks for GateChecks {
         fn recorded_process_is_alive<'a>(&'a self, row: &'a BindingRow) -> BoxFut<'a, bool> {
@@ -332,7 +343,7 @@ mod tests {
         }
     }
 
-    fn database() -> anyhow::Result<RunDatabase> {
+    pub(super) fn database() -> anyhow::Result<RunDatabase> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
         anyhow::ensure!(
@@ -352,7 +363,7 @@ mod tests {
         )?)
     }
 
-    async fn seed(pool: &Pool) -> anyhow::Result<()> {
+    pub(super) async fn seed(pool: &Pool) -> anyhow::Result<()> {
         let user = Uuid::from_u128(101);
         let client = pool.get().await?;
         client
@@ -406,7 +417,7 @@ mod tests {
         Ok(())
     }
 
-    fn event(id: Uuid, kind: HookEventType) -> HookEvent {
+    pub(super) fn event(id: Uuid, kind: HookEventType) -> HookEvent {
         let mut context = json!({"cwd": "/fixture/new"});
         if id == STALE {
             context["gobby_agent_run_id"] = json!(Uuid::from_u128(109).to_string());
