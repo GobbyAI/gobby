@@ -6,12 +6,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::artifact::{ArtifactRequest, PinnedArtifact, lookup};
 use super::artifact_resolver::{DownloadLimits, load_cached_whisper};
 
 #[cfg(all(test, unix))]
 mod tests;
+
+/// The request limit a blocking Whisper loader can check at safe stop points.
+pub struct WhisperLoadControl {
+    deadline: Instant,
+}
+
+impl WhisperLoadControl {
+    /// Returns a timeout after the request deadline.
+    pub fn check(&self) -> io::Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
 
 /// A lazily initialized engine for one pinned model and its VAD artifact.
 pub struct LazyWhisper<T> {
@@ -51,7 +67,8 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
     /// the lifetime of this instance.
     pub async fn initialize(
         &self,
-        load: impl FnOnce(File, File) -> io::Result<T> + Send + 'static,
+        deadline: Instant,
+        load: impl FnOnce(File, File, WhisperLoadControl) -> io::Result<T> + Send + 'static,
     ) -> io::Result<Arc<T>> {
         let mut initialized = Arc::clone(&self.initialized).lock_owned().await;
         if let Some(engine) = &*initialized {
@@ -65,7 +82,7 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
             move |model, vad| {
                 // The blocking loader owns the guard so caller cancellation after
                 // verification cannot start a second load while this one finishes.
-                let engine = Arc::new(load(model, vad)?);
+                let engine = Arc::new(load(model, vad, WhisperLoadControl { deadline })?);
                 *initialized = Some(Arc::clone(&engine));
                 Ok(engine)
             },
