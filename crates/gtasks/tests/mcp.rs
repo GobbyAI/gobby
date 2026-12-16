@@ -3384,3 +3384,136 @@ fn claim_transfer_without_a_probe_refuses_an_unresolved_checkout() -> Result<()>
     }
     Ok(())
 }
+
+/// A clean-checkout probe that commits `sql` while it is asked, after the transfer's unlocked
+/// authority check has passed and before its locked write.
+struct MutatingProbe {
+    pool: Arc<Pool>,
+    sql: String,
+    calls: AtomicUsize,
+}
+
+impl MutatingProbe {
+    fn new(url: &str, sql: String) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            pool: pool(url)?,
+            sql,
+            calls: AtomicUsize::new(0),
+        }))
+    }
+}
+
+impl CheckoutProbe for MutatingProbe {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let client = self.pool.get().await.expect("probe checkout");
+            client
+                .batch_execute(&self.sql)
+                .await
+                .expect("the probe's concurrent change");
+            CheckoutState::Clean
+        })
+    }
+}
+
+/// The release-ok and hand-off-ok seeds, each task and its holder.
+fn transfer_ok_cases() -> [(Case, &'static str, &'static str); 2] {
+    [
+        (release_ok(), RELEASE_TASK, RELEASE_HOLDER),
+        (hand_off_ok(), HAND_OFF_TASK, HAND_OFF_HOLDER),
+    ]
+}
+
+/// Run the release-ok and hand-off-ok seeds with a probe that commits `change(case)` mid-
+/// transfer. Each outcome is the answer (as JSON and as text), the probe's call count, the
+/// task's owner, the frames published and the lifecycle events written.
+fn locked_recheck_outcomes(change: impl Fn(&Case) -> String) -> Result<Vec<Value>> {
+    let mut outcomes = Vec::new();
+    for (case, task, _) in transfer_ok_cases() {
+        let sql = change(&case);
+        with_database_url(async |url, client| {
+            seed_transfer(&client, &case, "coordinator", &coordinator()).await?;
+            let probe = MutatingProbe::new(&url, sql)?;
+            let (registry, publisher) = transfer_registry(&url, Some(probe.clone()))?;
+            let answer = call_transfer(&registry, &case, TRANSFER_CALLER).await?;
+            outcomes.push(json!({
+                "case": case.name,
+                "text": answer.to_string(),
+                "answer": answer,
+                "probed": probe.calls.load(Ordering::SeqCst),
+                "owner": task_owner(&client, task).await?,
+                "frames": published(&publisher),
+                "events": lifecycle_events(&client, task).await?.len(),
+            }));
+            Ok(())
+        })?;
+    }
+    Ok(outcomes)
+}
+
+/// The outcomes of a transfer refused under the lock with `answers` (release, then hand-off):
+/// probed once, the holder still owns the task, no frame and no lifecycle event.
+fn refused_unmoved(answers: [Value; 2]) -> Vec<Value> {
+    transfer_ok_cases()
+        .into_iter()
+        .zip(answers)
+        .map(|((case, _, holder), answer)| {
+            json!({
+                "case": case.name,
+                "text": answer.to_string(),
+                "answer": answer,
+                "probed": 1,
+                "owner": holder,
+                "frames": [],
+                "events": 0,
+            })
+        })
+        .collect()
+}
+
+/// The caller's authority is read again inside the locked write, so a definition disabled
+/// after the unlocked check refuses the transfer and moves nothing, as Python's locked recheck
+/// refuses it (`_claim_release.py:142-149`, `:255-266`). The hand-off answer is native's
+/// documented wording.
+#[test]
+fn claim_transfer_rechecks_the_callers_definition_under_the_lock() -> Result<()> {
+    let outcomes = locked_recheck_outcomes(|_| {
+        format!("UPDATE agent_definitions SET enabled = false WHERE name = '{TRANSFER_DEFINITION}'")
+    })?;
+    let refused = |error: &str| json!({"error": error, "error_code": "claim_authority_required", "success": false});
+    assert_eq!(
+        outcomes,
+        refused_unmoved([
+            refused("Caller lacks authority to release this claim"),
+            refused("Caller lacks authority to hand off this task's claim"),
+        ])
+    );
+    Ok(())
+}
+
+/// A transfer stays bound to the project it was admitted in: when the caller, the other
+/// parties and the task all move to another project before the lock, the locked task row is
+/// outside the admitted project and is not found, as Python's locked row check answers
+/// (`_claim_release.py:138-139`, `:251-252`). The admitted project's definition is never
+/// applied to the moved caller.
+#[test]
+fn claim_transfer_stays_bound_to_the_admitted_project() -> Result<()> {
+    const MOVED: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b0e00";
+    let outcomes = locked_recheck_outcomes(|case| {
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{MOVED}', 'claim-transfer-moved');
+             UPDATE sessions SET project_id = '{MOVED}' WHERE project_id = '{project}';
+             UPDATE tasks SET project_id = '{MOVED}' WHERE project_id = '{project}';",
+            project = case.project,
+        )
+    })?;
+    let not_found =
+        json!({"error": "Task not found", "error_code": "task_not_found", "success": false});
+    assert_eq!(outcomes, refused_unmoved([not_found.clone(), not_found]));
+    Ok(())
+}

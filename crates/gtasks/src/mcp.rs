@@ -9,6 +9,7 @@
 //! Every handler returns the tool's bare result, as Python's internal registry hands it to both
 //! of its transports. The gateway shapes it for `/mcp`.
 
+mod claim_transfer;
 mod descriptors;
 mod evidence;
 mod isoformat;
