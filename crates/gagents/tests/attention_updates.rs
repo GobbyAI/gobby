@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -8,10 +9,15 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use gobby_agents::attention::{AttentionState, AttentionStore, AttentionTransition};
 use gobby_agents::attention_family::AttentionFamily;
+use gobby_agents::host::{
+    AttentionAnswer, AttentionHost, NodeComposer, ResponseTargetError, ResponseTerminal,
+    ResponseWrite, WakeEffect, WakeState, WakeTerminal,
+};
 use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -23,6 +29,8 @@ const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 const PROJECT: Uuid = Uuid::from_u128(101);
 const SESSION: Uuid = Uuid::from_u128(201);
+const PROMPT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SUPERSEDED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn operator() -> Admission {
     Admission::Admitted(Caller::ApiKey {
@@ -48,9 +56,26 @@ async fn post(
     admission: Option<Admission>,
     payload: Value,
 ) -> Result<(StatusCode, Value)> {
+    post_entry(
+        family,
+        &format!("session:{SESSION}"),
+        action,
+        admission,
+        payload,
+    )
+    .await
+}
+
+async fn post_entry(
+    family: &AttentionFamily,
+    entry: &str,
+    action: &str,
+    admission: Option<Admission>,
+    payload: Value,
+) -> Result<(StatusCode, Value)> {
     let mut request = Request::builder()
         .method(Method::POST)
-        .uri(format!("/api/attention/session:{SESSION}/{action}"))
+        .uri(format!("/api/attention/{entry}/{action}"))
         .header("content-type", "application/json")
         .header("x-gobby-user-id", USER.to_string())
         .header("x-gobby-project-id", PROJECT.to_string())
@@ -70,11 +95,16 @@ async fn post(
 
 #[tokio::test]
 async fn metadata_requires_verified_admission() -> Result<()> {
+    let family = AttentionFamily::new(None);
+    let payload = json!({"text": "working", "ttl_ms": 1000});
+    let (status, _) = post(&family, "metadata", None, payload.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
     let (status, _) = post(
-        &AttentionFamily::new(None),
+        &family,
         "metadata",
-        None,
-        json!({"text": "working", "ttl_ms": 1000}),
+        Some(Admission::Unauthenticated),
+        payload,
     )
     .await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -104,7 +134,7 @@ async fn respond_reports_unavailable_for_an_admitted_caller_without_a_store() ->
         &AttentionFamily::new(None),
         "respond",
         Some(operator()),
-        json!({"attention_id": "episode", "fingerprint": "prompt", "answer": {"option": 1}}),
+        json!({"attention_id": "episode", "fingerprint": PROMPT, "answer": {"option": 1}}),
     )
     .await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -173,7 +203,7 @@ async fn seed_episode(store: &AttentionStore) -> Result<AttentionState> {
             state: Some("blocked"),
             reason: Some("question"),
             kind: Some("actionable"),
-            fingerprint: Some("prompt"),
+            fingerprint: Some(PROMPT),
             ..AttentionTransition::default()
         })
         .await?
@@ -199,6 +229,45 @@ async fn metadata_sets_the_scoped_entry_and_advances_the_cursor() -> Result<()> 
     assert_eq!(body["metadata"]["text"], "working");
     let after = store.snapshot().await?;
     assert_eq!(after.seq, before.seq + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_accepts_an_unpublished_session_and_an_opaque_entry() -> Result<()> {
+    let (store, _database) = seeded_store().await?;
+    let family = AttentionFamily::new(Some(Arc::clone(&store)));
+    let before = store.snapshot().await?;
+    let unpublished = Uuid::new_v4();
+    for (raw, decoded) in [
+        (
+            format!("session%3A{unpublished}"),
+            format!("session:{unpublished}"),
+        ),
+        (
+            "phase%3Aqueued+ready&view=local".to_owned(),
+            "phase:queued+ready&view=local".to_owned(),
+        ),
+    ] {
+        let (status, body) = post_entry(
+            &family,
+            &raw,
+            "metadata",
+            Some(operator()),
+            json!({"text": "waiting", "ttl_ms": 30000}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["entry_id"], decoded);
+        assert_eq!(
+            store
+                .get_metadata(&decoded)
+                .await
+                .expect("stored metadata")
+                .text,
+            "waiting"
+        );
+    }
+    assert_eq!(store.snapshot().await?.seq, before.seq + 2);
     Ok(())
 }
 
@@ -250,7 +319,7 @@ async fn confined_browser_cannot_use_attention_posts_even_in_its_project() -> Re
             "respond",
             json!({
                 "attention_id": current.attention_id,
-                "fingerprint": "prompt",
+                "fingerprint": PROMPT,
                 "answer": {"option": 1},
             }),
         ),
@@ -274,15 +343,140 @@ async fn respond_rechecks_the_fingerprint_before_any_episode_mutation() -> Resul
         Some(operator()),
         json!({
             "attention_id": current.attention_id,
-            "fingerprint": "superseded-prompt",
+            "fingerprint": SUPERSEDED,
             "answer": {"option": 1},
         }),
     )
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(payload["detail"]["code"], "stale_episode");
-    assert_eq!(payload["detail"]["fingerprint"], "prompt");
+    assert_eq!(payload["detail"]["fingerprint"], PROMPT);
     assert_eq!(store.snapshot().await?.seq, before.seq);
+    Ok(())
+}
+
+struct ResponseFixture {
+    store: Arc<AttentionStore>,
+    remote: bool,
+    writes: AtomicUsize,
+}
+
+impl AttentionHost for ResponseFixture {
+    fn response_terminal<'a>(
+        &'a self,
+        entry: &'a AttentionState,
+        caller: &'a Caller,
+    ) -> BoxFut<'a, Result<Box<dyn ResponseTerminal + 'a>, ResponseTargetError>> {
+        Box::pin(async move {
+            assert_eq!(entry.entry_id, format!("session:{SESSION}"));
+            if !matches!(caller, Caller::ApiKey { user_id, .. } if user_id == &USER.to_string()) {
+                return Err(ResponseTargetError::MachineNotOwned);
+            }
+            Ok(Box::new(self) as Box<dyn ResponseTerminal>)
+        })
+    }
+
+    fn wake_state(&self, _: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        panic!("respond must not read wake state")
+    }
+
+    fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
+        panic!("respond must use the response terminal guard")
+    }
+
+    fn node_composer<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, NodeComposer> {
+        panic!("respond must not read the wake composer")
+    }
+
+    fn wake_sdk<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, WakeEffect> {
+        panic!("respond must not wake an SDK session")
+    }
+
+    fn record_wake(&self, _: Uuid, _: chrono::DateTime<Utc>) -> BoxFut<'_, ()> {
+        panic!("respond must not record a wake")
+    }
+}
+
+impl ResponseTerminal for &ResponseFixture {
+    fn is_remote(&self) -> bool {
+        self.remote
+    }
+
+    fn fingerprint(&self) -> BoxFut<'_, Result<String, ResponseTargetError>> {
+        assert!(!self.remote, "remote response must not capture locally");
+        Box::pin(async { Ok(PROMPT.to_owned()) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        action_key: &'a str,
+        fingerprint: &'a str,
+        answer: &'a AttentionAnswer,
+    ) -> BoxFut<'a, ResponseWrite> {
+        Box::pin(async move {
+            assert!(action_key.starts_with("attention-respond:"));
+            assert_eq!(fingerprint, PROMPT);
+            assert_eq!(answer, &AttentionAnswer::Text("go ahead".to_owned()));
+            let snapshot = self.store.snapshot().await.expect("write-time snapshot");
+            let blocked = snapshot
+                .states
+                .iter()
+                .any(|state| state.state.as_deref() == Some("blocked"));
+            assert_eq!(
+                blocked, self.remote,
+                "remote writes before clear; local after"
+            );
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            ResponseWrite::Delivered
+        })
+    }
+
+    fn redetect(&self) -> BoxFut<'_, ()> {
+        panic!("a successful response must not redetect")
+    }
+}
+
+#[tokio::test]
+async fn concurrent_respond_writes_once_in_each_hosts_clear_order() -> Result<()> {
+    let (store, _database) = seeded_store().await?;
+    for remote in [false, true] {
+        let current = seed_episode(&store).await?;
+        let host = Arc::new(ResponseFixture {
+            store: Arc::clone(&store),
+            remote,
+            writes: AtomicUsize::new(0),
+        });
+        let family =
+            AttentionFamily::new(Some(Arc::clone(&store))).with_attention_host(host.clone());
+        let body = json!({"attention_id": current.attention_id, "fingerprint": PROMPT, "answer": {"text": "go ahead"}});
+        let wrong_owner = Admission::Admitted(Caller::Browser {
+            user_id: Uuid::from_u128(999).to_string(),
+        });
+        let (status, refused) = post(&family, "respond", Some(wrong_owner), body.clone()).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(refused["detail"]["code"], "machine_not_owned");
+        assert_eq!(host.writes.load(Ordering::Relaxed), 0);
+        let (first, second) = tokio::join!(
+            post(&family, "respond", Some(operator()), body.clone()),
+            post(&family, "respond", Some(operator()), body),
+        );
+        let replies = [first?, second?];
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|(status, _)| *status == StatusCode::OK)
+                .count(),
+            1
+        );
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|(status, _)| *status == StatusCode::CONFLICT)
+                .count(),
+            1
+        );
+        assert_eq!(host.writes.load(Ordering::Relaxed), 1);
+    }
     Ok(())
 }
 
@@ -321,7 +515,6 @@ async fn seen_rechecks_episode_identity_after_waiting_for_the_row_lock() -> Resu
             if row.get::<_, bool>(0) {
                 return Ok::<_, tokio_postgres::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::select! {
