@@ -162,6 +162,7 @@ fn cursor(row: &RunSummary) -> RunCursor {
 fn select(batch: usize, status: Option<RunStatus>, after: Option<RunCursor>) -> RunCandidates {
     RunCandidates {
         status,
+        project: None,
         after,
         batch: NonZeroUsize::new(batch).expect("positive batch"),
     }
@@ -548,5 +549,50 @@ fn failed_statement_in_the_callers_transaction_is_a_transaction_error() {
             result,
             Err(RunReadError::Transaction(TransactionError::Server(_)))
         ));
+    });
+}
+
+/// Python's `parent_s.project_id = %s` sits in the WHERE before its LIMIT
+/// (src/gobby/storage/agents/_queries.py:393-397).
+#[test]
+fn candidates_apply_the_parent_project_before_the_batch_limit() {
+    fixture(async |pool| {
+        let other_project = Uuid::from_u128(102);
+        let other_parent = Uuid::from_u128(304);
+        let in_project = Uuid::from_u128(430);
+        let newer_elsewhere = Uuid::from_u128(431);
+        let client = pool.get().await.expect("seed connection");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{other_project}', 'fixture-run-store-other');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                   VALUES ('{other_parent}', 'run-other-parent', '{MACHINE}', 'codex',
+                           '{other_project}', 4, 'active');"
+            ))
+            .await
+            .expect("seed another project's parent session");
+        client
+            .execute(
+                "INSERT INTO agent_runs
+                   (id, machine_id, parent_session_id, provider, prompt, status,
+                    created_at, updated_at)
+                 VALUES ($1, $2, $3, 'fixture-provider', 'fixture prompt', 'success', $4, $4)",
+                &[&newer_elsewhere, &MACHINE, &other_parent, &at(1401)],
+            )
+            .await
+            .expect("seed the newer run in another project");
+        drop(client);
+        seed_run(pool, in_project, "success", at(1400)).await;
+        let unfiltered = read_candidates(pool, select(1, None, None)).await.unwrap();
+        assert_eq!(
+            unfiltered.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [newer_elsewhere]
+        );
+        let in_scope = RunCandidates {
+            project: Some(PROJECT),
+            ..select(1, None, None)
+        };
+        let rows = read_candidates(pool, in_scope).await.unwrap();
+        assert_eq!(rows, [candidate(in_project, RunStatus::Success, at(1400))]);
     });
 }

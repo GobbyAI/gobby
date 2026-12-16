@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.157"
+version = "0.1.158"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.134"
+version = "1.9.135"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.186"
+version = "0.4.187"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.97"
+version = "0.9.98"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "anyhow",
  "clap",
@@ -3229,6 +3229,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tower-service",
  "tracing",
  "uuid",
@@ -3298,12 +3299,12 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
- "fancy-regex",
  "futures-util",
  "gobby-core",
  "gobby-test-support",
  "libc",
  "regex",
+ "regex-syntax",
  "rustix",
  "schemars",
  "serde",

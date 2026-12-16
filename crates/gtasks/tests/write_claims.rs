@@ -491,14 +491,7 @@ fn no_task_native_route(operation: &str) -> Result<()> {
 
 #[test]
 fn only_bound_http_claim_sends_assignment() -> Result<()> {
-    for operation in [
-        "claim",
-        "release-claim",
-        "delegate",
-        "escalate",
-        "de-escalate",
-        "reopen",
-    ] {
+    for operation in ["claim", "delegate"] {
         no_task_native_route(operation)?;
     }
     let success = recording!("tasks_http_claim_ok");

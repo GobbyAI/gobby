@@ -152,8 +152,14 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hook_inbox_drain.rs"]
+mod hook_inbox_drain;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
+
+#[path = "hooks_agent_run_recovery.rs"]
+mod hooks_agent_run_recovery;
 
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
@@ -187,6 +193,7 @@ mod sessions_message_dispatch;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
+mod sessions_read_services;
 mod sessions_readonly;
 mod sessions_reads;
 

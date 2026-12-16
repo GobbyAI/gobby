@@ -2,6 +2,8 @@ mod support;
 
 #[path = "write_relations/http_delete.rs"]
 mod http_delete;
+#[path = "write_relations/http_lifecycle.rs"]
+mod http_lifecycle;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

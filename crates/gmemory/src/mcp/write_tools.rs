@@ -43,6 +43,28 @@ pub(crate) enum WriteTool {
     Move,
 }
 
+impl WriteTool {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "create_memory" => Self::Create,
+            "update_memory" => Self::Update,
+            "delete_memory" => Self::Delete,
+            "restore_memory" => Self::Restore,
+            "promote_memory_to_global" => Self::Promote,
+            "demote_memory_from_global" => Self::Demote,
+            "move_memory" => Self::Move,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn supports_visible_global(self) -> bool {
+        matches!(
+            self,
+            Self::Update | Self::Delete | Self::Promote | Self::Demote
+        )
+    }
+}
+
 enum Failure {
     /// A refusal or a message that is safe to return to the caller.
     Message(String),
@@ -69,18 +91,19 @@ pub(crate) async fn invoke(
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
-    if matches!(policy, MemoryWritePolicy::Restrict) && !scope.confined {
+    if !matches!(policy, MemoryWritePolicy::Compiled) && !scope.confined {
         return json!({"success":false,"error":"Memory write policy requires a verified session or agent"});
     }
-    // Confined callers already use owner reach for the other writes, including
-    // create's same-project supersession and move's destination check.
+    if matches!(policy, MemoryWritePolicy::VisibleGlobal) && !tool.supports_visible_global() {
+        return json!({"success":false,"error":"Memory write policy does not apply to this operation"});
+    }
     let result = match tool {
         WriteTool::Create => create(store, &scope, arguments).await,
-        WriteTool::Update => update(store, &scope, arguments).await,
+        WriteTool::Update => update(store, &scope, arguments, policy).await,
         WriteTool::Delete => delete(store, &scope, arguments, policy).await,
         WriteTool::Restore => restore(store, &scope, arguments).await,
-        WriteTool::Promote => promote(store, &scope, arguments).await,
-        WriteTool::Demote => demote(store, &scope, arguments).await,
+        WriteTool::Promote => promote(store, &scope, arguments, policy).await,
+        WriteTool::Demote => demote(store, &scope, arguments, policy).await,
         WriteTool::Move => move_project(store, &scope, arguments).await,
     };
     match result {
@@ -184,7 +207,12 @@ async fn create(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
 }
 
 /// Port of `update_memory` (memory_write.py:347-405). A rationale is required with content.
-async fn update(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+async fn update(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    policy: MemoryWritePolicy,
+) -> Reply {
     let request: UpdateRequest = parse(arguments).map_err(Failure::Message)?;
     let content = request.content.as_deref();
     if let Some(error) = rationale_error(request.rationale.as_deref(), content.is_some())
@@ -202,10 +230,9 @@ async fn update(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
         rationale,
     };
     // An unconfined caller updates its project's rows or any global row, as Python's
-    // update_memory_scoped(project_visible) does (memories_crud.py:616-638). A confined
-    // caller is held to the rows its project owns.
+    // update_memory_scoped(project_visible) does (memories_crud.py:616-638).
     let reach = if scope.confined {
-        owned(scope)
+        visible_or_owned(scope, policy)
     } else {
         Reach::Visible(scope.project())
     };
@@ -246,6 +273,7 @@ fn delete_reach(scope: &ToolScope, policy: MemoryWritePolicy) -> Reach {
     match policy {
         MemoryWritePolicy::Compiled => Reach::GobbyGlobals(project),
         MemoryWritePolicy::Restrict => Reach::Owner(Some(project)),
+        MemoryWritePolicy::VisibleGlobal => Reach::Visible(project),
     }
 }
 
@@ -279,11 +307,23 @@ async fn restore(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Re
 }
 
 /// Port of `promote_memory_to_global` (memory.py:235-264).
-async fn promote(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+async fn promote(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    policy: MemoryWritePolicy,
+) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
     let id = resolve_id(store, scope, &request.memory_id).await?;
     let change = Change::SetGlobal(true);
-    let record = apply(store, owned(scope), &request.memory_id, id, &change).await?;
+    let record = apply(
+        store,
+        visible_or_owned(scope, policy),
+        &request.memory_id,
+        id,
+        &change,
+    )
+    .await?;
     Ok(json!({"success":true,"memory":{
         "id": record["id"],
         "project_id": record["project_id"],
@@ -293,11 +333,23 @@ async fn promote(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Re
 }
 
 /// Port of `demote_memory_from_global` (memory.py:266-281).
-async fn demote(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+async fn demote(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    policy: MemoryWritePolicy,
+) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
     let id = resolve_id(store, scope, &request.memory_id).await?;
     let change = Change::SetGlobal(false);
-    let record = apply(store, owned(scope), &request.memory_id, id, &change).await?;
+    let record = apply(
+        store,
+        visible_or_owned(scope, policy),
+        &request.memory_id,
+        id,
+        &change,
+    )
+    .await?;
     Ok(json!({"success":true,"memory":record}))
 }
 
@@ -339,6 +391,13 @@ async fn resolve_id(
 /// (memory_scope.py:28-33) requires of every caller of restore, promote, demote and move.
 fn owned(scope: &ToolScope) -> Reach {
     Reach::Owner(Some(scope.project()))
+}
+
+fn visible_or_owned(scope: &ToolScope, policy: MemoryWritePolicy) -> Reach {
+    match policy {
+        MemoryWritePolicy::VisibleGlobal => Reach::Visible(scope.project()),
+        MemoryWritePolicy::Compiled | MemoryWritePolicy::Restrict => owned(scope),
+    }
 }
 
 /// Change a row `reach` addresses, then rebuild what the change made stale.
