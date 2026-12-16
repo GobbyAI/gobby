@@ -286,12 +286,12 @@ impl Rows {
         }
     }
 
-    fn finish(self) {
-        assert!(
-            self.mismatches.is_empty(),
-            "hook ingress rows differ:\n{}",
-            self.mismatches.join("\n")
-        );
+    /// Empty when every row matched; otherwise each mismatch, for the test's own assertion.
+    fn report(self) -> String {
+        if self.mismatches.is_empty() {
+            return String::new();
+        }
+        format!("hook ingress rows differ:\n{}", self.mismatches.join("\n"))
     }
 }
 
@@ -391,7 +391,8 @@ async fn ingress_sequences_replay() {
         expected(&corrected["non_string_hook_type"]["native"]),
         observe(response).await,
     );
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 #[tokio::test]
@@ -433,7 +434,8 @@ async fn delivery_origin_and_unavailable_checkout() {
             "{name}: the front door resolved the key"
         );
     }
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 /// Harness control: the hook POST passes front-door authentication with and without a key.
@@ -755,7 +757,8 @@ fn five_cli_decisions_and_git_exit_codes() {
             expected(&rules["codex_denial"]),
             codex_denial,
         );
-        rows.finish();
+        let report = rows.report();
+        assert!(report.is_empty(), "{report}");
     });
 }
 
@@ -781,7 +784,8 @@ async fn absent_manager_answers_retry_unavailable() {
         expected(&retry["manager_unavailable"]),
         observe(response).await,
     );
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 // Red 2b-seam: rows Python recorded over a synthetic adapter. A scripted binding of the
@@ -1006,7 +1010,8 @@ async fn adapter_retry_classes_answer_retry() {
             observe_with_calls(response, &adapter).await,
         );
     }
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 /// A rule pass that runs out of time answers the adapter timeout's retry and releases the
@@ -1039,7 +1044,8 @@ async fn a_rule_evaluation_timeout_answers_retry_and_releases_the_claim() {
             observe_with_calls(response, &adapter).await,
         );
     }
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 /// Writes a processed STOP marker whose hold was recorded `age` ago.
@@ -1103,7 +1109,8 @@ async fn adapter_runs_first_delivery_and_expired_stops() {
             observe_with_calls(response, &adapter).await,
         );
     }
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 const SESSION_HEADER: &str = "x-gobby-session-id";
@@ -1274,7 +1281,8 @@ async fn a_token_minted_on_another_machine_is_refused() {
         want["claimed"] = json!(false);
         rows.check(name, want, got);
     }
-    rows.finish();
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
 }
 
 /// A worker that outlives its request keeps the envelope lease past the lease TTL, then one

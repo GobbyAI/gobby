@@ -1,0 +1,116 @@
+//! HTTP authority for daemon-owned named endpoint generation.
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{Uri, header::CONTENT_TYPE};
+use gobby_ai::config::AiConfigSnapshot;
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_core::route_family::BoxFut;
+use tokio::sync::watch;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
+
+use super::DormantAiHost;
+use crate::ai_transport::{
+    AiHttpTransport, Destination, PeerScope, REFUSED_DESTINATION, SystemResolver,
+};
+
+// Bound buffered JSON, including provider metadata, independently of the model's token limit.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) type SnapshotReceiver = watch::Receiver<Option<Arc<AiConfigSnapshot>>>;
+
+pub(super) struct GenerationHost {
+    config: SnapshotReceiver,
+}
+
+impl GenerationHost {
+    pub(super) fn new(config: SnapshotReceiver) -> Self {
+        Self { config }
+    }
+}
+
+impl AiHost for GenerationHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        DormantAiHost.send(request)
+    }
+
+    fn send_generation<'a>(
+        &'a self,
+        config: &'a AiConfigSnapshot,
+        endpoint: &'a str,
+        has_key: bool,
+        request: HostRequest,
+    ) -> BoxFut<'a, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            let refused = || TransportError::Other(REFUSED_DESTINATION.into());
+            if has_key || request.headers.keys().any(|name| *name != CONTENT_TYPE) {
+                return Err(refused());
+            }
+            let mut active = self.config.clone();
+            if !active
+                .borrow_and_update()
+                .as_deref()
+                .is_some_and(|published| std::ptr::eq(published, config))
+            {
+                return Err(refused());
+            }
+            let endpoint = config
+                .generation_endpoints()
+                .remove(endpoint)
+                .ok_or_else(refused)?;
+            let destination = loopback_destination(&endpoint.api_base).ok_or_else(refused)?;
+            let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| refused())?
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
+            let transport = AiHttpTransport::new(
+                vec![destination],
+                Arc::new(SystemResolver),
+                tls,
+                MAX_RESPONSE_BYTES,
+            );
+            // A replacement or closed publisher retires the authority for this exchange.
+            tokio::select! {
+                biased;
+                _ = active.changed() => Err(refused()),
+                result = transport.send(request) => result,
+            }
+        })
+    }
+
+    fn run(
+        &self,
+        argv: &[&str],
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        DormantAiHost.run(argv, timeout)
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        DormantAiHost.which(name)
+    }
+
+    fn jitter(&self, low: f64, high: f64) -> f64 {
+        DormantAiHost.jitter(low, high)
+    }
+}
+
+fn loopback_destination(base: &str) -> Option<Destination> {
+    let uri: Uri = base.parse().ok()?;
+    let host = uri.host()?;
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip = literal.parse::<IpAddr>().ok()?;
+    if uri.scheme_str() != Some("http") || !ip.is_loopback() {
+        return None;
+    }
+    Destination::new(base, PeerScope::Loopback)
+}

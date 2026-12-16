@@ -9,9 +9,23 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use bytes::Bytes;
 use gobby_core::route_family::BoxFut;
 
+use crate::config::AiConfigSnapshot;
+
 pub trait AiHost: Send + Sync {
     /// Sends one request and follows no redirect.
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>>;
+
+    /// Sends a named endpoint generation request under the snapshot that selected it.
+    fn send_generation<'a>(
+        &'a self,
+        _config: &'a AiConfigSnapshot,
+        _endpoint: &'a str,
+        _has_key: bool,
+        request: HostRequest,
+    ) -> BoxFut<'a, Result<HostResponse, TransportError>> {
+        self.send(request)
+    }
+
     fn run(
         &self,
         argv: &[&str],

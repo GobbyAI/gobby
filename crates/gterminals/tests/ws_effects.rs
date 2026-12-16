@@ -826,6 +826,8 @@ async fn a_relay_resumes_on_the_upgraded_host() {
     let (effects, mut streams) = Effects::new(
         [
             Ok(locator(EPOCH, 1)),
+            Ok(locator(EPOCH, 1)),
+            Err(AttachFailure::HostUnavailable),
             Err(AttachFailure::HostNotReady),
             Ok(locator(EPOCH, 2)),
         ],
@@ -846,14 +848,27 @@ async fn a_relay_resumes_on_the_upgraded_host() {
         // Dropping the first stream's sender is the host going away.
     }
     assert!(!after.is_closed());
+    fixture
+        .send(
+            &client,
+            "terminal_take_control",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    let control = client.next("terminal_control_result").await;
+    assert_eq!(control["attachment_id"], id, "{control}");
+    assert_eq!(control["granted"], true, "{control}");
 }
 
 #[tokio::test]
 async fn a_relay_ends_when_the_host_is_not_the_upgraded_one() {
     for (answer, window) in [
         (Ok(locator("another-epoch", 2)), HOST_UPGRADE_BUDGET),
-        (Ok(locator(EPOCH, 1)), HOST_UPGRADE_BUDGET),
-        (Err(AttachFailure::HostUnavailable), HOST_UPGRADE_BUDGET),
+        (Ok(locator(EPOCH, 1)), Duration::from_millis(50)),
+        (
+            Err(AttachFailure::HostUnavailable),
+            Duration::from_millis(50),
+        ),
         (Err(AttachFailure::HostNotReady), Duration::from_millis(50)),
     ] {
         let (mut effects, streams) = Effects::new([Ok(locator(EPOCH, 1)), answer], 1);
