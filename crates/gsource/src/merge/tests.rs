@@ -1,16 +1,16 @@
 #![cfg(unix)]
 
-use std::cell::Cell;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 
 use anyhow::{Result, ensure};
 use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -59,7 +59,7 @@ fn conflict_checkout() -> Result<TempDir> {
 
 struct Fixture {
     pool: Pool,
-    database: RunDatabase,
+    _database: RunDatabase,
     repo: TempDir,
     id: Uuid,
 }
@@ -103,17 +103,8 @@ impl Fixture {
                 application_name: format!("gobby-gdaemon-merge-{}", id.simple()),
                 acquire_timeout: Duration::from_secs(5),
             })?;
-            Ok(Self { pool, database, repo, id })
+            Ok(Self { pool, _database: database, repo, id })
         }).await?
-    }
-
-    async fn ddl(&self, sql: &'static str) -> Result<()> {
-        let url = self.database.url().to_owned();
-        tokio::task::spawn_blocking(move || {
-            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
-            Ok(())
-        })
-        .await?
     }
 }
 
@@ -160,72 +151,45 @@ async fn merge_status_hydrates_and_redacts_conflict_rows() -> Result<()> {
 }
 
 #[tokio::test]
-async fn merge_abort_refuses_resolved_and_retries_deletion_after_git() -> Result<()> {
+async fn merge_abort_refuses_pending_merge_without_changing_git_or_storage() -> Result<()> {
     let fixture = Fixture::conflicting().await?;
     let root = fixture.repo.path();
     let id = fixture.id.to_string();
     let marker = root.join(".git/MERGE_HEAD");
-    let refused = merge_abort(&fixture.pool, root, &id).await;
-    assert_eq!(
-        refused,
-        json!({"success": false, "error": "Cannot abort: merge is already resolved"})
-    );
-    assert!(marker.is_file());
-
+    let merge_head = fs::read(&marker)?;
+    let conflicted_file = root.join("conflict.txt");
+    let contents = fs::read(&conflicted_file)?;
     let client = fixture.pool.get().await?;
     assert_eq!(
         client
             .execute(
                 "UPDATE merge_resolutions SET status='pending' WHERE id=$1",
-                &[&fixture.id]
+                &[&fixture.id],
             )
             .await?,
         1
     );
-    fixture.ddl("CREATE FUNCTION refuse_resolution_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END;';
-                 CREATE TRIGGER refuse_resolution_delete BEFORE DELETE ON merge_resolutions FOR EACH ROW EXECUTE FUNCTION refuse_resolution_delete();").await?;
-    let failed_delete = merge_abort(&fixture.pool, root, &id).await;
-    assert!(
-        !marker.exists(),
-        "Git abort must precede the database deletion"
-    );
-    assert_eq!(
-        failed_delete,
-        json!({"success": false, "error": "Failed to abort merge"})
-    );
-    assert!(
-        client
-            .query_opt(
-                "SELECT id FROM merge_resolutions WHERE id=$1",
-                &[&fixture.id]
-            )
-            .await?
-            .is_some()
-    );
 
-    fixture
-        .ddl("DROP TRIGGER refuse_resolution_delete ON merge_resolutions;")
-        .await?;
-    let retried = merge_abort(&fixture.pool, root, &id).await;
+    let refused = merge_abort(&fixture.pool, root, &id).await;
+
     assert_eq!(
-        retried,
-        json!({"success": true, "message": "Merge aborted successfully", "resolution_id": id})
+        refused,
+        json!({"success": false, "error": "Merge abort unavailable"})
     );
-    assert!(
-        client
-            .query_opt(
-                "SELECT id FROM merge_resolutions WHERE id=$1",
-                &[&fixture.id]
-            )
-            .await?
-            .is_none()
-    );
-    assert_eq!(fs::read_to_string(root.join("conflict.txt"))?, "ours\n");
+    assert_eq!(fs::read(marker)?, merge_head);
+    assert_eq!(fs::read(conflicted_file)?, contents);
+    let row = client
+        .query_one(
+            "SELECT status FROM merge_resolutions WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>("status"), "pending");
     Ok(())
 }
 
 #[test]
-fn allowed_git_status_refuses_pending_project_journal_without_spawning() -> Result<()> {
+fn git_status_verification_refuses_pending_metadata_and_closed_execution() -> Result<()> {
     let repo = repository()?;
     let root = repo.path();
     let metadata_dir = root.join(".gobby");
@@ -236,27 +200,16 @@ fn allowed_git_status_refuses_pending_project_journal_without_spawning() -> Resu
     let journal = recovery.join("pending");
     fs::write(&journal, "pending")?;
     let args = [OsString::from("status"), OsString::from("--porcelain")];
-    let launches = Cell::new(0);
-    let run = |path: &Path, args: &[OsString], stdin: Option<&[u8]>, timeout| {
-        launches.set(launches.get() + 1);
-        run_git(path, args, stdin, timeout)
-    };
-    let refused = verify_git_with(root, &args, TIMEOUT, run);
     assert_eq!(
-        launches.get(),
-        0,
-        "metadata refusal must precede Git launch"
-    );
-    assert_eq!(
-        refused,
+        verify_git(root, &args, TIMEOUT),
         Err(GitVerificationError::Metadata(
             MetadataRefusal::PendingRecovery
         ))
     );
-
     fs::remove_file(journal)?;
-    let allowed = verify_git_with(root, &args, TIMEOUT, run);
-    assert_eq!(launches.get(), 1);
-    assert!(matches!(allowed, Ok(output) if output.status == GitExit::Code(0)));
+    assert_eq!(
+        verify_git(root, &args, TIMEOUT),
+        Err(GitVerificationError::ExecutionUnavailable)
+    );
     Ok(())
 }
