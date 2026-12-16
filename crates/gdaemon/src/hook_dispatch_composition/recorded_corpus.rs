@@ -1629,42 +1629,45 @@ fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
         async |composition, fixture, checkout, pool| {
             let root = checkout.to_str().context("UTF-8 temporary checkout")?;
             let hook = row["hook_type"].as_str().context("recorded hook type")?;
+            let external = row["payload"]["sessionId"]
+                .as_str()
+                .context("recorded Grok session")?;
             let adapter = GrokAdapter::new(EpochScope::Local);
             let local = LocalCheckout::default();
             let mut backend = ScriptedCheckout::default();
             let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
-            let mut normalize = |session: Uuid| -> Result<HookEvent> {
-                let mut payload = row["payload"].clone();
-                payload["cwd"] = json!(root);
-                payload["workspaceRoot"] = json!(root);
-                payload["machine_id"] = json!(HUB);
-                if session == FOREIGN_SESSION {
-                    payload["sessionId"] = json!(FOREIGN_EXTERNAL);
-                }
-                adapter
-                    .translate_event(
-                        &AdapterDelivery {
-                            source: "grok",
-                            hook_type: hook,
-                            key: None,
-                            platform_session_id: Some(session.to_string()),
-                            enqueued_at: None,
-                            input_data: payload,
-                        },
-                        &mut reads,
-                        None,
-                    )?
-                    .context("the recorded Grok PostCompact event translates")
-            };
+            let mut normalize =
+                |record: &Value, session: Uuid, external: &str| -> Result<HookEvent> {
+                    let hook = record["hook_type"].as_str().context("recorded hook type")?;
+                    let mut payload = record["payload"].clone();
+                    payload["cwd"] = json!(root);
+                    payload["workspaceRoot"] = json!(root);
+                    payload["machine_id"] = json!(HUB);
+                    payload["sessionId"] = json!(external);
+                    adapter
+                        .translate_event(
+                            &AdapterDelivery {
+                                source: "grok",
+                                hook_type: hook,
+                                key: None,
+                                platform_session_id: Some(session.to_string()),
+                                enqueued_at: None,
+                                input_data: payload,
+                            },
+                            &mut reads,
+                            None,
+                        )?
+                        .context("the recorded Grok event translates")
+                };
             let mut manager = HookManager::default();
-            let mut foreign = normalize(FOREIGN_SESSION)?;
+            let mut foreign = normalize(&row, FOREIGN_SESSION, FOREIGN_EXTERNAL)?;
             assert!(matches!(
                 dispatch(composition, &mut manager, &mut foreign).await,
                 Err(DispatchError::CallerScopeRefused)
             ));
             assert!(fixture.steps.lock().unwrap().is_empty());
 
-            let mut event = normalize(LOCAL_SESSION)?;
+            let mut event = normalize(&row, LOCAL_SESSION, external)?;
             assert_eq!(event.event_type, PostCompact);
             let response = dispatch(composition, &mut manager, &mut event).await?;
             let output = adapter.translate_response(hook, response)?;
@@ -1701,6 +1704,29 @@ fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
                 queued.as_deref(),
                 Some(CONTEXT),
                 "the admitted Grok PostCompact response queues native rule context"
+            );
+
+            let adapter_corpus: Value = serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/contracts/adapters/cases/grok.json"
+            )))?;
+            let tool = recorded_case(&adapter_corpus, "grok-in-pre_tool_use")?;
+            let mut next = normalize(tool, LOCAL_SESSION, external)?;
+            let envelope = "grok-compaction-context-delivery";
+            next.data.insert("source_event_id".into(), json!(envelope));
+            let response = dispatch_delivery(
+                composition,
+                &mut manager,
+                &mut next,
+                Instant::now() + Duration::from_secs(5),
+                Some(envelope),
+            )
+            .await?;
+            let output = adapter.translate_response("pre_tool_use", response)?;
+            assert_eq!(output["continue"], json!(true));
+            assert_eq!(
+                output["hookSpecificOutput"]["additionalContext"],
+                json!(CONTEXT)
             );
             Ok(())
         },
