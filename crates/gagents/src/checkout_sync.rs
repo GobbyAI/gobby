@@ -26,7 +26,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 const CONFLICTS_TIMEOUT: Duration = Duration::from_secs(10);
 const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Python's `check-ref-format` timeout.
+const REF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Outlasts the longest clone sync: a pull and a push at `CLONE_TIMEOUT` each.
+const SYNC_LEASE_SECONDS: u64 = 300;
 
 fn failure(error: impl Into<String>) -> Value {
     json!({"success": false, "error": error.into()})
@@ -265,10 +269,12 @@ async fn sync_tool(
                     "Invalid direction '{direction}'. Must be 'pull', 'push' or 'both'."
                 )));
             };
-            Ok(match clone_sync(&pool, checkout, direction).await? {
-                Ok(message) => json!({"message": message}),
-                Err(refusal) => refusal,
-            })
+            Ok(
+                match clone_sync(Arc::clone(&pool), checkout, direction).await? {
+                    Ok(message) => json!({"message": message}),
+                    Err(refusal) => refusal,
+                },
+            )
         }
     }
 }
@@ -317,7 +323,7 @@ async fn worktree_tool(
         .await
         .map_err(DomainError::internal)?
         .execute(
-            "UPDATE worktrees SET last_activity_at=now(), updated_at=now() WHERE id=$1 AND machine_id=$2",
+            "UPDATE worktrees SET last_activity_at=now(), updated_at=now() WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
             &[&id, &local],
         )
         .await
@@ -331,9 +337,20 @@ async fn worktree_tool(
 }
 
 /// Mark the clone syncing, pull and push as asked, then record the sync or restore the
-/// status. `Ok` carries the success message, `Err` the failure result.
+/// status. `Ok` carries the success message, `Err` the failure result. The work runs as its
+/// own task, so a dropped request still releases the row.
 async fn clone_sync(
-    pool: &Pool,
+    pool: Arc<Pool>,
+    checkout: Checkout,
+    direction: Direction,
+) -> Result<Result<String, Value>, DomainError> {
+    tokio::spawn(clone_sync_owned(pool, checkout, direction))
+        .await
+        .map_err(DomainError::internal)?
+}
+
+async fn clone_sync_owned(
+    pool: Arc<Pool>,
     checkout: Checkout,
     direction: Direction,
 ) -> Result<Result<String, Value>, DomainError> {
@@ -344,32 +361,49 @@ async fn clone_sync(
         ))));
     }
     let conn = pool.get().await.map_err(DomainError::internal)?;
-    let marked = conn
-        .execute(
-            "UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting'",
+    // One sync holds the row at a time. A mark older than the lease belongs to a sync that
+    // never finished, and is taken over; the old holder's finalization then matches nothing.
+    let lease = conn
+        .query_opt(
+            &format!("UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting' AND (status IS DISTINCT FROM 'syncing' OR updated_at < now() - interval '{SYNC_LEASE_SECONDS} seconds') RETURNING xmin::text"),
             &[&id],
         )
         .await
         .map_err(DomainError::internal)?;
-    if marked == 0 {
-        return Ok(Err(removal_in_progress(id)));
-    }
+    let Some(lease) = lease.map(|row| row.get::<_, String>(0)) else {
+        let status = conn
+            .query_opt("SELECT status FROM clones WHERE id=$1", &[&id])
+            .await
+            .map_err(DomainError::internal)?
+            .and_then(|row| row.get::<_, Option<String>>(0));
+        return Ok(Err(match status.as_deref() {
+            Some("syncing") => {
+                json!({"success": false, "id": id, "error_code": "clone_sync_in_progress"})
+            }
+            Some("deleting") => removal_in_progress(id),
+            _ => failure(format!("Clone not found: {id}")),
+        }));
+    };
     drop(conn);
     let result = run_blocking({
         let path = PathBuf::from(&checkout.path);
         move || sync_clone(&path, direction)
     })
     .await;
-    let conn = pool.get().await.map_err(DomainError::internal)?;
     let succeeded = matches!(&result, Ok(outcome) if outcome.success);
+    // Finalize only this sync's own mark: a deletion or a lease takeover since then wins.
+    const RESTORE: &str = "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing' AND xmin::text=$2";
     let sql = if succeeded {
-        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1"
+        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1 AND status='syncing' AND xmin::text=$2"
     } else {
-        "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing'"
+        RESTORE
     };
-    conn.execute(sql, &[&id])
-        .await
-        .map_err(DomainError::internal)?;
+    if let Err(error) = finalize(&pool, sql, id, &lease).await {
+        // Python's `finally`: whatever failed, try once more to hand the row back. Should
+        // that fail too, the lease lets the next sync take the row over.
+        let _ = finalize(&pool, RESTORE, id, &lease).await;
+        return Err(error);
+    }
     let result = result?;
     if succeeded {
         return Ok(Ok(format!("Synced clone {id} ({})", direction.name())));
@@ -378,6 +412,15 @@ async fn clone_sync(
         "Sync failed: {}",
         result.error.unwrap_or(result.message)
     ))))
+}
+
+async fn finalize(pool: &Pool, sql: &str, id: Uuid, lease: &str) -> Result<u64, DomainError> {
+    pool.get()
+        .await
+        .map_err(DomainError::internal)?
+        .execute(sql, &[&id, &lease])
+        .await
+        .map_err(DomainError::internal)
 }
 
 async fn run_blocking<T: Send + 'static>(
@@ -460,9 +503,9 @@ async fn http_sync(
         return Ok(not_found());
     };
     drop(conn);
-    let owner: Option<Uuid> = row.get(5);
-    let project: Uuid = row.get(7);
-    if !authorized(caller, project, owner) {
+    // Python's clone route authorizes the caller against the row's machine; its worktree
+    // route has no such check.
+    if matches!(kind, Kind::Clone) && !authorized(caller, row.get(5)) {
         return Ok((
             StatusCode::FORBIDDEN,
             json!({"detail": {"error_code": "machine_not_owned", "stage": "none"}}),
@@ -512,24 +555,29 @@ async fn http_sync(
                     json!({"detail": "Clone project checkout not available"}),
                 ));
             }
-            Ok(match clone_sync(&pool, checkout, Direction::Pull).await? {
-                Ok(message) => (
-                    StatusCode::OK,
-                    json!({"success": true, "message": message, "id": id}),
-                ),
-                Err(result) => (StatusCode::CONFLICT, json!({"detail": result})),
-            })
+            Ok(
+                match clone_sync(Arc::clone(&pool), checkout, Direction::Pull).await? {
+                    Ok(message) => (
+                        StatusCode::OK,
+                        json!({"success": true, "message": message, "id": id}),
+                    ),
+                    Err(result) => (StatusCode::CONFLICT, json!({"detail": result})),
+                },
+            )
         }
     }
 }
 
-/// The HTTP rows' authority over the row's machine, as checkout deletion checks it.
-fn authorized(caller: &Caller, project: Uuid, owner: Option<Uuid>) -> bool {
-    match caller_owner(caller, project) {
-        Ok((None, _)) => true,
-        Ok((user, _)) => owner.is_some() && user == owner,
-        Err(()) => false,
-    }
+/// Python's `authorize_machine`: the caller's user owns the row's machine. The caller's
+/// project plays no part.
+fn authorized(caller: &Caller, owner: Option<Uuid>) -> bool {
+    let user = match caller {
+        Caller::BreakGlass => return true,
+        Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => user_id,
+        Caller::BrowserConfined(scope) => &scope.user_id,
+        _ => return false,
+    };
+    owner.is_some() && user.parse().ok() == owner
 }
 
 #[derive(Clone, Copy)]
@@ -638,6 +686,22 @@ fn abort_detail(path: &Path, strategy: Strategy) -> String {
     }
 }
 
+/// The source names a branch: `refs/heads/<source>` passes `git check-ref-format`, as the
+/// daemon's checkout effects check a branch, and neither the name nor its fetched part opens
+/// with '-' or '+', so caller text never reaches Git as an option or a forced refspec.
+fn valid_branch(path: &Path, source: &str) -> bool {
+    let fetched = source.strip_prefix("origin/").unwrap_or(source);
+    let opens = |name: &str| name.starts_with(['-', '+']);
+    !opens(source)
+        && !opens(fetched)
+        && git(
+            path,
+            &["check-ref-format", &format!("refs/heads/{source}")],
+            REF_CHECK_TIMEOUT,
+        )
+        .is_ok_and(|output| succeeded(&output))
+}
+
 /// Python's `sync_from_main` for a stored checkout path.
 fn sync_from_main(path: &Path, source: &str, strategy: Strategy) -> GitResult {
     if !path.exists() {
@@ -645,6 +709,10 @@ fn sync_from_main(path: &Path, source: &str, strategy: Strategy) -> GitResult {
             format!("Worktree path does not exist: {}", path.display()),
             None,
         );
+    }
+    if !valid_branch(path, source) {
+        let error = format!("Invalid source branch '{source}'");
+        return GitResult::failed(error.clone(), Some(error));
     }
     match sync_steps(path, source, strategy) {
         Ok(result) => result,

@@ -659,6 +659,143 @@ async fn http_sync_worktree_conflict_aborts_and_keeps_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Source branches Git would read as an option, a forced refspec or a revision expression.
+const HOSTILE_SOURCES: &[&str] = &[
+    "--exec=touch injected",
+    "origin/--upload-pack=touch injected",
+    "origin/+main:refs/heads/existing-clone",
+    "+main",
+    "main..existing-clone",
+    "main@{1}",
+];
+
+/// Caller text never reaches Git as an option or refspec: each hostile source is refused
+/// before any Git runs, on both rows, and moves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_worktree_refuses_hostile_source_branch() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = tokio::task::block_in_place(|| fixture.git_state())?;
+    let (rows_before, _) = fixture.rows().await?;
+    for source in HOSTILE_SOURCES {
+        let refusal = format!("Invalid source branch '{source}'");
+        let answer = fixture
+            .mcp(
+                &api_key(),
+                "gobby-worktrees",
+                "sync_worktree",
+                &json!({"worktree_id": WORKTREE.to_string(), "source_branch": source}),
+            )
+            .await;
+        assert_eq!(
+            answer,
+            json!({"result": {"success": false, "error": refusal}})
+        );
+        let query: String = form_urlencoded::Serializer::new(String::new())
+            .append_pair("source_branch", source)
+            .finish();
+        let answer = fixture
+            .http(
+                api_key(),
+                &format!("/api/source-control/worktrees/{WORKTREE}/sync?{query}"),
+            )
+            .await?;
+        assert_eq!(
+            answer,
+            json!({
+                "claimed": true,
+                "status": 409,
+                "body": {"detail": {
+                    "success": false,
+                    "message": refusal,
+                    "id": WORKTREE.to_string(),
+                    "source_branch": source,
+                }},
+            })
+        );
+    }
+    for directory in [&fixture.root, &fixture.worktree] {
+        assert!(!directory.join("injected").exists(), "no command ran");
+    }
+    assert_eq!(tokio::task::block_in_place(|| fixture.git_state())?, before);
+    let (rows_after, _) = fixture.rows().await?;
+    assert_eq!(rows_after, rows_before);
+    Ok(())
+}
+
+async fn clone_status(fixture: &Fixture) -> Result<String> {
+    Ok(fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM clones WHERE id=$1", &[&CLONE])
+        .await?
+        .get(0))
+}
+
+async fn set_clone_status(fixture: &Fixture, status: &str, age_seconds: f64) -> Result<()> {
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE clones SET status=$2, updated_at=now() - make_interval(secs => $3) WHERE id=$1",
+            &[&CLONE, &status, &age_seconds],
+        )
+        .await?;
+    Ok(())
+}
+
+/// One sync holds a clone at a time: a second sync on a fresh `syncing` mark is refused and
+/// runs no Git, and a clone being deleted is refused and stays `deleting`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_refuses_held_and_deleting_rows() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = tokio::task::block_in_place(|| fixture.git_state())?;
+    for (status, error_code) in [
+        ("syncing", "clone_sync_in_progress"),
+        ("deleting", "worktree_removal_in_progress"),
+    ] {
+        set_clone_status(&fixture, status, 0.0).await?;
+        let answer = fixture
+            .mcp(
+                &api_key(),
+                "gobby-clones",
+                "sync_clone",
+                &json!({"clone_id": CLONE.to_string()}),
+            )
+            .await;
+        assert_eq!(
+            answer,
+            json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": error_code}})
+        );
+        assert_eq!(clone_status(&fixture).await?, status);
+    }
+    assert_eq!(tokio::task::block_in_place(|| fixture.git_state())?, before);
+    Ok(())
+}
+
+/// A `syncing` mark older than the lease belongs to a sync that never finished: the next sync
+/// takes the row over, pulls, and hands the row back `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_takes_over_an_expired_mark() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    set_clone_status(&fixture, "syncing", 600.0).await?;
+    let answer = fixture
+        .mcp(
+            &api_key(),
+            "gobby-clones",
+            "sync_clone",
+            &json!({"clone_id": CLONE.to_string()}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
+    );
+    assert_eq!(clone_status(&fixture).await?, "active");
+    Ok(())
+}
+
 /// The fixture must reproduce the recorded commit ids, or every SHA comparison is moot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fixture_reproduces_recorded_commits() -> Result<()> {
