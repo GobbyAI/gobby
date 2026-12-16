@@ -536,37 +536,213 @@ async fn config_document_write_import_replaces_only_daemon_overrides() -> Result
     assert_native_document_replacement(Method::POST, "/api/config/import").await
 }
 
+const ENDPOINTS: &str = "ai.generation.endpoints";
+
+/// Stored rows for a probed responses endpoint `fixture`, whose key is a secret, and a
+/// probed chat-completions endpoint `plain` that stores no `wire_api`.
+const ENDPOINT_ROWS: [(&str, &str); 11] = [
+    ("fixture.api_base", r#""https://example.invalid/v1""#),
+    ("fixture.model", r#""fixture-model""#),
+    ("fixture.wire_api", r#""responses""#),
+    ("fixture.api_key", r#""$secret:fixture_endpoint""#),
+    ("fixture.probed_model", r#""fixture-served""#),
+    ("fixture.input_modalities", r#"["text"]"#),
+    ("fixture.probed_json", "true"),
+    ("fixture.probed_tools", "true"),
+    ("plain.api_base", r#""https://plain.invalid/v1""#),
+    ("plain.model", r#""plain-model""#),
+    ("plain.probed_model", r#""plain-served""#),
+];
+
+/// The two endpoints as an export writes them, with the masked key.
+const ENDPOINT_YAML: &str = "ai:\n  generation:\n    endpoints:\n      fixture:\n        api_base: https://example.invalid/v1\n        model: fixture-model\n        wire_api: responses\n        api_key: '********'\n        probed_model: fixture-served\n        input_modalities:\n        - text\n        probed_json: true\n        probed_tools: true\n      plain:\n        api_base: https://plain.invalid/v1\n        model: plain-model\n        probed_model: plain-served\n";
+
+/// The document fixture plus [`ENDPOINT_ROWS`] and the secret `fixture.api_key` names,
+/// kept under a temporary key in `home`.
+async fn endpoint_fixture(db: &super::common::TestDb, home: &std::path::Path) -> Result<Arc<Pool>> {
+    let pool = config_document_write_fixture(db, home).await?;
+    let store = gobby_runtime::secrets::SecretStore::new(Arc::clone(&pool), home.to_owned());
+    store.ensure_ready().await?;
+    pool.transaction(None, async |tx| {
+        gobby_runtime::secret_write::set(
+            tx,
+            &store,
+            "fixture_endpoint",
+            "fixture-key",
+            "general",
+            None,
+        )
+        .await
+    })
+    .await?;
+    let client = pool.get().await?;
+    for (field, value) in ENDPOINT_ROWS {
+        client.execute(
+            "INSERT INTO config_store (key, value, source, revision) VALUES ($1, $2, 'seed', $3)",
+            &[&format!("{ENDPOINTS}.{field}"), &value, &super::common::CONFIG_REVISION],
+        ).await?;
+    }
+    Ok(pool)
+}
+
+fn native_patch(revision: i64, values: Value, unset: Value) -> Result<Request<Body>> {
+    Ok(Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/config/values")
+        .header(CONTENT_TYPE, "application/json")
+        .extension(super::common::api_key_admission())
+        .extension(NativeConfigPatch)
+        .body(Body::from(serde_json::to_vec(
+            &json!({"expected_revision": revision, "values": values, "unset": unset}),
+        )?))?)
+}
+
+/// Python's `probe_required` body.
+fn probe_required(message: &str, path: &[&str], action: &str) -> Value {
+    json!({"error": {
+        "code": "probe_required", "message": message, "path": path,
+        "retryable": false, "action": action,
+    }})
+}
+
+async fn stored_value(pool: &Pool, field: &str) -> Result<Option<String>> {
+    let key = format!("{ENDPOINTS}.{field}");
+    let row = pool
+        .get()
+        .await?
+        .query_opt("SELECT value FROM config_store WHERE key = $1", &[&key])
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 #[tokio::test]
-async fn config_document_write_fences_explicit_and_implicit_endpoint_changes() -> Result<()> {
+async fn config_patch_enforces_endpoint_probe_evidence() -> Result<()> {
     super::common::database_case(async |db| {
         let home = tempfile::tempdir()?;
-        let pool = config_document_write_fixture(db, home.path()).await?;
+        let pool = endpoint_fixture(db, home.path()).await?;
         let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
         let revision = super::common::CONFIG_REVISION;
-        pool.get()
-            .await?
-            .execute(
-                "INSERT INTO config_store (key, value, source, revision) \
-             VALUES ('ai.generation.endpoints.fixture.model', $1, 'seed', $2)",
-                &[&r#""original""#, &revision],
+        let activate = |name: &str| format!("/api/config/generation-endpoints/{name}/activate");
+        let unprobed = |name: &str| {
+            format!("Responses endpoint '{name}' must be saved through {}", activate(name))
+        };
+        let forged = |field: &str, name: &str| {
+            format!(
+                "Probe evidence '{field}' for endpoint '{name}' is activation-owned; save it through {}",
+                activate(name),
             )
-            .await?;
+        };
+        let fixture_path = ["values", "ai", "generation", "endpoints", "fixture"];
         let before = document_store(&pool).await?;
-        for content in [
-            REPLACEMENT_YAML,
-            "ai:\n  generation:\n    endpoints:\n      fixture:\n        model: changed\n",
-        ] {
-            let request = config_document_write_request(
-                Method::POST,
-                "/api/config/import",
-                revision,
-                content,
-            )?;
-            let response = call(&family, request).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(json_body(response).await["error"]["code"], "probe_required");
+        let refusals = [
+            // The revision is checked before either guard.
+            (revision - 1, json!({"ai.generation.endpoints.fixture.model": "other"}), json!([]), StatusCode::CONFLICT, None),
+            // Without a wire_api in the request, the stored one decides and the endpoint is named.
+            (revision, json!({"ai.generation.endpoints.fixture.model": "other"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
+                Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+            (revision, json!({}), json!(["ai.generation.endpoints.fixture.wire_api"]), StatusCode::UNPROCESSABLE_ENTITY,
+                Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+            // A requested wire_api is reported at its request path.
+            (revision, json!({"ai": {"generation": {"endpoints": {"plain": {"wire_api": "responses"}}}}}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
+                Some(probe_required(&unprobed("plain"), &["values", "ai", "generation", "endpoints", "plain", "wire_api"], &activate("plain")))),
+            // Both guards apply; the unprobed one runs first on PATCH.
+            (revision, json!({"ai.generation.endpoints.fixture.probed_model": "forged"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
+                Some(probe_required(&unprobed("fixture"), &fixture_path, &activate("fixture")))),
+            (revision, json!({"ai.generation.endpoints.plain.probed_model": "forged"}), json!([]), StatusCode::UNPROCESSABLE_ENTITY,
+                Some(probe_required(&forged("probed_model", "plain"), &["values", "ai", "generation", "endpoints", "plain", "probed_model"], &activate("plain")))),
+        ];
+        for (expected, values, unset, status, body) in refusals {
+            let response = call(&family, native_patch(expected, values.clone(), unset.clone())?).await;
+            assert_eq!(response.status(), status, "values {values}, unset {unset}");
+            let answer = json_body(response).await;
+            if let Some(body) = body {
+                assert_eq!(answer, body, "values {values}, unset {unset}");
+            }
             assert_eq!(document_store(&pool).await?, before);
         }
+
+        // Unchanged evidence and an explicit default leave the evidence in place.
+        for values in [
+            json!({"ai.generation.endpoints.plain.probed_model": "plain-served"}),
+            json!({"ai.generation.endpoints.plain.protocol": "openai-compatible"}),
+        ] {
+            let response = call(&family, native_patch(document_store(&pool).await?.0, values.clone(), json!([]))?).await;
+            assert_eq!(response.status(), StatusCode::OK, "{values}");
+            assert_eq!(stored_value(&pool, "plain.probed_model").await?.as_deref(), Some(r#""plain-served""#));
+        }
+        // A changed identity clears the evidence.
+        let response = call(&family, native_patch(document_store(&pool).await?.0, json!({"ai.generation.endpoints.plain.model": "plain-next"}), json!([]))?).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(json_body(response).await["changed_keys"].as_array().is_some_and(|keys| keys.contains(&json!("ai.generation.endpoints.plain.probed_model"))));
+        assert_eq!(stored_value(&pool, "plain.probed_model").await?.as_deref(), Some("null"));
+        // Clearing evidence is not a forgery.
+        let response = call(&family, native_patch(document_store(&pool).await?.0, json!({"ai.generation.endpoints.fixture.probed_tools": null, "ai.generation.endpoints.fixture.wire_api": "chat-completions"}), json!([]))?).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Leaving the responses wire contract is not refused, and clears the rest of the evidence.
+        for field in ["probed_model", "input_modalities", "probed_json", "probed_tools"] {
+            assert_eq!(stored_value(&pool, &format!("fixture.{field}")).await?.as_deref(), Some("null"), "{field}");
+        }
+        assert_eq!(stored_value(&pool, "fixture.api_key").await?.as_deref(), Some(r#""$secret:fixture_endpoint""#));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn config_document_write_enforces_endpoint_probe_evidence() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = endpoint_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let import = |revision, content: &str| {
+            config_document_write_request(Method::POST, "/api/config/import", revision, content)
+        };
+        let revision = super::common::CONFIG_REVISION;
+        let before = document_store(&pool).await?;
+        let refusals = [
+            // Evidence is checked before the responses endpoint is.
+            (
+                ENDPOINT_YAML.replace("probed_model: fixture-served", "probed_model: forged"),
+                probe_required(
+                    "Probe evidence 'probed_model' for endpoint 'fixture' is activation-owned; save it through /api/config/generation-endpoints/fixture/activate",
+                    &["content", "ai", "generation", "endpoints", "fixture", "probed_model"],
+                    "Re-import the exported evidence unchanged or activate endpoint 'fixture'",
+                ),
+            ),
+            // Omitting a responses endpoint removes it, which needs the probe too.
+            (
+                "ai:\n  generation:\n    endpoints:\n      plain:\n        api_base: https://plain.invalid/v1\n        model: plain-model\n        probed_model: plain-served\n".to_owned(),
+                probe_required(
+                    "Responses endpoint 'fixture' must be probed and activated before YAML import",
+                    &["content", "ai", "generation", "endpoints", "fixture", "wire_api"],
+                    "Probe and activate endpoint 'fixture' before importing YAML",
+                ),
+            ),
+        ];
+        for (content, body) in refusals {
+            let response = call(&family, import(revision, &content)?).await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{content}");
+            assert_eq!(json_body(response).await, body, "{content}");
+            assert_eq!(document_store(&pool).await?, before);
+        }
+
+        // The exported document, masked key included, imports without touching the endpoints.
+        let response = call(&family, import(revision, ENDPOINT_YAML)?).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (revision, rows) = document_store(&pool).await?;
+        for (field, value) in ENDPOINT_ROWS {
+            let key = format!("{ENDPOINTS}.{field}");
+            assert!(
+                rows.contains(&(key, value.to_owned(), super::common::CONFIG_REVISION)),
+                "{field} changed"
+            );
+        }
+        // A changed identity clears that endpoint's evidence and keeps the other's.
+        let content = ENDPOINT_YAML.replace("model: plain-model", "model: plain-next");
+        let response = call(&family, import(revision, &content)?).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(stored_value(&pool, "plain.probed_model").await?.as_deref(), Some("null"));
+        assert_eq!(stored_value(&pool, "fixture.probed_model").await?.as_deref(), Some(r#""fixture-served""#));
         Ok(())
     })
     .await
