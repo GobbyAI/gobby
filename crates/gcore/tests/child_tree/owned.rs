@@ -26,8 +26,8 @@ const OWNER_DIR: &str = "GOBBY_TEST_CHILD_OWNER_DIR";
 const OWNER_POLL: Duration = Duration::from_secs(1);
 /// Longer than the landed watchdog's fixed two-second TERM grace.
 const TERM_GRACE: Duration = Duration::from_secs(3);
-/// One fixture beat (20 ms) plus scheduling slack.
-const BEAT_SLACK_MS: u128 = 100;
+/// Even with coalesced fixture beats, distinguish the selected grace from two seconds.
+const MIN_OBSERVED_GRACE: Duration = Duration::from_millis(2500);
 /// Long enough for any reaper of a lost owner's tree to have acted: owner poll, ladder, slack.
 const SURVIVE_WINDOW: Duration = Duration::from_secs(4);
 /// A live host beats at least once in this window, however stretched the host's timers are.
@@ -573,15 +573,12 @@ async fn watched_owner_loss_stops_with_selected_ladder() {
         "a graceful ladder never forced the TERM-ignoring provider"
     );
     let termed = reports.stamps("term.log")[0];
-    let last_beat = reports
-        .stamps("beat.log")
-        .last()
-        .copied()
-        .expect("the provider beat");
+    let (last_beat, slack) = reports.last_beat_with_slack(TERM_GRACE);
+    let observed_grace = last_beat.saturating_sub(termed);
+    let required_grace = (TERM_GRACE.as_millis() - slack).max(MIN_OBSERVED_GRACE.as_millis());
     assert!(
-        last_beat + BEAT_SLACK_MS >= termed + TERM_GRACE.as_millis(),
-        "the provider was forced {} ms after TERM, before its {} ms grace",
-        last_beat.saturating_sub(termed),
+        observed_grace >= required_grace,
+        "observed {observed_grace} ms after TERM, below the {required_grace} ms bound for {} ms grace",
         TERM_GRACE.as_millis()
     );
 }
