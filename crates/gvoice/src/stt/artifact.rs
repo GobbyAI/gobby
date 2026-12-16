@@ -1,9 +1,10 @@
 //! Pinned artifact identities for the local Whisper engine.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 
 // Voice plan §7 pins the byte host returned by the upstream no-follow lookup.
 const WHISPER_BYTE_HOST: &str = "us.aws.cdn.hf.co";
@@ -15,13 +16,34 @@ pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result
     Ok(format!("{:x}", hasher.finalize()) == expected_sha256)
 }
 
-/// Verify and atomically publish bytes at a destination selected by the caller.
+/// Verify and atomically publish bytes in a trusted destination directory.
 pub fn publish_artifact(
-    _reader: impl Read,
-    _destination: &Path,
-    _expected_sha256: &str,
+    mut reader: impl Read,
+    destination: &Path,
+    expected_sha256: &str,
 ) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+    let directory = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    let file = temporary.as_file_mut();
+    io::copy(&mut reader, file)?;
+    file.flush()?;
+    file.rewind()?;
+    if !verify_sha256(&mut *file, expected_sha256)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper artifact digest mismatch",
+        ));
+    }
+    file.sync_all()?;
+    temporary
+        .persist(destination)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
