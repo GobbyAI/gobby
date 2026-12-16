@@ -514,11 +514,7 @@ async fn droid_style_terminates_on_disabled_native_interactions() {
 
 #[tokio::test]
 async fn grok_style_matches_python() {
-    let policy = ToolPolicy {
-        cli: "gcode".into(),
-        tools: vec!["search".into(), "grep".into()],
-        allow_mutation: false,
-    };
+    let policy = grok_policy();
     let expected_policy = policy.clone();
     let result = run_grok_tool_chat(policy, |policy| async move {
         assert_eq!(policy, expected_policy);
@@ -892,5 +888,92 @@ mod claude {
         assert_eq!(result.calls_used, 1);
         assert!(result.budget_exhausted);
         assert_eq!(result.trace, expected_trace());
+    }
+}
+
+#[tokio::test]
+async fn grok_uses_signal_counts_only_for_the_reported_session() {
+    for session_id in ["fixture", "other"] {
+        let outcome = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: json!({"text":"Partial answer", "sessionId":"fixture", "stopReason":"MaxTurnRequests"}).to_string(),
+                session_log: Some(GrokToolChatSessionLog {
+                    session_id: session_id.into(),
+                    signals: Some(json!({"toolCallCount":4, "toolsUsed":["search", "grep"]}).to_string()),
+                    updates: vec![json!({"method":"session/update", "params":{"update":{
+                        "sessionUpdate":"tool_call_update", "title":"search",
+                    }}}).to_string()],
+                }),
+            })
+        })
+        .await
+        .expect("valid final result");
+        assert_eq!(outcome.stop_reason, Some(StopReason::MaxTurns));
+        assert_eq!(outcome.turns, None);
+        if session_id == "fixture" {
+            assert_eq!(outcome.tool_use_count, 4);
+            assert_eq!(
+                outcome.tools,
+                [("grep".into(), 1), ("search".into(), 1)].into()
+            );
+        } else {
+            assert_eq!(outcome.tool_use_count, 0);
+            assert!(outcome.tools.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn grok_rejects_mutating_or_unlisted_policy_before_the_exchange() {
+    let policies = [
+        ToolPolicy {
+            allow_mutation: true,
+            ..grok_policy()
+        },
+        ToolPolicy {
+            tools: vec!["search;invalid".into()],
+            ..grok_policy()
+        },
+    ];
+    let mut exchanges = 0;
+    for policy in policies {
+        let error = run_grok_tool_chat(policy, |_| {
+            exchanges += 1;
+            std::future::ready(Ok(GrokToolChatOutput {
+                result: String::new(),
+                session_log: None,
+            }))
+        })
+        .await
+        .expect_err("policy must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(exchanges, 0);
+}
+
+#[tokio::test]
+async fn grok_rejects_a_malformed_or_missing_answer() {
+    for result in [
+        "{",
+        r#"{"text":"  ","stopReason":"EndTurn"}"#,
+        r#"{"text":3}"#,
+    ] {
+        let error = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: result.into(),
+                session_log: None,
+            })
+        })
+        .await
+        .expect_err("final answer must be a nonempty string");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+fn grok_policy() -> ToolPolicy {
+    ToolPolicy {
+        cli: "gcode".into(),
+        tools: vec!["search".into(), "grep".into()],
+        allow_mutation: false,
     }
 }

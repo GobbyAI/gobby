@@ -44,6 +44,24 @@ const STRIPPED_ENV: &[&str] = &[
 ];
 const STDERR_CAP: usize = 2048;
 
+pub(super) fn validate_read_only_policy(policy: &ToolPolicy) -> Result<(), ToolError> {
+    if policy.cli != "gcode" || policy.allow_mutation || policy.tools.is_empty() {
+        return Err(tool_error(
+            "expected a nonempty read-only gcode tool policy",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_read_only_command(command: &str) -> Result<(), ToolError> {
+    if !READ_ONLY_COMMANDS.contains(&command) {
+        return Err(tool_error(
+            "gcode subcommand is outside the read-only allowlist",
+        ));
+    }
+    Ok(())
+}
+
 /// Executes the admitted gcode subcommands in one project.
 pub struct ToolRuntime {
     tools: Vec<(String, String)>,
@@ -60,21 +78,13 @@ impl ToolRuntime {
         limits: ToolLoopLimits,
         environment: ProviderEnvironment,
     ) -> Result<Self, ToolError> {
-        if policy.cli != "gcode" || policy.allow_mutation || policy.tools.is_empty() {
-            return Err(tool_error(
-                "expected a nonempty read-only gcode tool policy",
-            ));
-        }
+        validate_read_only_policy(&policy)?;
         limits
             .validate()
             .map_err(|error| tool_error(error.to_string()))?;
         let mut tools = Vec::new();
         for command in policy.tools {
-            if !READ_ONLY_COMMANDS.contains(&command.as_str()) {
-                return Err(tool_error(
-                    "gcode subcommand is outside the read-only allowlist",
-                ));
-            }
+            validate_read_only_command(&command)?;
             let name = format!("gcode_{}", command.replace('-', "_"));
             if !tools.iter().any(|(existing, _)| existing == &name) {
                 tools.push((name, command));
