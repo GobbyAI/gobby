@@ -2,15 +2,18 @@ use std::{sync::Arc, time::Duration};
 
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, TransactionError},
     schema::{SchemaRunner, schema_identity},
 };
-use gobby_memory::dream::{ActiveRun, Admission, DreamStore, DreamStoreError};
+use gobby_memory::dream::{
+    ActiveRun, Admission, DecisionDraft, DecisionStatus, DreamStore, DreamStoreError, RunEnding,
+};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
 };
 use serde_json::json;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 const PROJECT: Uuid = Uuid::from_u128(0xf6c23136_8858_42a1_9b18_36655bc26404);
@@ -238,4 +241,333 @@ async fn matching_restart_pending_run_resumes_with_checkpoint() {
     assert_eq!(run.checkpoint, Some(json!({"phase":"apply","cursor":12})));
     assert!(run.error.is_none());
     assert!(run.completed_at.is_none());
+}
+
+#[tokio::test]
+async fn decision_batches_have_serial_ordinals_and_durable_outcomes() {
+    let (_db, store) = setup("").await;
+    let id = store
+        .start_child(None, true, &json!({"dry_run":true}))
+        .await
+        .unwrap();
+    let proposal = json!({"proposal":{"action":"promote"},"unit":91});
+    let batch = [
+        DecisionDraft {
+            proposals: vec![proposal.clone()],
+            effective_action: json!({"action":"promote"}),
+            candidate: Some(json!({"is_global":true,"dream_due_version":4})),
+        },
+        DecisionDraft {
+            proposals: vec![proposal.clone()],
+            effective_action: json!({"action":"review"}),
+            candidate: None,
+        },
+    ];
+    let other = [DecisionDraft {
+        proposals: vec![proposal],
+        effective_action: json!({"action":"keep"}),
+        candidate: None,
+    }];
+    let (first, second) = tokio::join!(
+        store.stage_decisions(id, &batch),
+        store.stage_decisions(id, &other),
+    );
+    let first = first.unwrap();
+    assert_eq!(first.len(), 2);
+    let second = second.unwrap();
+    assert_eq!(second.len(), 1);
+
+    let page = store.decision_page(id, 0, 2).await.unwrap();
+    assert_eq!(page["run_id"], json!(id));
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["historical_rationale_missing"], false);
+    let tail = store.decision_page(id, 2, 2).await.unwrap();
+    assert!(tail["next_offset"].is_null());
+    let rows: Vec<_> = page["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(tail["decisions"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["ordinal"].as_i64())
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    let promoting = rows
+        .iter()
+        .find(|row| row["id"] == json!(first[0]))
+        .unwrap();
+    let reviewing = rows
+        .iter()
+        .find(|row| row["id"] == json!(first[1]))
+        .unwrap();
+    let other = rows
+        .iter()
+        .find(|row| row["id"] == json!(second[0]))
+        .unwrap();
+    assert_eq!(
+        promoting["effective_action"],
+        json!({"action":"keep","normalization":"already global"})
+    );
+    assert_eq!(promoting["candidate"]["dream_due_version"], 4);
+    assert_eq!(
+        promoting["proposals"][0]["unit"],
+        reviewing["proposals"][0]["unit"]
+    );
+    assert_ne!(
+        promoting["proposals"][0]["unit"],
+        other["proposals"][0]["unit"]
+    );
+    assert_eq!(
+        promoting["proposals"][0]["unit"],
+        promoting["ordinal"].as_i64().unwrap() - 1
+    );
+
+    store
+        .finish_decision(first[0], DecisionStatus::Applied, &json!({"mutations":1}))
+        .await
+        .unwrap();
+    store
+        .finish_decision(
+            first[0],
+            DecisionStatus::Failed,
+            &json!({"error":"projection unavailable"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.decision_status(first[0]).await.unwrap(),
+        json!({"status":"applied","outcome":{"mutations":1,"error":"projection unavailable"}}),
+    );
+}
+
+#[tokio::test]
+async fn historical_decision_pages_fall_back_to_snapshots() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status)
+           VALUES ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','completed');
+           INSERT INTO memory_dream_snapshots (run_id,memory_id,action,applied) VALUES
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','f2f67e2c-87e6-4a78-9dc4-dc0331826409','review',true),
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','82286355-d7a2-4cbf-b79a-a12349626409','delete',true);"#,
+    )
+    .await;
+    let page = store.decision_page(PORTED_RUN, 0, 1).await.unwrap();
+    assert_eq!(page["historical_rationale_missing"], true);
+    assert_eq!(page["decisions"], json!([]));
+    assert_eq!(page["snapshots"][0]["action"], "review");
+    assert_eq!(page["next_offset"], 1);
+    let tail = store.decision_page(PORTED_RUN, 1, 1).await.unwrap();
+    assert_eq!(tail["snapshots"][0]["action"], "delete");
+    assert!(tail["next_offset"].is_null());
+    for (offset, limit) in [(-1, 1), (0, 0), (0, 101)] {
+        assert!(matches!(
+            store.decision_page(PORTED_RUN, offset, limit).await,
+            Err(DreamStoreError::InvalidDecisionPage)
+        ));
+    }
+    assert!(
+        matches!(store.decision_page(Uuid::nil(), 0, 1).await, Err(DreamStoreError::UnknownRun(id)) if id.is_nil())
+    );
+}
+
+#[tokio::test]
+async fn terminal_run_rollup_seals_pending_decisions() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,summary,checkpoint)
+           VALUES ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','running',
+                   '{"preserve":1,"shadow":"before","mutations":99}', '{"phase":"apply"}');
+           INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status,outcome) VALUES
+           ('f2f67e2c-87e6-4a78-9dc4-dc0331826409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+            '[{"unit":0,"proposal":{"action":"review"}}]','{"action":"review"}','applied','{"mutations":3}'),
+           ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',2,
+            '[{"unit":0,"proposal":{"action":"review"}}]','{"action":"keep"}','pending','{"diagnostic":true}');"#,
+    )
+    .await;
+    let result = store
+        .finish_run(
+            PORTED_RUN,
+            RunEnding::Partial,
+            &json!({"shadow":"after","mutations":55}),
+            Some("partial fixture"),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_some(), "finish returns the sealed run");
+    let run = result.unwrap();
+    assert_eq!(run.status, "partial");
+    assert_eq!(run.error.as_deref(), Some("partial fixture"));
+    assert!(run.completed_at.is_some());
+    assert_eq!(run.checkpoint, Some(json!({"phase":"apply"})));
+    assert_eq!(
+        run.summary,
+        Some(json!({
+            "preserve":1,"shadow":"after","mutations":3,"noops":0,"skipped":0,"errors":1,
+            "decision_count":2,"effective_actions":{"keep":1,"review":1},
+            "proposed_actions":{"review":1}
+        }))
+    );
+    let page = store.decision_page(PORTED_RUN, 0, 2).await.unwrap();
+    assert_eq!(page["decisions"][0]["status"], "applied");
+    let pending = &page["decisions"][1];
+    assert_eq!(pending["status"], "interrupted");
+    assert_eq!(
+        pending["outcome"],
+        json!({
+            "diagnostic":true,"error":"source run interrupted before a recorded outcome"
+        })
+    );
+    assert!(pending["completed_at"].is_string());
+}
+
+#[tokio::test]
+async fn failed_terminal_update_rolls_back_decision_sealing() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,summary) VALUES
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','running','{"original":true}');
+           INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status)
+           VALUES ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+                   '[]','{"action":"review"}','pending');
+           CREATE FUNCTION refuse_terminal_update() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               IF NEW.status = 'completed' THEN
+                   RAISE check_violation;
+               END IF;
+               RETURN NEW;
+           END
+           $$;
+           CREATE TRIGGER refuse_terminal_update BEFORE UPDATE ON memory_dream_runs
+               FOR EACH ROW EXECUTE FUNCTION refuse_terminal_update();"#,
+    )
+    .await;
+    let result = store
+        .finish_run(
+            PORTED_RUN,
+            RunEnding::Completed,
+            &json!({"updated":true}),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(DreamStoreError::Transaction(TransactionError::Server(error)))
+        if error.code() == Some(&SqlState::CHECK_VIOLATION))
+    );
+    let run = store.get(PORTED_RUN).await.unwrap().unwrap();
+    assert_eq!(run.status, "running");
+    assert_eq!(run.summary, Some(json!({"original":true})));
+    assert!(run.completed_at.is_none());
+    let page = store.decision_page(PORTED_RUN, 0, 1).await.unwrap();
+    assert_eq!(page["decisions"][0]["status"], "pending");
+    assert_eq!(page["decisions"][0]["outcome"], json!({}));
+    assert!(page["decisions"][0]["completed_at"].is_null());
+}
+
+#[tokio::test]
+async fn startup_recovery_marks_only_live_aggregate_for_restart() {
+    let (_db, store) = setup("").await;
+    let options = json!({"aggregate":true,"dry_run":false});
+    let Admission::Admitted(aggregate) = store.admit(None, false, &options).await.unwrap() else {
+        panic!("the aggregate must be admitted");
+    };
+    let child = store
+        .start_child(Some(PROJECT), false, &json!({"project_id":PROJECT}))
+        .await
+        .unwrap();
+    let checkpoint = json!({"phase":"apply","cursor":5});
+    store.save_checkpoint(aggregate, &checkpoint).await.unwrap();
+    let mut recovered = store.reconcile_interrupted_runs().await.unwrap();
+    recovered.sort_unstable();
+    let mut expected = vec![aggregate, child];
+    expected.sort_unstable();
+    assert_eq!(recovered, expected);
+    assert!(store.reconcile_interrupted_runs().await.unwrap().is_empty());
+    let parent = store.get(aggregate).await.unwrap().unwrap();
+    let child = store.get(child).await.unwrap().unwrap();
+    assert_eq!(parent.status, "interrupted");
+    assert_eq!(child.status, "interrupted");
+    assert_eq!(
+        parent.error.as_deref(),
+        Some("Interrupted: daemon restarted while the dream run was in progress")
+    );
+    assert_eq!(parent.completed_at, child.completed_at);
+    assert_eq!(parent.options["_restart_resume_pending"], true);
+    assert!(child.options.get("_restart_resume_pending").is_none());
+    assert_eq!(parent.checkpoint, Some(checkpoint));
+    assert_eq!(
+        store.admit(None, false, &options).await.unwrap(),
+        Admission::Resumed(aggregate)
+    );
+}
+
+#[tokio::test]
+async fn truth_digests_upsert_without_mixing_platform_and_project() {
+    let (_db, store) = setup("").await;
+    assert_eq!(store.truth_digest(Some(PROJECT)).await.unwrap(), None);
+    store
+        .set_truth_digest(Some(PROJECT), "project-first")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.truth_digest(Some(PROJECT)).await.unwrap().as_deref(),
+        Some("project-first")
+    );
+    store.set_truth_digest(None, "platform").await.unwrap();
+    store
+        .set_truth_digest(Some(PROJECT), "project-replaced")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.truth_digest(Some(PROJECT)).await.unwrap().as_deref(),
+        Some("project-replaced")
+    );
+    assert_eq!(
+        store.truth_digest(None).await.unwrap().as_deref(),
+        Some("platform")
+    );
+}
+
+#[tokio::test]
+async fn pruning_keeps_live_and_recent_runs_and_removes_aged_evidence() {
+    let (db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,created_at) VALUES
+          ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','revert_forfeited', now() - interval '5 days'),
+          ('babc5257-201e-4c52-8120-099fe1226409','running', now() - interval '5 days'),
+          ('fd4cc2ec-c646-4273-8128-d76874026409','completed', now());
+          INSERT INTO memory_dream_snapshots (run_id,memory_id,action) VALUES
+          ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','f2f67e2c-87e6-4a78-9dc4-dc0331826409','review');
+          INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status)
+          VALUES ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+                  '[]','{"action":"review"}','applied');"#,
+    )
+    .await;
+    assert_eq!(store.prune_runs(2).await.unwrap(), 1);
+    assert!(matches!(
+        store.prune_runs(0).await,
+        Err(DreamStoreError::InvalidRetention)
+    ));
+    assert!(store.get(PORTED_RUN).await.unwrap().is_none());
+    assert!(
+        store
+            .get("babc5257-201e-4c52-8120-099fe1226409".parse().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get("fd4cc2ec-c646-4273-8128-d76874026409".parse().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    let counts = tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(db.url()).expect("open private database");
+        let row = connection.query_one(
+            "SELECT (SELECT count(*) FROM memory_dream_snapshots), (SELECT count(*) FROM memory_dream_decisions)", &[],
+        ).expect("read cascading tables");
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    }).await.unwrap();
+    assert_eq!(counts, (0, 0));
 }

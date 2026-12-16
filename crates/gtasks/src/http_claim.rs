@@ -135,7 +135,9 @@ fn publish_claim(
 }
 
 fn decode(bytes: &[u8]) -> Result<(String, ClaimMode<'static>), Failure> {
-    let invalid = |error| Failure::Detail(StatusCode::UNPROCESSABLE_ENTITY, json!([error]));
+    // FastAPI answers these 422; the native route answers the `Validation` class's 400 with
+    // the same `detail` list (docs/contracts/domain-errors.md:121-124).
+    let invalid = |error| Failure::Detail(StatusCode::BAD_REQUEST, json!([error]));
     if bytes.is_empty() {
         return Err(invalid(json!({
             "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
