@@ -17,6 +17,8 @@ use gobby_core::gobby_home;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
+
+use crate::write::claim_transfer::CheckoutProbe;
 use uuid::Uuid;
 
 use super::descriptors::*;
@@ -238,6 +240,7 @@ pub(super) fn claim_candidate(
     pool: &Arc<Pool>,
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
+    _probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<ToolDefinition> {
     let escalate_publisher = publisher.clone();
     vec![
