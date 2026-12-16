@@ -14,7 +14,7 @@ pub(in crate::engine) struct StopWaitFacts {
     #[cfg_attr(test, serde(rename = "_active_coordination_wait_count"))]
     pub(super) active_coordination_wait_count: Option<u64>,
     #[cfg_attr(test, serde(rename = "_has_durable_stop_wait"))]
-    pub(super) has_durable_stop_wait: bool,
+    pub(in crate::engine) has_durable_stop_wait: bool,
 }
 
 impl StopWaitFacts {

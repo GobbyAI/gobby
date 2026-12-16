@@ -209,6 +209,7 @@ pub async fn close_task(
     Ok(
         commit_close(pool, request, evaluator, None, async || Ok(()))
             .await?
+            .map(|(closed, _)| closed)
             .unwrap_or_else(|| Closed {
                 task_id: request.task_id.clone(),
                 closed_ancestors: Vec::new(),
@@ -222,7 +223,7 @@ async fn commit_close(
     evaluator: &dyn ClosureEvaluator,
     evidence: Option<&envelope::GitEvidence>,
     recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
-) -> Result<Option<Closed>, CloseRefusal> {
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let task = validate(request)?;
     let pool_identity = std::ptr::from_ref(pool).addr();
     let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
@@ -281,13 +282,19 @@ async fn commit_close(
     recheck().await?;
     pool.fenced_transaction(None, async |tx| {
         let held = walk.replay(tx, true).await?;
-        Ok(Some(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: walk.levels[1..held]
-                .iter()
-                .map(|level| level.request.task_id.clone())
-                .collect(),
-        }))
+        let stamp = walk.stamp.take().ok_or(CloseRefusal::SnapshotUnavailable(
+            "missing committed closure time",
+        ))?;
+        Ok(Some((
+            Closed {
+                task_id: request.task_id.clone(),
+                closed_ancestors: walk.levels[1..held]
+                    .iter()
+                    .map(|level| level.request.task_id.clone())
+                    .collect(),
+            },
+            stamp,
+        )))
     })
     .await
 }
