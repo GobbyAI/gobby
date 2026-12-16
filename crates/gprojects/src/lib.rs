@@ -5,8 +5,6 @@ pub mod attachments;
 pub mod checkout_files;
 #[cfg(unix)]
 mod checkout_git;
-#[cfg(unix)]
-mod checkout_paths;
 mod checkout_write;
 mod compare;
 mod errors;
