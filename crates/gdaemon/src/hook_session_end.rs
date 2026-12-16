@@ -1,5 +1,6 @@
 //! Dormant binding for the agent run's session-end termination.
 
+use gobby_agents::release::SandboxRetention;
 use gobby_agents::runs::{RunReadError, completion::CompletionDelivery};
 use gobby_agents::termination::{
     EndedRunAction, EndedRunOutcome, EndedSessionRun, SandboxViolations,
@@ -7,7 +8,9 @@ use gobby_agents::termination::{
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
+use gobby_ingress::{
+    handlers::session_end::SessionEndStatus, sessions::managed::AdmittedSessionEndRun,
+};
 use gobby_sessions::{mutate::StatusSink, processor::Processor};
 use uuid::Uuid;
 
@@ -63,6 +66,64 @@ pub enum SessionEndRelease {
 /// Dispatches release requests to the owners of their resources.
 pub trait SessionEndReleases: Send + Sync {
     fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>>;
+}
+
+/// Machine and project from the same admitted hook as the session and run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEndScope {
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+}
+
+/// Required SES-3B port for the live SessionEnd status branch.
+pub trait ScopedSessionEndStatus: Send + Sync {
+    fn write(
+        &self,
+        scope: SessionEndScope,
+        session_id: Uuid,
+        status: SessionEndStatus,
+    ) -> BoxFut<'_, anyhow::Result<()>>;
+}
+
+/// The admitted, ended run whose Daemon sandbox can be reaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEndSandboxRequest {
+    pub scope: SessionEndScope,
+    pub session_id: Uuid,
+    pub run_id: Uuid,
+}
+
+pub struct ReapedSessionEndSandbox {
+    pub retained: SandboxRetention,
+    pub violations: Option<SandboxViolations>,
+}
+
+/// Required Daemon port for retention and log counting outside a transaction.
+pub trait SessionEndSandboxReaping: Send + Sync {
+    fn reap(
+        &self,
+        request: SessionEndSandboxRequest,
+    ) -> BoxFut<'_, anyhow::Result<ReapedSessionEndSandbox>>;
+}
+
+/// Dormant composition of the release owners for one admitted SessionEnd.
+pub struct OwnerSessionEndReleases;
+
+impl OwnerSessionEndReleases {
+    pub fn new(
+        _pool: &Pool,
+        _scope: SessionEndScope,
+        _admission: &AdmittedSessionEndRun,
+        _sandbox: &dyn SessionEndSandboxReaping,
+    ) -> Self {
+        Self
+    }
+}
+
+impl SessionEndReleases for OwnerSessionEndReleases {
+    fn release(&self, _request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Settle the admitted run and attempt its post-commit releases in order.
