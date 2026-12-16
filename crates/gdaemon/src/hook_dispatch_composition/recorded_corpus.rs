@@ -14,8 +14,10 @@ use std::{
 use anyhow::{Context, Result};
 use gobby_core::{
     hook_ledger::EpochScope,
+    mcp::{ToolFamily, ToolRegistry, ToolServer},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
+    project::GLOBAL_PROJECT_ID,
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
 };
@@ -729,7 +731,9 @@ fn with_replay_lifecycle<T>(
             let coordinator = SessionCoordinator::default();
             let (_sender, receiver) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(receiver);
+            let registry = ToolRegistry::new(vec![Box::new(ReplayInventoryFamily)])?;
             let composition = HookDispatchComposition {
+                mcp_registry: Some(&registry),
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,
@@ -751,6 +755,18 @@ fn with_replay_lifecycle<T>(
             };
             replay(&composition, fixture.as_ref(), checkout.path(), &pool).await
         })
+}
+
+struct ReplayInventoryFamily;
+
+impl ToolFamily for ReplayInventoryFamily {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            "gobby-native-replay",
+            "Recorded replay inventory",
+            Vec::new(),
+        )
+    }
 }
 
 fn recorded_case<'a>(corpus: &'a Value, id: &str) -> Result<&'a Value> {
@@ -1060,14 +1076,37 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
             ))
         },
         async |composition, fixture, checkout, pool| {
-            pool.get()
-                .await?
+            let foreign_project = Uuid::from_u128(309);
+            let global_project: Uuid = GLOBAL_PROJECT_ID.parse()?;
+            let connection = pool.get().await?;
+            connection
                 .execute(
-                    "INSERT INTO mcp_servers (id, name, project_id, transport)
-                     VALUES ($1, 'gobby-hook-replay', $2, 'stdio')",
-                    &[&Uuid::from_u128(308), &PROJECT],
+                    "INSERT INTO projects (id, name) VALUES ($1, 'foreign-discovery'),
+                        ($2, 'global-discovery') ON CONFLICT (id) DO NOTHING",
+                    &[&foreign_project, &global_project],
                 )
                 .await?;
+            connection
+                .execute(
+                    "INSERT INTO mcp_servers (id, name, project_id, transport)
+                     VALUES ($1, 'gobby-hook-replay', $2, 'stdio'),
+                        ($3, 'gobby-hook-foreign', $4, 'stdio'),
+                        ($5, 'gobby-hook-global', $6, 'stdio'),
+                        ($7, 'unmatched-hook-replay', $2, 'stdio'),
+                        ($8, 'gobby-hook-replay', $6, 'stdio')",
+                    &[
+                        &Uuid::from_u128(308),
+                        &PROJECT,
+                        &Uuid::from_u128(310),
+                        &foreign_project,
+                        &Uuid::from_u128(311),
+                        &global_project,
+                        &Uuid::from_u128(312),
+                        &Uuid::from_u128(313),
+                    ],
+                )
+                .await?;
+            drop(connection);
             let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
                 HubReceiptPreparation::new(Arc::clone(pool), Arc::new(chrono::Utc::now)),
             ));
@@ -1113,6 +1152,34 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
                 }),
                 "the admitted native first-turn descriptor contributes its scoped server inventory"
             );
+            let (_, inventory) = context
+                .iter()
+                .find(|(source, _)| source == "mcp:_proxy/list_mcp_servers")
+                .context("the discovery contributor exists")?;
+            assert!(inventory.contains("gobby-native-replay (connected)"));
+            assert!(inventory.contains("gobby-hook-global (unknown)"));
+            assert!(!inventory.contains("gobby-hook-foreign"));
+            assert!(!inventory.contains("unmatched-hook-replay"));
+            assert_eq!(inventory.matches("gobby-hook-replay (unknown)").count(), 2);
+
+            let receipt_id: Uuid = serde_json::from_value(
+                response.metadata["_gobby_delivery_receipt"]["receipt_id"].clone(),
+            )?;
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT staged_payload, variables
+                     FROM hook_receipt_effects
+                     JOIN session_variables USING (session_id)
+                     WHERE receipt_id = $1 AND session_id = $2",
+                    &[&receipt_id, &LOCAL_SESSION],
+                )
+                .await?;
+            let staged: Value = row.try_get("staged_payload")?;
+            let variables: Value = row.try_get("variables")?;
+            assert_eq!(staged["session_variables"]["servers_listed"], json!(true));
+            assert!(variables.get("servers_listed").is_none());
             Ok(())
         },
     )
@@ -1931,6 +1998,7 @@ async fn dispatch_grok_startup_replay(
         handlers: composition.handlers,
         grok: &grok,
         rules: composition.rules,
+        discovery: None,
         observers: composition.observers,
         webhooks: composition.webhooks,
     };
