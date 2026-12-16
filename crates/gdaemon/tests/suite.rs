@@ -182,6 +182,9 @@ mod http_contracts;
 #[cfg(unix)]
 mod session_terminals;
 
+#[cfg(unix)]
+mod transcript_mirror_ops;
+
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
 
