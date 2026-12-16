@@ -41,6 +41,7 @@ use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
 };
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
+use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -155,10 +156,13 @@ pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 /// The hub's delivery receipt preparation, as a context extension.
 pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
 
-/// The production receipt store over `pool`, the armed serve pool. Nothing binds it yet.
+/// The production receipt store: the hub's own `hook_receipt_effects` over `pool`, the armed
+/// serve pool, on the wall clock. Nothing binds it yet.
 pub fn receipt_store(pool: Arc<Pool>) -> ReceiptStore {
-    drop(pool);
-    ReceiptStore(Arc::new(UnboundReceiptPreparation))
+    ReceiptStore(Arc::new(HubReceiptPreparation::new(
+        pool,
+        Arc::new(chrono::Utc::now),
+    )))
 }
 
 /// The node checkout transport, until the node hook transport binds it. Every node read
