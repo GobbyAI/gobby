@@ -19,32 +19,54 @@ use tokio::sync::watch;
 
 use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
 
+#[cfg(test)]
+#[path = "ai/generation_host/tests.rs"]
+mod generation_host_tests;
+
 pub(super) fn install(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
     home: &Path,
 ) -> Arc<dyn ConfigEpochSource> {
-    install_with(extensions, pool, home, Arc::new(DormantAiHost))
+    Arc::new(install_generation(extensions, pool, home))
+}
+
+fn install_generation(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+) -> ServeConfigSource {
+    install_on_host(extensions, pool, home, Arc::new(DormantAiHost))
 }
 
 /// Installs the shared AI state over `host`. The daemon passes the dormant host; secrets stay
 /// dormant whatever host is bound.
+#[cfg(test)]
 fn install_with(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
     home: &Path,
     host: Arc<dyn AiHost>,
 ) -> Arc<dyn ConfigEpochSource> {
+    Arc::new(install_on_host(extensions, pool, home, host))
+}
+
+fn install_on_host(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    host: Arc<dyn AiHost>,
+) -> ServeConfigSource {
     let (snapshots, config) = watch::channel(None);
     extensions.insert(AiState::new(config, Arc::new(DormantAiHost), host));
-    Arc::new(ServeConfigSource {
+    ServeConfigSource {
         active: ActiveConfigSource {
             pool: Arc::clone(pool),
             token: gobby_core::grant::deployment_token(home),
         },
         snapshots,
         invalid: AtomicBool::new(false),
-    })
+    }
 }
 
 struct ServeConfigSource {
