@@ -72,16 +72,20 @@ impl ComposedHealth {
                 std::future::pending::<()>().await;
             }
         });
-        let owner = EndpointHealth::start(
-            config,
-            move |target| -> BoxFut<'static, Option<ProbeOutcome>> {
-                // Only infallible clones run here. Snapshot reads, key resolution and host I/O
-                // run inside the returned future, which the owner's probe set holds and joins.
-                let state = Arc::clone(&state);
-                let keys = keys.clone();
-                Box::pin(async move { probe(&state, &keys, target).await })
-            },
-        );
+        // A bound sender takes its authority from the published snapshot, so the owner then
+        // decides each batch's freshness against that publisher. The ordinary host does not.
+        let authority = state.endpoint_health_http().map(|_| state.config_updates());
+        let probe = move |target| -> BoxFut<'static, Option<ProbeOutcome>> {
+            // Only infallible clones run here. Snapshot reads, key resolution and host I/O
+            // run inside the returned future, which the owner's probe set holds and joins.
+            let state = Arc::clone(&state);
+            let keys = keys.clone();
+            Box::pin(async move { probe(&state, &keys, target).await })
+        };
+        let owner = match authority {
+            Some(authority) => EndpointHealth::start_bound(config, authority, probe),
+            None => EndpointHealth::start(config, probe),
+        };
         Self {
             forwarder: Forwarder(forwarder),
             owner,
@@ -142,7 +146,8 @@ fn projects(snapshot: &AiConfigSnapshot, keys: &RandomState, target: &HealthTarg
 async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Option<ProbeOutcome> {
     // A changed endpoint is a new target, and the owner discards the row of a probe whose
     // target it has replaced. Resolve only the binding this target identifies.
-    let snapshot = state.config()?;
+    let mut updates = state.config_updates();
+    let snapshot = updates.borrow_and_update().clone()?;
     if !projects(&snapshot, keys, &target) {
         return None;
     }
@@ -164,13 +169,44 @@ async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Opt
         body: Bytes::new(),
         timeouts: PROBE_TIMEOUTS,
     };
-    // The configuration may have moved while the key resolved. Recheck the exact target
-    // after that await and before the send, with no await between them.
-    let current = state.config();
-    if !current.is_some_and(|current| projects(&current, keys, &target)) {
-        return None;
-    }
-    let response = state.host().send(request).await.ok()?;
+    let response = match state.endpoint_health_http() {
+        // The bound sender's authority is the sampled snapshot the request was built from, so
+        // any later publication, even one with identical target values or a clear, retires the
+        // request before the sender is invoked or while it is in flight.
+        Some(http) => {
+            // One read guard spans the final check and the sender's synchronous admission, so no
+            // publication lands between them. The Ref reports a publication left unseen even
+            // after its publisher closed. It is dropped before any await; a later publication
+            // wins the biased select below and drops the owned future.
+            let send = {
+                let current = updates.borrow();
+                if current.has_changed() {
+                    return None;
+                }
+                http.send(snapshot, request)
+            };
+            let republished = async {
+                if updates.changed().await.is_err() {
+                    // A closed publisher publishes nothing further.
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                // A publication ready beside the response wins.
+                biased;
+                () = republished => return None,
+                response = send => response.ok()?,
+            }
+        }
+        None => {
+            // The configuration may have moved while the key resolved. Recheck the exact target
+            // after that await and before the send, with no await between them.
+            state
+                .config()
+                .filter(|current| projects(current, keys, &target))?;
+            state.host().send(request).await.ok()?
+        }
+    };
     // Only a success status carries a catalog; a redirect is not followed.
     if !response.status.is_success() {
         return None;
@@ -357,5 +393,301 @@ mod epoch_tests {
             "retired probe returned no outcome"
         );
         assert_eq!(held, 1, "retired request was dropped");
+    }
+
+    /// A bound sender whose one response is released by the test.
+    struct GatedProbe(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<HostResponse>>>);
+
+    impl EndpointHealthHttp for GatedProbe {
+        fn send(
+            &self,
+            _: Arc<AiConfigSnapshot>,
+            _: HostRequest,
+        ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            let gate = self
+                .0
+                .lock()
+                .expect("gate lock")
+                .take()
+                .expect("one request");
+            Box::pin(async move { gate.await.map_err(|_| TransportError::Timeout) })
+        }
+    }
+
+    #[test]
+    fn publication_ready_beside_response_retires_probe() {
+        let first = snapshot(1);
+        let keys = RandomState::new();
+        let target = project(&first, &keys).pop().expect("synthetic target");
+        let (publisher, config) = watch::channel(Some(first));
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let host = Arc::new(PendingProbe::default());
+        let http = Arc::new(GatedProbe(std::sync::Mutex::new(Some(gate))));
+        let state = AiState::with_endpoint_health_http(config, host.clone(), host, http);
+        let mut probe = std::pin::pin!(probe(&state, &keys, target));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(probe.as_mut().poll(&mut context).is_pending());
+
+        publisher.send_replace(Some(snapshot(2)));
+        let healthy = HostResponse {
+            status: axum::http::StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(br#"{"data":[{"id":"synthetic-model"}]}"#),
+        };
+        assert!(release.send(healthy).is_ok(), "response is ready");
+
+        assert!(
+            matches!(probe.as_mut().poll(&mut context), Poll::Ready(None)),
+            "the ready publication retired the ready response"
+        );
+    }
+
+    fn healthy_catalog(model: &'static str) -> HostResponse {
+        HostResponse {
+            status: axum::http::StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from(format!(r#"{{"data":[{{"id":"{model}"}}]}}"#)),
+        }
+    }
+
+    /// A bound sender that answers the `early` endpoint at once and holds the other one's
+    /// first response until the test releases it; any later held request stays pending.
+    struct SplitProbe {
+        early: &'static str,
+        /// Each early answer, counted as its response resolves.
+        answered: watch::Sender<usize>,
+        held: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<HostResponse>>>,
+        /// 1 once the first held request is in flight, 2 once its future has ended.
+        held_stage: Arc<watch::Sender<u8>>,
+    }
+
+    /// Marks the first held request ended when its future is dropped, however it ends.
+    struct HeldEnded(Arc<watch::Sender<u8>>);
+
+    impl Drop for HeldEnded {
+        fn drop(&mut self) {
+            self.0.send_replace(2);
+        }
+    }
+
+    impl EndpointHealthHttp for SplitProbe {
+        fn send(
+            &self,
+            _: Arc<AiConfigSnapshot>,
+            request: HostRequest,
+        ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            if request.url.starts_with(self.early) {
+                // The probe returns in the same poll that resolves this response.
+                return Box::pin(async move {
+                    self.answered.send_modify(|answers| *answers += 1);
+                    Ok(healthy_catalog("early-model"))
+                });
+            }
+            let Some(held) = self.held.lock().expect("held lock").take() else {
+                return Box::pin(pending());
+            };
+            let stage = Arc::clone(&self.held_stage);
+            Box::pin(async move {
+                let _ended = HeldEnded(Arc::clone(&stage));
+                stage.send_replace(1);
+                held.await.map_err(|_| TransportError::Timeout)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_with_pending_probe_keeps_early_result_unpublished() {
+        let document = serde_json::from_value(json!({
+            "active_values": {
+                "ai.embeddings.model": "synthetic-embed",
+                "ai.embeddings.dim": 2,
+                "ai.generation.endpoints.early.protocol": "openai-compatible",
+                "ai.generation.endpoints.early.api_base": "http://127.0.0.1:9/v1",
+                "ai.generation.endpoints.early.model": "early-model",
+                "ai.generation.endpoints.held.protocol": "openai-compatible",
+                "ai.generation.endpoints.held.api_base": "http://127.0.0.1:10/v1",
+                "ai.generation.endpoints.held.model": "held-model",
+            },
+            "active_bindings": {}, "desired_values": {}, "desired_bindings": {},
+            "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
+        }))
+        .expect("synthetic active state document");
+        let paired = AiConfigSnapshot::from_active(
+            ActiveState {
+                revision: 1,
+                document,
+            },
+            "fixture",
+        )
+        .expect("valid synthetic configuration");
+        let paired = Arc::new(paired);
+        let (publisher, config) = watch::channel(Some(Arc::clone(&paired)));
+        let (release, held) = tokio::sync::oneshot::channel();
+        let host = Arc::new(PendingProbe::default());
+        let http = Arc::new(SplitProbe {
+            early: "http://127.0.0.1:9/",
+            answered: watch::Sender::new(0),
+            held: std::sync::Mutex::new(Some(held)),
+            held_stage: Arc::new(watch::Sender::new(0)),
+        });
+        let mut answers = http.answered.subscribe();
+        let mut stage = http.held_stage.subscribe();
+        let state = AiState::with_endpoint_health_http(config, host.clone(), host, http.clone());
+        let health = ComposedHealth::start(state);
+        answers
+            .wait_for(|answers| *answers == 1)
+            .await
+            .expect("the early probe of the first batch completed");
+        stage
+            .wait_for(|stage| *stage == 1)
+            .await
+            .expect("the held probe of the first batch is in flight");
+
+        publisher.send_replace(None);
+        assert!(
+            release.send(healthy_catalog("held-model")).is_ok(),
+            "held response is ready beside the clear"
+        );
+        stage
+            .wait_for(|stage| *stage == 2)
+            .await
+            .expect("the held probe of the first batch ended");
+        // Republish so a later batch probes again; paused time reaches a pending refresh only
+        // once every task is idle. The owner's loop is sequential: a later batch's early answer
+        // shows the first batch's publication decision is made, and that batch's held request
+        // stays pending, so it publishes nothing before the read.
+        publisher.send_replace(Some(paired));
+        answers
+            .wait_for(|answers| *answers == 2)
+            .await
+            .expect("a later batch started");
+
+        let rows = health.owner.snapshot();
+        assert_eq!(
+            rows.len(),
+            2,
+            "cleared configuration keeps the previous targets"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                let row = serde_json::to_value(row).expect("row serializes");
+                row["healthy"] == json!(false) && row["error"] == json!("probe pending")
+            }),
+            "the cached rows stayed and no result probed under the cleared snapshot was published"
+        );
+        health.stop().await;
+    }
+
+    /// Opens the endpoint's sealed key only when the test releases it, and records every
+    /// request the bound sender receives.
+    #[derive(Default)]
+    struct GatedKey {
+        opened: std::sync::atomic::AtomicUsize,
+        gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Vec<u8>>>>,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SecretSource for GatedKey {
+        fn open_sealed<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+            self.opened
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let gate = self
+                .gate
+                .lock()
+                .expect("gate lock")
+                .take()
+                .expect("one key opening");
+            Box::pin(async move { Ok(gate.await.expect("key released")) })
+        }
+
+        fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+            panic!("a sealed binding reads no plain secret")
+        }
+    }
+
+    impl EndpointHealthHttp for GatedKey {
+        fn send(
+            &self,
+            _: Arc<AiConfigSnapshot>,
+            _: HostRequest,
+        ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(pending())
+        }
+    }
+
+    fn sealed_snapshot(revision: i64) -> Arc<AiConfigSnapshot> {
+        let document = serde_json::from_value(json!({
+            "active_values": {
+                "ai.embeddings.model": "synthetic-embed",
+                "ai.embeddings.dim": 2,
+                "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
+                "ai.generation.endpoints.synthetic.api_base": "http://127.0.0.1:9/v1",
+                "ai.generation.endpoints.synthetic.model": "synthetic-model",
+                "ai.generation.endpoints.synthetic.api_key": "$secret:synthetic-endpoint-key",
+            },
+            "active_bindings": {"ai.generation.endpoints.synthetic.api_key": {
+                "reference": "$secret:synthetic-endpoint-key",
+                "fingerprint": "synthetic-fingerprint",
+                "sealed": "synthetic-sealed",
+            }},
+            "desired_values": {}, "desired_bindings": {}, "desired_overrides": {},
+            "pending_restart_keys": [], "failed_live_keys": {},
+        }))
+        .expect("synthetic active state document");
+        Arc::new(
+            AiConfigSnapshot::from_active(ActiveState { revision, document }, "fixture")
+                .expect("valid synthetic configuration"),
+        )
+    }
+
+    #[test]
+    fn publication_during_preparation_retires_probe_before_sender() {
+        let first = sealed_snapshot(1);
+        let keys = RandomState::new();
+        let target = project(&first, &keys).pop().expect("synthetic target");
+        let replacement = sealed_snapshot(2);
+        assert!(
+            projects(&replacement, &keys, &target),
+            "target is unchanged"
+        );
+        let (publisher, config) = watch::channel(Some(first));
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let gated = Arc::new(GatedKey {
+            gate: std::sync::Mutex::new(Some(gate)),
+            ..GatedKey::default()
+        });
+        let host = Arc::new(PendingProbe::default());
+        let state = AiState::with_endpoint_health_http(config, gated.clone(), host, gated.clone());
+        let mut probe = std::pin::pin!(probe(&state, &keys, target));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(probe.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            gated.opened.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the key is opening"
+        );
+
+        // The publisher's last publication stays unseen after it closes.
+        publisher.send_replace(Some(replacement));
+        drop(publisher);
+        assert!(
+            release.send(b"synthetic-key".to_vec()).is_ok(),
+            "key is ready"
+        );
+
+        assert!(
+            matches!(probe.as_mut().poll(&mut context), Poll::Ready(None)),
+            "the intervening publication retired the prepared probe"
+        );
+        assert_eq!(
+            gated.sent.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the sender was never invoked"
+        );
     }
 }
