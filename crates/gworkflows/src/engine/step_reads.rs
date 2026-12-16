@@ -2,7 +2,7 @@
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_sessions::model::isoformat;
-use gobby_sessions::step_instances::stored_step_policy;
+use gobby_sessions::step_instances::{StoredStepPolicy, stored_step_policy};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -15,27 +15,31 @@ use super::step_tools::{ActiveStep, BoundTask, StepRules, ToolList};
 
 /// A step workflow as the agent definition model normalizes it.
 #[derive(Deserialize)]
-struct Workflow {
-    variables: Map<String, Value>,
-    steps: Vec<Step>,
+pub(super) struct Workflow {
+    pub(super) variables: Map<String, Value>,
+    pub(super) steps: Vec<Step>,
+    pub(super) exit_condition: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Step {
-    name: String,
+pub(super) struct Step {
+    pub(super) name: String,
+    pub(super) status_message: Option<String>,
     idle: bool,
     allowed_tools: Tools,
     blocked_tools: Vec<String>,
     allowed_mcp_tools: Tools,
     blocked_mcp_tools: Vec<String>,
     on_mcp_before: Vec<Map<String, Value>>,
-    on_mcp_success: Vec<Map<String, Value>>,
-    transitions: Vec<Transition>,
+    pub(super) on_mcp_success: Vec<Map<String, Value>>,
+    pub(super) on_mcp_error: Vec<Map<String, Value>>,
+    pub(super) transitions: Vec<Transition>,
 }
 
 #[derive(Deserialize)]
-struct Transition {
-    when: String,
+pub(super) struct Transition {
+    pub(super) to: String,
+    pub(super) when: String,
 }
 
 #[derive(Deserialize)]
@@ -89,33 +93,42 @@ pub async fn active_step(
     else {
         return Ok(None);
     };
-    let (snapshot, installed) = stored
-        .validated_workflows(session_id)
-        .ok_or(DriverError::InputUnavailable)?;
-    let Some(name) = stored.current_step.filter(|name| !name.is_empty()) else {
+    let workflow = workflow(&stored, session_id)?;
+    let Some(name) = stored
+        .current_step
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    else {
         return Ok(None);
     };
-    let decode =
-        |workflow| Workflow::deserialize(workflow).map_err(|_| DriverError::InputUnavailable);
-    // Only an installed workflow's variables are defaults: the instance took the snapshot's when
-    // it was created.
-    let (steps, mut variables) = match installed {
-        Some(workflow) => {
-            let workflow = decode(workflow)?;
-            (workflow.steps, workflow.variables)
-        }
-        None => (decode(snapshot)?.steps, Map::new()),
-    };
-    variables.extend(stored.variables);
-    let rules = steps
+    let rules = workflow
+        .steps
         .into_iter()
         .find(|step| step.name == name)
-        .map_or_else(|| StepRules::removed(&name), StepRules::from);
+        .map_or_else(|| StepRules::removed(name), StepRules::from);
     Ok(Some(ActiveStep {
         agent_name: stored.agent_name,
         rules,
-        variables,
+        variables: workflow.variables,
     }))
+}
+
+pub(super) fn workflow(
+    stored: &StoredStepPolicy,
+    session_id: Uuid,
+) -> Result<Workflow, DriverError> {
+    let (snapshot, installed) = stored
+        .validated_workflows(session_id)
+        .ok_or(DriverError::InputUnavailable)?;
+    let has_installed = installed.is_some();
+    let mut workflow = Workflow::deserialize(installed.unwrap_or(snapshot))
+        .map_err(|_| DriverError::InputUnavailable)?;
+    // A snapshot's defaults were copied at creation. Only installed defaults are live.
+    if !has_installed {
+        workflow.variables.clear();
+    }
+    workflow.variables.extend(stored.variables.clone());
+    Ok(workflow)
 }
 
 /// The task of the newest queued, pending or running agent run that names the session as its

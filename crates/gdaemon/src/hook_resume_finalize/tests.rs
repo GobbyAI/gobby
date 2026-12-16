@@ -319,14 +319,24 @@ async fn assert_preparation(pool: &Pool) {
     let mut retry = admitted.clone();
     assert!(
         preparation
-            .prepare(&mut admitted, EpochScope::Local, std::time::Instant::now())
+            .prepare(
+                &mut admitted,
+                EpochScope::Local,
+                None,
+                std::time::Instant::now(),
+            )
             .await
             .expect("admitted provisional session prepares")
             .is_none()
     );
     assert_eq!(admitted.metadata["_platform_session_id"], CHILD);
     let Err(DispatchError::ManagedRunRetryable { reason }) = preparation
-        .prepare(&mut retry, EpochScope::Local, std::time::Instant::now())
+        .prepare(
+            &mut retry,
+            EpochScope::Local,
+            None,
+            std::time::Instant::now(),
+        )
         .await
     else {
         panic!("worker refusal must make preparation retryable");

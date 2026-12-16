@@ -90,6 +90,10 @@ name = "write_ops"
 path = "tests/write_ops.rs"
 
 [[test]]
+name = "write_dispatch_mutex"
+path = "tests/write_dispatch_mutex.rs"
+
+[[test]]
 name = "close_decision"
 path = "tests/close_decision.rs"
 

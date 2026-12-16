@@ -452,8 +452,24 @@ async fn handler_arguments(
     call: &Map<String, Value>,
 ) -> Result<Map<String, Value>, DriverError> {
     let mut arguments = inner_arguments(call)?.map_or_else(Map::new, Cow::into_owned);
+    if let Some((reference, project)) = handler_task_reference(project, call, &arguments)
+        && let Some(id) = queries
+            .task_id(reference, &project)
+            .await
+            .map_err(read_error)?
+    {
+        arguments.insert("task_id".to_owned(), id.into());
+    }
+    Ok(arguments)
+}
+
+pub(super) fn handler_task_reference<'a>(
+    project: PassProject,
+    call: &Map<String, Value>,
+    arguments: &'a Map<String, Value>,
+) -> Option<(&'a str, String)> {
     if call.get("server_name").and_then(Value::as_str) != Some("gobby-tasks") {
-        return Ok(arguments);
+        return None;
     }
     let reference = arguments
         .get("task_id")
@@ -462,23 +478,13 @@ async fn handler_arguments(
             text.contains('#')
                 || text.contains('.')
                 || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
-        });
+        })?;
     let project = match (call.get("project_id"), project) {
         (Some(named), _) if truthy(Some(named)) => named.as_str().map(str::to_owned),
         (_, PassProject::Project(id)) => Some(id.to_string()),
         (_, PassProject::GlobalOnly) => None,
-    };
-    let task = match (reference, project) {
-        (Some(reference), Some(project)) => queries
-            .task_id(reference, &project)
-            .await
-            .map_err(read_error)?,
-        _ => None,
-    };
-    if let Some(id) = task {
-        arguments.insert("task_id".to_owned(), id.into());
-    }
-    Ok(arguments)
+    }?;
+    Some((reference, project))
 }
 
 /// Whether the claim names the run's own task, free or already the caller's

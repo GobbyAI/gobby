@@ -23,6 +23,7 @@ pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod dispatch_mutex;
 pub mod observed_files;
 pub mod ops;
 pub mod sweep;

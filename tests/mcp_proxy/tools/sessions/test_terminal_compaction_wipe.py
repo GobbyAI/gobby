@@ -50,6 +50,7 @@ class _WipePane:
     """
 
     kills_bound = True
+    expected_command = "/compact"
 
     backend = "native"
     target = _TARGET
@@ -98,7 +99,8 @@ class _WipePane:
     def _submit(self) -> None:
         if not self.composer:
             return
-        (self.submitted if self.composer == "/compact" else self.dirty).append(self.composer)
+        bucket = self.submitted if self.composer == self.expected_command else self.dirty
+        bucket.append(self.composer)
         self.composer, self.cursor = "", 0
         self.ledger.record_submit(self.target)
 
@@ -523,12 +525,22 @@ async def test_wipe_fails_the_delivery_only_when_a_key_cannot_be_written(
 
 
 @pytest.mark.asyncio
-async def test_staged_compact_handoff_wipes_an_operator_draft_and_compacts(
+@pytest.mark.parametrize("held", [False, True])
+async def test_staged_compact_wipes_a_draft_but_never_retypes_held_guidance(
     composer_ledger: ComposerLedger,
+    held: bool,
 ) -> None:
+    command = (
+        "/compact Gobby saved a structured handoff. Skip the recap. Keep only essential user "
+        "instructions, active holds and unsaved state. If the handoff is unavailable, stay paused."
+    )
     composer_ledger.record_spawn(_TARGET, "")
-    _operator_draft(composer_ledger, "operator draft")
-    pane = _WipePane(composer_ledger, "claude", "operator draft")
+    if held:
+        composer_ledger.observe_write(_TARGET, origin="daemon", kind="text", payload=command)
+    else:
+        _operator_draft(composer_ledger, "operator draft")
+    pane = _WipePane(composer_ledger, "claude", command if held else "operator draft")
+    pane.expected_command = command
     session_manager = MagicMock()
     session_manager.get.return_value = SimpleNamespace(id="session-1", source="claude")
 
@@ -557,5 +569,10 @@ async def test_staged_compact_handoff_wipes_an_operator_draft_and_compacts(
 
     # The boundary wait is stubbed, so no receipt is written; only a refusal sets a code.
     assert "error_code" not in result, result
+    assert result["compacted"] is False
     assert pane.composer == ""
-    assert pane.submitted == ["/compact"]
+    assert pane.submitted == [command]
+    assert pane.typed == ([] if held else [f"{command}\n"])
+    assert not pane.dirty
+    if held:
+        assert pane.keys == ["enter"]

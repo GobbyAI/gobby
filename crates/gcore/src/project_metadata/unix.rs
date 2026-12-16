@@ -22,6 +22,7 @@ const SIDECAR: &CStr = c".project.json.lock";
 const GOBBY: &CStr = c".gobby";
 const METADATA: &CStr = c"project.json";
 const RECOVERY: &CStr = c".project-update-recovery";
+const PENDING: &CStr = c"pending.json";
 const TEMP_PREFIX: &[u8] = b".project.json.";
 const TEMP_SUFFIX: &[u8] = b".tmp";
 
@@ -126,6 +127,12 @@ pub(super) fn open_sidecar(dir: &Dir) -> Result<File, MetadataRefusal> {
     Ok(sidecar)
 }
 
+pub(super) fn is_current_sidecar(dir: &Dir, sidecar: &File) -> Result<bool, MetadataRefusal> {
+    let held = fstat(sidecar.as_fd()).map_err(|_| MetadataRefusal::LockInvalid)?;
+    let current = fstatat(dir.as_fd(), SIDECAR).map_err(|_| MetadataRefusal::LockInvalid)?;
+    Ok(held.st_nlink == 1 && (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino))
+}
+
 /// Unlocks the sidecar before its descriptor closes. A child forked before its exec holds a copy
 /// of every open file description, so a flock released only by the close would stay held until
 /// that child execs.
@@ -138,10 +145,21 @@ pub(super) fn release(sidecar: &File) {
 /// Checks `.project-update-recovery` under the held lock: absent or an empty owner-only 0700
 /// directory permits access; any entry is pending evidence; anything else is invalid.
 pub(super) fn check_recovery(dir: &Dir) -> Result<(), MetadataRefusal> {
+    let Some(recovery) = open_recovery_directory(dir)? else {
+        return Ok(());
+    };
+    let mut stream = directory_stream(&recovery)?;
+    let outcome = classify_entries(stream.by_ref());
+    let closed = stream.close();
+    outcome?;
+    closed.map_err(|_| MetadataRefusal::RecoveryInvalid)
+}
+
+fn open_recovery_directory(dir: &Dir) -> Result<Option<Dir>, MetadataRefusal> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let recovery = match openat(dir.as_fd(), RECOVERY, flags, 0) {
         Ok(fd) => File::from(fd),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
         Err(_) => return Err(MetadataRefusal::RecoveryInvalid),
     };
     let meta = recovery
@@ -150,24 +168,203 @@ pub(super) fn check_recovery(dir: &Dir) -> Result<(), MetadataRefusal> {
     if !meta.is_dir() || meta.uid() != effective_uid() || meta.mode() & 0o7777 != 0o700 {
         return Err(MetadataRefusal::RecoveryInvalid);
     }
-    // The stream lists a `dup` of the validated descriptor, which this guard opened fresh.
-    let mut stream = recovery
-        .as_fd()
+    Ok(Some(recovery))
+}
+
+fn directory_stream(dir: &Dir) -> Result<DirStream, MetadataRefusal> {
+    dir.as_fd()
         .try_clone_to_owned()
         .and_then(DirStream::open)
-        .map_err(|_| MetadataRefusal::RecoveryInvalid)?;
-    let outcome = classify_entries(stream.by_ref());
-    let closed = stream.close();
-    outcome?;
-    closed.map_err(|_| MetadataRefusal::RecoveryInvalid)
+        .map_err(|_| MetadataRefusal::RecoveryInvalid)
+}
+
+pub(super) struct RecoveryJournal {
+    directory: Dir,
+    record: File,
+    bytes: Vec<u8>,
+}
+
+impl RecoveryJournal {
+    pub(super) fn open(
+        dir: &Dir,
+        known_size: Option<usize>,
+    ) -> Result<Option<Self>, MetadataRefusal> {
+        let Some(directory) = open_recovery_directory(dir)? else {
+            return Ok(None);
+        };
+        require_private_writer(&directory).map_err(recovery_io)?;
+        let mut stream = directory_stream(&directory)?;
+        let mut pending = false;
+        for name in stream.by_ref() {
+            match name
+                .map_err(|_| MetadataRefusal::RecoveryInvalid)?
+                .as_bytes()
+            {
+                b"." | b".." => (),
+                b"pending.json" => pending = true,
+                _ => return Err(MetadataRefusal::RecoveryInvalid),
+            }
+        }
+        stream
+            .close()
+            .map_err(|_| MetadataRefusal::RecoveryInvalid)?;
+        if !pending {
+            return Ok(None);
+        }
+        let (record, bytes) = read_recovery_file(&directory, PENDING, known_size)?
+            .ok_or(MetadataRefusal::RecoveryInvalid)?;
+        Ok(Some(Self {
+            directory,
+            record,
+            bytes,
+        }))
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn finish(
+        &self,
+        dir: &Dir,
+        predecessor: Option<&[u8]>,
+        candidate: &[u8],
+        committed: bool,
+    ) -> Result<(), MetadataRefusal> {
+        self.require_current(dir)?;
+        let largest_revision = predecessor.map_or(0, <[u8]>::len).max(candidate.len());
+        let marker = read_recovery_file(dir, METADATA, Some(largest_revision))?;
+        let current = marker.as_ref().map(|(_, bytes)| bytes.as_slice());
+        if current != predecessor && current != Some(candidate) {
+            return Err(MetadataRefusal::RecoveryInvalid);
+        }
+        if let Some((marker, _)) = &marker
+            && marker.metadata().map_err(recovery_io)?.nlink() != 1
+        {
+            sweep(dir.as_fd(), marker, || dir.sync_all())?;
+        }
+        let desired = if committed {
+            Some(candidate)
+        } else {
+            predecessor
+        };
+        if current == desired {
+            if let Some((marker, _)) = marker {
+                marker.sync_all().map_err(recovery_io)?;
+            }
+            dir.sync_all().map_err(recovery_io)?;
+        } else if let Some(bytes) = desired {
+            let existing = if current.is_some() {
+                ExistingMarker::Replace
+            } else {
+                ExistingMarker::Keep
+            };
+            if !store_metadata_bytes(dir, bytes, existing).map_err(recovery_io)? {
+                return Err(MetadataRefusal::RecoveryInvalid);
+            }
+        } else {
+            remove_metadata(dir).map_err(recovery_io)?;
+        }
+        self.require_current(dir)?;
+        unlink(&self.directory, PENDING).map_err(recovery_io)?;
+        self.directory.sync_all().map_err(recovery_io)
+    }
+
+    fn require_current(&self, dir: &Dir) -> Result<(), MetadataRefusal> {
+        let current =
+            Self::open(dir, Some(self.bytes.len()))?.ok_or(MetadataRefusal::RecoveryInvalid)?;
+        if !same_inode(&self.directory, &current.directory)?
+            || !same_inode(&self.record, &current.record)?
+            || self.bytes != current.bytes
+        {
+            return Err(MetadataRefusal::RecoveryInvalid);
+        }
+        Ok(())
+    }
+}
+
+fn same_inode(a: &File, b: &File) -> Result<bool, MetadataRefusal> {
+    let a = a.metadata().map_err(recovery_io)?;
+    let b = b.metadata().map_err(recovery_io)?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn read_recovery_file(
+    dir: &Dir,
+    name: &CStr,
+    known_size: Option<usize>,
+) -> Result<Option<(File, Vec<u8>)>, MetadataRefusal> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = match openat(dir.as_fd(), name, flags, 0) {
+        Ok(fd) => File::from(fd),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(recovery_io(error)),
+    };
+    let meta = file.metadata().map_err(recovery_io)?;
+    if !meta.is_file()
+        || meta.uid() != effective_uid()
+        || meta.mode() & 0o022 != 0
+        || (name == PENDING && (meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600))
+    {
+        return Err(MetadataRefusal::RecoveryInvalid);
+    }
+    #[cfg(target_os = "macos")]
+    require_no_acl(file.as_fd()).map_err(recovery_io)?;
+    let mut bytes = Vec::new();
+    if let Some(known_size) = known_size {
+        // One extra byte distinguishes the known revision from a longer file with the same prefix.
+        (&file)
+            .take((known_size as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(recovery_io)?;
+        if bytes.len() > known_size {
+            return Err(MetadataRefusal::RecoveryInvalid);
+        }
+    } else {
+        // The writer can journal both complete revisions. Accept their full encoded size.
+        (&file).read_to_end(&mut bytes).map_err(recovery_io)?;
+    }
+    Ok(Some((file, bytes)))
+}
+
+fn recovery_io(_: io::Error) -> MetadataRefusal {
+    MetadataRefusal::RecoveryInvalid
 }
 
 /// Opens project.json relative to the held directory without following a final symlink or
 /// waiting on a FIFO, classifies the open object, sweeps a stale marker temp link when it is
 /// multiply linked, and reads it. `None` when it does not exist.
 pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    open_metadata(dir)?
+        .map(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+pub(super) fn read_metadata_bounded(
+    dir: &Dir,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    let Some(file) = open_metadata(dir)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(MetadataRefusal::Unreadable(io::ErrorKind::InvalidData));
+    }
+    Ok(Some(bytes))
+}
+
+fn open_metadata(dir: &Dir) -> Result<Option<File>, MetadataRefusal> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let mut file = match openat(dir.as_fd(), METADATA, flags, 0) {
+    let file = match openat(dir.as_fd(), METADATA, flags, 0) {
         Ok(fd) => File::from(fd),
         Err(error) => {
             return match error.raw_os_error() {
@@ -186,10 +383,7 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
     if meta.nlink() != 1 {
         sweep(dir.as_fd(), &file, || dir.sync_all())?;
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
-    Ok(Some(bytes))
+    Ok(Some(file))
 }
 
 pub(super) fn store_metadata(
@@ -197,16 +391,61 @@ pub(super) fn store_metadata(
     marker: &Metadata,
     existing: ExistingMarker,
 ) -> io::Result<bool> {
-    require_private_writer(dir)?;
     let mut bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
     bytes.push(b'\n');
+    store_metadata_bytes(dir, &bytes, existing)
+}
+
+fn store_metadata_bytes(dir: &Dir, bytes: &[u8], existing: ExistingMarker) -> io::Result<bool> {
+    store_metadata_bytes_with_mode(dir, bytes, existing, 0o600)
+}
+
+pub(super) fn replace_preserving_mode(
+    dir: &Dir,
+    marker: &Metadata,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serialized project marker exceeds the replacement byte limit",
+        ));
+    }
+
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mode = match openat(dir.as_fd(), METADATA, flags, 0) {
+        Ok(file) => {
+            let metadata = File::from(file).metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != effective_uid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe marker",
+                ));
+            }
+            metadata.mode() & 0o777
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0o600,
+        Err(error) => return Err(error),
+    };
+    store_metadata_bytes_with_mode(dir, &bytes, ExistingMarker::Replace, mode).map(|_| ())
+}
+
+fn store_metadata_bytes_with_mode(
+    dir: &Dir,
+    bytes: &[u8],
+    existing: ExistingMarker,
+    mode: u32,
+) -> io::Result<bool> {
+    require_private_writer(dir)?;
     let name = CString::new(format!(".project.json.{}.tmp", uuid::Uuid::new_v4()))
         .map_err(io::Error::other)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     let mut staged = File::from(openat(dir.as_fd(), &name, flags, 0o600)?);
     let install = (|| {
-        staged.set_permissions(Permissions::from_mode(0o600))?;
-        staged.write_all(&bytes)?;
+        staged.write_all(bytes)?;
+        staged.set_permissions(Permissions::from_mode(mode))?;
         staged.sync_all()?;
         install_metadata(dir, &name, existing)
     })();
@@ -226,6 +465,65 @@ pub(super) fn store_metadata(
         dir.sync_all()?;
     }
     Ok(installed)
+}
+
+#[cfg(test)]
+#[test]
+fn mode_preserving_replacement_keeps_current_mode_and_private_defaults() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let gobby_dir = checkout.path().join(".gobby");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&gobby_dir)
+        .unwrap();
+    let guard = super::lock(checkout.path(), super::MAX_LOCK_WAIT).unwrap();
+    let path = guard.metadata_path();
+    let marker = Metadata::new();
+    let mode = || fs::metadata(path).unwrap().mode() & 0o777;
+
+    guard.replace_preserving_mode(&marker, u64::MAX).unwrap();
+    assert_eq!(mode(), 0o600);
+    fs::set_permissions(path, Permissions::from_mode(0o640)).unwrap();
+    guard.replace_preserving_mode(&marker, u64::MAX).unwrap();
+    assert_eq!(mode(), 0o640);
+
+    let prior = fs::read(path).unwrap();
+    let inode = fs::metadata(path).unwrap().ino();
+    let mut replacement = Metadata::new();
+    replacement.insert(
+        "verification".to_owned(),
+        serde_json::json!({"lint": "cargo clippy"}),
+    );
+    let budget_without_newline = serde_json::to_vec_pretty(&replacement).unwrap().len() as u64;
+    assert_eq!(
+        guard
+            .replace_preserving_mode(&replacement, budget_without_newline)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(path).unwrap(), prior);
+    assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+    assert_eq!(mode(), 0o640);
+    let exact_budget = budget_without_newline + 1;
+    guard
+        .replace_preserving_mode(&replacement, exact_budget)
+        .unwrap();
+    assert_eq!(guard.read_bounded(exact_budget).unwrap(), Some(replacement));
+
+    guard.replace(&marker).unwrap();
+    assert_eq!(mode(), 0o600);
+
+    let length = fs::metadata(path).unwrap().len();
+    assert_eq!(
+        guard.read_bounded(length - 1).unwrap_err(),
+        MetadataRefusal::Unreadable(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(guard.read_bounded(length).unwrap(), Some(marker.clone()));
+    assert_eq!(guard.read().unwrap(), Some(marker));
 }
 
 fn install_metadata(dir: &Dir, staged: &CStr, existing: ExistingMarker) -> io::Result<bool> {

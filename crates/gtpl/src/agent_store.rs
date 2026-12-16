@@ -11,6 +11,7 @@ use crate::rule_digest::canonical_rule_json;
 use crate::sync::BUNDLED_TAG;
 use crate::sync::python_value::{value_repr, values_equal};
 use crate::sync::revisions::{database_error, touch_revision_in_pool};
+use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
 
 const AGENTS: &str = "agents";
 const STEPS: &str = "agent_step_workflows";
@@ -36,6 +37,7 @@ pub(crate) enum Publication {
 pub(crate) enum StoreError {
     Database(TransactionError),
     Json(serde_json::Error),
+    RegexValidation(PublishError),
     RetiredTerminalBackend,
 }
 
@@ -59,6 +61,7 @@ impl fmt::Display for StoreError {
             }
             Self::Database(error) => error.fmt(formatter),
             Self::Json(error) => write!(formatter, "Invalid agent registry JSON: {error}"),
+            Self::RegexValidation(error) => error.fmt(formatter),
             Self::RetiredTerminalBackend => formatter.write_str(
                 "terminal_backend is not accepted: terminal backends are not selectable; remove it from the agent definition",
             ),
@@ -201,14 +204,20 @@ pub(crate) async fn lock_agent_definition_names<'a>(
 pub(crate) async fn publish(
     pool: &Pool,
     template: Template<'_>,
+    definition: &Value,
+    extract: RegexExtractor,
 ) -> Result<Publication, StoreError> {
-    pool.transaction(None, async move |txn| reconcile(txn, template).await)
-        .await
+    pool.transaction(None, async move |txn| {
+        reconcile(txn, template, definition, extract).await
+    })
+    .await
 }
 
 async fn reconcile(
     txn: &Transaction<'_>,
     mut template: Template<'_>,
+    definition: &Value,
+    extract: RegexExtractor,
 ) -> Result<Publication, StoreError> {
     lock_agent_definition_names(txn, [template.name]).await?;
     let mut existing = lock_global(txn, template.name, false).await?;
@@ -241,6 +250,14 @@ async fn reconcile(
             changed = drift || (!current.pinned && current.enabled != template.enabled);
             refresh_description = drift;
         }
+    }
+
+    // An unchanged parent and a removed workflow leave its stored child intact.
+    let reconcile_child = changed || template.step_workflow.is_some();
+    if reconcile_child {
+        validate_regex_cap(txn, template.name, definition, extract)
+            .await
+            .map_err(StoreError::RegexValidation)?;
     }
 
     let (id, publication) = match existing {
@@ -283,8 +300,7 @@ async fn reconcile(
         }
         Some(current) => (current.id, Publication::Skipped),
     };
-    // An unchanged parent and a removed workflow leave its stored child intact.
-    let child_changed = if changed || template.step_workflow.is_some() {
+    let child_changed = if reconcile_child {
         write_child(txn, &id, template.step_workflow.as_ref()).await?
     } else {
         false

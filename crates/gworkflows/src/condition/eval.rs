@@ -236,7 +236,12 @@ impl<'s, 't> Eval<'s, 't> {
                 Expr::Subscript(node) => {
                     let object = settle(self.eval(&node.value).await?);
                     let key = settle(self.eval(&node.slice).await?);
-                    value::subscript(&object, &key).map_err(value_error)?
+                    value::subscript(&object, &key).map_err(|error| {
+                        if error.kind == value::ValueErrorKind::KeyError {
+                            self.scope.missing_subscript_key(&key);
+                        }
+                        value_error(error)
+                    })?
                 }
                 Expr::List(node) => Value::List(self.elements(&node.elts).await?),
                 Expr::Tuple(node) => Value::Tuple(self.elements(&node.elts).await?),

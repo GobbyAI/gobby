@@ -1,6 +1,6 @@
 //! Public configuration values share one revision-guarded write for admitted callers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +22,12 @@ use tokio::time::{sleep, timeout};
 use crate::config::{active_state, json_response};
 use crate::config_documents::dynamic_segment_follows;
 use crate::config_write::{self, Committed, ConfigWrite, ConfigWriteError, MAX_REVISION};
+use crate::endpoint_evidence::{
+    PREFIX, ProbeRequired, Surface, clear_stale, reject_unprobed, reject_unverified,
+};
 use crate::json::Json;
 use crate::secrets::SecretStore;
-use crate::validation::candidate::ConfigPatch;
+use crate::validation::candidate::{ConfigPatch, StoredConfig};
 use crate::validation::{ValueError, carrier};
 use crate::{NativeConfigPatch, RuntimeState};
 
@@ -109,23 +112,35 @@ pub(crate) async fn patch(
     };
 
     let mut values = FlatValues::new();
-    let entries = request
-        .values
-        .into_iter()
-        .map(|(key, value)| (key, Json::from(&value)))
-        .collect();
-    if flatten_values(&mut values, &mut Vec::new(), entries).is_err() {
+    let entries = ordered_values(&body).unwrap_or_else(|| {
+        request
+            .values
+            .into_iter()
+            .map(|(key, value)| (key, Json::from(&value)))
+            .collect()
+    });
+    if flatten_values(&mut values, &mut HashMap::new(), &mut Vec::new(), entries).is_err() {
         return failure(
             DomainErrorClass::Validation,
             "validation_error",
             "Unknown or ambiguous configuration key",
         );
     }
+    // The guards name the first offending key in request order; the writer keeps
+    // its sorted order.
+    let (ordered, mut paths) = values
+        .into_iter()
+        .map(|(key, (value, path))| ((key.clone(), value), (key, path)))
+        .unzip::<_, _, Vec<_>, BTreeMap<_, _>>();
+    let mut values = ordered.clone();
+    values.sort_by(|(left, _), (right, _)| left.cmp(right));
+    for key in &request.unset {
+        paths
+            .entry(key.clone())
+            .or_insert_with(|| key.split('.').map(str::to_owned).collect());
+    }
     let patch = ConfigPatch {
-        values: values
-            .into_iter()
-            .map(|(key, (value, _))| (key, value))
-            .collect(),
+        values,
         unset: request.unset,
         secrets: Vec::new(),
     };
@@ -154,14 +169,6 @@ pub(crate) async fn patch(
                 );
             }
         }
-        // Activation owns both the probe evidence and its association with the endpoint.
-        if key.starts_with("ai.generation.endpoints.") {
-            return failure(
-                DomainErrorClass::Forbidden,
-                "probe_required",
-                "Generation endpoint changes require the activation route",
-            );
-        }
     }
 
     let Ok(pool) = state.hub() else {
@@ -171,6 +178,7 @@ pub(crate) async fn patch(
             "Configuration storage is unavailable",
         );
     };
+    let store = SecretStore::new(Arc::clone(pool), state.home.clone());
     let write = ConfigWrite {
         patch: &patch,
         expected_revision: request.expected_revision,
@@ -178,19 +186,79 @@ pub(crate) async fn patch(
         allow_internal: false,
         namespace: None,
     };
-    let store = SecretStore::new(Arc::clone(pool), state.home.clone());
-    match config_write::commit(pool, &store, &write).await {
+    let result = if patch.keys().any(|key| key.starts_with(PREFIX)) {
+        // Loaded now to keep a slow key derivation out of the locks.
+        let _ = store.preload().await;
+        pool.transaction(None, async |tx| {
+            let snapshot = config_write::locked_snapshot(tx, &store).await?;
+            let mut patch = patch.clone();
+            // Python checks the revision before the evidence guards; a stale one is
+            // left to the writer's conflict.
+            if snapshot.revision == request.expected_revision {
+                guard_endpoints(&mut patch, &ordered, &paths, &snapshot.stored)?;
+            }
+            let write = ConfigWrite {
+                patch: &patch,
+                ..write
+            };
+            Ok(config_write::commit_in(tx, &store, &write).await?)
+        })
+        .await
+    } else {
+        config_write::commit(pool, &store, &write)
+            .await
+            .map_err(PatchError::Write)
+    };
+    match result {
         Ok(committed) => {
             committed_response(&state, context, committed, |key| {
                 public_policy(key).is_some()
             })
             .await
         }
-        Err(error) => write_failure(error),
+        Err(PatchError::Probe(refusal)) => {
+            json_response(StatusCode::UNPROCESSABLE_ENTITY, refusal.body())
+        }
+        Err(PatchError::Write(error)) => write_failure(error),
     }
 }
 
-type FlatValues = BTreeMap<String, (Json, Vec<String>)>;
+/// `ConfigValuesService.patch_flat`'s evidence guards, in its order.
+fn guard_endpoints(
+    patch: &mut ConfigPatch,
+    ordered: &[(String, Json)],
+    paths: &BTreeMap<String, Vec<String>>,
+    stored: &StoredConfig,
+) -> Result<(), ProbeRequired> {
+    reject_unprobed(ordered, &patch.unset, paths, stored, Surface::Values)?;
+    reject_unverified(ordered, paths, stored, Surface::Values)?;
+    clear_stale(&mut patch.values, stored, &patch.unset, &patch.secrets);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PatchError {
+    #[error("Generation endpoint changes require the activation route")]
+    Probe(ProbeRequired),
+    #[error(transparent)]
+    Write(#[from] ConfigWriteError),
+}
+
+impl From<ProbeRequired> for PatchError {
+    fn from(refusal: ProbeRequired) -> Self {
+        Self::Probe(refusal)
+    }
+}
+
+impl From<TransactionError> for PatchError {
+    fn from(error: TransactionError) -> Self {
+        Self::Write(error.into())
+    }
+}
+
+/// Flattened keys in the order Python's walk inserts them: a repeated key keeps its
+/// first position and its last value and path.
+type FlatValues = Vec<(String, (Json, Vec<String>))>;
 
 enum FlattenError {
     Unknown(Vec<String>),
@@ -199,6 +267,7 @@ enum FlattenError {
 
 fn flatten_values(
     flat: &mut FlatValues,
+    positions: &mut HashMap<String, usize>,
     path: &mut Vec<String>,
     values: Vec<(String, Json)>,
 ) -> Result<(), FlattenError> {
@@ -206,11 +275,15 @@ fn flatten_values(
         path.push(segment);
         let key = path.join(".");
         match (carrier().resolve(&key), value) {
-            (Ok(_), value) => {
-                flat.insert(key, (value, path.clone()));
-            }
+            (Ok(_), value) => match positions.get(&key) {
+                Some(&position) => flat[position].1 = (value, path.clone()),
+                None => {
+                    positions.insert(key.clone(), flat.len());
+                    flat.push((key, (value, path.clone())));
+                }
+            },
             (Err(ValueError::UnknownKey(_)), Json::Object(children)) => {
-                flatten_values(flat, path, children)?;
+                flatten_values(flat, positions, path, children)?;
             }
             (Err(ValueError::UnknownKey(_)), _) => {
                 return Err(FlattenError::Unknown(path.clone()));
@@ -220,6 +293,22 @@ fn flatten_values(
         path.pop();
     }
     Ok(())
+}
+
+/// The body's `values` entries in request order, as Python's `json.loads` keeps them.
+fn ordered_values(body: &[u8]) -> Option<Vec<(String, Json)>> {
+    let Ok(Json::Object(fields)) = crate::json::parse(body) else {
+        return None;
+    };
+    Some(
+        fields
+            .into_iter()
+            .find_map(|(name, value)| match value {
+                Json::Object(entries) if name == "values" => Some(entries),
+                _ => None,
+            })
+            .unwrap_or_default(),
+    )
 }
 
 pub(crate) async fn check_proxied(
@@ -251,16 +340,9 @@ pub(crate) async fn check_proxied(
     };
 
     // The worker walks the original mapping order when selecting its first diagnostic.
-    let Ok(Json::Object(fields)) = crate::json::parse(request_bytes) else {
+    let Some(entries) = ordered_values(request_bytes) else {
         return ProxiedCheck::Skipped;
     };
-    let entries = fields
-        .into_iter()
-        .find_map(|(name, value)| match value {
-            Json::Object(entries) if name == "values" => Some(entries),
-            _ => None,
-        })
-        .unwrap_or_default();
     let Ok(pool) = state.hub() else {
         return ProxiedCheck::Skipped;
     };
@@ -272,7 +354,7 @@ pub(crate) async fn check_proxied(
                 return Ok(ProxiedCheck::Skipped);
             }
             let mut values = FlatValues::new();
-            match flatten_values(&mut values, &mut Vec::new(), entries) {
+            match flatten_values(&mut values, &mut HashMap::new(), &mut Vec::new(), entries) {
                 Ok(()) => {}
                 Err(FlattenError::Ambiguous) => return Ok(ProxiedCheck::Skipped),
                 Err(FlattenError::Unknown(path)) => {
@@ -291,7 +373,9 @@ pub(crate) async fn check_proxied(
                     ));
                 }
             }
-            for key in values.keys().chain(&request.unset) {
+            // Endpoint keys meet the probe-evidence guards and clearing, which this
+            // dry run does not model.
+            for key in values.iter().map(|(key, _)| key).chain(&request.unset) {
                 if key.starts_with("ai.generation.endpoints.")
                     || !matches!(public_policy(key), Some(ValuePolicy::Plain))
                     || carrier()
@@ -301,10 +385,11 @@ pub(crate) async fn check_proxied(
                     return Ok(ProxiedCheck::Skipped);
                 }
             }
-            let (values, paths) = values
+            let (mut values, paths) = values
                 .into_iter()
                 .map(|(key, (value, path))| ((key.clone(), value), (key, path)))
                 .unzip::<_, _, Vec<_>, BTreeMap<_, _>>();
+            values.sort_by(|(left, _), (right, _)| left.cmp(right));
             let patch = ConfigPatch {
                 values,
                 unset: request.unset,

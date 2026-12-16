@@ -50,7 +50,7 @@ pub async fn turn_started_at_in(
         .and_then(parse_turn_start))
 }
 
-fn parse_turn_start(timestamp: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_turn_start(timestamp: &str) -> Option<DateTime<Utc>> {
     if let Ok(aware) = DateTime::parse_from_rfc3339(timestamp) {
         return Some(aware.to_utc());
     }

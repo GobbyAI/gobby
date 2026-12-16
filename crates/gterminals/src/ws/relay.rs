@@ -422,12 +422,19 @@ impl Link {
             loop {
                 match effects.locate(&proxied.terminal).await {
                     Ok(locator) if upgraded(&proxied.locator, &locator) => {
-                        let stream = effects.open(&locator, proxied.encoding).await.ok()?;
-                        return Some((locator, stream));
+                        if let Ok(stream) = effects.open(&locator, proxied.encoding).await {
+                            return Some((locator, stream));
+                        }
                     }
-                    Err(AttachFailure::HostNotReady) => sleep(CONNECT_RETRY).await,
+                    // The old image can still answer while its replacement starts.
+                    Ok(locator)
+                        if locator.host_epoch == proxied.locator.host_epoch
+                            && locator.generation.is_some()
+                            && locator.generation == proxied.locator.generation => {}
+                    Err(AttachFailure::HostNotReady | AttachFailure::HostUnavailable) => {}
                     _ => return None,
                 }
+                sleep(CONNECT_RETRY).await;
             }
         });
         let (locator, stream) = reopened.await.ok()??;

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+    "head:c2d6658e6c89016dc4d9dccd71c035b029c2dc0e"
   ],
   "ledger_key": "MCP gobby-agents:apply_agent_definition",
   "invocation": {
@@ -34,7 +34,7 @@
     "result": {
       "status": "applied",
       "agent": "synthetic-ag1-model",
-      "definition_hash": "fdccab9fe2e8f37af34333aee17ae3258fe41db6717248ff51e47582bf1c220d",
+      "definition_hash": "d7e2a03f06fba2eccc73188f450ee17b380cf7adf3208265188da841bbcacc3e",
       "rules_count": 0,
       "skills_count": 0,
       "blocked_tools_count": 0,

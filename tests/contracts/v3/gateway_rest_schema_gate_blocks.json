@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "agent_run:caller",
   "tags": [
-    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+    "head:c2d6658e6c89016dc4d9dccd71c035b029c2dc0e"
   ],
   "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
   "request": {
@@ -88,7 +88,7 @@
               ],
               "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-gw-schema-gate]\nFetch the echo schema",
               "session_edited_files": [],
-              "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+              "_agent_definition_hash": "ee8ba29f735116550238fb72e056555aa3d5e66f3b60ed6923ed899a0768cf0d",
               "_agent_definition_keys": [],
               "_last_blocked_rule_name": "synthetic-gw-schema-gate",
               "_agent_blocked_mcp_tools": [],
