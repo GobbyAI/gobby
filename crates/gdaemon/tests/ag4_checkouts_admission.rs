@@ -484,6 +484,30 @@ fn checkout_routes_admit_only_the_verified_class() {
         family.route_claims(),
         &[
             RouteClaim {
+                method: Some(Method::GET),
+                path: PathMatch::Exact("/api/source-control/worktrees"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
+                method: Some(Method::GET),
+                path: PathMatch::Exact("/api/source-control/worktrees/stats"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
+                method: Some(Method::GET),
+                path: PathMatch::Exact("/api/source-control/clones"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
                 method: Some(Method::DELETE),
                 path: PathMatch::Template("/api/source-control/worktrees/{}"),
                 gate: Gate::AfterRefusal,
