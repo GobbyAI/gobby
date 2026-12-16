@@ -588,10 +588,18 @@ async fn action_database() -> (RunDatabase, DreamStore) {
            INSERT INTO memory_crossrefs (source_id,target_id,similarity)
            VALUES ('79a27cc0-c08e-4bb0-b928-eb8434264401',
                    '79a27cc0-c08e-4bb0-b928-eb8434264402',0.5);
-           INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status)
+           INSERT INTO memory_dream_decisions (
+               id,run_id,ordinal,proposals,effective_action,candidate,status
+           )
            SELECT ('f02f16de-c5af-42b2-9049-cbb5eb26440' || n)::uuid,
-                  'e0eb34c7-f8f6-48b0-99c4-2d6c67326404', n, '[]', '{}', 'pending'
-             FROM generate_series(1,5) AS n;"#,
+                  'e0eb34c7-f8f6-48b0-99c4-2d6c67326404', n, '[]',
+                  jsonb_build_object(
+                      'action',v.action,'memory_id',m.id,'content',v.content,'tags',v.tags
+                  ), to_jsonb(m), 'pending'
+             FROM (VALUES (1,'keep',NULL,NULL), (2,'review',NULL,NULL), (3,'delete',NULL,NULL),
+                          (4,'refresh','new dream content','["fresh"]'::jsonb),
+                          (5,'promote',NULL,NULL)) AS v(n,action,content,tags)
+             JOIN memories AS m ON m.id = ('79a27cc0-c08e-4bb0-b928-eb843426440' || n)::uuid;"#,
     )
     .await
 }
@@ -618,7 +626,7 @@ async fn action_evidence(db: RunDatabase) -> Value {
         let row = connection.query_one(
             r#"SELECT jsonb_build_object(
                 'memory', (SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM memories AS m
-                            WHERE project_id = 'f6c23136-8858-42a1-9b18-36655bc26404'),
+                            WHERE id::text LIKE '79a27cc0-c08e-4bb0-b928-eb843426440%'),
                 'snapshots', (SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY id), '[]')
                                 FROM memory_dream_snapshots AS s
                                 WHERE run_id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404'),
@@ -638,9 +646,9 @@ async fn action_evidence(db: RunDatabase) -> Value {
 async fn invalid_effective_plan_has_no_writes() {
     let (db, store) = action_database().await;
     let actions = [
-        planned(1, DreamAction::Delete),
+        planned(3, DreamAction::Delete),
         planned(
-            2,
+            4,
             DreamAction::Refresh {
                 content: "  ".into(),
                 tags: None,
@@ -653,12 +661,12 @@ async fn invalid_effective_plan_has_no_writes() {
         "{result:?}"
     );
     let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
-    assert_eq!(decisions["decisions"][0]["status"], "pending");
+    assert_eq!(decisions["decisions"][2]["status"], "pending");
     let evidence = action_evidence(db).await;
     assert_eq!(evidence["snapshots"], json!([]));
     assert_eq!(evidence["ledger"], json!([]));
-    assert!(evidence["memory"][0]["deleted_at"].is_null());
-    assert!(evidence["memory"][0]["last_dreamed_at"].is_null());
+    assert!(evidence["memory"][2]["deleted_at"].is_null());
+    assert!(evidence["memory"][2]["last_dreamed_at"].is_null());
 }
 
 #[tokio::test]
@@ -682,8 +690,15 @@ async fn all_actions_commit_snapshots_decisions_and_projection_ledger() {
         .await
         .unwrap();
     assert_eq!(results.len(), 5, "one result per candidate");
+    let replay = store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 5);
+    assert!(replay.iter().all(Option::is_none));
     let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
     let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"].as_array().unwrap().len(), 5);
     for (index, name) in ["keep", "review", "delete", "refresh", "promote"]
         .into_iter()
         .enumerate()
@@ -751,15 +766,39 @@ async fn all_actions_commit_snapshots_decisions_and_projection_ledger() {
 #[tokio::test]
 async fn stale_selected_row_only_records_a_skip() {
     let (db, store) = action_database().await;
-    let mut wrong_version = planned(1, DreamAction::Delete);
-    wrong_version.due_version -= 1;
-    let mut wrong_stamp = planned(2, DreamAction::Delete);
-    wrong_stamp.updated_at = applied_at();
-    let mut wrong_scope = planned(3, DreamAction::Delete);
-    wrong_scope.project_id = Uuid::nil();
-    let mut wrong_visibility = planned(4, DreamAction::Delete);
-    wrong_visibility.is_global = true;
-    let actions = [wrong_version, wrong_stamp, wrong_scope, wrong_visibility];
+    let db = tokio::task::spawn_blocking(move || {
+        let mut connection =
+            connect_readwrite_without_grant(db.url()).expect("open private database");
+        connection
+            .batch_execute(
+                r#"INSERT INTO projects (id,name)
+               VALUES ('0feb574e-a52d-4f60-b735-442cbd026440','moved dream fixture');
+               UPDATE memories SET dream_due_version = 8
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';
+               UPDATE memories SET updated_at = '2025-01-02 00:00:00+00'
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';
+               UPDATE memories SET project_id = '0feb574e-a52d-4f60-b735-442cbd026440'
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264403';
+               UPDATE memories SET is_global = true
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264404';"#,
+            )
+            .expect("change selected memory state");
+        db
+    })
+    .await
+    .unwrap();
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+    ];
     let results = store
         .apply_plan(PORTED_RUN, &actions, applied_at())
         .await
@@ -790,6 +829,61 @@ async fn stale_selected_row_only_records_a_skip() {
 }
 
 #[tokio::test]
+async fn mismatched_decision_binding_cannot_mutate_or_leave_evidence() {
+    let (db, store) = action_database().await;
+    let mut wrong_memory = planned(1, DreamAction::Keep);
+    wrong_memory.memory_id = planned(2, DreamAction::Review).memory_id;
+    let mut wrong_fence = planned(3, DreamAction::Delete);
+    wrong_fence.due_version += 1;
+    let mismatches = [
+        planned(1, DreamAction::Delete),
+        wrong_memory,
+        wrong_fence,
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "unapproved replacement".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: None,
+            },
+        ),
+    ];
+    for action in &mismatches {
+        let result = store
+            .apply_plan(PORTED_RUN, std::slice::from_ref(action), applied_at())
+            .await;
+        assert!(
+            matches!(&result, Err(DreamApplyError::DecisionMismatch(id)) if Some(*id) == action.decision_id),
+            "{result:?}"
+        );
+    }
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    assert!(
+        decisions["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "pending" && row["snapshot_id"].is_null())
+    );
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+    assert!(
+        evidence["memory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["last_dreamed_at"].is_null() && row["deleted_at"].is_null())
+    );
+}
+
+#[tokio::test]
 async fn failed_decision_update_rolls_back_action_and_all_evidence() {
     let (db, store) = action_database().await;
     let db = tokio::task::spawn_blocking(move || {
@@ -803,7 +897,7 @@ async fn failed_decision_update_rolls_back_action_and_all_evidence() {
         db
     }).await.unwrap();
     let result = store
-        .apply_plan(PORTED_RUN, &[planned(1, DreamAction::Delete)], applied_at())
+        .apply_plan(PORTED_RUN, &[planned(3, DreamAction::Delete)], applied_at())
         .await;
     assert!(
         matches!(
@@ -813,11 +907,11 @@ async fn failed_decision_update_rolls_back_action_and_all_evidence() {
         "{result:?}"
     );
     let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
-    assert_eq!(decisions["decisions"][0]["status"], "pending");
-    assert!(decisions["decisions"][0]["snapshot_id"].is_null());
+    assert_eq!(decisions["decisions"][2]["status"], "pending");
+    assert!(decisions["decisions"][2]["snapshot_id"].is_null());
     let evidence = action_evidence(db).await;
     assert_eq!(evidence["snapshots"], json!([]));
     assert_eq!(evidence["ledger"], json!([]));
-    assert!(evidence["memory"][0]["deleted_at"].is_null());
-    assert!(evidence["memory"][0]["last_dreamed_at"].is_null());
+    assert!(evidence["memory"][2]["deleted_at"].is_null());
+    assert!(evidence["memory"][2]["last_dreamed_at"].is_null());
 }
