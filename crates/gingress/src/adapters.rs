@@ -174,7 +174,7 @@ pub fn hook_event_timestamp(native: &Value, now: DateTime<FixedOffset>) -> DateT
         .unwrap_or(now)
 }
 
-fn parse_enqueued_at(raw: &str) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn parse_enqueued_at(raw: &str) -> Option<DateTime<FixedOffset>> {
     let (date, suffix) = iso_date(raw)?;
     if suffix.is_empty() {
         return Some(date.and_time(NaiveTime::MIN).and_utc().fixed_offset());

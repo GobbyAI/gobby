@@ -2,8 +2,12 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use gobby_core::child::{LookupMode, resolve_executable};
+use gobby_core::child::{
+    CancelSignal, Capture, ChildSpec, Cleanup, LeaderExit, LookupMode, RunOutcome, RunSpec,
+    resolve_executable, run,
+};
 use gobby_core::route_family::BoxFut;
 
 /// The operation an engine performs on the input speech.
@@ -27,6 +31,8 @@ pub struct TranscribeRequest<'a> {
     pub language: Option<&'a str>,
     /// An optional initial prompt.
     pub prompt: Option<&'a str>,
+    /// The caller's deadline for the whole transcription, including audio decoding.
+    pub deadline: Instant,
 }
 
 /// One recognized text segment, with offsets in seconds on the original audio timeline.
@@ -98,8 +104,8 @@ struct WhisperReadiness {
     search_path: OsString,
 }
 
-impl SttEngine for WhisperReadiness {
-    fn is_available(&self) -> bool {
+impl WhisperReadiness {
+    fn ffmpeg(&self) -> Option<OsString> {
         // AbsolutePathOnly ignores the cwd and skips relative and empty PATH entries.
         resolve_executable(
             OsStr::new("ffmpeg"),
@@ -107,7 +113,12 @@ impl SttEngine for WhisperReadiness {
             Some(&self.search_path),
             LookupMode::AbsolutePathOnly,
         )
-        .is_some()
+    }
+}
+
+impl SttEngine for WhisperReadiness {
+    fn is_available(&self) -> bool {
+        self.ffmpeg().is_some()
     }
 
     fn transcribe<'a>(
@@ -127,7 +138,59 @@ impl SttEngine for WhisperReadiness {
             if request.audio.len() < minimum {
                 return Err(SttError::InvalidAudio);
             }
-            Err(SttError::Unavailable)
+            if Instant::now() >= request.deadline {
+                return Err(SttError::Timeout);
+            }
+            let input_format = match mime_type {
+                "audio/wav" | "audio/x-wav" => "wav",
+                "audio/mp3" | "audio/mpeg" => "mp3",
+                "audio/ogg" => "ogg",
+                "audio/mp4" => "mov",
+                _ => "matroska",
+            };
+            let ffmpeg = self.ffmpeg().ok_or(SttError::Unavailable)?;
+            // Keep the decoder on pipes with no inherited environment. Only the static
+            // demuxer name varies. No caller-supplied operand reaches the child.
+            let child = ChildSpec::new(ffmpeg, "/").args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-protocol_whitelist",
+                "pipe",
+                "-f",
+                input_format,
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:a:0",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]);
+            let spec = RunSpec {
+                child,
+                stdin: Some(request.audio.to_vec()),
+                // This decoder is still dormant. Drain PCM without retaining it until
+                // the inference adapter can consume it.
+                stdout: Capture::Head(0),
+                stderr: Capture::Head(0),
+                leader_exit: LeaderExit::AwaitEof,
+            };
+            let outcome = run(spec, request.deadline, CancelSignal::new()).await;
+            Err(match outcome {
+                RunOutcome::Exited {
+                    code: 1..,
+                    cleanup: Cleanup::Confirmed,
+                    ..
+                } => SttError::InvalidAudio,
+                RunOutcome::TimedOut { .. } => SttError::Timeout,
+                _ => SttError::Unavailable,
+            })
         })
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_runtime::pystr::{format_g, repr};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::adapters::codex;
@@ -19,6 +19,10 @@ use crate::registry::{
     AdapterStyle, Capability, CapabilityBinding, CapabilityRegistry, CapabilityStatus,
 };
 
+#[cfg(test)]
+#[path = "generation/tests.rs"]
+mod tests;
+
 /// `_CIRCUIT_BREAKER_FAILURE_THRESHOLD` (_text_generation_service.py:87).
 const BREAKER_FAILURE_THRESHOLD: u32 = 8;
 /// `_CIRCUIT_BREAKER_COOLDOWN_SECONDS` (_text_generation_service.py:88).
@@ -28,7 +32,7 @@ const BREAKER_MAX_KEYS: usize = 256;
 /// `_PROMPT_ECHO_PREFIX_MIN_CHARS` (_text_generation_helpers.py:19).
 const PROMPT_ECHO_PREFIX_MIN_CHARS: usize = 200;
 /// The `spawn_cold_max_concurrency` default when no configuration is published yet.
-const DEFAULT_SPAWN_COLD_CONCURRENCY: usize = 3;
+const DEFAULT_SPAWN_COLD_CONCURRENCY: u64 = 3;
 
 /// One text_generate request: Python `TextGenerationRequest` (_text_generation_contracts.py).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -182,27 +186,68 @@ struct GenerationInput<'a> {
 pub struct TextGenerationService {
     state: Arc<AiState>,
     breaker: Mutex<Breaker>,
-    spawn_cold: Semaphore,
+    spawn_cold: SpawnColdGate,
+}
+
+#[derive(Default)]
+struct SpawnColdGate {
+    // A single FIFO waiter observes releases and config updates at a time.
+    queue: tokio::sync::Mutex<()>,
+    active: Mutex<u64>,
+    released: Notify,
+}
+
+struct SpawnColdPermit<'a>(&'a SpawnColdGate);
+
+impl Drop for SpawnColdPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.released.notify_one();
+    }
 }
 
 impl TextGenerationService {
     pub fn new(state: Arc<AiState>) -> TextGenerationService {
-        let permits = state
-            .config()
-            .map(|config| config.generation_budgets().spawn_cold_max_concurrency)
-            .map_or(DEFAULT_SPAWN_COLD_CONCURRENCY, |limit| {
-                usize::try_from(limit).unwrap_or(usize::MAX)
-            })
-            .clamp(1, Semaphore::MAX_PERMITS);
         TextGenerationService {
             state,
             breaker: Mutex::new(Breaker::default()),
-            spawn_cold: Semaphore::new(permits),
+            spawn_cold: SpawnColdGate::default(),
         }
     }
 
     pub(super) fn state(&self) -> &AiState {
         &self.state
+    }
+
+    async fn acquire_spawn_cold(&self) -> SpawnColdPermit<'_> {
+        let gate = &self.spawn_cold;
+        let _turn = gate.queue.lock().await;
+        let mut config = self.state.config_updates();
+        loop {
+            {
+                let snapshot = config.borrow_and_update();
+                let limit = snapshot
+                    .as_ref()
+                    .map_or(DEFAULT_SPAWN_COLD_CONCURRENCY, |config| {
+                        config.generation_budgets().spawn_cold_max_concurrency
+                    });
+                let mut active = gate.active.lock().unwrap_or_else(PoisonError::into_inner);
+                if *active < limit {
+                    *active += 1;
+                    return SpawnColdPermit(gate);
+                }
+            }
+            let config_changed = async {
+                if config.changed().await.is_err() {
+                    // A closed publisher leaves its last snapshot available.
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = gate.released.notified() => {},
+                () = config_changed => {},
+            }
+        }
     }
 
     /// `generate_result` (_text_generation_service.py:361-373): the total budget bounds the
@@ -420,8 +465,7 @@ impl TextGenerationService {
         };
         let _permit = if cold {
             Some(tokio::select! {
-                permit = self.spawn_cold.acquire() => permit
-                    .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
+                permit = self.acquire_spawn_cold() => permit,
                 _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
             })
         } else {

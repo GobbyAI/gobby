@@ -1458,3 +1458,6 @@ fn preparation_event(external_id: &str) -> gobby_workflows::event::HookEvent {
 
 #[path = "sessions_lookup/preparation_selectors.rs"]
 mod preparation_selectors;
+
+#[path = "sessions_lookup/preparation_selectors_history.rs"]
+mod preparation_selectors_history;

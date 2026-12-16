@@ -177,7 +177,65 @@ fn row(machine: &str, project: &str) -> ProjectSession {
     ProjectSession {
         machine_id: Some(machine.into()),
         project_id: Some(project.into()),
+        cached_candidate: None,
     }
+}
+
+#[test]
+fn project_resolution_forwards_a_candidate_only_from_a_scoped_cache_hit() {
+    use crate::sessions::{
+        lookup::BindingRow,
+        preparation::{CachedProjectSession, SessionCandidate},
+    };
+
+    let candidate = SessionCandidate {
+        row: BindingRow {
+            id: "a31e5cf0-acbb-4272-9d2b-7bbbc6776698".into(),
+            machine_id: Some(HUB.into()),
+            session_type: "terminal".into(),
+            terminal_context: None,
+        },
+        expected_run_id: None,
+    };
+    let mut local = row(HUB, A);
+    local.cached_candidate = Some(candidate.clone());
+    let foreign = ProjectSession {
+        machine_id: Some(NODE.into()),
+        ..local.clone()
+    };
+
+    let mut cached_event = event(Some("/work"), HUB);
+    cached_event
+        .metadata
+        .insert("_project_cached_session".into(), json!(B));
+    let cache = Reads::new([Step::Cached(Some(local.clone()))]);
+    let cached = ready(resolve_project(
+        &mut cached_event,
+        EpochScope::Local,
+        HUB,
+        &cache,
+    ))
+    .unwrap();
+    cache.finished();
+    let mut expected = found(A, ProjectSource::ExistingSession);
+    expected.cached_session = Some(CachedProjectSession {
+        project_id: A.parse().unwrap(),
+        candidate,
+    });
+    assert_eq!(cached, expected);
+
+    let mut active_event = event(Some("/work"), HUB);
+    let active = Reads::new([Step::Cached(Some(foreign)), Step::Active(Some(local))]);
+    assert_eq!(
+        ready(resolve_project(
+            &mut active_event,
+            EpochScope::Local,
+            HUB,
+            &active
+        )),
+        Ok(found(A, ProjectSource::ExistingSession)),
+    );
+    active.finished();
 }
 
 fn checkout(root: &str, project: &str) -> ProjectCheckout {
