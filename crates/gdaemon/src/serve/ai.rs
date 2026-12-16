@@ -19,6 +19,7 @@ use gobby_runtime::secrets::SecretError;
 use tokio::sync::watch;
 
 use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
+use crate::front_door::sessions::summary_model::summary_model_port;
 
 mod generation_host;
 
@@ -64,7 +65,9 @@ fn install_on_host(
     let (snapshots, config) = watch::channel(None);
     let host = host(config.clone());
     let state = AiState::new(config, Arc::new(DormantAiHost), host);
-    extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
+    let service = Arc::new(TextGenerationService::new(Arc::clone(&state)));
+    extensions.insert(summary_model_port(Arc::clone(&service)));
+    extensions.insert_shared(service);
     extensions.insert(state);
     ServeConfigSource {
         active: ActiveConfigSource {
