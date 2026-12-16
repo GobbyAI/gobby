@@ -30,14 +30,19 @@ use gobby_sessions::{
     processor::Processor,
 };
 use gobby_workflows::{
-    engine::driver::{DriverError, PassProject, RuleDriver},
+    engine::driver::{
+        DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
+    },
     event::{HookEvent, HookEventType, HookResponse},
 };
 use uuid::Uuid;
 
 use crate::{
-    hook_preparation::HookPreparationOwner, hook_preparation_composition::ComposedPreparationOwner,
-    hook_resume_finalize::ManagedResumeOwner, lifecycle::worker_ops::WorkerOps,
+    front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead},
+    hook_preparation::HookPreparationOwner,
+    hook_preparation_composition::ComposedPreparationOwner,
+    hook_resume_finalize::ManagedResumeOwner,
+    lifecycle::worker_ops::WorkerOps,
 };
 
 /// Owners available to the dormant manager for a scoped delivery.
@@ -69,9 +74,9 @@ impl HookDispatchComposition<'_> {
         &'a self,
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
-        _activation: &'a dyn crate::front_door::hook_runtime::policy::SessionActivation,
+        activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch(manager, delivery)
+        self.dispatch_inner(manager, delivery, Some(activation))
     }
 
     /// Restore transcript registrations for the dormant manager's processor.
@@ -94,6 +99,15 @@ impl HookDispatchComposition<'_> {
         &'a self,
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch_inner(manager, delivery, None)
+    }
+
+    fn dispatch_inner<'a>(
+        &'a self,
+        manager: &'a mut HookManager,
+        delivery: AdmittedDelivery<'a>,
+        activation: Option<&'a dyn SessionActivation>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -127,6 +141,16 @@ impl HookDispatchComposition<'_> {
                 rows: self.rows,
                 remaining: self.project_reads,
             };
+            let activated_rules = activation.map(|owner| ActivationRuleDriver {
+                owner,
+                rules: self.rules,
+                rows: self.rows,
+                hub_machine: self.hub_machine,
+            });
+            let rules: &dyn RuleDriver = match &activated_rules {
+                Some(driver) => driver,
+                None => self.rules,
+            };
             let ports = DispatchPorts {
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
@@ -136,7 +160,7 @@ impl HookDispatchComposition<'_> {
                 deferred: self.deferred,
                 handlers: self.handlers,
                 grok: &grok,
-                rules: self.rules,
+                rules,
                 observers: self.observers,
                 webhooks: self.webhooks,
             };
@@ -198,6 +222,73 @@ impl HookDispatchComposition<'_> {
             return Err(DispatchError::CallerScopeRefused);
         }
         Ok(())
+    }
+}
+
+struct ActivationRuleDriver<'a> {
+    owner: &'a dyn SessionActivation,
+    rules: &'a dyn RuleDriver,
+    rows: &'a HookRows<'a>,
+    hub_machine: Uuid,
+}
+
+impl RuleDriver for ActivationRuleDriver<'_> {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            if let (Some(session_id), PassProject::Project(project)) =
+                (input.session_id, input.project)
+            {
+                reconcile_ahead(
+                    self,
+                    input.event,
+                    session_id,
+                    Some(project),
+                    Some(input.checkout_origin),
+                    input.deadline,
+                )
+                .await;
+            }
+            self.rules.evaluate(input).await
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        self.rules.outcome_snapshot()
+    }
+}
+
+impl SessionActivation for ActivationRuleDriver<'_> {
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+        scope: Option<EpochScope>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let (Some(project), Some(scope)) = (project, scope) else {
+                return Ok(());
+            };
+            let machine = scope.machine().unwrap_or(self.hub_machine);
+            let row = self
+                .rows
+                .get(session_id)
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            if row.is_some_and(|row| {
+                row.machine_id == machine
+                    && row.project_id == project
+                    && row.source == event.source.as_str()
+            }) {
+                self.owner
+                    .reconcile(event, session_id, Some(project), Some(scope))
+                    .await?;
+            }
+            Ok(())
+        })
     }
 }
 
