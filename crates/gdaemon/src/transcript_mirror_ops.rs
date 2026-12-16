@@ -5,13 +5,22 @@
 //! Dormant: nothing in production builds this yet, and the message processor keeps its
 //! unbound seam until activation.
 
-use gobby_core::route_family::BoxFut;
 use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
-use serde_json::{Map, Value};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+
+/// The one failure text: the worker's own message can carry transcript content.
+const FAILED: &str = "the transcript mirror owner failed";
+
+fn failed() -> MirrorError {
+    MirrorError::Failed(FAILED.to_owned())
+}
 
 /// The transcript mirror owner, reached through the attached worker generation.
 pub struct WorkerTranscriptMirror<C = WorkerLink> {
@@ -25,48 +34,90 @@ impl<C> WorkerTranscriptMirror<C> {
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> WorkerTranscriptMirror<C> {
-    fn call<'a, T: Send + 'a>(&'a self, _op: &'static str, _params: Value) -> Effect<'a, T> {
-        let _ops = &self.ops;
-        let pending: BoxFut<'a, Result<T, MirrorError>> =
-            Box::pin(async { Err(MirrorError::SeamUnavailable) });
-        pending
+    fn call<'a, T: DeserializeOwned + Send + 'a>(
+        &'a self,
+        op: &'static str,
+        params: Value,
+    ) -> Effect<'a, T> {
+        Box::pin(async move {
+            match self
+                .ops
+                .invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+                .await
+            {
+                Ok(reply) => serde_json::from_value(reply).map_err(|_| failed()),
+                Err(OpError::OpFailed(_) | OpError::Deadline) => Err(failed()),
+                Err(
+                    OpError::NotServing
+                    | OpError::UnknownCommand
+                    | OpError::Unwritten
+                    | OpError::Channel
+                    | OpError::Inadmissible,
+                ) => Err(MirrorError::SeamUnavailable),
+            }
+        })
     }
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> TranscriptMirror for WorkerTranscriptMirror<C> {
     fn mirror_session_message<'a>(
         &'a self,
-        _session_id: &'a str,
-        _message_id: &'a str,
-        _content: &'a str,
-        _metadata: Option<&'a Map<String, Value>>,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
     ) -> Effect<'a, ()> {
-        self.call("communications.mirror_session_message", Value::Null)
+        self.call(
+            "communications.mirror_session_message",
+            json!({
+                "session_id": session_id,
+                "message_id": message_id,
+                "content": content,
+                "metadata": metadata,
+            }),
+        )
     }
 
-    fn retry_transcript_deliveries<'a>(&'a self, _session_id: &'a str) -> Effect<'a, ()> {
-        self.call("communications.retry_transcript_deliveries", Value::Null)
+    fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()> {
+        self.call(
+            "communications.retry_transcript_deliveries",
+            json!({"session_id": session_id}),
+        )
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, _session_id: &'a str) -> Effect<'a, u64> {
-        self.call("communications.transcript_mirror_start_offset", Value::Null)
+    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+        self.call(
+            "communications.transcript_mirror_start_offset",
+            json!({"session_id": session_id}),
+        )
     }
 
     fn hold_transcript_message<'a>(
         &'a self,
-        _session_id: &'a str,
-        _message_id: &'a str,
-        _content: &'a str,
-        _metadata: &'a Map<String, Value>,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: &'a Map<String, Value>,
     ) -> Effect<'a, ()> {
-        self.call("communications.hold_transcript_message", Value::Null)
+        self.call(
+            "communications.hold_transcript_message",
+            json!({
+                "session_id": session_id,
+                "message_id": message_id,
+                "content": content,
+                "metadata": metadata,
+            }),
+        )
     }
 
     fn get_transcript_delivery<'a>(
         &'a self,
-        _session_id: &'a str,
-        _message_id: &'a str,
+        session_id: &'a str,
+        message_id: &'a str,
     ) -> Effect<'a, bool> {
-        self.call("communications.get_transcript_delivery", Value::Null)
+        self.call(
+            "communications.get_transcript_delivery",
+            json!({"session_id": session_id, "message_id": message_id}),
+        )
     }
 }
