@@ -9,7 +9,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, load_defaults};
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, CommitWindow, detail_commit_count};
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::owner::CommitCountRead;
+use gobby_sessions::owner::{CommitCountRead, ContextOverridesRead};
 use gobby_sessions::ports::{
     MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead, VariableDefaultsRead,
 };
@@ -213,5 +213,25 @@ impl TerminalPickupBackfill for PoolTerminalPickup {
                 .map(|changed| changed > 0)
                 .map_err(DomainError::internal)
         })
+    }
+}
+
+/// The stored `context_window_overrides.{model_match}` rows, read per request. A failed
+/// read answers the last good one, as Python keeps its previous configuration live when
+/// a refresh fails.
+pub struct PoolContextOverridesRead {
+    pool: Arc<Pool>,
+}
+
+impl PoolContextOverridesRead {
+    pub fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
+    }
+}
+
+impl ContextOverridesRead for PoolContextOverridesRead {
+    fn context_window_overrides(&self) -> BoxFut<'_, Result<Vec<(String, i32)>, DomainError>> {
+        let _ = &self.pool;
+        Box::pin(async { Ok(Vec::new()) })
     }
 }

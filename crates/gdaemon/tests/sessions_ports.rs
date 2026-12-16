@@ -17,11 +17,11 @@ use gobby_daemon::hook_activation_reconcile::{TerminalPickup, TerminalPickupBack
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use gobby_daemon::periodic::{SegmentSpec, steps};
 use gobby_daemon::sessions_ports::{
-    CheckoutCommitCountRead, PoolMemoryRead, PoolPipelinesRead, PoolSessionVariablesRead,
-    PoolSkillsRead, PoolTerminalPickup, PoolVariableDefaultsRead,
+    CheckoutCommitCountRead, PoolContextOverridesRead, PoolMemoryRead, PoolPipelinesRead,
+    PoolSessionVariablesRead, PoolSkillsRead, PoolTerminalPickup, PoolVariableDefaultsRead,
 };
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
-use gobby_sessions::owner::CommitCountRead;
+use gobby_sessions::owner::{CommitCountRead, ContextOverridesRead};
 use gobby_sessions::ports::{
     MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead, VariableDefaultsRead,
 };
@@ -540,6 +540,134 @@ fn sessions_ports_backfill_terminal_pickup() -> anyhow::Result<()> {
             ],
         )
     );
+    Ok(())
+}
+
+type Overrides = Vec<(String, i32)>;
+
+fn overrides(pairs: &[(&str, i32)]) -> Overrides {
+    pairs
+        .iter()
+        .map(|(model, window)| ((*model).to_owned(), *window))
+        .collect()
+}
+
+/// Python's live `context_window_overrides`: stored rows in key order, the placeholder
+/// decoded, values coerced as pydantic's lax `int`; a failed refresh keeps the last good.
+#[test]
+fn sessions_ports_read_context_window_overrides() -> anyhow::Result<()> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let settings = || PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-sessions-overrides".into(),
+        acquire_timeout: Duration::from_secs(1),
+    };
+    let pool = Arc::new(Pool::build(database.url(), settings())?);
+    let (hub, _) = url.rsplit_once('/').expect("the hub URL names a database");
+    let absent = Arc::new(Pool::build(
+        &format!("{hub}/gobby_sessions_overrides_absent"),
+        settings(),
+    )?);
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    let mut execute = |sql: &str| client.batch_execute(sql);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let owner = PoolContextOverridesRead::new(Arc::clone(&pool));
+    let read =
+        |owner: &PoolContextOverridesRead| runtime.block_on(owner.context_window_overrides());
+
+    assert_eq!(read(&owner)?, Overrides::new(), "no stored rows");
+    execute(
+        r#"
+        INSERT INTO config_store (key, value) VALUES
+            ('context_window_overrides.b-model', '1000'),
+            ('context_window_overrides.a%2emodel', '"2000"'),
+            ('context_window_overrides.c-model', '3000.0'),
+            ('context_window_overrides.d-model', 'true'),
+            ('context_window_overrides.e-model', '" 4_000 "'),
+            ('context_window_overridesx.f-model', '5'),
+            ('other.context_window_overrides.g-model', '6');
+        "#,
+    )?;
+    let first = overrides(&[
+        ("a.model", 2000),
+        ("b-model", 1000),
+        ("c-model", 3000),
+        ("d-model", 1),
+        ("e-model", 4000),
+    ]);
+    assert_eq!(read(&owner)?, first, "key order, decoded, coerced");
+
+    execute(
+        r#"
+        UPDATE config_store SET value = '1500' WHERE key = 'context_window_overrides.b-model';
+        DELETE FROM config_store WHERE key = 'context_window_overrides.c-model';
+        INSERT INTO config_store (key, value) VALUES ('context_window_overrides.f-model', '7');
+        "#,
+    )?;
+    let live = overrides(&[
+        ("a.model", 2000),
+        ("b-model", 1500),
+        ("d-model", 1),
+        ("e-model", 4000),
+        ("f-model", 7),
+    ]);
+    assert_eq!(read(&owner)?, live, "a change shows on the next read");
+
+    // Each bad row fails the whole read, which answers the last good one, never a part.
+    for (label, bad, undo) in [
+        (
+            "a value that is not an integer",
+            "UPDATE config_store SET value = '\"synthetic\"' \
+             WHERE key = 'context_window_overrides.f-model'",
+            "UPDATE config_store SET value = '7' WHERE key = 'context_window_overrides.f-model'",
+        ),
+        (
+            "a fractional value",
+            "UPDATE config_store SET value = '100.5' \
+             WHERE key = 'context_window_overrides.f-model'",
+            "UPDATE config_store SET value = '7' WHERE key = 'context_window_overrides.f-model'",
+        ),
+        (
+            "a value past i32",
+            "UPDATE config_store SET value = '4294967296' \
+             WHERE key = 'context_window_overrides.f-model'",
+            "UPDATE config_store SET value = '7' WHERE key = 'context_window_overrides.f-model'",
+        ),
+        (
+            "a key with an extra segment",
+            "INSERT INTO config_store (key, value) VALUES ('context_window_overrides.x.y', '8')",
+            "DELETE FROM config_store WHERE key = 'context_window_overrides.x.y'",
+        ),
+        (
+            "an undecodable placeholder",
+            "INSERT INTO config_store (key, value) VALUES ('context_window_overrides.%zz', '9')",
+            "DELETE FROM config_store WHERE key = 'context_window_overrides.%zz'",
+        ),
+        (
+            "a failed store read",
+            "ALTER TABLE config_store RENAME TO config_store_hidden",
+            "ALTER TABLE config_store_hidden RENAME TO config_store",
+        ),
+    ] {
+        execute(bad)?;
+        assert_eq!(read(&owner)?, live, "{label} keeps the last good read");
+        if label != "a failed store read" {
+            let fresh = PoolContextOverridesRead::new(Arc::clone(&pool));
+            let refused = read(&fresh).expect_err("no good read yet: a typed failure");
+            assert_eq!(refused.class(), DomainErrorClass::Validation, "{label}");
+        }
+        execute(undo)?;
+    }
+    assert_eq!(read(&owner)?, live);
+
+    let never = PoolContextOverridesRead::new(absent);
+    let refused = read(&never).expect_err("an unreadable store with no good read");
+    assert_eq!(refused.class(), DomainErrorClass::Unavailable);
     Ok(())
 }
 

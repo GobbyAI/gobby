@@ -240,15 +240,7 @@ pub trait TaskRead: Send + Sync {
         scope: ProjectScope,
     ) -> Read<'a, BTreeMap<Uuid, TaskRefs>>;
 
-    fn sessions_with_task_refs(&self, task_ref: i32, scope: ProjectScope) -> Read<'_, Vec<Uuid>>;
-
     fn closed_task_count(&self, session_id: Uuid, scope: ProjectScope) -> Read<'_, i64>;
-
-    fn checkout_worktree(
-        &self,
-        session_id: Uuid,
-        scope: ProjectScope,
-    ) -> Read<'_, Option<Worktree>>;
 }
 
 pub trait MemoryRead: Send + Sync {

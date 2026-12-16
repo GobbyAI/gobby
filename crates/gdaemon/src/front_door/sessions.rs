@@ -15,7 +15,7 @@ use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
-use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
+use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
 use gobby_templates::{DefinitionUnread, enabled_definition};
@@ -292,27 +292,11 @@ impl TaskRead for PoolTaskRead {
         })
     }
 
-    fn sessions_with_task_refs(
-        &self,
-        _task_ref: i32,
-        _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Vec<Uuid>, DomainError>> {
-        unbound()
-    }
-
     fn closed_task_count(
         &self,
         _session_id: Uuid,
         _scope: ProjectScope,
     ) -> BoxFut<'_, Result<i64, DomainError>> {
-        unbound()
-    }
-
-    fn checkout_worktree(
-        &self,
-        _session_id: Uuid,
-        _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Worktree>, DomainError>> {
         unbound()
     }
 }
