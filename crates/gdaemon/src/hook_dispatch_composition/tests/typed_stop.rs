@@ -239,6 +239,7 @@ fn dormant_stop_dispatch_reads_typed_ai_confirmation() -> anyhow::Result<()> {
             for configured in [false, true] {
                 probe.generation = configured.then(|| service.clone());
                 let composition = HookDispatchComposition {
+                    mcp_registry: None,
                     pool: &pool,
                     rows: &rows,
                     coordinator: &coordinator,

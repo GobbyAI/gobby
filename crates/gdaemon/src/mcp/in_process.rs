@@ -36,6 +36,7 @@ use crate::front_door::internal_call::VerifiedCredential;
 
 mod decisions;
 pub use decisions::DecisionsFamily;
+pub mod memory;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
 /// holds the outbound credential.

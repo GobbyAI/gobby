@@ -14,6 +14,8 @@ mod observer_variables;
 mod observer_writes;
 #[path = "driver_hub/ownership_release.rs"]
 mod ownership_release;
+#[path = "driver_hub/path_host.rs"]
+mod path_host;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
 #[path = "driver_hub/review_facts.rs"]
