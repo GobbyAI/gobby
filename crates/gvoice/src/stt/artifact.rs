@@ -1,5 +1,25 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+// Voice plan §7 pins the byte host returned by the upstream no-follow lookup.
+const WHISPER_BYTE_HOST: &str = "us.aws.cdn.hf.co";
+
+/// Admit an absolute byte locator on the approved HTTPS host without making a request.
+pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
+    let (scheme, remainder) = locator.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+
+    // Check the raw authority before URL parsing can discard empty userinfo.
+    let authority = remainder.split(['/', '?', '#']).next()?;
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if !host.eq_ignore_ascii_case(WHISPER_BYTE_HOST) {
+        return None;
+    }
+
+    reqwest::Url::parse(locator).ok()
+}
+
 /// The Whisper artifact to resolve.
 pub enum ArtifactRequest<'a> {
     /// Resolve an exact model name from `voice.whisper_model_size`.
