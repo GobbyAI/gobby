@@ -182,6 +182,9 @@ mod hooks_replay;
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
+#[path = "hook_webhook_adapter.rs"]
+mod hook_webhook_adapter;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
