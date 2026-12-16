@@ -494,7 +494,30 @@ async fn welcome_frame_peer(stream: &mut UnixStream, epoch: &str) {
 
 #[tokio::test]
 async fn attach_opens_an_authenticated_frame_stream() {
-    let (_home, attach, locator) = frame_attach_fixture();
+    assert_eq!(
+        authenticated_frame_attach_request(Vec::new()).await,
+        ClientMessage::AttachTerminal {
+            host_terminal_id: "pane".into(),
+            reservation_id: None,
+        },
+        "an older host needs the ordinary attachment command"
+    );
+}
+
+#[tokio::test]
+async fn attach_attributes_a_proxy_spectator_on_a_capable_host() {
+    assert_eq!(
+        authenticated_frame_attach_request(vec!["proxy_attachment_counts".into()]).await,
+        ClientMessage::AttachProxyTerminal {
+            host_terminal_id: "pane".into(),
+        },
+        "the relay must attribute its stream to a proxy spectator"
+    );
+}
+
+async fn authenticated_frame_attach_request(capabilities: Vec<String>) -> ClientMessage {
+    let (_home, attach, mut locator) = frame_attach_fixture();
+    locator.capabilities = capabilities;
     let absent = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
     assert_eq!(absent.err(), Some(AttachFailure::HostUnavailable));
 
@@ -513,14 +536,9 @@ async fn attach_opens_an_authenticated_frame_stream() {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         welcome_frame_peer(&mut stream, "epoch-E").await;
-        assert_eq!(
-            read_client_message(&mut stream).await,
-            ClientMessage::AttachTerminal {
-                host_terminal_id: "pane".into(),
-                reservation_id: None,
-            }
-        );
-        request_seen.send(()).unwrap();
+        request_seen
+            .send(read_client_message(&mut stream).await)
+            .unwrap();
         send_ack.await.unwrap();
         let mut reply = encode_frame(&ServerMessage::Attached {
             created: false,
@@ -537,15 +555,11 @@ async fn attach_opens_an_authenticated_frame_stream() {
     });
     let opening = attach.open(&locator, RenderEncoding::TerminalAnsi);
     tokio::pin!(opening);
-    let opened_before_ack = tokio::select! {
+    let attach_request = tokio::select! {
         biased;
-        _ = &mut opening => true,
-        seen = request_received => { seen.unwrap(); false }
+        _ = &mut opening => panic!("frame stream opened before the host acknowledgement"),
+        seen = request_received => seen.unwrap(),
     };
-    assert!(
-        !opened_before_ack,
-        "frame stream opened before the host acknowledgement"
-    );
     allow_ack.send(()).unwrap();
     let mut stream = opening.await.unwrap();
     let frame = stream.recv().await.unwrap();
@@ -556,6 +570,7 @@ async fn attach_opens_an_authenticated_frame_stream() {
     let replaced = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
     assert_eq!(replaced.err(), Some(AttachFailure::ProxyStartFailed));
     server.await.unwrap();
+    attach_request
 }
 
 #[tokio::test]
