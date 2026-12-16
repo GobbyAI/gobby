@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
-use gobby_core::ai::generation::{ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema};
+use gobby_core::ai::generation::{
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -30,6 +33,107 @@ impl ToolExecutor for Catalog {
 }
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn codex_style_matches_python() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<Value>(8);
+    let (responses, inbound) = tokio::sync::mpsc::channel(8);
+    let request = CodexToolChatRequest {
+        prompt: "Read catalog entry A".into(),
+        system_prompt: Some("Use the catalog".into()),
+        project_path: Some("/synthetic/repo".into()),
+        model: Some("fixture-model".into()),
+        reasoning_effort: Some("low".into()),
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 2,
+            ..ToolLoopLimits::default()
+        },
+    };
+
+    let peer = async {
+        let thread = requests.recv().await?;
+        responses
+            .send(
+                json!({"jsonrpc":"2.0", "id":thread["id"], "result":{"thread":{"id":"thread-a"}}}),
+            )
+            .await
+            .ok()?;
+        let turn = requests.recv().await?;
+        for response in [
+            json!({"jsonrpc":"2.0", "id":turn["id"], "result":{"turn":{"id":"turn-a"}}}),
+            json!({"jsonrpc":"2.0", "id":"call-a", "method":"item/tool/call", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{"entry":"A"}
+            }}),
+            json!({"jsonrpc":"2.0", "id":17, "method":"item/tool/call", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "tool":"lookup", "arguments":{}
+            }}),
+        ] {
+            responses.send(response).await.ok()?;
+        }
+        let success = requests.recv().await?;
+        let failure = requests.recv().await?;
+        for response in [
+            json!({"jsonrpc":"2.0", "method":"rawResponse/completed", "params":{"threadId":"thread-a", "turnId":"turn-a"}}),
+            json!({"jsonrpc":"2.0", "method":"item/completed", "params":{
+                "threadId":"thread-a", "turnId":"turn-a", "item":{"type":"agentMessage", "text":"Found A."}
+            }}),
+            json!({"jsonrpc":"2.0", "method":"turn/completed", "params":{
+                "threadId":"thread-a", "turn":{"id":"turn-a", "status":"completed"}
+            }}),
+        ] {
+            responses.send(response).await.ok()?;
+        }
+        Some([thread, turn, success, failure])
+    };
+
+    let (outcome, frames) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_codex_tool_chat(catalog.clone(), request, outbound, inbound),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    assert!(outcome.is_ok(), "Codex exchange failed: {outcome:?}");
+    let outcome = outcome.unwrap();
+    let [thread, turn, success, failure] = frames.expect("complete JSON-RPC exchange");
+    assert_eq!(
+        thread,
+        json!({"jsonrpc":"2.0", "id":1, "method":"thread/start", "params":{
+            "cwd":"/synthetic/repo", "model":"fixture-model", "approvalPolicy":"never", "sandbox":"read-only",
+            "ephemeral":true, "experimentalRawEvents":true, "dynamicTools":[{
+                "type":"function", "name":"lookup", "description":"Read a synthetic catalog entry", "inputSchema":{"type":"object"}
+            }]
+        }})
+    );
+    assert_eq!(
+        turn,
+        json!({"jsonrpc":"2.0", "id":2, "method":"turn/start", "params":{
+            "threadId":"thread-a", "effort":"low", "input":[
+                {"type":"text", "text":"Use the catalog"}, {"type":"text", "text":"Read catalog entry A"}
+            ]
+        }})
+    );
+    assert_eq!(
+        success,
+        json!({"jsonrpc":"2.0", "id":"call-a", "result":{
+            "success":true, "contentItems":[{"type":"inputText", "text":"catalog entry: A"}]
+        }})
+    );
+    assert_eq!(
+        failure,
+        json!({"jsonrpc":"2.0", "id":17, "result":{
+            "success":false, "contentItems":[{"type":"inputText", "text":"[error: missing catalog entry]"}]
+        }})
+    );
+    assert_eq!(outcome.text, "Found A.");
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(outcome.calls_used, 2);
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 2);
+}
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
     let authorization = authorization
