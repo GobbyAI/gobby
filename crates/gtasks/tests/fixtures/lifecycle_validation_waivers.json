@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "tasks.http-escalate.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/escalate",
+      "behaviour": "A request FastAPI's request validation refuses (no body, a body without reason, or a reason that is not a string) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:31-34,170-171). The body is FastAPI's {\"detail\": [...]} list unchanged. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124); the route keeps FastAPI's body as its declared envelope.",
+      "decision": "#26293",
+      "replacement": "Only the status changes; the detail list a caller reads is identical, and nothing is written or published either way. The web task UI (web/src/components/activity/taskFieldRouting.ts:27-47) posts this route with a string reason; no caller was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-de-escalate.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/de-escalate",
+      "behaviour": "A request FastAPI's request validation refuses (no body, a body without decision_context, a decision_context that is not a string, or any other field, which TaskDeEscalateRequest forbids) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:58-65,249-250; case tasks_http_de_escalate_extra_field). The body is FastAPI's {\"detail\": [...]} list unchanged. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26293",
+      "replacement": "Only the status changes; the detail list is identical, and nothing is written or published either way. The web task UI (web/src/components/activity/taskFieldRouting.ts:27-47) posts this route with decision_context only; no caller was found that branches on 422."
+    },
+    {
+      "id": "tasks.http-reopen.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/reopen",
+      "behaviour": "A body FastAPI's request validation refuses (a reason that is neither a string nor null, or a body that is not an object) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:52-55,229-230). The body is FastAPI's {\"detail\": [...]} list unchanged. No body and {} still reopen. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",
+      "decision": "#26293",
+      "replacement": "Only the status changes; the detail list is identical, and nothing is written or published either way. The web task UI (web/src/components/activity/taskFieldRouting.ts:27-47) posts this route with an optional string reason; no caller was found that branches on 422."
+    }
+  ]
+}
