@@ -11,8 +11,8 @@
 //! (`B0-READ/evidence/compact_oracle.py`). Server descriptions have no recorded oracle and
 //! cite their Python declarations.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -24,9 +24,12 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+};
 use gobby_tasks::mcp::{
     CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
-    compose, read_fragments, write_fragments,
+    compose, delete_candidate_fragment, read_fragments, write_fragments,
 };
 use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState};
 use gobby_test_support::database::start_migrated_run_database;
@@ -3516,4 +3519,680 @@ fn claim_transfer_stays_bound_to_the_admitted_project() -> Result<()> {
         json!({"error": "Task not found", "error_code": "task_not_found", "success": false});
     assert_eq!(outcomes, refused_unmoved([not_found.clone(), not_found]));
     Ok(())
+}
+
+// `delete_task` in the dormant delete candidate (RED 3651).
+
+const DELETE_WRITER: &str = "d8000000-0000-4000-8000-000000000001";
+const DELETE_CHILD: &str = "d8000000-0000-4000-8000-000000000002";
+const DELETE_PARENT: &str = "d8000000-0000-4000-8000-000000000003";
+const DELETE_OTHER_PROJECT: &str = "d8000000-0000-4000-8000-000000000004";
+const DELETE_FOREIGN_TASK: &str = "d8000000-0000-4000-8000-000000000005";
+const DELETE_MISSING: &str = "d8000000-0000-4000-8000-000000000006";
+const DELETE_UNCLAIMED: &str = "d8000000-0000-4000-8000-000000000007";
+const DELETE_DEPENDENT: &str = "d8000000-0000-4000-8000-000000000008";
+const DELETE_ROOT: &str = "d8000000-0000-4000-8000-000000000009";
+const DELETE_CLOSED_PARENT: &str = "d8000000-0000-4000-8000-00000000000a";
+const DELETE_CLOSED_CHILD: &str = "d8000000-0000-4000-8000-00000000000b";
+
+/// Answers every vacated-parent evaluation with one fixed decision and records each
+/// evaluated task id with its `closure_intent`, in call order.
+struct Vacated {
+    allow: bool,
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl Vacated {
+    fn new(allow: bool) -> Arc<Self> {
+        Arc::new(Self {
+            allow,
+            calls: Mutex::default(),
+        })
+    }
+
+    fn evaluated(&self) -> Vec<(String, String)> {
+        self.calls.lock().expect("evaluations").clone()
+    }
+}
+
+impl ClosureEvaluator for Vacated {
+    fn evaluate<'a>(
+        &'a self,
+        snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        let task = snapshot.task["id"].as_str().unwrap_or_default().to_owned();
+        let intent = snapshot.facts["closure_intent"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        self.calls
+            .lock()
+            .expect("evaluations")
+            .push((task.clone(), intent));
+        let decision = ClosureDecision {
+            allowed: self.allow,
+            blockers: if self.allow {
+                Vec::new()
+            } else {
+                vec!["synthetic block".into()]
+            },
+            policy_revision: "policy".into(),
+            snapshot_revision: format!("revision-{task}"),
+        };
+        Box::pin(async move { Ok(decision) })
+    }
+}
+
+fn delete_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<ToolRegistry> {
+    let evaluator: Arc<dyn ClosureEvaluator> = Arc::clone(evaluator) as _;
+    Ok(registry(vec![delete_candidate_fragment(
+        pool(url)?,
+        MACHINE.parse()?,
+        evaluator,
+    )])?)
+}
+
+/// A stored task as (id, project, parent, sequence number, open).
+type TaskRow = (String, String, Option<String>, i64, bool);
+/// A dependency edge as (task, depends on, type).
+type Edge = (String, String, String);
+type Graph = (Vec<TaskRow>, Vec<Edge>);
+
+/// Every stored task and dependency edge, in a stable order.
+async fn task_graph(client: &Client) -> Result<Graph> {
+    let tasks = client
+        .query(
+            "SELECT id::text, project_id::text, parent_task_id::text, seq_num::bigint,
+                    closed_at IS NULL
+             FROM tasks ORDER BY project_id, seq_num",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+        .collect();
+    let edges = client
+        .query(
+            "SELECT task_id::text, depends_on::text, dep_type FROM task_dependencies
+             ORDER BY 1, 2, 3",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    Ok((tasks, edges))
+}
+
+/// `graph` with the named tasks and their edges gone.
+fn without(graph: &Graph, removed: &[&str]) -> Graph {
+    let gone = |id: &String| removed.contains(&id.as_str());
+    (
+        graph
+            .0
+            .iter()
+            .filter(|row| !gone(&row.0))
+            .cloned()
+            .collect(),
+        graph
+            .1
+            .iter()
+            .filter(|edge| !gone(&edge.0) && !gone(&edge.1))
+            .cloned()
+            .collect(),
+    )
+}
+
+async fn insert_task(
+    client: &Client,
+    id: &str,
+    project: &str,
+    seq: i32,
+    parent: Option<&str>,
+    owner: Option<&str>,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num, parent_task_id, claimed_by_session_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'delete fixture', $3,
+                     $4::text::uuid, $5::text::uuid)",
+            &[&id, &project, &seq, &parent, &owner],
+        )
+        .await?;
+    Ok(())
+}
+
+/// An agent run on `task` from `parent` to `child` in `status`.
+async fn delegate(
+    client: &Client,
+    parent: &str,
+    child: &str,
+    status: &str,
+    task: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, status, prompt, task_id)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid,
+                     'codex', $4, 'fixture', $5::text::uuid)",
+            &[&MACHINE, &parent, &child, &status, &task],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn closed_state(
+    client: &Client,
+    task: &str,
+) -> Result<(bool, Option<String>, Option<String>)> {
+    let row = client
+        .query_one(
+            "SELECT closed_at IS NOT NULL, closed_reason, closed_in_session_id::text
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+#[test]
+fn delete_candidate_descriptor_matches_python_listing() -> Result<()> {
+    let registry = delete_registry("postgresql://test@127.0.0.1:1/test", &Vacated::new(true))?;
+    assert_eq!(names(&registry, TASKS), ["delete_task"]);
+    let registered = registry.tool(TASKS, "delete_task").expect("delete_task");
+    let schema = recorded_schema("delete_task");
+    let listed = recorded_listing(TASKS)
+        .into_iter()
+        .find(|entry| entry["name"] == "delete_task")
+        .expect("delete_task in recording");
+    assert_eq!(registered.description(), schema["description"]);
+    assert_eq!(registered.input_schema(), &schema["inputSchema"]);
+    assert_eq!(
+        registered.brief().map(Value::from),
+        Some(listed["brief"].clone())
+    );
+    assert!(!registered.read_only());
+    Ok(())
+}
+
+/// Python's three recorded calls, with their row deltas: the unclaimed leaf is removed, and
+/// both refusals change no task or edge. None of the three vacates a parent.
+#[test]
+fn delete_task_replays_pythons_recorded_cases() -> Result<()> {
+    let cases: [(Case, &[&str]); 3] = [
+        (
+            seeded!(
+                "tasks_mcp_delete_task_ok",
+                "c9f03b67-8254-555d-a5db-2fc93c3d685b"
+            ),
+            &["7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5a71"],
+        ),
+        (
+            seeded!(
+                "tasks_mcp_delete_task_has_dependents",
+                "f516f2ad-1e33-5dab-9759-caec90dc0c2d"
+            ),
+            &[],
+        ),
+        (
+            seeded!(
+                "tasks_mcp_delete_task_has_children",
+                "72a6b864-8320-59db-b784-e096ae4f945a"
+            ),
+            &[],
+        ),
+    ];
+    for (case, removed) in cases {
+        with_database_url(async |url, client| {
+            seed_machine(&client).await?;
+            replay(&client, &case).await?;
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', 1)",
+                    &[&DELETE_WRITER, &MACHINE, &case.project],
+                )
+                .await?;
+            let before = task_graph(&client).await?;
+            let evaluator = Vacated::new(true);
+            call(
+                &delete_registry(&url, &evaluator)?,
+                &case,
+                session_context(DELETE_WRITER, case.project),
+            )
+            .await?;
+            assert_eq!(
+                task_graph(&client).await?,
+                without(&before, removed),
+                "{}",
+                case.name
+            );
+            assert_eq!(evaluator.evaluated(), [], "{}", case.name);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Python checks the caller's authority over the named task before it deletes
+/// (`_lifecycle_delete.py:36-38`), so another session's claim answers first: before the child
+/// and dependent refusals, and before a cascade. An installed `manage_task_claims` grant
+/// admits the caller; the delete then answers its own refusal, and a cascade removes the
+/// child and the dependent.
+#[test]
+fn delete_task_refuses_another_sessions_claim_before_children_and_dependents() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        insert_task(
+            &client,
+            DELETE_CHILD,
+            LINK_PROJECT,
+            3,
+            Some(LINK_TASK),
+            None,
+        )
+        .await?;
+        client
+            .execute(
+                "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'blocks')",
+                &[&LINK_OTHER_TASK, &LINK_TASK],
+            )
+            .await?;
+        let evaluator = Vacated::new(true);
+        let registry = delete_registry(&url, &evaluator)?;
+        let delete = |arguments: Value| {
+            registry.call(
+                TASKS,
+                "delete_task",
+                session_context(LINK_CALLER, LINK_PROJECT),
+                arguments,
+            )
+        };
+        let before = task_graph(&client).await?;
+        for arguments in [
+            json!({"task_id": "#1"}),
+            json!({"task_id": "#1", "unlink": true}),
+            json!({"task_id": "#1", "cascade": true}),
+        ] {
+            assert_eq!(
+                delete(arguments.clone()).await?,
+                claim_conflict("delete_task", "#1", LINK_OWNER),
+                "{arguments}"
+            );
+        }
+        assert_eq!(task_graph(&client).await?, before);
+
+        seed_link_claim_grant(&client).await?;
+        assert_eq!(
+            delete(json!({"task_id": "#1"})).await?,
+            json!({
+                "success": false,
+                "error": "has_children",
+                "message": format!("Task {LINK_TASK} has children. Use cascade=True to delete."),
+                "suggestion": "Use cascade=True to delete task #1 and all its subtasks.",
+            })
+        );
+        assert_eq!(task_graph(&client).await?, before);
+        assert_eq!(
+            delete(json!({"task_id": "#1", "cascade": true})).await?,
+            json!({"ref": "#1", "deleted_task_id": LINK_TASK})
+        );
+        assert_eq!(
+            task_graph(&client).await?,
+            without(&before, &[LINK_TASK, DELETE_CHILD, LINK_OTHER_TASK])
+        );
+        assert_eq!(evaluator.evaluated(), []);
+        Ok(())
+    })
+}
+
+/// The owner deletes its own claimed task. Another session deletes it only while a pending or
+/// running agent run on that task links the two, in either direction
+/// (`_authorization.py:30-69`); an ended run admits nothing.
+#[test]
+fn delete_task_admits_the_owner_and_a_live_delegation() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let evaluator = Vacated::new(true);
+        let registry = delete_registry(&url, &evaluator)?;
+        let delete = |session: &'static str, task: &'static str| {
+            registry.call(
+                TASKS,
+                "delete_task",
+                session_context(session, LINK_PROJECT),
+                json!({"task_id": task}),
+            )
+        };
+        let before = task_graph(&client).await?;
+
+        delegate(&client, LINK_OWNER, LINK_CALLER, "success", LINK_OTHER_TASK).await?;
+        assert_eq!(
+            delete(LINK_CALLER, "#2").await?,
+            claim_conflict("delete_task", "#2", LINK_OWNER)
+        );
+        assert_eq!(task_graph(&client).await?, before);
+
+        // The caller spawned the owner: a pending run in the other direction admits it.
+        delegate(&client, LINK_CALLER, LINK_OWNER, "pending", LINK_OTHER_TASK).await?;
+        assert_eq!(
+            delete(LINK_CALLER, "#2").await?,
+            json!({"ref": "#2", "deleted_task_id": LINK_OTHER_TASK})
+        );
+        assert_eq!(
+            delete(LINK_OWNER, "#1").await?,
+            json!({"ref": "#1", "deleted_task_id": LINK_TASK})
+        );
+        assert_eq!(
+            task_graph(&client).await?,
+            without(&before, &[LINK_TASK, LINK_OTHER_TASK])
+        );
+        Ok(())
+    })
+}
+
+/// With no session a claimed task answers Python's SESSION_REQUIRED, which names the owner
+/// (`_authorization.py:105-112`); an unclaimed task stays open to a call with no session.
+#[test]
+fn delete_task_without_a_session_needs_one_only_for_a_claimed_task() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        insert_task(&client, DELETE_UNCLAIMED, LINK_PROJECT, 3, None, None).await?;
+        let registry = delete_registry(&url, &Vacated::new(true))?;
+        let sessionless = ToolContext {
+            project_id: Some(LINK_PROJECT.to_owned()),
+            machine_id: Some(MACHINE.to_owned()),
+            ..Default::default()
+        };
+        let before = task_graph(&client).await?;
+        assert_eq!(
+            registry
+                .call(
+                    TASKS,
+                    "delete_task",
+                    sessionless.clone(),
+                    json!({"task_id": "#1", "cascade": true}),
+                )
+                .await?,
+            json!({
+                "success": false,
+                "status": "error",
+                "error": format!(
+                    "Cannot delete_task: task #1 is claimed by session '{LINK_OWNER}' and no session context is available."
+                ),
+                "error_code": "SESSION_REQUIRED",
+                "claimed_by": LINK_OWNER,
+            })
+        );
+        assert_eq!(task_graph(&client).await?, before);
+        assert_eq!(
+            registry
+                .call(TASKS, "delete_task", sessionless, json!({"task_id": "#3"}))
+                .await?,
+            json!({"ref": "#3", "deleted_task_id": DELETE_UNCLAIMED})
+        );
+        assert_eq!(
+            task_graph(&client).await?,
+            without(&before, &[DELETE_UNCLAIMED])
+        );
+        Ok(())
+    })
+}
+
+/// Unresolvable references answer Python's bare error with the resolver's text
+/// (`_lifecycle_delete.py:26-29`). Python deletes a task of another project named by its
+/// UUID; native refuses it as a task that does not exist (declared difference).
+#[test]
+fn delete_task_answers_not_found_and_keeps_other_projects_tasks() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
+                &[&DELETE_OTHER_PROJECT],
+            )
+            .await?;
+        insert_task(
+            &client,
+            DELETE_FOREIGN_TASK,
+            DELETE_OTHER_PROJECT,
+            1,
+            None,
+            None,
+        )
+        .await?;
+        let registry = delete_registry(&url, &Vacated::new(true))?;
+        let before = task_graph(&client).await?;
+        for (reference, error) in [
+            ("#99", "Task #99 not found in project".to_owned()),
+            (DELETE_MISSING, format!("Task {DELETE_MISSING} not found")),
+            (
+                "other#1",
+                "Task reference 'other#1' does not match scoped project 'guarded-links'".to_owned(),
+            ),
+            (
+                DELETE_FOREIGN_TASK,
+                format!("Task {DELETE_FOREIGN_TASK} not found"),
+            ),
+        ] {
+            assert_eq!(
+                registry
+                    .call(
+                        TASKS,
+                        "delete_task",
+                        session_context(LINK_CALLER, LINK_PROJECT),
+                        json!({"task_id": reference, "cascade": true}),
+                    )
+                    .await?,
+                json!({"error": error}),
+                "{reference}"
+            );
+        }
+        assert_eq!(task_graph(&client).await?, before);
+        Ok(())
+    })
+}
+
+/// Deleting a parent's last open child evaluates the vacated parent after the delete commits
+/// (`_lifecycle.py:543-553`): an allowed parent closes as done with no session attribution,
+/// and a denied one stays open while the delete still answers.
+#[test]
+fn delete_task_closes_the_vacated_parent_through_the_evaluator() -> Result<()> {
+    for allow in [true, false] {
+        with_database_url(async |url, client| {
+            seed_guarded_links(&client).await?;
+            insert_task(&client, DELETE_PARENT, LINK_PROJECT, 3, None, None).await?;
+            insert_task(
+                &client,
+                DELETE_CHILD,
+                LINK_PROJECT,
+                4,
+                Some(DELETE_PARENT),
+                None,
+            )
+            .await?;
+            let evaluator = Vacated::new(allow);
+            let registry = delete_registry(&url, &evaluator)?;
+            assert_eq!(
+                registry
+                    .call(
+                        TASKS,
+                        "delete_task",
+                        session_context(LINK_CALLER, LINK_PROJECT),
+                        json!({"task_id": "#4"}),
+                    )
+                    .await?,
+                json!({"ref": "#4", "deleted_task_id": DELETE_CHILD}),
+                "allow {allow}"
+            );
+            assert_eq!(
+                evaluator.evaluated(),
+                [(DELETE_PARENT.to_owned(), "ancestor".to_owned())],
+                "allow {allow}"
+            );
+            let expected = if allow {
+                (true, Some("done".to_owned()), None)
+            } else {
+                (false, None, None)
+            };
+            assert_eq!(
+                closed_state(&client, DELETE_PARENT).await?,
+                expected,
+                "allow {allow}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A cascade needs the caller's claim authority over every task it would delete. Python checks
+/// the named task only (`_lifecycle_delete.py:36`, `_lifecycle.py:470-530`) and so deletes a
+/// child or dependent another session claims; native refuses the whole cascade, naming the
+/// claimed task, and keeps the graph (declared difference, coordinator ruling on order 3651).
+/// Every member, closed ones included, takes the named task's authority rule. A member outside
+/// the caller's project refuses the cascade too, without naming that task or its owner. An
+/// installed `manage_task_claims` grant admits the cascade.
+#[test]
+fn delete_task_cascade_needs_authority_over_every_task_it_deletes() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        // #3 has a child #4 another session claims; #6, which that session claims, depends
+        // on #5.
+        insert_task(&client, DELETE_PARENT, LINK_PROJECT, 3, None, None).await?;
+        insert_task(
+            &client,
+            DELETE_CHILD,
+            LINK_PROJECT,
+            4,
+            Some(DELETE_PARENT),
+            Some(LINK_OWNER),
+        )
+        .await?;
+        insert_task(&client, DELETE_UNCLAIMED, LINK_PROJECT, 5, None, None).await?;
+        insert_task(
+            &client,
+            DELETE_DEPENDENT,
+            LINK_PROJECT,
+            6,
+            None,
+            Some(LINK_OWNER),
+        )
+        .await?;
+        client
+            .execute(
+                "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'blocks')",
+                &[&DELETE_DEPENDENT, &DELETE_UNCLAIMED],
+            )
+            .await?;
+        let registry = delete_registry(&url, &Vacated::new(true))?;
+        let cascade = |task: &'static str| {
+            registry.call(
+                TASKS,
+                "delete_task",
+                session_context(LINK_CALLER, LINK_PROJECT),
+                json!({"task_id": task, "cascade": true}),
+            )
+        };
+        let before = task_graph(&client).await?;
+        assert_eq!(
+            cascade("#3").await?,
+            claim_conflict("delete_task", "#4", LINK_OWNER)
+        );
+        assert_eq!(
+            cascade("#5").await?,
+            claim_conflict("delete_task", "#6", LINK_OWNER)
+        );
+        assert_eq!(task_graph(&client).await?, before);
+
+        // A cascade member outside the caller's project refuses the cascade without naming
+        // that task or its owner. A closed member that keeps a claim needs authority like any
+        // claimed task, as Python's named-task rule reads the claim whatever the state.
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
+                &[&DELETE_OTHER_PROJECT],
+            )
+            .await?;
+        insert_task(&client, DELETE_ROOT, LINK_PROJECT, 7, None, None).await?;
+        insert_task(
+            &client,
+            DELETE_FOREIGN_TASK,
+            DELETE_OTHER_PROJECT,
+            1,
+            None,
+            None,
+        )
+        .await?;
+        client
+            .execute(
+                "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'blocks')",
+                &[&DELETE_FOREIGN_TASK, &DELETE_ROOT],
+            )
+            .await?;
+        insert_task(&client, DELETE_CLOSED_PARENT, LINK_PROJECT, 8, None, None).await?;
+        insert_task(
+            &client,
+            DELETE_CLOSED_CHILD,
+            LINK_PROJECT,
+            9,
+            Some(DELETE_CLOSED_PARENT),
+            Some(LINK_OWNER),
+        )
+        .await?;
+        client
+            .execute(
+                "UPDATE tasks SET closed_at = now(), closed_reason = 'done'
+                 WHERE id = $1::text::uuid",
+                &[&DELETE_CLOSED_CHILD],
+            )
+            .await?;
+        let before = task_graph(&client).await?;
+        assert_eq!(
+            cascade("#7").await?,
+            json!({
+                "error": "Cannot delete_task: the cascade from task #7 reaches tasks outside project 'guarded-links'."
+            })
+        );
+        assert_eq!(task_graph(&client).await?, before);
+        assert_eq!(
+            cascade("#8").await?,
+            claim_conflict("delete_task", "#9", LINK_OWNER)
+        );
+        assert_eq!(task_graph(&client).await?, before);
+
+        seed_link_claim_grant(&client).await?;
+        assert_eq!(
+            cascade("#8").await?,
+            json!({"ref": "#8", "deleted_task_id": DELETE_CLOSED_PARENT})
+        );
+        assert_eq!(
+            cascade("#3").await?,
+            json!({"ref": "#3", "deleted_task_id": DELETE_PARENT})
+        );
+        assert_eq!(
+            cascade("#5").await?,
+            json!({"ref": "#5", "deleted_task_id": DELETE_UNCLAIMED})
+        );
+        assert_eq!(
+            task_graph(&client).await?,
+            without(
+                &before,
+                &[
+                    DELETE_CLOSED_PARENT,
+                    DELETE_CLOSED_CHILD,
+                    DELETE_PARENT,
+                    DELETE_CHILD,
+                    DELETE_UNCLAIMED,
+                    DELETE_DEPENDENT
+                ]
+            )
+        );
+        Ok(())
+    })
 }
