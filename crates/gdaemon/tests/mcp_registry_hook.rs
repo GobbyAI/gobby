@@ -596,3 +596,25 @@ fn composer_position_is_the_listing_order_within_a_server() {
         .collect();
     assert_eq!(listed, ["zeta", "alpha", "mid"]);
 }
+
+/// The Sessions routes read the terminal owner from the same bag the gateway fills, so
+/// building the production families binds it for both.
+#[cfg(unix)]
+#[test]
+fn the_production_hook_binds_the_sessions_terminal_owner() {
+    let mut services = Extensions::new();
+    let mut deps = ServeDeps {
+        composer_release: None,
+        pool: lazy_pool(),
+        services: &mut services,
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    };
+    drop(production_families(&mut deps));
+    assert!(
+        services
+            .get::<gobby_sessions::ports::SessionTerminalsPort>()
+            .is_some()
+    );
+}

@@ -248,8 +248,11 @@ async fn malformed_fallback_rejects_model_defaults() {
         }}})),
     )
     .await;
-    assert!(matches!(
-        read_model_policy(&pool, fixture_project()).await,
-        Err(ProjectModelPolicyError::InvalidModelDefaults)
-    ));
+    let error = read_model_policy(&pool, fixture_project())
+        .await
+        .expect_err("a blank fallback model must refuse the policy");
+    assert_eq!(
+        error.to_string(),
+        "agent_model_defaults.fixture-agent.fallbacks[0] needs a provider and a model"
+    );
 }

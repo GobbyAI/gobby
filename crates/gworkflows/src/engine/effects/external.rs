@@ -39,9 +39,12 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
         Ok(true)
     }
 
-    /// Queue the call in `metadata.mcp_calls` for the caller to dispatch after the pass, as
-    /// Python does without an inline dispatcher. Only top-level string arguments render.
-    pub(super) async fn defer_mcp_call(&mut self, effect: &RuleEffect) -> Result<bool, PassError> {
+    /// Render the call's arguments once for whichever path runs it. Only top-level strings
+    /// render.
+    pub(super) async fn mcp_arguments(
+        &mut self,
+        effect: &RuleEffect,
+    ) -> Result<Map<String, Json>, PassError> {
         let mut arguments = Map::new();
         for (key, value) in effect.arguments.iter().flatten() {
             let value = match value {
@@ -50,6 +53,12 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             };
             arguments.insert(key.clone(), value);
         }
+        Ok(arguments)
+    }
+
+    /// Queue the call in `metadata.mcp_calls` for the caller to dispatch after the pass, as
+    /// Python does without an inline dispatcher.
+    pub(super) fn defer_mcp_call(&mut self, effect: &RuleEffect, arguments: Map<String, Json>) {
         let mut call = json!({
             "server": effect.server,
             "tool": effect.tool,
@@ -71,6 +80,5 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             Json::Array(calls) => calls.push(call),
             other => *other = Json::Array(vec![call]),
         }
-        Ok(true)
     }
 }

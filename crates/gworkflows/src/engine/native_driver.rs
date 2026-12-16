@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use super::driver::{
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
+use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
     AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
@@ -43,6 +44,7 @@ use crate::seams::{
 use crate::templates::Templates;
 
 mod base_merge;
+mod base_merge_authority;
 mod evaluation;
 mod hub_store;
 mod ownership;
@@ -156,6 +158,12 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// Lend the host's inline MCP port, whose late results an allowed hook with model context
+    /// delivers. None when no port is bound.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        None
+    }
+
     /// The fact reads and admitted project path for the after-tool ledger reconcile, lent only
     /// when the driver loaded the session's variables (hooks.py:721). None skips it.
     fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
@@ -230,14 +238,16 @@ pub struct BlockAuditRow<'a> {
 
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
-    /// Supply the integration and landing branches only for a capable session and a
-    /// registered task checkout in its admitted project.
-    fn base_merge_branches<'a>(
+    /// The main checkout of the task registered at `checkout_root` on the machine `origin`
+    /// admits, only for a session whose definition grants the merge. Its checked-out branch is
+    /// the one a base merge may bring in. `None` when any of this is unproven.
+    fn base_merge_checkout<'a>(
         &'a self,
         _session_id: Uuid,
         _project_id: Uuid,
         _checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        _origin: EpochScope,
+    ) -> BoxFut<'a, Option<PathBuf>> {
         Box::pin(async { None })
     }
 
@@ -299,12 +309,6 @@ pub trait DriverStore: Send + Sync {
 
 /// Opens a separate mutable definition reader for each pass.
 pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
-
-/// The branches a trusted authority permits this session to merge into its task checkout.
-pub struct BaseMergeBranches {
-    pub integration: String,
-    pub landing: String,
-}
 
 /// One project's registered checkout rows on the admitted machine (project_checkouts.py:363-423).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -474,12 +478,16 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
         {
+            let merger = base_merge::Merger {
+                session_id,
+                project_id,
+                origin: checkout_origin,
+            };
             base_merge_write = base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
                 &prepared,
-                session_id,
-                project_id,
+                merger,
                 deadline,
             )
             .await
@@ -489,8 +497,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 &mut checkout,
                 &prepared,
                 &event.data,
-                session_id,
-                project_id,
+                merger,
                 deadline,
             )
             .await

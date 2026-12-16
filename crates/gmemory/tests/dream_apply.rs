@@ -1,16 +1,23 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, TransactionError},
     schema::{SchemaRunner, schema_identity},
 };
-use gobby_memory::dream::{ActiveRun, Admission, DreamStore, DreamStoreError};
+use gobby_memory::dream::{
+    ActiveRun, Admission, DecisionDraft, DecisionStatus, DreamAction, DreamApplyError, DreamStore,
+    DreamStoreError, PlannedAction, RunEnding,
+};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 const PROJECT: Uuid = Uuid::from_u128(0xf6c23136_8858_42a1_9b18_36655bc26404);
@@ -238,4 +245,673 @@ async fn matching_restart_pending_run_resumes_with_checkpoint() {
     assert_eq!(run.checkpoint, Some(json!({"phase":"apply","cursor":12})));
     assert!(run.error.is_none());
     assert!(run.completed_at.is_none());
+}
+
+#[tokio::test]
+async fn decision_batches_have_serial_ordinals_and_durable_outcomes() {
+    let (_db, store) = setup("").await;
+    let id = store
+        .start_child(None, true, &json!({"dry_run":true}))
+        .await
+        .unwrap();
+    let proposal = json!({"proposal":{"action":"promote"},"unit":91});
+    let batch = [
+        DecisionDraft {
+            proposals: vec![proposal.clone()],
+            effective_action: json!({"action":"promote"}),
+            candidate: Some(json!({"is_global":true,"dream_due_version":4})),
+        },
+        DecisionDraft {
+            proposals: vec![proposal.clone()],
+            effective_action: json!({"action":"review"}),
+            candidate: None,
+        },
+    ];
+    let other = [DecisionDraft {
+        proposals: vec![proposal],
+        effective_action: json!({"action":"keep"}),
+        candidate: None,
+    }];
+    let (first, second) = tokio::join!(
+        store.stage_decisions(id, &batch),
+        store.stage_decisions(id, &other),
+    );
+    let first = first.unwrap();
+    assert_eq!(first.len(), 2);
+    let second = second.unwrap();
+    assert_eq!(second.len(), 1);
+
+    let page = store.decision_page(id, 0, 2).await.unwrap();
+    assert_eq!(page["run_id"], json!(id));
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["historical_rationale_missing"], false);
+    let tail = store.decision_page(id, 2, 2).await.unwrap();
+    assert!(tail["next_offset"].is_null());
+    let rows: Vec<_> = page["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(tail["decisions"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["ordinal"].as_i64())
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    let promoting = rows
+        .iter()
+        .find(|row| row["id"] == json!(first[0]))
+        .unwrap();
+    let reviewing = rows
+        .iter()
+        .find(|row| row["id"] == json!(first[1]))
+        .unwrap();
+    let other = rows
+        .iter()
+        .find(|row| row["id"] == json!(second[0]))
+        .unwrap();
+    assert_eq!(
+        promoting["effective_action"],
+        json!({"action":"keep","normalization":"already global"})
+    );
+    assert_eq!(promoting["candidate"]["dream_due_version"], 4);
+    assert_eq!(
+        promoting["proposals"][0]["unit"],
+        reviewing["proposals"][0]["unit"]
+    );
+    assert_ne!(
+        promoting["proposals"][0]["unit"],
+        other["proposals"][0]["unit"]
+    );
+    assert_eq!(
+        promoting["proposals"][0]["unit"],
+        promoting["ordinal"].as_i64().unwrap() - 1
+    );
+
+    store
+        .finish_decision(first[0], DecisionStatus::Applied, &json!({"mutations":1}))
+        .await
+        .unwrap();
+    store
+        .finish_decision(
+            first[0],
+            DecisionStatus::Failed,
+            &json!({"error":"projection unavailable"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.decision_status(first[0]).await.unwrap(),
+        json!({"status":"applied","outcome":{"mutations":1,"error":"projection unavailable"}}),
+    );
+}
+
+#[tokio::test]
+async fn historical_decision_pages_fall_back_to_snapshots() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status)
+           VALUES ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','completed');
+           INSERT INTO memory_dream_snapshots (run_id,memory_id,action,applied) VALUES
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','f2f67e2c-87e6-4a78-9dc4-dc0331826409','review',true),
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','82286355-d7a2-4cbf-b79a-a12349626409','delete',true);"#,
+    )
+    .await;
+    let page = store.decision_page(PORTED_RUN, 0, 1).await.unwrap();
+    assert_eq!(page["historical_rationale_missing"], true);
+    assert_eq!(page["decisions"], json!([]));
+    assert_eq!(page["snapshots"][0]["action"], "review");
+    assert_eq!(page["next_offset"], 1);
+    let tail = store.decision_page(PORTED_RUN, 1, 1).await.unwrap();
+    assert_eq!(tail["snapshots"][0]["action"], "delete");
+    assert!(tail["next_offset"].is_null());
+    for (offset, limit) in [(-1, 1), (0, 0), (0, 101)] {
+        assert!(matches!(
+            store.decision_page(PORTED_RUN, offset, limit).await,
+            Err(DreamStoreError::InvalidDecisionPage)
+        ));
+    }
+    assert!(
+        matches!(store.decision_page(Uuid::nil(), 0, 1).await, Err(DreamStoreError::UnknownRun(id)) if id.is_nil())
+    );
+}
+
+#[tokio::test]
+async fn terminal_run_rollup_seals_pending_decisions() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,summary,checkpoint)
+           VALUES ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','running',
+                   '{"preserve":1,"shadow":"before","mutations":99}', '{"phase":"apply"}');
+           INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status,outcome) VALUES
+           ('f2f67e2c-87e6-4a78-9dc4-dc0331826409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+            '[{"unit":0,"proposal":{"action":"review"}}]','{"action":"review"}','applied','{"mutations":3}'),
+           ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',2,
+            '[{"unit":0,"proposal":{"action":"review"}}]','{"action":"keep"}','pending','{"diagnostic":true}');"#,
+    )
+    .await;
+    let result = store
+        .finish_run(
+            PORTED_RUN,
+            RunEnding::Partial,
+            &json!({"shadow":"after","mutations":55}),
+            Some("partial fixture"),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_some(), "finish returns the sealed run");
+    let run = result.unwrap();
+    assert_eq!(run.status, "partial");
+    assert_eq!(run.error.as_deref(), Some("partial fixture"));
+    assert!(run.completed_at.is_some());
+    assert_eq!(run.checkpoint, Some(json!({"phase":"apply"})));
+    assert_eq!(
+        run.summary,
+        Some(json!({
+            "preserve":1,"shadow":"after","mutations":3,"noops":0,"skipped":0,"errors":1,
+            "decision_count":2,"effective_actions":{"keep":1,"review":1},
+            "proposed_actions":{"review":1}
+        }))
+    );
+    let page = store.decision_page(PORTED_RUN, 0, 2).await.unwrap();
+    assert_eq!(page["decisions"][0]["status"], "applied");
+    let pending = &page["decisions"][1];
+    assert_eq!(pending["status"], "interrupted");
+    assert_eq!(
+        pending["outcome"],
+        json!({
+            "diagnostic":true,"error":"source run interrupted before a recorded outcome"
+        })
+    );
+    assert!(pending["completed_at"].is_string());
+}
+
+#[tokio::test]
+async fn failed_terminal_update_rolls_back_decision_sealing() {
+    let (_db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,summary) VALUES
+           ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','running','{"original":true}');
+           INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status)
+           VALUES ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+                   '[]','{"action":"review"}','pending');
+           CREATE FUNCTION refuse_terminal_update() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               IF NEW.status = 'completed' THEN
+                   RAISE check_violation;
+               END IF;
+               RETURN NEW;
+           END
+           $$;
+           CREATE TRIGGER refuse_terminal_update BEFORE UPDATE ON memory_dream_runs
+               FOR EACH ROW EXECUTE FUNCTION refuse_terminal_update();"#,
+    )
+    .await;
+    let result = store
+        .finish_run(
+            PORTED_RUN,
+            RunEnding::Completed,
+            &json!({"updated":true}),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(DreamStoreError::Transaction(TransactionError::Server(error)))
+        if error.code() == Some(&SqlState::CHECK_VIOLATION))
+    );
+    let run = store.get(PORTED_RUN).await.unwrap().unwrap();
+    assert_eq!(run.status, "running");
+    assert_eq!(run.summary, Some(json!({"original":true})));
+    assert!(run.completed_at.is_none());
+    let page = store.decision_page(PORTED_RUN, 0, 1).await.unwrap();
+    assert_eq!(page["decisions"][0]["status"], "pending");
+    assert_eq!(page["decisions"][0]["outcome"], json!({}));
+    assert!(page["decisions"][0]["completed_at"].is_null());
+}
+
+#[tokio::test]
+async fn startup_recovery_marks_only_live_aggregate_for_restart() {
+    let (_db, store) = setup("").await;
+    let options = json!({"aggregate":true,"dry_run":false});
+    let Admission::Admitted(aggregate) = store.admit(None, false, &options).await.unwrap() else {
+        panic!("the aggregate must be admitted");
+    };
+    let child = store
+        .start_child(Some(PROJECT), false, &json!({"project_id":PROJECT}))
+        .await
+        .unwrap();
+    let checkpoint = json!({"phase":"apply","cursor":5});
+    store.save_checkpoint(aggregate, &checkpoint).await.unwrap();
+    let mut recovered = store.reconcile_interrupted_runs().await.unwrap();
+    recovered.sort_unstable();
+    let mut expected = vec![aggregate, child];
+    expected.sort_unstable();
+    assert_eq!(recovered, expected);
+    assert!(store.reconcile_interrupted_runs().await.unwrap().is_empty());
+    let parent = store.get(aggregate).await.unwrap().unwrap();
+    let child = store.get(child).await.unwrap().unwrap();
+    assert_eq!(parent.status, "interrupted");
+    assert_eq!(child.status, "interrupted");
+    assert_eq!(
+        parent.error.as_deref(),
+        Some("Interrupted: daemon restarted while the dream run was in progress")
+    );
+    assert_eq!(parent.completed_at, child.completed_at);
+    assert_eq!(parent.options["_restart_resume_pending"], true);
+    assert!(child.options.get("_restart_resume_pending").is_none());
+    assert_eq!(parent.checkpoint, Some(checkpoint));
+    assert_eq!(
+        store.admit(None, false, &options).await.unwrap(),
+        Admission::Resumed(aggregate)
+    );
+}
+
+#[tokio::test]
+async fn truth_digests_upsert_without_mixing_platform_and_project() {
+    let (_db, store) = setup("").await;
+    assert_eq!(store.truth_digest(Some(PROJECT)).await.unwrap(), None);
+    store
+        .set_truth_digest(Some(PROJECT), "project-first")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.truth_digest(Some(PROJECT)).await.unwrap().as_deref(),
+        Some("project-first")
+    );
+    store.set_truth_digest(None, "platform").await.unwrap();
+    store
+        .set_truth_digest(Some(PROJECT), "project-replaced")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.truth_digest(Some(PROJECT)).await.unwrap().as_deref(),
+        Some("project-replaced")
+    );
+    assert_eq!(
+        store.truth_digest(None).await.unwrap().as_deref(),
+        Some("platform")
+    );
+}
+
+#[tokio::test]
+async fn pruning_keeps_live_and_recent_runs_and_removes_aged_evidence() {
+    let (db, store) = setup(
+        r#"INSERT INTO memory_dream_runs (id,status,created_at) VALUES
+          ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','revert_forfeited', now() - interval '5 days'),
+          ('babc5257-201e-4c52-8120-099fe1226409','running', now() - interval '5 days'),
+          ('fd4cc2ec-c646-4273-8128-d76874026409','completed', now());
+          INSERT INTO memory_dream_snapshots (run_id,memory_id,action) VALUES
+          ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','f2f67e2c-87e6-4a78-9dc4-dc0331826409','review');
+          INSERT INTO memory_dream_decisions (id,run_id,ordinal,proposals,effective_action,status)
+          VALUES ('82286355-d7a2-4cbf-b79a-a12349626409','e0eb34c7-f8f6-48b0-99c4-2d6c67326404',1,
+                  '[]','{"action":"review"}','applied');"#,
+    )
+    .await;
+    assert_eq!(store.prune_runs(2).await.unwrap(), 1);
+    assert!(matches!(
+        store.prune_runs(0).await,
+        Err(DreamStoreError::InvalidRetention)
+    ));
+    assert!(store.get(PORTED_RUN).await.unwrap().is_none());
+    assert!(
+        store
+            .get("babc5257-201e-4c52-8120-099fe1226409".parse().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get("fd4cc2ec-c646-4273-8128-d76874026409".parse().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    let counts = tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(db.url()).expect("open private database");
+        let row = connection.query_one(
+            "SELECT (SELECT count(*) FROM memory_dream_snapshots), (SELECT count(*) FROM memory_dream_decisions)", &[],
+        ).expect("read cascading tables");
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    }).await.unwrap();
+    assert_eq!(counts, (0, 0));
+}
+
+async fn action_database() -> (RunDatabase, DreamStore) {
+    setup(
+        r#"INSERT INTO memory_dream_runs (id,status)
+           VALUES ('e0eb34c7-f8f6-48b0-99c4-2d6c67326404','running');
+           INSERT INTO memories (id, project_id, content, tags, updated_at, dream_due_version)
+           SELECT ('79a27cc0-c08e-4bb0-b928-eb843426440' || n)::uuid,
+                  'f6c23136-8858-42a1-9b18-36655bc26404',
+                  'dream action fixture ' || n, '["original"]', '2025-01-01 00:00:00+00', 7
+             FROM generate_series(1,5) AS n;
+           INSERT INTO memory_crossrefs (source_id,target_id,similarity)
+           VALUES ('79a27cc0-c08e-4bb0-b928-eb8434264401',
+                   '79a27cc0-c08e-4bb0-b928-eb8434264402',0.5);
+           INSERT INTO memory_dream_decisions (
+               id,run_id,ordinal,proposals,effective_action,candidate,status
+           )
+           SELECT ('f02f16de-c5af-42b2-9049-cbb5eb26440' || n)::uuid,
+                  'e0eb34c7-f8f6-48b0-99c4-2d6c67326404', n, '[]',
+                  jsonb_build_object(
+                      'action',v.action,'memory_id',m.id,'content',v.content,'tags',v.tags
+                  ), to_jsonb(m), 'pending'
+             FROM (VALUES (1,'keep',NULL,NULL), (2,'review',NULL,NULL), (3,'delete',NULL,NULL),
+                          (4,'refresh','new dream content','["fresh"]'::jsonb),
+                          (5,'promote',NULL,NULL)) AS v(n,action,content,tags)
+             JOIN memories AS m ON m.id = ('79a27cc0-c08e-4bb0-b928-eb843426440' || n)::uuid;"#,
+    )
+    .await
+}
+
+fn applied_at() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_735_776_000)
+}
+
+fn planned(n: u128, action: DreamAction) -> PlannedAction {
+    PlannedAction {
+        memory_id: Uuid::from_u128(0x79a27cc0_c08e_4bb0_b928_eb8434264400 + n),
+        project_id: PROJECT,
+        is_global: false,
+        updated_at: UNIX_EPOCH + Duration::from_secs(1_735_689_600),
+        due_version: 7,
+        action,
+        decision_id: Some(Uuid::from_u128(0xf02f16de_c5af_42b2_9049_cbb5eb264400 + n)),
+    }
+}
+
+async fn action_evidence(db: RunDatabase) -> Value {
+    tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(db.url()).expect("open private database");
+        let row = connection.query_one(
+            r#"SELECT jsonb_build_object(
+                'memory', (SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM memories AS m
+                            WHERE id::text LIKE '79a27cc0-c08e-4bb0-b928-eb843426440%'),
+                'snapshots', (SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY id), '[]')
+                                FROM memory_dream_snapshots AS s
+                                WHERE run_id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404'),
+                'ledger', (SELECT COALESCE(jsonb_agg(jsonb_build_array(source_id,is_tombstone)
+                                                          ORDER BY sequence), '[]')
+                             FROM embedding_projection_changes
+                            WHERE source_kind = 'memory' AND source_id LIKE '79a27cc0-c08e-4bb0-b928-eb843426440%')
+            )::text"#, &[],
+        ).expect("read dream action evidence");
+        serde_json::from_str(row.get(0)).expect("decode dream evidence")
+    })
+    .await
+    .expect("collect action evidence")
+}
+
+#[tokio::test]
+async fn invalid_effective_plan_has_no_writes() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "  ".into(),
+                tags: None,
+            },
+        ),
+    ];
+    let result = store.apply_plan(PORTED_RUN, &actions, applied_at()).await;
+    assert!(
+        matches!(result, Err(DreamApplyError::InvalidPlan)),
+        "{result:?}"
+    );
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    assert_eq!(decisions["decisions"][2]["status"], "pending");
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+    assert!(evidence["memory"][2]["deleted_at"].is_null());
+    assert!(evidence["memory"][2]["last_dreamed_at"].is_null());
+}
+
+#[tokio::test]
+async fn all_actions_commit_snapshots_decisions_and_projection_ledger() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "  new dream content  ".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+    let results = store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 5, "one result per candidate");
+    let replay = store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 5);
+    assert!(replay.iter().all(Option::is_none));
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"].as_array().unwrap().len(), 5);
+    for (index, name) in ["keep", "review", "delete", "refresh", "promote"]
+        .into_iter()
+        .enumerate()
+    {
+        let result = results[index].as_ref().expect("candidate matched");
+        let snap = &evidence["snapshots"][index];
+        let memory = &evidence["memory"][index];
+        let decision = &decisions["decisions"][index];
+        assert_eq!(snap["action"], name);
+        assert_eq!(snap["applied"], true);
+        assert_eq!(snap["before_data"], result.before);
+        assert_eq!(snap["after_data"], result.after);
+        assert_eq!(snap["id"], result.snapshot_id);
+        assert_eq!(snap["memory_id"], memory["id"]);
+        assert_eq!(
+            snap["before_data"]["content"],
+            format!("dream action fixture {}", index + 1)
+        );
+        assert!(!memory["last_dreamed_at"].is_null());
+        assert_eq!(
+            snap["after_data"]["last_dreamed_at"],
+            memory["last_dreamed_at"]
+        );
+        assert_eq!(decision["snapshot_id"], result.snapshot_id);
+        assert_eq!(
+            decision["status"],
+            if index == 0 { "noop" } else { "applied" }
+        );
+        assert_eq!(decision["outcome"]["mutations"], i32::from(index != 0));
+    }
+    let memory = &evidence["memory"];
+    assert!(memory[0]["deleted_at"].is_null());
+    let keep = &evidence["snapshots"][0];
+    assert_eq!(
+        keep["before_data"]["_crossrefs"][0]["target_id"],
+        memory[1]["id"]
+    );
+    assert_eq!(
+        keep["after_data"]["_crossrefs"],
+        keep["before_data"]["_crossrefs"]
+    );
+    for (index, action) in [(1, "review"), (2, "delete")] {
+        assert_eq!(memory[index]["dream_action"], action);
+        assert_eq!(
+            memory[index]["deleted_at"],
+            memory[index]["last_dreamed_at"]
+        );
+    }
+    assert_eq!(memory[3]["content"], "new dream content");
+    assert_eq!(memory[3]["tags"], json!(["fresh"]));
+    assert_eq!(memory[3]["vector_needs_reindex"], true);
+    assert_eq!(memory[4]["is_global"], true);
+    assert_eq!(memory[4]["vector_needs_reindex"], true);
+    assert_eq!(
+        evidence["ledger"],
+        json!([
+            [memory[1]["id"], true],
+            [memory[2]["id"], true],
+            [memory[3]["id"], false],
+            [memory[4]["id"], false],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn stale_selected_row_only_records_a_skip() {
+    let (db, store) = action_database().await;
+    let db = tokio::task::spawn_blocking(move || {
+        let mut connection =
+            connect_readwrite_without_grant(db.url()).expect("open private database");
+        connection
+            .batch_execute(
+                r#"INSERT INTO projects (id,name)
+               VALUES ('0feb574e-a52d-4f60-b735-442cbd026440','moved dream fixture');
+               UPDATE memories SET dream_due_version = 8
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';
+               UPDATE memories SET updated_at = '2025-01-02 00:00:00+00'
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';
+               UPDATE memories SET project_id = '0feb574e-a52d-4f60-b735-442cbd026440'
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264403';
+               UPDATE memories SET is_global = true
+                WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264404';"#,
+            )
+            .expect("change selected memory state");
+        db
+    })
+    .await
+    .unwrap();
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+    ];
+    let results = store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4, "one skip result per stale candidate");
+    assert!(results.iter().all(Option::is_none));
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    for decision in &decisions["decisions"].as_array().unwrap()[..4] {
+        assert_eq!(decision["status"], "skipped");
+        assert!(decision["snapshot_id"].is_null());
+        assert_eq!(
+            decision["outcome"],
+            json!({
+                "reason":"selected memory changed or was deleted", "mutations":0
+            })
+        );
+    }
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+    assert!(
+        evidence["memory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["last_dreamed_at"].is_null() && row["deleted_at"].is_null())
+    );
+}
+
+#[tokio::test]
+async fn mismatched_decision_binding_cannot_mutate_or_leave_evidence() {
+    let (db, store) = action_database().await;
+    let mut wrong_memory = planned(1, DreamAction::Keep);
+    wrong_memory.memory_id = planned(2, DreamAction::Review).memory_id;
+    let mut wrong_fence = planned(3, DreamAction::Delete);
+    wrong_fence.due_version += 1;
+    let mismatches = [
+        planned(1, DreamAction::Delete),
+        wrong_memory,
+        wrong_fence,
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "unapproved replacement".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: None,
+            },
+        ),
+    ];
+    for action in &mismatches {
+        let result = store
+            .apply_plan(PORTED_RUN, std::slice::from_ref(action), applied_at())
+            .await;
+        assert!(
+            matches!(&result, Err(DreamApplyError::DecisionMismatch(id)) if Some(*id) == action.decision_id),
+            "{result:?}"
+        );
+    }
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    assert!(
+        decisions["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "pending" && row["snapshot_id"].is_null())
+    );
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+    assert!(
+        evidence["memory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["last_dreamed_at"].is_null() && row["deleted_at"].is_null())
+    );
+}
+
+#[tokio::test]
+async fn failed_decision_update_rolls_back_action_and_all_evidence() {
+    let (db, store) = action_database().await;
+    let db = tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(db.url()).expect("open private database");
+        connection.batch_execute(
+            r#"CREATE FUNCTION refuse_applied_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RAISE check_violation; END $$;
+               CREATE TRIGGER refuse_applied_decision BEFORE UPDATE ON memory_dream_decisions
+               FOR EACH ROW WHEN (NEW.status = 'applied') EXECUTE FUNCTION refuse_applied_decision();"#,
+        ).expect("install isolated failure trigger");
+        db
+    }).await.unwrap();
+    let result = store
+        .apply_plan(PORTED_RUN, &[planned(3, DreamAction::Delete)], applied_at())
+        .await;
+    assert!(
+        matches!(
+            &result, Err(DreamApplyError::Transaction(TransactionError::Server(error)))
+                if error.code() == Some(&SqlState::CHECK_VIOLATION)
+        ),
+        "{result:?}"
+    );
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    assert_eq!(decisions["decisions"][2]["status"], "pending");
+    assert!(decisions["decisions"][2]["snapshot_id"].is_null());
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+    assert!(evidence["memory"][2]["deleted_at"].is_null());
+    assert!(evidence["memory"][2]["last_dreamed_at"].is_null());
 }

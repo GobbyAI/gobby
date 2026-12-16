@@ -4,8 +4,10 @@
 //! status and body exactly, with `@ts:N@` taking the answered timestamp and
 //! `@large_body:N@` the generated text, every recorded row delta, and the `task_updated`
 //! frames. The route runs no mutation policy, as Python's calls storage directly, and a UUID
-//! names its task in any project (ruling 50). Statuses and bodies are the recordings', 422 and
-//! 500 included (coordinator ruling fde6a478). Labels wait for the labels pair and refuse
+//! names its task in any project (ruling 50). Statuses and bodies are the recordings', 500
+//! included (coordinator ruling fde6a478), except that a recorded 422 answers the same body with
+//! the `Validation` class's 400 under the fixture waivers in
+//! `tests/fixtures/tasks_validation_waivers.json`. Labels wait for the labels pair and refuse
 //! the whole request until then (a declared difference). Cases marked source-derived have no
 //! recording.
 
@@ -419,11 +421,16 @@ async fn replay(
     let body = unmasked(&recording["request"]["body"], &Value::Null);
     let (status, answer) = patch(&mut router, path, &body).await?;
     let expected = unmasked(&recording["response"]["body"], &answer);
+    // A recorded 422 is answered with the same body and the `Validation` class's 400
+    // (docs/contracts/domain-errors.md:121-124; tests/fixtures/tasks_validation_waivers.json).
+    let expected_status = match recording["response"]["status"].as_u64() {
+        Some(422) => 400,
+        other => other.unwrap_or_default(),
+    };
     ensure!(
-        recording["response"]["status"] == status.as_u16() && expected == answer,
-        "{}: answered {status} {answer:.400}, recorded {} {expected:.400}",
+        u64::from(status.as_u16()) == expected_status && expected == answer,
+        "{}: answered {status} {answer:.400}, expected {expected_status} {expected:.400}",
         case.name,
-        recording["response"]["status"],
     );
     for ((table, columns, key, recorded), before) in deltas(&recording).into_iter().zip(before) {
         let after = table_rows(client, &table, &columns).await?;
