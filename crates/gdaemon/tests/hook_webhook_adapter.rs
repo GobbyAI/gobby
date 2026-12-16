@@ -45,13 +45,19 @@ async fn webhook(
     State(sender): State<mpsc::UnboundedSender<(String, Value)>>,
     uri: Uri,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> (axum::http::StatusCode, Json<Value>) {
+    use axum::http::StatusCode;
+
     sender.send((uri.path().into(), body)).unwrap();
-    Json(match uri.path() {
+    if uri.path() == "/blank-reason" {
+        return (StatusCode::BAD_REQUEST, Json(json!({"reason": "  "})));
+    }
+    let response = match uri.path() {
         "/deny" => json!({"decision": "deny", "reason": "  denied by fixture  "}),
         "/block" => json!({"decision": "block", "reason": "later decision"}),
         _ => json!({"decision": "allow"}),
-    })
+    };
+    (StatusCode::OK, Json(response))
 }
 
 fn adapter(endpoints: Value) -> HookWebhooks {
@@ -113,7 +119,7 @@ async fn blocking_delivers_in_order_and_returns_the_first_denial() {
 }
 
 #[tokio::test]
-async fn exhausted_deadline_respects_each_endpoints_failure_policy() {
+async fn blocking_failures_respect_each_endpoints_failure_policy() {
     let mut receiver = Receiver::start().await;
     for fail_closed in [false, true] {
         let adapter = adapter(json!([
@@ -127,6 +133,25 @@ async fn exhausted_deadline_respects_each_endpoints_failure_policy() {
         );
     }
     assert!(receiver.requests.try_recv().is_err());
+
+    let adapter = adapter(json!([
+        {"name": "blank reason", "url": format!("{}/blank-reason", receiver.url),
+         "can_block": true, "fail_closed": true, "retry_count": 0}
+    ]));
+    let response = adapter
+        .blocking(&event(), Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap()
+        .expect("fail-closed HTTP error blocks the event");
+    assert_eq!(
+        (response.decision, response.reason.as_deref()),
+        (
+            HookDecision::Block,
+            Some(
+                "Blocking webhook denied before_agent without providing a reason. Inspect webhook responses for the blocking endpoint."
+            )
+        )
+    );
 }
 
 #[tokio::test]
