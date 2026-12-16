@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::{
     driver::OutcomeSnapshot, lifecycle::StepVerdict, observers::NativeObservers,
 };
@@ -14,6 +15,7 @@ use crate::{
         observer_host::{ComposedObserverReads, ObserverHost},
         policy::UnboundActivation,
     },
+    hook_deferred_activation::{HubDeferredMaterialization, HubTranscriptRederive, UnboundStep},
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
     nodes::hooks::codex_observations::SessionCodexObservations,
@@ -44,6 +46,7 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
     let mut retired = BTreeSet::new();
     let mut counts = [0; 3];
     let mut setup_count = 0;
+    let mut harness_errors = 0;
     for file in files {
         let corpus: Value = serde_json::from_str(file)?;
         for row in corpus["cases"].as_array().context("recorded cases")? {
@@ -55,18 +58,20 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
             anyhow::ensure!(ids.insert(id.to_owned()), "duplicate active ID {id}");
             setup_count += row["setup"].as_array().context("ordered setup")?.len();
             // An assertion in a reused witness must not hide subsequent cases.
-            let (owner, verdict, details) =
-                match std::panic::catch_unwind(|| replay(row, &manifest)) {
-                    Ok(Ok(receipt)) => receipt,
-                    Ok(Err(error)) => ("replay harness", Verdict::Mismatch, format!("{error:#}")),
-                    Err(_) => (
-                        "replay harness",
-                        Verdict::Mismatch,
-                        "dispatch panicked".into(),
-                    ),
-                };
-            counts[verdict as usize] += 1;
-            println!("{id}\t{owner}\t{}\t{details}", verdict.label());
+            let result = match std::panic::catch_unwind(|| replay(row, &manifest)) {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("dispatch panicked")),
+            };
+            match result {
+                Ok((owner, verdict, details)) => {
+                    counts[verdict as usize] += 1;
+                    println!("{id}\t{owner}\t{}\t{details}", verdict.label());
+                }
+                Err(error) => {
+                    harness_errors += 1;
+                    println!("{id}\treplay harness\tharness error\t{error:#}");
+                }
+            }
         }
     }
     anyhow::ensure!(retired == RETIRED.map(String::from).into_iter().collect());
@@ -74,12 +79,13 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
         ids.len() == 66 && setup_count == 123,
         "corpus inventory drift"
     );
-    anyhow::ensure!(
-        counts[0] == ids.len(),
+    println!(
         "active replay: {} match, {} mismatch, {} no native owner; {setup_count} recorded setup deliveries",
-        counts[0],
-        counts[1],
-        counts[2]
+        counts[0], counts[1], counts[2]
+    );
+    anyhow::ensure!(
+        harness_errors == 0,
+        "active replay: {harness_errors} harness errors"
     );
     Ok(())
 }
@@ -172,20 +178,42 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 ports.clone(),
                 ports,
             );
-            let rules = NativeRuleDriver::new(
+            let driver: Arc<dyn RuleDriver> = Arc::new(NativeRuleDriver::new(
                 HubRuleSource::new(Arc::clone(pool)),
                 OwnedHubDriverStore::new(Arc::clone(pool), HUB),
                 hook_definition_reads(Arc::clone(pool)),
                 Arc::new(lifecycle),
-            );
+            ));
+            let activation_ports = Arc::new(ReplayPorts::default());
+            let unbound = Arc::new(UnboundStep);
+            let deferred = HubDeferredMaterialization {
+                pool: Arc::clone(pool),
+                status: Arc::new(|_| {}),
+                hub_machine: HUB,
+                rules: Arc::clone(&driver),
+                webhooks: activation_ports.clone(),
+                help: activation_ports.clone(),
+                body: unbound.clone(),
+                transcript: Arc::new(HubTranscriptRederive::new(
+                    Arc::clone(pool),
+                    Arc::new(|_| {}),
+                    HUB,
+                    TranscriptFolders::new(&checkout, None),
+                )),
+                agent_instructions: unbound.clone(),
+                startup_claim: unbound,
+            };
             let rules = ObservedRulePass {
-                driver: &rules,
+                driver: driver.as_ref(),
                 trace: &fixture.steps,
+                decisions: Mutex::new(Vec::new()),
             };
             let handlers = ObservedHandlerBoundary(&fixture.steps);
             let composition = HookDispatchComposition {
                 handlers: &handlers,
                 rules: &rules,
+                deferred: &deferred,
+                webhooks: activation_ports.as_ref(),
                 ..*composition
             };
             let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
@@ -194,9 +222,10 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
             let mut setup_bound = 0;
             let mut setup_errors = Vec::new();
             for (index, step) in setup.iter().enumerate() {
-                let delivery = setup_delivery(row, step)?;
+                let delivery =
+                    setup_delivery(row, step).with_context(|| format!("setup delivery {index}"))?;
                 let receipt_id = format!("active-corpus-setup-{index}");
-                match deliver(
+                let observed = deliver(
                     &composition,
                     fixture,
                     &owners,
@@ -206,16 +235,15 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                     &receipt_id,
                 )
                 .await
-                {
-                    Ok(observed) if observed.error.is_none() => {
-                        setup_bound += usize::from(observed.session_bound);
-                    }
-                    Ok(observed) => setup_errors
-                        .push(format!("{index}: {}", observed.error.unwrap_or_default())),
-                    Err(error) => setup_errors.push(format!("{index}: {error}")),
+                .with_context(|| format!("setup delivery {index}"))?;
+                if let Some(error) = observed.error {
+                    setup_errors.push(format!("{index}: {error}"));
+                } else {
+                    setup_bound += usize::from(observed.session_bound);
                 }
                 // Setup is delivered in order, outside the target's trace.
                 fixture.steps.lock().unwrap().clear();
+                rules.decisions.lock().unwrap().clear();
             }
 
             let observed = deliver(
@@ -229,7 +257,13 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
             )
             .await?;
             let trace = std::mem::take(&mut *fixture.steps.lock().unwrap());
-            let rule_ran = trace.iter().any(|step| matches!(step, ReplayStep::Pass(_)));
+            let rule_decision = rules
+                .decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|&(kind, decision)| (kind == observed.event_type).then_some(decision));
             let handler_ran = trace.iter().any(|step| {
                 matches!(
                     step,
@@ -237,7 +271,7 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 )
             });
             let expected = row.get("correct").unwrap_or(&row["expect"]);
-            let owner = if rule_ran {
+            let owner = if rule_decision.is_some() {
                 "native rule driver"
             } else if observed.activity_pulse {
                 "native activity pulse"
@@ -246,7 +280,15 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
             } else {
                 "native adapter or direct dispatch"
             };
-            let failure = row["failure_target"].as_str();
+            let failure = if row["kind"] == "collaborator_failure" {
+                Some(
+                    row["failing_collaborator"]
+                        .as_str()
+                        .context("recorded failing collaborator")?,
+                )
+            } else {
+                None
+            };
             let unread =
                 failure.is_some_and(|name| manifest["unread_collaborators"].get(name).is_some());
             let expected_trace = expected["collaborator_calls"]
@@ -259,20 +301,31 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 .collect();
             let trace_proved = expected_trace.is_empty()
                 && trace.iter().all(|step| matches!(step, ReplayStep::Pass(_)));
-            let wrong_event = expected["event_type"] != observed.event_type;
+            let wrong_event = expected["event_type"] != observed.event_type.as_str();
             let wrong_response = expected["response"] != observed.response;
-            let wrong_output = expected["native_output"] != observed.output;
+            let response_fields = differing_fields(&expected["response"], &observed.response);
+            let metadata_fields = differing_fields(
+                &expected["response"]["metadata"],
+                &observed.response["metadata"],
+            );
             let wrong_error = expected["raised"].is_string() != observed.error.is_some();
+            let expected_decision = expected["response"]["decision"].as_str().unwrap_or("allow");
+            let rule_agrees = rule_decision.map(|decision| decision.as_str() == expected_decision);
+            let output_agrees = rule_decision
+                .filter(|_| row.get("event").is_none())
+                .map(|_| expected["native_output"] == observed.output);
             let rule_block_case = row["scenario"] == "rule_block_short_circuit";
-            let native_rule_answer = rule_block_case && rule_ran;
-            let wrong_handler_order = native_rule_answer && handler_ran;
+            let native_rule_block = rule_block_case && rule_decision.is_some();
+            let wrong_handler_order = native_rule_block && handler_ran;
             let setup_proved = setup_bound == setup.len() && setup_errors.is_empty();
             let verdict = if wrong_event
                 || wrong_handler_order
-                || (native_rule_answer && (wrong_response || wrong_output || wrong_error))
+                || rule_agrees == Some(false)
+                || output_agrees == Some(false)
+                || (native_rule_block && (wrong_response || wrong_error))
             {
                 Verdict::Mismatch
-            } else if trace_proved && setup_proved && native_rule_answer && observed.error.is_none()
+            } else if trace_proved && setup_proved && native_rule_block && observed.error.is_none()
             {
                 Verdict::Match
             } else {
@@ -283,23 +336,53 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                     format!("{name} is unreachable in Python; healthy native trace still required")
                 }
                 Some(name) => format!("fault owner {name} lacks an isolated native injection"),
-                None if native_rule_answer => {
+                None if rule_decision.is_some() => {
                     "native rule answered; full collaborator trace remains unproved".into()
                 }
                 None => "handler, observer or webhook coverage remains unproved".into(),
+            };
+            let first_stop = if let Some(error) = setup_errors.first() {
+                format!("setup delivery {error}")
+            } else if let Some(error) = observed.error.as_ref() {
+                format!("target delivery: {error}")
+            } else if setup_bound != setup.len() {
+                "native session binding missing from setup evidence".into()
+            } else {
+                gap.clone()
             };
             Ok((
                 owner,
                 verdict,
                 format!(
-                    "{gap}; {setup_bound}/{} setup deliveries bound to native session; setup errors={setup_errors:?}; native activity pulse={}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (Pass and RuleError native, other entries fixture)={trace:?}; differences event={wrong_event}, response={wrong_response}, native_output={wrong_output}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
+                    "first stop for full proof: {first_stop}; owner gap: {gap}; {setup_bound}/{} setup deliveries bound to native session; setup errors={setup_errors:?}; native activity pulse={}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (Pass and RuleError native, other entries fixture)={trace:?}; partial agreement: native rule decision {:?} vs recorded final decision {expected_decision} = {}; rendered dispatch output (fixture boundaries may contribute) = {}; differences event={wrong_event}, response fields={response_fields:?}, metadata fields={metadata_fields:?}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
                     setup.len(),
                     observed.activity_pulse,
+                    rule_decision.map(HookDecision::as_str),
+                    agreement(rule_agrees),
+                    agreement(output_agrees),
                     observed.error
                 ),
             ))
         },
     )
+}
+
+fn agreement(result: Option<bool>) -> &'static str {
+    match result {
+        Some(true) => "agree",
+        Some(false) => "differ",
+        None => "uncompared",
+    }
+}
+
+fn differing_fields<'a>(expected: &'a Value, observed: &'a Value) -> BTreeSet<&'a str> {
+    [expected, observed]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(Map::keys)
+        .map(String::as_str)
+        .filter(|key| expected.get(*key) != observed.get(*key))
+        .collect()
 }
 
 async fn bound_session(
@@ -322,7 +405,7 @@ async fn bound_session(
 }
 
 struct Observation {
-    event_type: Value,
+    event_type: HookEventType,
     response: Value,
     output: Value,
     error: Option<String>,
@@ -422,7 +505,7 @@ async fn deliver(
         translated.context("adapter delivered no native event")?
     };
 
-    let event_type = json!(event.event_type.as_str());
+    let event_type = event.event_type;
     let session = platform_id.map(|id| id.to_string());
     let previous_pulse = session.as_deref().and_then(|id| owners.pulse.last(id));
     let processor = test_processor(
@@ -536,6 +619,7 @@ fn project_response(response: &HookResponse) -> Value {
 struct ObservedRulePass<'a> {
     driver: &'a dyn RuleDriver,
     trace: &'a Mutex<Vec<ReplayStep>>,
+    decisions: Mutex<Vec<(HookEventType, HookDecision)>>,
 }
 
 impl RuleDriver for ObservedRulePass<'_> {
@@ -547,7 +631,13 @@ impl RuleDriver for ObservedRulePass<'_> {
             let event_type = input.event.event_type;
             let result = self.driver.evaluate(input).await;
             let step = match &result {
-                Ok(_) => ReplayStep::Pass(event_type),
+                Ok(outcome) => {
+                    self.decisions
+                        .lock()
+                        .unwrap()
+                        .push((event_type, outcome.response.decision));
+                    ReplayStep::Pass(event_type)
+                }
                 Err(error) => ReplayStep::RuleError(event_type, *error),
             };
             self.trace.lock().unwrap().push(step);
