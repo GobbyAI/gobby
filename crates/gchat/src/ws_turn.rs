@@ -134,6 +134,12 @@ pub(crate) struct ActiveTurn {
     task: JoinHandle<()>,
 }
 
+impl ActiveTurn {
+    pub(crate) fn is_running_for(&self, target: &TurnIdentity) -> bool {
+        self.target == *target && !self.task.is_finished()
+    }
+}
+
 impl Drop for ActiveTurn {
     fn drop(&mut self) {
         self.task.abort();
