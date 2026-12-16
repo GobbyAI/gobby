@@ -22,6 +22,7 @@ use tokio::sync::{Notify, watch};
 use super::*;
 use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
 use crate::mcp::dispatch::ToolScopeEvaluation;
+use crate::mcp::in_process::memory::MemoryWriteFamily;
 use crate::mcp::in_process::{
     DecisionsFamily, bind_native_dispatch, dispatch, dispatch_memory_write, dispatch_tool_scope,
     memory_write_policy, shared_dispatch,
@@ -1049,6 +1050,30 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
         memory_write_policy(&tool_context, &call),
         Err(PolicyError::Refused)
     ));
+}
+
+#[test]
+fn memory_registry_exposes_the_seven_canonical_write_descriptors() {
+    let memory = Arc::new(gobby_memory::MemoryFamily::record_fixture());
+    let registry = ToolRegistry::new(vec![Box::new(MemoryWriteFamily::new(memory))])
+        .expect("construct the dormant Memory registry");
+    let names: Vec<_> = registry
+        .tools(MemoryWriteFamily::SERVER)
+        .map(|tool| tool.name())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "create_memory",
+            "update_memory",
+            "delete_memory",
+            "restore_memory",
+            "promote_memory_to_global",
+            "demote_memory_from_global",
+            "move_memory",
+        ],
+        "the dormant registry exposes the canonical Memory write inventory"
+    );
 }
 
 #[tokio::test]
