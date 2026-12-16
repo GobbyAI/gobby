@@ -11,10 +11,14 @@ use gobby_core::family::{
 };
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureEvaluatorPort,
+    ClosureSnapshot,
+};
 use gobby_tasks::family::TasksFamily;
 use serde_json::{Value, json};
 use tower_service::Service;
@@ -65,6 +69,27 @@ const CLAIM_MACHINE: &str = "d4000000-0000-4000-8000-000000000004";
 const CLAIM_SESSION: &str = "d4000000-0000-4000-8000-000000000005";
 const FENCE: &str = "tasks-http-write-test";
 
+/// Allows every closure, so the Tasks family's delete route has an evaluator bound.
+struct Allowing;
+
+impl ClosureEvaluator for Allowing {
+    fn evaluate<'a>(
+        &'a self,
+        snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        let task = snapshot.task["id"].as_str().unwrap_or_default();
+        let decision = ClosureDecision {
+            allowed: true,
+            blockers: Vec::new(),
+            policy_revision: "policy".into(),
+            snapshot_revision: format!("revision-{task}"),
+        };
+        Box::pin(async move { Ok(decision) })
+    }
+}
+
 fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()>) -> Result<()> {
     let Some(database) = crate::fixture_database::ready_database() else {
         return Ok(());
@@ -104,6 +129,8 @@ fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<
             #[cfg(unix)]
             gobby_daemon::lifecycle::worker_ops::WorkerOps::new(worker_rx),
         ));
+        // The delete route refuses with 503 when no closure evaluator is bound.
+        extensions.insert(ClosureEvaluatorPort(Arc::new(Allowing)));
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
             backend: None,

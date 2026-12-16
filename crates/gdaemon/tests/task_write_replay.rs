@@ -16,6 +16,17 @@ const PROJECT: &str = "d5000000-0000-4000-8000-000000000001";
 const FIRST: &str = "d5000000-0000-4000-8000-000000000002";
 const SECOND: &str = "d5000000-0000-4000-8000-000000000003";
 
+fn private_home() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("task-backup-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 #[test]
 fn owned_task_writes_replay_with_single_commit_and_hooks() -> Result<()> {
     let Some(database) = crate::fixture_database::ready_database() else {
@@ -25,7 +36,7 @@ fn owned_task_writes_replay_with_single_commit_and_hooks() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let home = tempfile::tempdir()?;
+        let home = private_home()?;
         let pool = Pool::build(database.url(), PoolSettings { max_size: 2, application_name: "gobby-gdaemon-task-backup-replay".into(), acquire_timeout: Duration::from_secs(5) })?;
         let client = pool.get().await?;
         client.batch_execute(&format!("INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'backup-replay');
@@ -47,7 +58,7 @@ fn owned_task_writes_replay_with_single_commit_and_hooks() -> Result<()> {
         assert_eq!(titles, ["locally edited", "second"]);
         let edges: i64 = client.query_one("SELECT count(*) FROM task_dependencies WHERE task_id = $1::text::uuid AND depends_on = $2::text::uuid", &[&SECOND, &FIRST]).await?.get(0);
         assert_eq!(edges, 1);
-        let absent = tempfile::tempdir()?;
+        let absent = private_home()?;
         assert!(matches!(restore(&pool, absent.path(), project, BackupFile::Default).await, Err(WriteError::BackupMissing(_))));
         Ok::<(), anyhow::Error>(())
     });

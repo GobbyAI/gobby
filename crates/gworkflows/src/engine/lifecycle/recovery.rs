@@ -84,7 +84,7 @@ pub(super) fn turn_start(state: &mut State) -> Option<Value> {
     if truthy(state.get("servers_listed")) {
         return None;
     }
-    state.set("servers_listed", json!(true));
+    // The hook receipt marks discovery complete after the inventory was captured.
     Some(json!({
         "server": "_proxy",
         "tool": "list_mcp_servers",

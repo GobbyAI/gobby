@@ -87,6 +87,7 @@ pub mod rest;
 pub(crate) mod rest_shapes;
 pub mod routing;
 pub mod runtime;
+pub(crate) mod server_inventory;
 pub mod session;
 pub mod surface;
 pub mod task_close_candidate;

@@ -8,6 +8,7 @@ pub(crate) mod occupancy;
 )]
 mod ops;
 pub mod pane_io;
+pub(crate) mod pane_labels;
 pub mod placement;
 #[cfg_attr(
     not(test),
