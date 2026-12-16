@@ -311,7 +311,7 @@ pub(super) async fn ownership_facts(
 
 #[cfg(test)]
 mod checkout_landing_tests;
-mod commit_review;
+pub(super) mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
@@ -324,7 +324,7 @@ pub(super) mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;
 pub(super) use stop_validation_config::resolve_rule_validation_config;
-mod stop_wait;
+pub(super) mod stop_wait;
 pub(super) mod unclaimed_found_work;
 mod validation_cover;
 mod validation_evidence;

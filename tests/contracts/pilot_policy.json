@@ -560,14 +560,6 @@
       },
       {
         "server": "gobby-tasks",
-        "tool": "team_progress"
-      },
-      {
-        "server": "gobby-tasks",
-        "tool": "get_team"
-      },
-      {
-        "server": "gobby-tasks",
         "tool": "add_dependency"
       },
       {

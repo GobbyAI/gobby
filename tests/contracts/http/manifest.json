@@ -31,10 +31,15 @@
     "rules_list_missing_auth.json",
     "webhooks_list_missing_auth.json",
     "voice_backend_down.json",
-    "ai_embedding_switch_backend_down.json"
+    "ai_embedding_switch_backend_down.json",
+    "comms_messages_missing_auth.json"
   ],
   "families": {
     "cron": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "communications": {
       "parity": "native",
       "origin": "python"
     },

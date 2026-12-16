@@ -26,7 +26,7 @@ pub fn graph_search(
     // This route can serve name matches while the optional BM25 search is unavailable.
     let mut conn = gobby_core::postgres::connect_readonly(&ctx.database_url)
         .and_then(|mut conn| {
-            conn.batch_execute("SET max_parallel_workers_per_gather = 0")?;
+            crate::db::apply_session_settings(&mut conn)?;
             Ok(conn)
         })
         .map_err(|error| route_error("database_unavailable", error))?;

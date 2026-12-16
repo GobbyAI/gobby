@@ -354,10 +354,6 @@ impl TaskQueries for CommitReads {
     fn task_id<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
         unread()
     }
-
-    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
-        unread()
-    }
 }
 
 fn unread<'a, T: Send + 'a>() -> QueryFuture<'a, T> {

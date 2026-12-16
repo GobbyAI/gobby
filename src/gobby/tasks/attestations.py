@@ -15,7 +15,6 @@ from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import Task
 from gobby.tasks.attestation_authorship import attestation_authorship_refusal
 from gobby.tasks.attestation_shapes import attestation_shape_refusal
-from gobby.tasks.claim_flow import ClaimFlowStall, advance_claim_flow
 from gobby.tasks.lifecycle_access import task_scope_refusal
 from gobby.utils.datetime import utc_now
 from gobby.workflows.agent_resolver import session_agent_definition
@@ -204,11 +203,10 @@ def _records(conn: Transaction, task_id: str) -> list[TaskAttestation]:
 
 @dataclass(frozen=True)
 class AttestationRecording:
-    """The recorded attestation, whether this call created it, and any claim-flow stall."""
+    """The recorded attestation and whether this call created it."""
 
     record: TaskAttestation
     created: bool
-    claim_flow_stalled: ClaimFlowStall | None = None
 
 
 def record_attestation(
@@ -322,5 +320,4 @@ def record_attestation_recording(
             (record.id, task_id, session_id, AUTHOR_TYPE, record.model_dump_json()),
         )
         conn.execute("UPDATE tasks SET updated_at = %s WHERE id = %s", (now, task_id))
-        stalled = advance_claim_flow(db, conn, task, record, [*records, record])
-    return AttestationRecording(record, True, stalled)
+    return AttestationRecording(record, True)

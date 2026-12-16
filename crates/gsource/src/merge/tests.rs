@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "tests/operations.rs"]
+mod operations;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn git(root: &Path, args: &[&str], expected: i32) -> Result<()> {
@@ -40,7 +43,7 @@ fn repository() -> Result<TempDir> {
     Ok(repo)
 }
 
-fn conflict_checkout() -> Result<TempDir> {
+fn divergent_checkout() -> Result<TempDir> {
     let repo = repository()?;
     let root = repo.path();
     let path = root.join("conflict.txt");
@@ -53,7 +56,12 @@ fn conflict_checkout() -> Result<TempDir> {
     git(root, &["switch", "main"], 0)?;
     fs::write(&path, "ours\n")?;
     git(root, &["commit", "-am", "main"], 0)?;
-    git(root, &["merge", "topic"], 1)?;
+    Ok(repo)
+}
+
+fn conflict_checkout() -> Result<TempDir> {
+    let repo = divergent_checkout()?;
+    git(repo.path(), &["merge", "topic"], 1)?;
     Ok(repo)
 }
 
@@ -62,12 +70,18 @@ struct Fixture {
     _database: RunDatabase,
     repo: TempDir,
     id: Uuid,
+    project: Uuid,
+    worktree: Uuid,
 }
 
 impl Fixture {
     async fn conflicting() -> Result<Self> {
-        tokio::task::spawn_blocking(|| {
-            let repo = conflict_checkout()?;
+        Self::open(conflict_checkout).await
+    }
+
+    async fn open(checkout: fn() -> Result<TempDir>) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let repo = checkout()?;
             let root = repo.path().canonicalize()?;
             let url = database_url_for_tests()?;
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -103,7 +117,7 @@ impl Fixture {
                 application_name: format!("gobby-gdaemon-merge-{}", id.simple()),
                 acquire_timeout: Duration::from_secs(5),
             })?;
-            Ok(Self { pool, _database: database, repo, id })
+            Ok(Self { pool, _database: database, repo, id, project, worktree })
         }).await?
     }
 }
@@ -174,7 +188,7 @@ async fn merge_abort_refuses_pending_merge_without_changing_git_or_storage() -> 
 
     assert_eq!(
         refused,
-        json!({"success": false, "error": "Merge abort unavailable"})
+        json!({"success": false, "error": "Merge abort unavailable", "error_code": "git_execution_unavailable"})
     );
     assert_eq!(fs::read(marker)?, merge_head);
     assert_eq!(fs::read(conflicted_file)?, contents);

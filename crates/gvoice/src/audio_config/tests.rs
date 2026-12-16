@@ -161,3 +161,16 @@ async fn binding_refuses_credentials_after_active_revision_changes() {
     .await;
     assert!(matches!(result, Err(AudioConfigError::RevisionChanged)));
 }
+
+#[tokio::test]
+async fn binding_refuses_empty_credential_before_releasing_endpoints() {
+    let result = bind_compatible_from(
+        async || Ok(Some(active(7, bindings_with(json!("$secret:empty"))))),
+        async |_| Ok(Some(String::new())),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(AudioConfigError::CredentialUnavailable)
+    ));
+}
