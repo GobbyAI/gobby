@@ -134,16 +134,209 @@ impl SecretSource for DormantAiHost {
     }
 }
 
+// Inert shape for the tests-first binding proof.
+#[cfg(test)]
+fn install_with(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    _host: Arc<dyn AiHost>,
+) -> Arc<dyn ConfigEpochSource> {
+    install(extensions, pool, home)
+}
+
+#[cfg(test)]
+struct HttpAiHost;
+
+#[cfg(test)]
+impl HttpAiHost {
+    fn new(_http: crate::ai_transport::AiHttpTransport) -> Self {
+        Self
+    }
+
+    fn close(&self) {}
+}
+
+#[cfg(test)]
+impl AiHost for HttpAiHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        DormantAiHost.send(request)
+    }
+
+    fn run(
+        &self,
+        argv: &[&str],
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        DormantAiHost.run(argv, timeout)
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        DormantAiHost.which(name)
+    }
+
+    fn jitter(&self, low: f64, high: f64) -> f64 {
+        DormantAiHost.jitter(low, high)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use axum::http::{Method, Request};
+    use std::io;
+    use std::net::SocketAddr;
+
+    use axum::http::{Method, Request, StatusCode};
     use gobby_ai::host::HostTimeouts;
     use gobby_core::bootstrap::RouteBackend;
     use gobby_core::family::{ContextParts, FamilyContext, config_channel};
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
 
     use super::*;
+    use crate::ai_transport::{AiHttpTransport, Destination, PeerScope, Resolve, TRANSPORT_CLOSED};
     use crate::front_door::registry::{FAMILIES, activation_plan};
+    use crate::front_door::tls::pinned_client_config;
+
+    const HTTP_FIXTURE_LIMIT: Duration = Duration::from_secs(2);
+
+    struct FixtureResolver;
+
+    impl Resolve for FixtureResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFut<'a, io::Result<Vec<SocketAddr>>> {
+            Box::pin(async { Err(io::Error::other("fixture does not perform DNS")) })
+        }
+    }
+
+    fn http_fixture(origin: &str) -> (Arc<AiState>, Arc<HttpAiHost>, Arc<dyn ConfigEpochSource>) {
+        let home = tempfile::tempdir().expect("temporary daemon home");
+        let pool = Arc::new(
+            crate::native_pools::build_serve("postgresql://test@127.0.0.1:9/gobby")
+                .expect("unopened serve pool"),
+        );
+        let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
+        let host = Arc::new(HttpAiHost::new(AiHttpTransport::new(
+            vec![Destination::new(origin, PeerScope::Loopback).expect("fixture origin")],
+            Arc::new(FixtureResolver),
+            pinned_client_config(cert.cert.pem().as_bytes()).expect("fixture certificate"),
+            64,
+        )));
+        let mut extensions = Extensions::new();
+        let source = install_with(&mut extensions, &pool, home.path(), host.clone());
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let ai = ctx.extension::<Arc<AiState>>().expect("shared AI state");
+        (Arc::clone(ai.as_ref()), host, source)
+    }
+
+    fn http_fixture_request(origin: &str) -> HostRequest {
+        HostRequest {
+            method: Method::GET,
+            url: format!("{origin}/models"),
+            headers: Default::default(),
+            body: Default::default(),
+            timeouts: HostTimeouts {
+                connect: HTTP_FIXTURE_LIMIT,
+                read: HTTP_FIXTURE_LIMIT,
+            },
+        }
+    }
+
+    async fn receive_http_fixture_request(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 512];
+        while request.len() < 4096 {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "fixture connection closed before the request");
+            request.extend_from_slice(&chunk[..count]);
+            if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                assert!(request.starts_with(b"GET /models HTTP/1.1\r\n"));
+                return stream;
+            }
+        }
+        panic!("fixture request exceeded its read budget");
+    }
+
+    #[tokio::test]
+    async fn bound_http_host_is_reached_through_shared_ai_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (ai, _host, _source) = http_fixture(&origin);
+
+        let (result, served) = tokio::join!(
+            ai.host().send(http_fixture_request(&origin)),
+            timeout(HTTP_FIXTURE_LIMIT, async {
+                let mut stream = receive_http_fixture_request(&listener).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+            })
+        );
+
+        let response = result.expect("the explicitly bound transport serves its fixture");
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body.as_ref(), b"ok");
+        served.expect("fixture served the request").unwrap();
+    }
+
+    #[tokio::test]
+    async fn retiring_bound_http_host_closes_shared_state_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (ai, host, _source) = http_fixture(&origin);
+        let mut send = ai.host().send(http_fixture_request(&origin));
+        let mut stream = tokio::select! {
+            result = &mut send => panic!("bound host completed before the fixture responded: {result:?}"),
+            stream = timeout(HTTP_FIXTURE_LIMIT, receive_http_fixture_request(&listener)) => {
+                stream.expect("fixture received the bound request")
+            }
+        };
+
+        host.close();
+
+        let closed = TransportError::Other(TRANSPORT_CLOSED.into());
+        assert_eq!(
+            timeout(HTTP_FIXTURE_LIMIT, send)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            closed
+        );
+        assert_eq!(
+            timeout(HTTP_FIXTURE_LIMIT, stream.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            ai.host()
+                .send(http_fixture_request(&origin))
+                .await
+                .unwrap_err(),
+            closed
+        );
+    }
 
     #[tokio::test]
     async fn serve_context_exposes_shared_ai_without_claiming_generation() {
