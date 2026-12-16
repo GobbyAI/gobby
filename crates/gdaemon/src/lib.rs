@@ -60,5 +60,6 @@ mod state_services;
 mod terminal_tools;
 pub mod tree_adoption;
 pub mod ui_serving;
+pub mod voice_audio;
 pub mod websocket;
 mod workspace_effects;

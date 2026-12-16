@@ -191,6 +191,7 @@ mod sessions_jobs;
 #[path = "sessions_message_dispatch.rs"]
 mod sessions_message_dispatch;
 
+mod sessions_isolated_workspace;
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 mod sessions_read_services;

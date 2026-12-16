@@ -16,6 +16,7 @@ mod recovery;
 mod response;
 mod rewrite;
 mod state;
+mod stop_analysis;
 mod triggers;
 
 use std::sync::Arc;
@@ -363,6 +364,7 @@ impl NativeLifecycle {
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
+        stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
