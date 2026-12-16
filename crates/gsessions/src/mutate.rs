@@ -10,6 +10,7 @@ use gobby_core::session_variables::SessionVariableMutation;
 use gobby_tasks::session_refs::{TASK_REFS_BY_SESSION, task_refs_from_rows};
 use uuid::Uuid;
 
+use crate::activity_pulse::next_pulse_order;
 use crate::events::{StatusEffects, StatusTransition};
 use crate::model::{SessionRow, session_ref};
 use crate::refs::python_uuid;
@@ -98,8 +99,17 @@ pub fn status_effect_sink(
 pub(crate) fn dispatch_after_commit(
     transaction: &Transaction<'_>,
     sink: StatusSink,
-    effects: StatusEffects,
+    mut effects: StatusEffects,
 ) {
+    if let Some(transition) = effects.transition.as_mut()
+        && matches!(
+            transition.status.as_str(),
+            "expired" | "deleted" | "cancelled" | "closed" | "completed"
+        )
+    {
+        // Capture the order before COMMIT lets a later revival acquire the row.
+        transition.pulse_fence = Some(next_pulse_order());
+    }
     transaction.after_commit(Box::new(move || {
         sink(effects);
         Ok(())
@@ -121,6 +131,7 @@ pub(crate) fn status_transition(
         seq_num: row.seq_num,
         source: row.source.clone(),
         session_ref: Some(session_ref(row)),
+        pulse_fence: None,
     }
 }
 
