@@ -33,6 +33,7 @@ pub enum LocalEffectError {
     UnsafePath,
     IdentityChanged,
     TooLarge,
+    Cancelled,
     Io(io::ErrorKind),
 }
 
@@ -44,6 +45,7 @@ impl std::fmt::Display for LocalEffectError {
             Self::UnsafePath => f.write_str("Path is outside the selected checkout"),
             Self::IdentityChanged => f.write_str("Selected file identity changed"),
             Self::TooLarge => write!(f, "File exceeds {MAX_LOADED_FILE_BYTES} byte limit"),
+            Self::Cancelled => f.write_str("Local file effect was cancelled"),
             Self::Io(kind) => write!(f, "Local file effect failed: {kind}"),
         }
     }
@@ -52,14 +54,44 @@ impl std::fmt::Display for LocalEffectError {
 impl std::error::Error for LocalEffectError {}
 
 /// Write a document in the checkout admitted by the node transport.
+///
+/// The transport selected `checkout` for `project_id`; that selection is checked again
+/// here through the pinned checkout handle, so a checkout replaced after admission is
+/// refused as foreign. `cancelled` is read once, after every check and immediately
+/// before the staged write begins: a cancellation seen there returns
+/// [`LocalEffectError::Cancelled`] and writes nothing. A cancellation that arrives
+/// after that point is not observed, and the atomic replace leaves either the old or
+/// the new bytes.
 pub fn write_node_document(
-    _project_id: Uuid,
-    _checkout: &Path,
-    _relative_path: &Path,
-    _document: &[u8],
-    _cancelled: impl Fn() -> bool,
+    project_id: Uuid,
+    checkout: &Path,
+    relative_path: &Path,
+    document: &[u8],
+    cancelled: impl Fn() -> bool,
 ) -> Result<(), LocalEffectError> {
-    Err(LocalEffectError::NodeUnavailable)
+    let root = LocalRoot::open(project_id, project_id, EffectTarget::NodeLocal, checkout)?;
+    if checkout_project(&root)? != Some(project_id) {
+        return Err(LocalEffectError::ForeignProject);
+    }
+    let file = root.select_file(relative_path)?;
+    if cancelled() {
+        return Err(LocalEffectError::Cancelled);
+    }
+    root.write(&file, document)
+}
+
+/// The project id recorded in the checkout's `.gobby/project.json`, read without
+/// following links from the pinned checkout.
+fn checkout_project(root: &LocalRoot) -> Result<Option<Uuid>, LocalEffectError> {
+    #[derive(serde::Deserialize)]
+    struct ProjectFile {
+        id: Uuid,
+    }
+    let metadata = root.select_file(Path::new(".gobby/project.json"))?;
+    let bytes = root.read(&metadata)?;
+    Ok(serde_json::from_slice::<ProjectFile>(&bytes)
+        .ok()
+        .map(|project| project.id))
 }
 
 impl From<io::Error> for LocalEffectError {
