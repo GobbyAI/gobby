@@ -238,7 +238,14 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-communications".to_owned(),
-        vec!["get_messages".to_owned()],
+        [
+            "get_messages",
+            "link_identity",
+            "list_identities",
+            "unlink_identity",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
     ));
     assert_eq!(fragments, expected);
 
