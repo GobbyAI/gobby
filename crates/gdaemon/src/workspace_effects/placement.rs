@@ -248,7 +248,29 @@ enum SpawnPlacement {
     Refused,
 }
 
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "RED close targets await implementation")
+)]
+struct CloseTarget<'a> {
+    terminal: &'a Terminal,
+    owns_terminal: bool,
+}
+
 impl PlacementLifecycle<'_> {
+    async fn close(
+        &self,
+        _targets: &[CloseTarget<'_>],
+        _commit_layout: impl AsyncFnOnce() -> anyhow::Result<storage::PlacementRemoval>,
+        _publish: impl AsyncFnOnce(&storage::PlacementRemoval) -> anyhow::Result<()>,
+        _kill: impl AsyncFnMut(&Terminal) -> Result<(), Uncertain>,
+    ) -> anyhow::Result<storage::PlacementRemoval> {
+        Ok(storage::PlacementRemoval {
+            workspace_id: Uuid::nil(),
+            change: serde_json::Value::Null,
+        })
+    }
+
     fn contains(&self, terminal: &Terminal) -> bool {
         terminal.machine_id == self.machine_id && terminal.project_id == self.project_id
     }

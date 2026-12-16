@@ -41,6 +41,184 @@ fn lifecycle<'a>(
     }
 }
 
+async fn seed_close(fixture: &Fixture, owns_terminal: bool) -> Result<Terminal> {
+    let terminal = fixture.seed_attempt(State::Live).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE workspace_panes SET terminal_id=$1, owns_terminal=$2 WHERE id=$3",
+            &[&terminal.id, &owns_terminal, &ATTEMPT.pane_id],
+        )
+        .await?;
+    Ok(terminal)
+}
+
+async fn close_fixture_tab(pool: &Pool) -> Result<storage::PlacementRemoval> {
+    pool.transaction(None, async |tx| {
+        let pane = tx
+            .query_one(
+                "DELETE FROM workspace_panes AS p WHERE id=$1 RETURNING to_jsonb(p)::text",
+                &[&ATTEMPT.pane_id],
+            )
+            .await?;
+        let tab = tx
+            .query_one(
+                "DELETE FROM workspace_tabs AS t WHERE id=$1 RETURNING to_jsonb(t)::text",
+                &[&TAB],
+            )
+            .await?;
+        Ok(storage::PlacementRemoval {
+            workspace_id: WORKSPACE,
+            change: json!({
+                "removed_tabs": [serde_json::from_str::<serde_json::Value>(tab.try_get(0)?)?],
+                "removed_panes": [serde_json::from_str::<serde_json::Value>(pane.try_get(0)?)?],
+            }),
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn close_refuses_foreign_owned_target_before_layout_or_host_io() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let terminal = seed_close(&fixture, true).await?;
+    let foreign_scope = PlacementLifecycle {
+        project_id: Uuid::from_u128(35),
+        ..lifecycle(&fixture, &locks, &owner)
+    };
+    let result = foreign_scope
+        .close(
+            &[CloseTarget {
+                terminal: &terminal,
+                owns_terminal: true,
+            }],
+            async || panic!("foreign owned target must not commit a close"),
+            async |_| panic!("foreign owned target must not publish"),
+            async |_| panic!("foreign owned target must not dispatch a kill"),
+        )
+        .await;
+    assert!(result.is_err(), "foreign owned target must be refused");
+    assert_eq!(
+        pane_binding(&fixture.pool).await?,
+        Some((Some(terminal.id), true))
+    );
+    assert_eq!(read_attempt(&fixture.pool).await?, terminal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_commits_layout_then_publishes_the_delta_before_kill() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let terminal = seed_close(&fixture, true).await?;
+    let reader = Fixture::connect(&fixture.db)?;
+    let published = Cell::new(false);
+    let killed = Cell::new(false);
+    let result = lifecycle(&fixture, &locks, &owner)
+        .close(
+            &[CloseTarget {
+                terminal: &terminal,
+                owns_terminal: true,
+            }],
+            async || close_fixture_tab(&fixture.pool).await,
+            async |change| {
+                assert_eq!(pane_binding(&reader).await?, None);
+                assert_eq!(change.workspace_id, WORKSPACE);
+                assert_eq!(change.change["removed_tabs"][0]["id"], json!(TAB));
+                assert_eq!(
+                    change.change["removed_panes"][0]["id"],
+                    json!(ATTEMPT.pane_id)
+                );
+                assert!(!published.replace(true));
+                Ok(())
+            },
+            async |current| {
+                assert!(published.get(), "publish must precede host kill");
+                assert_eq!(current, &terminal);
+                assert!(!killed.replace(true));
+                Ok(())
+            },
+        )
+        .await?;
+    assert!(
+        published.get() && killed.get(),
+        "close must publish and kill the owned terminal"
+    );
+    assert_eq!(
+        result.change["removed_panes"][0]["id"],
+        json!(ATTEMPT.pane_id)
+    );
+    assert_eq!(read_attempt(&reader).await?.state, State::Exited);
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_releases_an_adopted_terminal_without_killing_it() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let terminal = seed_close(&fixture, false).await?;
+    let result = lifecycle(&fixture, &locks, &owner)
+        .close(
+            &[CloseTarget {
+                terminal: &terminal,
+                owns_terminal: false,
+            }],
+            async || close_fixture_tab(&fixture.pool).await,
+            async |_| Ok(()),
+            async |_| panic!("a close must not kill an adopted terminal"),
+        )
+        .await?;
+    assert_eq!(
+        result.change["removed_panes"][0]["id"],
+        json!(ATTEMPT.pane_id)
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, None);
+    assert_eq!(read_attempt(&fixture.pool).await?, terminal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_returns_committed_change_and_leaves_failed_kill_retryable() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let terminal = seed_close(&fixture, true).await?;
+    let result = lifecycle(&fixture, &locks, &owner)
+        .close(
+            &[CloseTarget {
+                terminal: &terminal,
+                owns_terminal: true,
+            }],
+            async || close_fixture_tab(&fixture.pool).await,
+            async |_| Ok(()),
+            async |_| Err(Uncertain),
+        )
+        .await?;
+    assert_eq!(
+        result.change["removed_panes"][0]["id"],
+        json!(ATTEMPT.pane_id)
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, None);
+    let orphan = read_attempt(&fixture.pool).await?;
+    assert_eq!(orphan.state, State::Orphaned);
+    assert_eq!(orphan.spawn_key, terminal.spawn_key);
+    assert_eq!(orphan.attempt_generation, terminal.attempt_generation);
+    assert_eq!(orphan.attempt_started_at, terminal.attempt_started_at);
+    let retried = kill_after_guard(&fixture.pool, &locks, &owner, &orphan, true, async |_| {
+        Ok(())
+    })
+    .await?;
+    assert_eq!(retried, KillOutcome::Killed);
+    assert_eq!(read_attempt(&fixture.pool).await?.state, State::Exited);
+    Ok(())
+}
+
 #[tokio::test]
 async fn lifecycle_refuses_foreign_scope_before_dispatch_or_reservation() -> Result<()> {
     let fixture = Fixture::new().await?;
