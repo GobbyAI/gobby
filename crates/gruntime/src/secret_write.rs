@@ -1,14 +1,24 @@
-//! Global secret writes inside a caller's transaction: `SecretStore.set`, `.delete` and
-//! `.find_persisted_secret_references`.
+//! Global and project-scoped secret writes inside a caller's transaction:
+//! `SecretStore.set`, `.get`, `.delete` and `.find_persisted_secret_references`.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use regex::Regex;
+use uuid::Uuid;
 
 use crate::pystr::{lower, strip};
 use crate::secrets::{SecretError, SecretStore};
+
+/// The encrypted value of `$1` for the nullable project `$2`: the project's own row
+/// first, else the global row. A null `$2` matches the global row alone.
+pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value FROM secrets \
+     WHERE name = $1 \
+       AND project_id IN (COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid), \
+                          '00000000-0000-0000-0000-000000000002'::uuid) \
+     ORDER BY project_id = '00000000-0000-0000-0000-000000000002'::uuid \
+     LIMIT 1";
 
 /// Sorted, as the refusal and the secret list give them.
 pub(crate) const CATEGORIES: [&str; 5] = ["general", "integration", "llm", "mcp_server", "memory"];
@@ -52,12 +62,19 @@ pub async fn get(
     store: &SecretStore,
     name: &str,
 ) -> Result<Option<String>, SecretWriteError> {
+    get_scoped(tx, store, name, None).await
+}
+
+/// The plaintext of `name` for `project_id`, as `tx` sees it: the project's own secret,
+/// else the global one. `None` reads the global secret alone.
+pub async fn get_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<Option<String>, SecretWriteError> {
     let row = tx
-        .query_opt(
-            "SELECT encrypted_value FROM secrets \
-             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
-            &[&normalize_secret_name(name)],
-        )
+        .query_opt(SCOPED_READ, &[&normalize_secret_name(name), &project_id])
         .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -76,6 +93,50 @@ pub async fn set(
     category: &str,
     description: Option<&str>,
 ) -> Result<(), SecretWriteError> {
+    set_scoped(tx, store, name, plaintext, category, description, None).await
+}
+
+/// Encrypts and upserts `name` in exactly `project_id`'s scope, the global one for
+/// `None`. On a hub with no key material, `tx` creates that too.
+pub async fn set_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    description: Option<&str>,
+    project_id: Option<Uuid>,
+) -> Result<(), SecretWriteError> {
+    let (name, encrypted) = validated_ciphertext(tx, store, name, plaintext, category).await?;
+    tx.execute(
+        UPSERT,
+        &[&name, &encrypted, &category, &description, &project_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Inserts `$1` in the nullable project `$5`'s exact scope, or on its conflict replaces the
+/// row's value, category and description.
+const UPSERT: &str = "INSERT INTO secrets \
+         (id, name, encrypted_value, category, description, project_id) \
+     VALUES (gen_random_uuid(), $1, $2, $3, $4, \
+             COALESCE($5::uuid, '00000000-0000-0000-0000-000000000002'::uuid)) \
+     ON CONFLICT (name, project_id) DO UPDATE SET \
+         encrypted_value = EXCLUDED.encrypted_value, \
+         category = EXCLUDED.category, \
+         description = EXCLUDED.description, \
+         updated_at = EXCLUDED.updated_at";
+
+/// The normalized `name` and the ciphertext of `plaintext`, after Python's category and
+/// name refusals.
+async fn validated_ciphertext(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+) -> Result<(String, String), SecretWriteError> {
     if !CATEGORIES.contains(&category) {
         return Err(SecretWriteError::Invalid(format!(
             "Invalid category '{category}'. Must be one of: ['{}']",
@@ -84,28 +145,79 @@ pub async fn set(
     }
     let name = normalize_and_validate_secret_name(name)?;
     let encrypted = store.encrypt_in(tx, plaintext).await?;
-    tx.execute(
-        "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id) \
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, \
-                 '00000000-0000-0000-0000-000000000002'::uuid) \
-         ON CONFLICT (name, project_id) DO UPDATE SET \
-             encrypted_value = EXCLUDED.encrypted_value, \
-             category = EXCLUDED.category, \
-             description = EXCLUDED.description, \
-             updated_at = EXCLUDED.updated_at",
-        &[&name, &encrypted, &category, &description],
-    )
-    .await?;
-    Ok(())
+    Ok((name, encrypted))
+}
+
+/// Encrypts and writes `name` in exactly `project_id`'s scope, the global one for `None`,
+/// as the slot owned by `expected_marker`: an absent row is inserted carrying the marker
+/// as its description, and a present row is updated only when its description equals
+/// the marker exactly. A stored null description belongs to no one.
+///
+/// `false` means owned-slot refusal, row untouched; consumers must treat `false` as a
+/// refusal and publish nothing.
+#[must_use = "false is an owned-slot refusal"]
+pub async fn set_owned_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    expected_marker: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
+    let (name, encrypted) = validated_ciphertext(tx, store, name, plaintext, category).await?;
+    // The marker check rides on the conflict arm of the one statement, so a row another
+    // transaction committed after any earlier read is judged by its stored marker: a
+    // foreign or null description makes the update arm a no-op and returns no row.
+    let written = tx
+        .query_opt(
+            &format!("{UPSERT} WHERE secrets.description = EXCLUDED.description RETURNING id"),
+            &[&name, &encrypted, &category, &expected_marker, &project_id],
+        )
+        .await?;
+    Ok(written.is_some())
+}
+
+/// Deletes `name` in exactly `project_id`'s scope, the global one for `None`, only when
+/// its description equals `expected_marker` exactly.
+///
+/// `false` means owned-slot refusal, row untouched; consumers must treat `false` as a
+/// refusal and publish nothing.
+#[must_use = "false is an owned-slot refusal"]
+pub async fn delete_owned_scoped(
+    tx: &Transaction<'_>,
+    name: &str,
+    expected_marker: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
+    let deleted = tx
+        .execute(
+            "DELETE FROM secrets WHERE name = $1 \
+             AND project_id = COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid) \
+             AND description = $3",
+            &[&normalize_secret_name(name), &project_id, &expected_marker],
+        )
+        .await?;
+    Ok(deleted > 0)
 }
 
 /// Deletes the global secret `name`, and says whether there was one.
 pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, SecretWriteError> {
+    delete_scoped(tx, name, None).await
+}
+
+/// Deletes `name` in exactly `project_id`'s scope, the global one for `None`, and says
+/// whether there was one there.
+pub async fn delete_scoped(
+    tx: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
     let deleted = tx
         .execute(
-            "DELETE FROM secrets \
-             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
-            &[&normalize_secret_name(name)],
+            "DELETE FROM secrets WHERE name = $1 \
+             AND project_id = COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid)",
+            &[&normalize_secret_name(name), &project_id],
         )
         .await?;
     Ok(deleted > 0)

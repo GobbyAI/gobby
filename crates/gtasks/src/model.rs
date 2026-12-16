@@ -220,6 +220,42 @@ pub(crate) fn isoformat(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(precision, false)
 }
 
+/// Pydantic's JSON form of a stored datetime string, as `TaskAttestation.created_at`
+/// renders it (`tasks/attestations.py:81`): microseconds only when nonzero (finer digits
+/// truncated), `Z` for a zero offset, any other offset as `+HH:MM`, a naive time bare.
+/// `None` for text outside RFC 3339 and naive `T`/space forms, which callers keep verbatim.
+pub(crate) fn pydantic_datetime(text: &str) -> Option<String> {
+    use chrono::{NaiveDateTime, Timelike};
+    let (time, offset) = match DateTime::parse_from_rfc3339(text) {
+        Ok(time) => (time.naive_local(), Some(time.offset().local_minus_utc())),
+        Err(_) => (
+            ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+                .iter()
+                .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())?,
+            None,
+        ),
+    };
+    // chrono admits a leap second as `:60`, which pydantic refuses.
+    if time.nanosecond() >= 1_000_000_000 {
+        return None;
+    }
+    let mut rendered = time.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let micros = time.nanosecond() / 1_000;
+    if micros != 0 {
+        rendered.push_str(&format!(".{micros:06}"));
+    }
+    match offset {
+        Some(0) => rendered.push('Z'),
+        Some(seconds) => {
+            let sign = if seconds < 0 { '-' } else { '+' };
+            let minutes = seconds.unsigned_abs() / 60;
+            rendered.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+        }
+        None => {}
+    }
+    Some(rendered)
+}
+
 fn task_state(row: &Row, fields: &Fields) -> Result<Value, Error> {
     let hold = optional::<String>(row, "hold_state")?;
     let hold = hold
@@ -267,4 +303,43 @@ fn task_state(row: &Row, fields: &Fields) -> Result<Value, Error> {
         "implementation_domain": fields["implementation_domain"],
         "additional_skills": fields["additional_skills"],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pydantic_datetime;
+
+    #[test]
+    fn pydantic_datetime_matches_pydantic_rendering() {
+        for (stored, rendered) in [
+            ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00-00:00", "2026-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00.5+00:00", "2026-01-01T00:00:00.500000Z"),
+            (
+                "2026-01-01 00:00:00.123456789Z",
+                "2026-01-01T00:00:00.123456Z",
+            ),
+            (
+                "2026-01-01T05:00:00.25+05:00",
+                "2026-01-01T05:00:00.250000+05:00",
+            ),
+            ("2026-01-01T00:00:00-03:30", "2026-01-01T00:00:00-03:30"),
+            ("2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+            ("2026-01-01 00:00:00.5", "2026-01-01T00:00:00.500000"),
+        ] {
+            assert_eq!(
+                pydantic_datetime(stored).as_deref(),
+                Some(rendered),
+                "{stored}"
+            );
+        }
+    }
+
+    #[test]
+    fn pydantic_datetime_leaves_unsupported_text_alone() {
+        for stored in ["not a time", "2026-01-01T23:59:60Z", ""] {
+            assert_eq!(pydantic_datetime(stored), None, "{stored}");
+        }
+    }
 }

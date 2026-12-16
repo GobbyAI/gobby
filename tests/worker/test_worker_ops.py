@@ -341,6 +341,7 @@ def test_op_table_at_this_head() -> None:
         "recovery.dead_handoff_resume",
         "recovery.wake_replay_open",
         "submit_live_wakes",
+        "submit_notice_wakes",
         "poll_live_wakes",
         "recovery.feedback_orphan_mark",
         "recovery.memory_dream_reconcile",
@@ -411,6 +412,8 @@ def test_op_table_at_this_head() -> None:
         # The native completion deliverer's two delivery ops.
         "agents.deliver_existing_terminal_run",
         "agents.deliver_composed_terminal_run",
+        # The interim closure-policy evaluation for native closes (D41), dormant until bound.
+        "evaluate_closure_policy",
     }
 
 

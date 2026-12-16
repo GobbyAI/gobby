@@ -171,6 +171,7 @@ fn recorded_schema(tool: &str) -> Value {
         "find_file_overlaps" => contract!("tasks_mcp_schema_find_file_overlaps"),
         "get_artifacts" => contract!("tasks_mcp_schema_get_artifacts"),
         "list_attestations" => contract!("tasks_mcp_schema_list_attestations"),
+        "reopen_task" => contract!("tasks_mcp_schema_reopen_task"),
         other => panic!("no recorded schema for {other}"),
     };
     structured(json)["tool"].clone()
@@ -580,25 +581,31 @@ fn list_attestations_descriptor_matches_recording() -> Result<()> {
     })
 }
 
+/// Replay `case` with its seeded reader session as the caller.
+async fn reader_context(client: &Client, case: &Case) -> Result<ToolContext> {
+    const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
+    seed_machine(client).await?;
+    let mut context = replay(client, case).await?;
+    let external_id = format!("{}/reader", case.name);
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
+            &[&READER, &external_id, &MACHINE, &case.project],
+        )
+        .await?;
+    context.session_id = Some(READER.to_owned());
+    context.caller = Some(ToolCaller::Session {
+        session_id: READER.to_owned(),
+        project_id: case.project.to_owned(),
+        user_id: None,
+    });
+    Ok(context)
+}
+
 fn replay_list_attestations(case: Case) -> Result<()> {
     with_database_url(async |url, client| {
-        const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
-        seed_machine(&client).await?;
-        let mut context = replay(&client, &case).await?;
-        let external_id = format!("{}/reader", case.name);
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
-                 VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
-                &[&READER, &external_id, &MACHINE, &case.project],
-            )
-            .await?;
-        context.session_id = Some(READER.to_owned());
-        context.caller = Some(ToolCaller::Session {
-            session_id: READER.to_owned(),
-            project_id: case.project.to_owned(),
-            user_id: None,
-        });
+        let context = reader_context(&client, &case).await?;
         let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
         call(&registry, &case, context).await
     })
@@ -620,6 +627,93 @@ fn list_attestations_matches_recorded_not_found() -> Result<()> {
         "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
     ))?;
     Ok(())
+}
+
+/// The shared attestation reader renders a stored `created_at` as Python's `TaskAttestation`
+/// model dump does (`tasks/attestations.py:81,183-191`): six-digit microseconds when nonzero,
+/// `Z` for a zero offset, a nonzero offset kept. Expected values are pydantic 2.12's output for
+/// each stored string. The recorded history's own `+00:00` record leads; a canonical `Z`
+/// record is unchanged.
+#[test]
+fn list_attestations_renders_stored_timestamps_as_python() -> Result<()> {
+    with_database_url(async |url, client| {
+        let case = seeded!(
+            "tasks_mcp_list_attestations_ok",
+            "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
+        );
+        let context = reader_context(&client, &case).await?;
+        let task = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c02";
+        let author = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e06";
+        let stored = [
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e12",
+                2,
+                "2026-01-01T00:00:00.5+00:00",
+            ),
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e13",
+                3,
+                "2026-01-01T05:00:00.25+05:00",
+            ),
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e14",
+                4,
+                "2026-01-01T00:00:01Z",
+            ),
+        ];
+        for (id, sequence, created_at) in stored {
+            let body = json!({
+                "id": id,
+                "task_id": task,
+                "sequence": sequence,
+                "session_id": author,
+                "agent_definition": "synthetic-plain",
+                "agent_definition_hash": "5e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e11",
+                "agent_capabilities": [],
+                "kind": "synthetic-implementation",
+                "result": "approved",
+                "summary": "Synthetic implementation recorded.",
+                "evidence": {},
+                "reference": null,
+                "supersedes_id": null,
+                "idempotency_key": null,
+                "created_at": created_at,
+            });
+            client
+                .execute(
+                    "INSERT INTO task_comments (id, task_id, author, author_type, body)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, 'task_attestation', $4)",
+                    &[&id, &task, &author, &body.to_string()],
+                )
+                .await?;
+        }
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        let output = registry
+            .call(
+                TASKS,
+                "list_attestations",
+                context,
+                json!({"task_id": "#1"}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let rendered: Vec<&str> = output["attestations"]
+            .as_array()
+            .expect("attestations")
+            .iter()
+            .map(|record| record["created_at"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00.500000Z",
+                "2026-01-01T05:00:00.250000+05:00",
+                "2026-01-01T00:00:01Z",
+            ]
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -1527,6 +1621,434 @@ fn guarded_task_links_hold_an_absent_stored_role_through_the_link() -> Result<()
              VALUES ('{LINK_CALLER}', '{{\"_agent_type\":\"claim-link-other\"}}')"
         );
         assert_role_selection_held(&url, client, true, &change).await?;
+        Ok(())
+    })
+}
+
+/// The recorder's writer session, the verified caller of the replayed reopen cases.
+const REOPEN_WRITER: &str = "d6000000-0000-4000-8000-000000000001";
+
+fn session_context(session: &str, project: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.to_owned()),
+        project_id: Some(project.to_owned()),
+        machine_id: Some(MACHINE.to_owned()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.to_owned(),
+            project_id: project.to_owned(),
+            user_id: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Every session-task link as (task, session, action), in that order.
+async fn session_task_links(client: &Client) -> Result<Vec<(String, String, String)>> {
+    Ok(client
+        .query(
+            "SELECT task_id::text, session_id::text, action FROM session_tasks ORDER BY 1, 2, 3",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
+async fn task_owner(client: &Client, task: &str) -> Result<Option<String>> {
+    Ok(client
+        .query_one(
+            "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .get(0))
+}
+
+#[test]
+fn reopen_task_descriptor_matches_python_listing() -> Result<()> {
+    let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool("postgresql://test@127.0.0.1:1/test")?,
+        MACHINE.parse()?,
+    ))?;
+    let registered = registry.tool(TASKS, "reopen_task").expect("reopen_task");
+    let schema = recorded_schema("reopen_task");
+    let listed = recorded_listing(TASKS)
+        .into_iter()
+        .find(|entry| entry["name"] == "reopen_task")
+        .expect("reopen_task in recording");
+    assert_eq!(registered.description(), schema["description"]);
+    assert_eq!(registered.input_schema(), &schema["inputSchema"]);
+    assert_eq!(
+        registered.brief().map(Value::from),
+        Some(listed["brief"].clone())
+    );
+    assert!(!registered.read_only());
+    Ok(())
+}
+
+#[test]
+fn reopen_task_replays_pythons_recorded_cases() -> Result<()> {
+    let cases = [
+        seeded!(
+            "tasks_mcp_reopen_task_ok",
+            "ca1aa75d-574b-5a36-b032-22f65dde6101"
+        ),
+        seeded!(
+            "tasks_mcp_reopen_task_already_open",
+            "08b3bfed-fd0f-5d2c-8f3a-3d30d4c2a58b"
+        ),
+    ];
+    for case in cases {
+        with_database_url(async |url, client| {
+            seed_machine(&client).await?;
+            replay(&client, &case).await?;
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', 1)",
+                    &[&REOPEN_WRITER, &MACHINE, &case.project],
+                )
+                .await?;
+            let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+                pool(&url)?,
+                MACHINE.parse()?,
+            ))?;
+            call(
+                &registry,
+                &case,
+                session_context(REOPEN_WRITER, case.project),
+            )
+            .await?;
+            let row = client
+                .query_one(
+                    "SELECT id::text, closed_reason, description, closed_at IS NULL FROM tasks
+                     WHERE project_id = $1::text::uuid AND seq_num = 1",
+                    &[&case.project],
+                )
+                .await?;
+            let task: String = row.get(0);
+            let state: (Option<String>, Option<String>, bool) =
+                (row.get(1), row.get(2), row.get(3));
+            if case.name == "tasks_mcp_reopen_task_ok" {
+                assert_eq!(
+                    state,
+                    (
+                        None,
+                        Some("\n\n[Reopened: Synthetic follow-up found]".to_owned()),
+                        true
+                    )
+                );
+                assert_eq!(
+                    session_task_links(&client).await?,
+                    [(task, REOPEN_WRITER.to_owned(), "reopened".to_owned())]
+                );
+            } else {
+                assert_eq!(state, (None, None, true));
+                assert_eq!(session_task_links(&client).await?, []);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reopen_task_overrides_another_sessions_claim_only_with_delegation_or_grant() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[
+                    &LINK_OWNER,
+                    &json!({
+                        "claimed_tasks": {(LINK_TASK): "#1", (LINK_OTHER_TASK): "#2"},
+                        "task_claimed": true,
+                        "active_task_id": LINK_TASK,
+                    }),
+                ],
+            )
+            .await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let reopen = |task: &'static str| {
+            registry.call(
+                TASKS,
+                "reopen_task",
+                session_context(LINK_CALLER, LINK_PROJECT),
+                json!({"task_id": task}),
+            )
+        };
+
+        let refused = reopen("#1").await?;
+        assert_eq!(
+            refused,
+            json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot reopen_task: task #1 is claimed by session '{LINK_OWNER}'."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "claimed_by": LINK_OWNER,
+                "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+            })
+        );
+        assert_eq!(
+            task_owner(&client, LINK_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+        assert_eq!(session_task_links(&client).await?, []);
+
+        // The owner delegated the second task to the caller through a pending run. The
+        // delegation passes the claim check, and the reopen itself then refuses the live run.
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, status, prompt, task_id)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid,
+                         'codex', 'pending', 'fixture', $4::text::uuid)",
+                &[&MACHINE, &LINK_OWNER, &LINK_CALLER, &LINK_OTHER_TASK],
+            )
+            .await?;
+        assert_eq!(
+            reopen("#2").await?,
+            json!({
+                "error": "Task #2 has an active agent run or dispatch lease; stop it before reopening it."
+            })
+        );
+        assert_eq!(
+            task_owner(&client, LINK_OTHER_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+        assert_eq!(session_task_links(&client).await?, []);
+
+        // An installed manage_task_claims grant admits the caller over the first task.
+        seed_link_claim_grant(&client).await?;
+        assert_eq!(reopen("#1").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_TASK).await?, None);
+
+        // Once the run has finished, the grant admits the caller over the second task too.
+        client
+            .execute(
+                "UPDATE agent_runs SET status = 'completed' WHERE task_id = $1::text::uuid",
+                &[&LINK_OTHER_TASK],
+            )
+            .await?;
+        assert_eq!(reopen("#2").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_OTHER_TASK).await?, None);
+
+        let owner_variables: Value = client
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&LINK_OWNER],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner_variables["claimed_tasks"], json!({}));
+        assert_eq!(owner_variables["task_claimed"], json!(false));
+        assert_eq!(owner_variables["active_task_id"], Value::Null);
+        assert_eq!(owner_variables["task_has_commits"], json!(false));
+        let reopened = |task: &str, session: &str| {
+            (task.to_owned(), session.to_owned(), "reopened".to_owned())
+        };
+        assert_eq!(
+            session_task_links(&client).await?,
+            [
+                reopened(LINK_TASK, LINK_OWNER),
+                reopened(LINK_TASK, LINK_CALLER),
+                reopened(LINK_OTHER_TASK, LINK_OWNER),
+                reopened(LINK_OTHER_TASK, LINK_CALLER),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn reopen_task_without_a_session_answers_session_required() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let context = ToolContext {
+            project_id: Some(LINK_PROJECT.to_owned()),
+            machine_id: Some(MACHINE.to_owned()),
+            ..Default::default()
+        };
+        let answer = registry
+            .call(TASKS, "reopen_task", context, json!({"task_id": "#1"}))
+            .await?;
+        assert_eq!(
+            answer,
+            json!({
+                "success": false,
+                "status": "error",
+                "error": "No session context available. Ensure session_id is set.",
+                "error_code": "SESSION_REQUIRED",
+            })
+        );
+        assert_eq!(
+            task_owner(&client, LINK_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+        assert_eq!(session_task_links(&client).await?, []);
+        Ok(())
+    })
+}
+
+const REOPEN_SECOND_OWNER: &str = "d6000000-0000-4000-8000-000000000002";
+const REOPEN_SECOND_CALLER: &str = "d6000000-0000-4000-8000-000000000003";
+const REOPEN_PARENT: &str = "d6000000-0000-4000-8000-000000000004";
+const REOPEN_OTHER_PARENT: &str = "d6000000-0000-4000-8000-000000000005";
+
+/// Two granted reopens by callers with no variables row, of tasks two owners claim, released
+/// together once both wait on a lock. Each grant read holds the variables table SHARE until
+/// commit and each release writes that table, so the reopens must not hold it at once.
+#[test]
+fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- bounded poll for both reopens to wait on a PostgreSQL row lock
+    with_database_url(async |url, mut client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client
+            .batch_execute(&format!(
+                "DELETE FROM session_variables WHERE session_id = '{LINK_CALLER}';
+                 INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+                 VALUES (gen_random_uuid(), '{LINK_PROJECT}', '_agent_type',
+                         '\"claim-link-fixture\"')"
+            ))
+            .await?;
+        for (id, seq) in [(REOPEN_SECOND_OWNER, 3), (REOPEN_SECOND_CALLER, 4)] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                    &[&id, &MACHINE, &LINK_PROJECT, &seq],
+                )
+                .await?;
+        }
+        for (parent, seq, task, reference, owner) in [
+            (REOPEN_PARENT, 3, LINK_TASK, "#1", LINK_OWNER),
+            (
+                REOPEN_OTHER_PARENT,
+                4,
+                LINK_OTHER_TASK,
+                "#2",
+                REOPEN_SECOND_OWNER,
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num, closed_at, closed_reason)
+                     VALUES ($1::text::uuid, $2::text::uuid, 'closed parent', $3, now(), 'done')",
+                    &[&parent, &LINK_PROJECT, &seq],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE tasks SET parent_task_id = $2::text::uuid,
+                                      claimed_by_session_id = $3::text::uuid
+                     WHERE id = $1::text::uuid",
+                    &[&task, &parent, &owner],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                    &[
+                        &owner,
+                        &json!({
+                            "claimed_tasks": {(task): reference},
+                            "task_claimed": true,
+                            "active_task_id": task,
+                        }),
+                    ],
+                )
+                .await?;
+        }
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let reopen = |caller: &'static str, task: &'static str| {
+            registry.call(
+                TASKS,
+                "reopen_task",
+                session_context(caller, LINK_PROJECT),
+                json!({"task_id": task}),
+            )
+        };
+
+        // The gate holds both closed parents until both reopens wait on a lock, then lets
+        // them run on together.
+        let gate = client.transaction().await?;
+        gate.execute(
+            "SELECT 1 FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid) FOR UPDATE",
+            &[&REOPEN_PARENT, &REOPEN_OTHER_PARENT],
+        )
+        .await?;
+        let release = async move {
+            let mut waiting: i64 = 0;
+            for _ in 0..100 {
+                gate.batch_execute("SELECT pg_stat_clear_snapshot()")
+                    .await?;
+                waiting = gate
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND application_name = 'gobby-gdaemon-gtasks-mcp-test'
+                           AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gate.commit().await?;
+            anyhow::Ok(waiting)
+        };
+        let (waiting, first, second) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                release,
+                reopen(LINK_CALLER, "#1"),
+                reopen(REOPEN_SECOND_CALLER, "#2"),
+            )
+        })
+        .await?;
+        assert_eq!(waiting?, 2);
+        assert_eq!(first?, json!({}));
+        assert_eq!(second?, json!({}));
+        for (task, parent) in [
+            (LINK_TASK, REOPEN_PARENT),
+            (LINK_OTHER_TASK, REOPEN_OTHER_PARENT),
+        ] {
+            assert_eq!(task_owner(&client, task).await?, None);
+            let parent_open: bool = client
+                .query_one(
+                    "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid",
+                    &[&parent],
+                )
+                .await?
+                .get(0);
+            assert!(parent_open, "{parent}");
+        }
+        for owner in [LINK_OWNER, REOPEN_SECOND_OWNER] {
+            let variables: Value = client
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                    &[&owner],
+                )
+                .await?
+                .get(0);
+            assert_eq!(variables["claimed_tasks"], json!({}), "{owner}");
+        }
         Ok(())
     })
 }

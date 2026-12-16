@@ -3,6 +3,7 @@
 pub mod admission;
 #[cfg(test)]
 mod attestations;
+pub mod close;
 pub mod closure;
 pub mod commits;
 pub mod detail;

@@ -11,7 +11,9 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::{ports::AutomaticTerminalRepair, processor::Processor};
+use gobby_sessions::{
+    activity_pulse::ActivityPulse, ports::AutomaticTerminalRepair, processor::Processor,
+};
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
@@ -27,6 +29,7 @@ pub struct ComposedPreparationOwner<'a> {
     remaining: &'a dyn PreparationOwner,
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
+    activity_pulse: Option<&'a ActivityPulse>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -36,6 +39,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             remaining,
             receipt_inbox: None,
             automatic_terminal_repair: None,
+            activity_pulse: None,
         }
     }
 
@@ -47,6 +51,12 @@ impl<'a> ComposedPreparationOwner<'a> {
     /// Bind the shared transcript processor for verified local associations.
     pub fn with_processor(mut self, processor: &'a Processor) -> Self {
         self.sessions.attach_processor(processor);
+        self
+    }
+
+    /// Bind the daemon's process-local activity handle for this hook composition.
+    pub fn with_activity_pulse(mut self, pulse: &'a ActivityPulse) -> Self {
+        self.activity_pulse = Some(pulse);
         self
     }
 
@@ -105,6 +115,11 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         {
             return Box::pin(self.sessions.settle_receipts(inbox, scope, session));
         }
+        if let (PreparationEffect::ActivityPulse, Some(pulse), Some(session)) =
+            (effect, self.activity_pulse, session)
+        {
+            return Box::pin(self.sessions.record_activity_pulse(scope, session, pulse));
+        }
         match effect {
             PreparationEffect::BackfillTerminal
             | PreparationEffect::ReviveExpired
@@ -160,6 +175,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 pub(crate) use tests::test_processor;
 
 #[cfg(test)]
+mod activity_machine_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         path::PathBuf,
@@ -203,12 +221,12 @@ mod tests {
 
     use super::*;
 
-    const MACHINE: Uuid = Uuid::from_u128(102);
-    const PROJECT: Uuid = Uuid::from_u128(103);
+    pub(super) const MACHINE: Uuid = Uuid::from_u128(102);
+    pub(super) const PROJECT: Uuid = Uuid::from_u128(103);
     const MANAGED_RUN: Uuid = Uuid::from_u128(104);
-    const LIVE: Uuid = Uuid::from_u128(105);
+    pub(super) const LIVE: Uuid = Uuid::from_u128(105);
     const STALE: Uuid = Uuid::from_u128(106);
-    const STOP: Uuid = Uuid::from_u128(107);
+    pub(super) const STOP: Uuid = Uuid::from_u128(107);
     const END: Uuid = Uuid::from_u128(108);
 
     #[derive(Default)]
@@ -224,9 +242,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RemainingEffects {
+    pub(super) struct RemainingEffects {
         calls: Mutex<Vec<PreparationEffect>>,
-        allow: bool,
+        pub(super) allow: bool,
     }
 
     impl StartupRegistration for RemainingEffects {
@@ -298,7 +316,7 @@ mod tests {
         }
     }
 
-    struct GateChecks;
+    pub(super) struct GateChecks;
 
     impl TerminalChecks for GateChecks {
         fn recorded_process_is_alive<'a>(&'a self, row: &'a BindingRow) -> BoxFut<'a, bool> {
@@ -332,7 +350,7 @@ mod tests {
         }
     }
 
-    fn database() -> anyhow::Result<RunDatabase> {
+    pub(super) fn database() -> anyhow::Result<RunDatabase> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
         anyhow::ensure!(
@@ -352,7 +370,7 @@ mod tests {
         )?)
     }
 
-    async fn seed(pool: &Pool) -> anyhow::Result<()> {
+    pub(super) async fn seed(pool: &Pool) -> anyhow::Result<()> {
         let user = Uuid::from_u128(101);
         let client = pool.get().await?;
         client
@@ -406,7 +424,7 @@ mod tests {
         Ok(())
     }
 
-    fn event(id: Uuid, kind: HookEventType) -> HookEvent {
+    pub(super) fn event(id: Uuid, kind: HookEventType) -> HookEvent {
         let mut context = json!({"cwd": "/fixture/new"});
         if id == STALE {
             context["gobby_agent_run_id"] = json!(Uuid::from_u128(109).to_string());
