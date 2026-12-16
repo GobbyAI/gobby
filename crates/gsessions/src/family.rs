@@ -24,8 +24,8 @@ use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
 use crate::owner::{OwnerChannel, OwnerChannelPort};
 use crate::ports::{
-    DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
-    SummaryModelPort,
+    DefinitionCapabilities, NativeTerminalRepairPort, SessionTerminalsPort, SummaryJoinPort,
+    SummaryModel, SummaryModelPort,
 };
 use crate::refs::python_uuid;
 use crate::stop_ws::StopWebSocket;
@@ -77,6 +77,7 @@ pub struct SessionServices {
     summary_join: Option<Arc<SummaryJoinPort>>,
     owner_channel: Option<Arc<OwnerChannelPort>>,
     summary_flights: Arc<SummaryFlights>,
+    terminals: Option<Arc<SessionTerminalsPort>>,
 }
 
 impl SessionServices {
@@ -95,6 +96,7 @@ impl SessionServices {
             summary_join: ctx.extension::<SummaryJoinPort>(),
             owner_channel: ctx.extension::<OwnerChannelPort>(),
             summary_flights: Arc::default(),
+            terminals: ctx.extension::<SessionTerminalsPort>(),
         })
     }
 
@@ -142,6 +144,11 @@ impl SessionServices {
     /// `None` until the terminal owner publishes it.
     pub(crate) fn terminal_repair(&self) -> Option<&NativeTerminalRepairPort> {
         self.repair.as_deref()
+    }
+
+    /// The terminal owner, `None` until the daemon binds one.
+    pub fn terminals(&self) -> Option<Arc<SessionTerminalsPort>> {
+        self.terminals.clone()
     }
 
     /// `None` until the daemon inserts the transcript host.

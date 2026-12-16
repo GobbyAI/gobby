@@ -22,7 +22,7 @@ use crate::list::{self, McpListFilters, list_mcp_sessions};
 use crate::lookup::find_current;
 use crate::model::McpSession;
 use crate::owner::OwnerChannelPort;
-use crate::ports::{ProjectScope, TaskRead};
+use crate::ports::{ProjectScope, SessionTerminalsPort, TaskRead};
 use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
@@ -78,6 +78,7 @@ pub struct SessionsTools {
     transcripts: Option<Arc<TranscriptHost>>,
     composer_release: Option<ComposerReleasePort>,
     owner_channel: Option<OwnerChannelPort>,
+    terminals: Option<SessionTerminalsPort>,
 }
 
 impl SessionsTools {
@@ -96,6 +97,7 @@ impl SessionsTools {
             transcripts: None,
             composer_release: None,
             owner_channel: None,
+            terminals: None,
         }
     }
 
@@ -120,6 +122,13 @@ impl SessionsTools {
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
         self.composer_release = Some(port);
+        self
+    }
+
+    /// Bind the terminal owner that registration's revival binds through. Unbound, revival
+    /// binds no terminal.
+    pub fn with_terminals(mut self, port: SessionTerminalsPort) -> Self {
+        self.terminals = Some(port);
         self
     }
 
@@ -279,7 +288,11 @@ impl ToolFamily for SessionsTools {
                 }
             }),
         ];
-        tools.extend(writes::tools(&self.pool, &self.flusher));
+        tools.extend(writes::tools(
+            &self.pool,
+            &self.flusher,
+            self.terminals.as_ref(),
+        ));
         tools.extend(handoff::tools(&self.pool));
         tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
         let transcripts = Transcripts::new(Arc::clone(&self.pool), self.transcripts.clone());
