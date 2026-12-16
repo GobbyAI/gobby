@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use regex::Regex;
+use uuid::Uuid;
 
 use crate::pystr::{lower, strip};
 use crate::secrets::{SecretError, SecretStore};
@@ -97,6 +98,46 @@ pub async fn set(
     )
     .await?;
     Ok(())
+}
+
+/// The plaintext of `name` for `project_id`. Red stub: reads the global secret only.
+pub async fn get_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    _project_id: Option<Uuid>,
+) -> Result<Option<String>, SecretWriteError> {
+    get(tx, store, name).await
+}
+
+/// Upserts `name` in `project_id`'s scope. Red stub: writes the global scope only.
+pub async fn set_scoped(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    description: Option<&str>,
+    project_id: Option<Uuid>,
+) -> Result<(), SecretWriteError> {
+    if project_id.is_some() {
+        return Err(SecretWriteError::Invalid(
+            "Project-scoped secrets cannot be written yet".to_string(),
+        ));
+    }
+    set(tx, store, name, plaintext, category, description).await
+}
+
+/// Deletes `name` in exactly `project_id`'s scope. Red stub: deletes the global scope only.
+pub async fn delete_scoped(
+    tx: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<bool, SecretWriteError> {
+    if project_id.is_some() {
+        return Ok(false);
+    }
+    delete_global(tx, name).await
 }
 
 /// Deletes the global secret `name`, and says whether there was one.

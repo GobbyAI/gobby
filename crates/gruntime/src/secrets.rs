@@ -166,6 +166,15 @@ impl SecretStore {
         self.stored_envelope().await?.decrypt(&encrypted).map(Some)
     }
 
+    /// The secret `name` of `project_id`. Red stub: reads the global secret only.
+    pub async fn secret_scoped(
+        &self,
+        name: &str,
+        _project_id: Option<Uuid>,
+    ) -> Result<Option<String>, SecretError> {
+        self.secret(name).await
+    }
+
     /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
     /// Only the global scope is written yet: a project's secret is refused.
     pub async fn set_in(
