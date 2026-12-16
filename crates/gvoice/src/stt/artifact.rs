@@ -1,9 +1,12 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
+use gobby_core::files_home::FilesHomeError;
+use gobby_core::files_home::held_folder::HeldFolder;
 use reqwest::StatusCode;
 use reqwest::header::{AsHeaderName, HeaderMap, LOCATION};
 use sha2::{Digest, Sha256};
@@ -38,10 +41,29 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     Ok(file)
 }
 
+/// Open a regular artifact entry below a held, trusted cache directory.
+///
+/// Supply a cache directory whose ownership and permissions are already trusted.
+/// The name must be a single entry. Links and non-regular entries are refused.
+pub fn open_cache_artifact(cache: &HeldFolder, filename: &str) -> io::Result<File> {
+    cache
+        .open(OsStr::new(filename))
+        .map_err(|error| match error {
+            FilesHomeError::Io(error) => error,
+            FilesHomeError::InvalidPath
+            | FilesHomeError::Symlink
+            | FilesHomeError::NotRegular
+            | FilesHomeError::HardLinked => io::Error::new(io::ErrorKind::InvalidInput, error),
+            FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
+            error => io::Error::other(error),
+        })
+}
+
 /// Open and verify a pinned artifact through the supplied cache opener.
 ///
 /// The opener receives only the pinned filename and must confine the open to the
-/// trusted cache. Unknown model names return `Ok(None)` without calling it.
+/// trusted cache, for example with [`open_cache_artifact`]. Unknown model names
+/// return `Ok(None)` without calling it.
 /// Open and verification errors propagate. A verified file is returned rewound.
 pub fn resolve_installed_artifact(
     request: ArtifactRequest<'_>,
