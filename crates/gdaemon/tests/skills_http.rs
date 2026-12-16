@@ -211,6 +211,58 @@ async fn skills_http_scan() -> Result<()> {
 }
 
 #[tokio::test]
+async fn skills_http_get() -> Result<()> {
+    assert_eq!(
+        selected_backend(
+            Method::GET,
+            "/api/skills/42000000-0000-4000-8000-000000000001",
+        )
+        .await?,
+        RouteBackend::Native
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skills_http_export() -> Result<()> {
+    assert_eq!(
+        selected_backend(
+            Method::GET,
+            "/api/skills/42000000-0000-4000-8000-000000000001/export",
+        )
+        .await?,
+        RouteBackend::Native
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skills_http_file_list() -> Result<()> {
+    assert_eq!(
+        selected_backend(
+            Method::GET,
+            "/api/skills/42000000-0000-4000-8000-000000000001/files",
+        )
+        .await?,
+        RouteBackend::Native
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skills_http_file_read() -> Result<()> {
+    assert_eq!(
+        selected_backend(
+            Method::GET,
+            "/api/skills/42000000-0000-4000-8000-000000000001/files/references/guide.md",
+        )
+        .await?,
+        RouteBackend::Native
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn skills_http_unselected_rows_remain_proxy_with_native_override() -> Result<()> {
     for (method, uri) in [
         (Method::GET, "/api/skills/"),
@@ -219,22 +271,6 @@ async fn skills_http_unselected_rows_remain_proxy_with_native_override() -> Resu
         (Method::GET, "/api/skills/unknown/deeper"),
         (Method::PUT, "/api/skills/stats"),
         (Method::DELETE, "/api/skills/hubs"),
-        (
-            Method::GET,
-            "/api/skills/42000000-0000-4000-8000-000000000001",
-        ),
-        (
-            Method::GET,
-            "/api/skills/42000000-0000-4000-8000-000000000001/export",
-        ),
-        (
-            Method::GET,
-            "/api/skills/42000000-0000-4000-8000-000000000001/files",
-        ),
-        (
-            Method::GET,
-            "/api/skills/42000000-0000-4000-8000-000000000001/files/guide.md",
-        ),
         (Method::GET, "/api/skills/hubs"),
         (Method::GET, "/api/skills/hubs/search"),
         (Method::POST, "/api/skills/hubs/install"),
