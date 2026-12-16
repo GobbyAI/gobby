@@ -8,6 +8,7 @@ use gobby_agents::workspaces::definition_binding::{WorkspaceRebind, WorkspaceUna
 use gobby_core::postgres_pool::Pool;
 use gobby_templates::{Definition, resolve_definition};
 use serde_json::{Value, json};
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::db::{
@@ -451,10 +452,19 @@ async fn stored_definition_binding(pool: &Pool) -> Result<Option<(Uuid, Option<U
 fn explicit_apply_no_step_definition_records_session_binding() -> Result<()> {
     with_db(async |pool| {
         let definition_id = seed_definition(&pool, AGENT, true, &body()).await?;
-        let workspace_binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+        let workspace_binding =
+            FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER)), Ok(workspace(FOLDER))]);
         let result = apply(&pool, &workspace_binding, input(AGENT)).await?;
         assert_eq!(result.answer["success"], true);
         assert_eq!(result.answer["status"], "applied");
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), definition_id)),
+        );
+        assert_eq!(
+            apply(&pool, &workspace_binding, input(AGENT)).await?.answer,
+            unchanged(),
+        );
         assert_eq!(
             stored_definition_binding(&pool).await?,
             Some((SESSION, Some(PROJECT), definition_id)),
@@ -478,6 +488,105 @@ fn verified_same_pin_apply_records_missing_session_binding() -> Result<()> {
             apply(&pool, &workspace_binding, input(AGENT)).await?.answer,
             unchanged(),
         );
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), definition_id)),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn registry_contention_refuses_activation_without_changing_prior_binding() -> Result<()> {
+    with_db(async |pool| {
+        seed_definition(&pool, AGENT, true, &body()).await?;
+        let prior_id = seed_definition(&pool, "fixture-apply-prior", true, &body()).await?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_agent_definition_bindings
+                     (session_id, session_project_id, definition_id) VALUES ($1, $2, $3)",
+                &[&SESSION, &PROJECT, &prior_id],
+            )
+            .await?;
+        let before = rows_snapshot(&pool).await?;
+        for lock in [
+            "LOCK TABLE public.agent_definitions IN ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.agent_step_workflows IN ROW EXCLUSIVE MODE",
+        ] {
+            let workspace_binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+            let result: Result<_> = pool
+                .transaction(None, async |tx| {
+                    tx.execute(lock, &[]).await?;
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        apply(&pool, &workspace_binding, input(AGENT)),
+                    )
+                    .await?
+                })
+                .await;
+            assert_eq!(
+                result?.answer,
+                refusal("definition_busy", "Agent definitions are busy"),
+                "{lock}",
+            );
+            assert_eq!(
+                stored_definition_binding(&pool).await?,
+                Some((SESSION, Some(PROJECT), prior_id)),
+            );
+            assert_eq!(rows_snapshot(&pool).await?, before);
+            assert!(workspace_binding.take_calls().is_empty());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn fresh_apply_uses_the_locked_session_sequence_for_workspace() -> Result<()> {
+    with_db(async |pool| {
+        let definition_id = seed_definition(&pool, AGENT, true, &body()).await?;
+        let workspace_binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+        let sequence_updated = tokio::sync::Notify::new();
+        let new_sequence = 27_i32;
+        let update = pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE sessions SET seq_num = $2 WHERE id = $1",
+                &[&SESSION, &new_sequence],
+            )
+            .await?;
+            sequence_updated.notify_one();
+            loop {
+                let waiting = tx
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                         )",
+                        &[],
+                    )
+                    .await?;
+                if waiting.get::<_, bool>(0) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let activation = async {
+            sequence_updated.notified().await;
+            apply(&pool, &workspace_binding, input(AGENT)).await
+        };
+        let (update, activation) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(update, activation)
+        })
+        .await?;
+        update?;
+        assert_eq!(activation?.answer["status"], "applied");
+        let calls = workspace_binding.take_calls();
+        let [BindingCall::Rebind(request)] = calls.as_slice() else {
+            bail!("expected one fresh workspace rebind, got {calls:?}");
+        };
+        assert_eq!(request.project_id, PROJECT.to_string());
+        assert_eq!(request.seq_num, new_sequence);
         assert_eq!(
             stored_definition_binding(&pool).await?,
             Some((SESSION, Some(PROJECT), definition_id)),
@@ -555,6 +664,15 @@ fn unchanged_bind_writes_only_on_change() -> Result<()> {
 fn unchanged_bind_refusal_hides_reason_and_writes_nothing() -> Result<()> {
     with_db(async |pool| {
         seed_definition(&pool, AGENT, true, &body()).await?;
+        let prior_id = seed_definition(&pool, "fixture-apply-prior", true, &body()).await?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_agent_definition_bindings
+                     (session_id, session_project_id, definition_id) VALUES ($1, $2, $3)",
+                &[&SESSION, &PROJECT, &prior_id],
+            )
+            .await?;
         let hash = pin(&pool, "codex").await?;
         put_variables(
             &pool,
@@ -569,6 +687,12 @@ fn unchanged_bind_refusal_hides_reason_and_writes_nothing() -> Result<()> {
         let binding = FixtureDefinitionWorkspaceBinding::new([Err(WorkspaceUnavailable {
             reason: "fixture private workspace ownership detail".into(),
         })]);
+        let refused = apply(&pool, &binding, input("fixture-apply-missing")).await?;
+        assert_eq!(refused.answer["error_code"], "unknown_agent_definition");
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), prior_id)),
+        );
         let result = apply(&pool, &binding, input(AGENT)).await?;
         assert_eq!(
             result.answer,
@@ -576,6 +700,11 @@ fn unchanged_bind_refusal_hides_reason_and_writes_nothing() -> Result<()> {
             "unchanged bind refusal uses the public workspace error"
         );
         assert_eq!(rows_snapshot(&pool).await?, before);
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), prior_id)),
+            "workspace failure rolls back the binding update",
+        );
         assert!(matches!(
             &binding.take_calls()[..],
             [BindingCall::BindUnchanged(_)]

@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "name": "voice_backend_down",
+  "family": "voice",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "POST",
+    "path": "/api/voice/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "status": "unavailable",
+      "backend": {
+        "state": "down",
+        "target": "@mask@"
+      }
+    }
+  },
+  "mask": ["/response/body/backend/target"]
+}

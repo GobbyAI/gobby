@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
 use gobby_core::grant::{encode_grant_header, parse_grant_json};
 use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
 use gobby_test_support::database::{create_database, database_exists};
@@ -23,6 +24,10 @@ use gobby_test_support::http_sender::{
 };
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url, operator_home};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    WebSocketStream, tungstenite::Message, tungstenite::client::IntoClientRequest,
+};
 
 use super::common::rust_serve;
 
@@ -619,6 +624,155 @@ fn the_default_serve_opens_admission() {
         wait_for(|| admission_open(&daemon)),
         "the default serve opened its generation's admission"
     );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+async fn terminal_ws_frame(
+    socket: &mut WebSocketStream<TcpStream>,
+    kind: &str,
+    request_id: Option<&str>,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = socket
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("terminal websocket ended before {kind}"))
+                .expect("read from the terminal websocket");
+            match message {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).expect("a JSON frame");
+                    if frame["type"] == kind
+                        && request_id.is_none_or(|id| frame["request_id"] == id)
+                    {
+                        return frame;
+                    }
+                    assert!(
+                        (frame["type"] != "terminal_error" && frame["type"] != "workspace_error")
+                            || request_id.is_none_or(|id| frame["request_id"] != id),
+                        "terminal websocket returned an error before {kind}: {frame}"
+                    );
+                }
+                Message::Close(close) => {
+                    panic!("terminal websocket closed before {kind}: {close:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind} frame arrived on the terminal websocket"))
+}
+
+#[test]
+fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start_daemon().expect("the full daemon starts");
+    assert!(wait_for(|| admission_open(&daemon)), "admission opens");
+    let host_pid = daemon
+        .terminal_host_pid()
+        .expect("the Python worker started its detached host");
+    assert!(pid_alive(host_pid), "the detached terminal host is alive");
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the websocket runtime starts")
+        .block_on(async {
+            let address = daemon.front_door().replace("http://", "");
+            let mut request = format!("ws://{address}/ws")
+                .into_client_request()
+                .expect("a websocket request");
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", daemon.operator_key())
+                    .parse()
+                    .expect("the operator key is a header value"),
+            );
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), async {
+                let stream = TcpStream::connect(&address).await?;
+                tokio_tungstenite::client_async(request, stream).await
+            })
+            .await
+            .expect("the terminal websocket answers")
+            .expect("the websocket upgrades");
+            terminal_ws_frame(&mut socket, "connection_established", None).await;
+
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "workspace_op",
+                        "op": "workspace.create",
+                        "request_id": "workspace",
+                        "name": "terminal-ws-fixture",
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("request the fixture workspace");
+            let workspace = terminal_ws_frame(&mut socket, "workspace_op", Some("workspace")).await;
+            let workspace_id = workspace["result"]["id"]
+                .as_str()
+                .expect("the fixture workspace has an ID");
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "workspace_op",
+                        "op": "tab.create",
+                        "request_id": "tab",
+                        "workspace": workspace_id,
+                        "project_id": PROJECT_ID,
+                        "rows": 24,
+                        "cols": 80,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("request a shell from the detached host");
+            let tab = terminal_ws_frame(&mut socket, "workspace_op", Some("tab")).await;
+            let terminal = tab["result"]["panes"][0]["terminal_id"]
+                .as_str()
+                .expect("the shell has an ID");
+
+            for delivery in ["direct", "proxy"] {
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "type": "terminal_attach",
+                            "request_id": delivery,
+                            "terminal_id": terminal,
+                            "frame_delivery": delivery,
+                            "encoding": "semantic_frame",
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .expect("request the terminal attachment");
+                let attached =
+                    terminal_ws_frame(&mut socket, "terminal_attach_result", Some(delivery)).await;
+                assert_eq!(
+                    attached["success"], true,
+                    "{delivery} attachment: {attached}"
+                );
+                assert_eq!(attached["frame_delivery"], delivery);
+                if delivery == "proxy" {
+                    let frame = terminal_ws_frame(&mut socket, "terminal_frame", None).await;
+                    assert_eq!(frame["terminal_id"], terminal);
+                    assert_eq!(frame["attachment_id"], attached["attachment_id"]);
+                    assert_eq!(frame["encoding"], "bincode-b64");
+                    assert!(
+                        frame["payload"]
+                            .as_str()
+                            .is_some_and(|value| !value.is_empty())
+                    );
+                }
+            }
+            socket.close(None).await.expect("close the websocket");
+        });
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }

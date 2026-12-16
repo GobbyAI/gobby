@@ -2,6 +2,7 @@
   "admin_lease_handoff_backend_down.json": "d684b2e877a933a697b6e83ff0517a982c422161b6a1df4f036e789299660405",
   "admin_restart_backend_down.json": "c895b8b48b7b43b95817f69a9e8cf03e85fa939f33d9a2777abd71a6b68084d7",
   "admin_shutdown_backend_down.json": "e05224a6484ff731a4c8e1275a778da8d10e7c67820bf5067e1a4a2e40f301b5",
+  "ai_embedding_switch_backend_down.json": "3e4b4c0fc20eb278154a8977e523a4d0458f5218a3ed8dba0caf8a619e1830cf",
   "auth_forged_identity.json": "b6e6fa879f9efbee4535ccbf9958eef25177eb9f6af8b92fb5f7ecad5f2192aa",
   "auth_missing_auth.json": "100009b3cd8a63c28911311ab7cb1ebe70390cc6dcde3f572ac64309029794c5",
   "auth_missing_grant.json": "e84c73c65cd657dd486b9a0cb8a0016c21cbdf929df18e7e10f757ead21619c7",
@@ -17,7 +18,7 @@
   "hooks_execute_missing_auth.json": "362179399dbdd2a7ed5cd8d62c07a0405bb1f879ee212ccd7b09708a317958c5",
   "hooks_execute_ok.json": "c9e14c7c575e6d8ae9086e091eeaeae11124b46cc487748a1f65f61e3a36389f",
   "hooks_execute_replay.json": "0e20921a5a076a8954d94d9325fdc6eaeca5ec245e71c4a0765985a8ac74039f",
-  "manifest.json": "23b945de760b3f236e30c959da933bd5a54a0bf1e190b9e4e9c273ee59ecbfb3",
+  "manifest.json": "8f861423293bbeecf752d17ee3d94c0bacc7edd19283dcfa0de7effd20f5c104",
   "mask_vector.json": "c7e89b8a8b83a1f3fe2fd37a3833317bd873bcaa69e14e1f31d2d8bce955afc1",
   "rules_list_missing_auth.json": "5da6eb995812597416c190a0624ff552062e49f8f5f6bb40ff07b6610f2c3c13",
   "runtime_handshake.json": "402d35d3087646964cc2824eef39c115191112a1f851c4fc41f343ebeea287ac",
@@ -29,5 +30,6 @@
   "tasks_list.json": "3f9e21467f13355fcf4ee9b58b4d09294614853d0120b2a9339864ffd24285e9",
   "templates_definitions_missing_auth.json": "4dfd874d4d562660625d7fe70e3c45d0ed7e2ffec67368be42dd461b255ab0f3",
   "terminal_backend_down.json": "8a1ec0d0326686bedc74560ff6cb6d7e133b8d4ca79ca68d736ff36dc083aed3",
+  "voice_backend_down.json": "061db1c0fc6d0183112d3619b3d02bce827d68b97262411dcb2ae86dbea26063",
   "webhooks_list_missing_auth.json": "b27bf12986e5910c9a79bbf360f3e32de783083549d1158c1e66f90ed0b97306"
 }

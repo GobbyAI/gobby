@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::activation::{
-    ActivationCommit, ActivationError, ActivationOutcome, WorkspaceChange, commit_activation,
+    ActivationCommit, ActivationError, ActivationOutcome, ExplicitBindingScope, WorkspaceChange,
+    commit_activation_with_binding, upsert_session_definition_binding, verify_explicit_binding,
 };
 use crate::activation_reads::{ActivationReadError, read_activation_rows};
 use crate::definition_changes::{
@@ -125,6 +126,7 @@ impl From<TransactionError> for ApplyDefinitionError {
 enum PreparedActivation {
     Answer(ApplyDefinitionAnswer),
     Unchanged {
+        project_id: Option<Uuid>,
         definition: AgentDefinitionPin,
         persistent: bool,
     },
@@ -160,22 +162,35 @@ pub async fn apply_agent_definition<B: DefinitionWorkspaceBinding>(
     {
         PreparedActivation::Answer(answer) => Ok(answer),
         PreparedActivation::Unchanged {
+            project_id,
             definition,
             persistent,
         } => {
-            let answer =
-                match bind_unchanged(pool, binding, input.session_id, definition, persistent).await
-                {
-                    Ok(()) => activation_receipt("unchanged", Some(input.agent), input.agent),
-                    Err(ApplyDefinitionError::Commit(ActivationError::Workspace(_))) => {
-                        workspace_unavailable_receipt()
-                    }
-                    Err(error) => return Err(error),
-                };
+            let scope = ExplicitBindingScope {
+                project_id,
+                cli_source: input.cli_source,
+            };
+            let answer = match bind_unchanged(
+                pool,
+                binding,
+                input.session_id,
+                definition,
+                persistent,
+                scope,
+            )
+            .await
+            {
+                Ok(true) => activation_receipt("unchanged", Some(input.agent), input.agent),
+                Ok(false) => activation_receipt("superseded", None, input.agent),
+                Err(ApplyDefinitionError::Commit(ActivationError::Workspace(_))) => {
+                    workspace_unavailable_receipt()
+                }
+                Err(error) => return Err(error),
+            };
             Ok(ApplyDefinitionAnswer::new(answer))
         }
         PreparedActivation::Apply(plan) => {
-            apply_prepared(pool, binding, input.session_id, input.agent, policy, &plan).await
+            apply_prepared(pool, binding, input, policy, &plan).await
         }
     }
 }
@@ -275,6 +290,7 @@ async fn prepare_activation(
     match activation_decision(&stored, agent, &hash, policy) {
         ActivationDecision::Unchanged => {
             return Ok(PreparedActivation::Unchanged {
+                project_id,
                 definition: read_pin(tx, definition.identity, hash).await?,
                 persistent,
             });
@@ -427,15 +443,27 @@ async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
     session_id: Uuid,
     definition: AgentDefinitionPin,
     persistent: bool,
-) -> Result<(), ApplyDefinitionError> {
+    scope: ExplicitBindingScope<'_>,
+) -> Result<bool, ApplyDefinitionError> {
     pool.transaction(Some(&StepInstanceMutation::new(session_id)), async |tx| {
         let agent = definition.identity.name.clone();
         let stored = full_layered_variables(tx, session_id)
             .await
             .map_err(ApplyDefinitionError::Variables)?;
-        if stored.get("_agent_type").and_then(Value::as_str) != Some(agent.as_str()) {
-            return Ok(());
+        if stored.get("_agent_type").and_then(Value::as_str) != Some(agent.as_str())
+            || stored.get("_agent_definition_hash").and_then(Value::as_str)
+                != Some(definition.definition_hash.as_str())
+            || stored.get("is_spawned_agent") == Some(&Value::Bool(true))
+        {
+            return Ok(false);
         }
+        let Some(definition_id) = verify_explicit_binding(tx, session_id, scope, &definition)
+            .await
+            .map_err(ApplyDefinitionError::Commit)?
+        else {
+            return Ok(false);
+        };
+        upsert_session_definition_binding(tx, session_id, scope.project_id, definition_id).await?;
         let Some(location) = tx
             .query_opt(
                 "SELECT project_id, seq_num FROM sessions WHERE id = $1 AND seq_num IS NOT NULL",
@@ -443,7 +471,7 @@ async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
             )
             .await?
         else {
-            return Ok(());
+            return Ok(true);
         };
         let project_id: Uuid = location.get("project_id");
         let persistent = persistent && agent != "default";
@@ -489,7 +517,8 @@ async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
             ((), changed)
         })
         .await
-        .map_err(ApplyDefinitionError::Variables)
+        .map_err(ApplyDefinitionError::Variables)?;
+        Ok(true)
     })
     .await
 }
@@ -497,12 +526,13 @@ async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
 async fn apply_prepared<B: DefinitionWorkspaceBinding>(
     pool: &Pool,
     binding: &B,
-    session_id: Uuid,
-    agent: &str,
+    input: ApplyDefinitionInput<'_>,
     policy: ActivationPolicy<'_>,
     plan: &ActivationPlan,
 ) -> Result<ApplyDefinitionAnswer, ApplyDefinitionError> {
-    let outcome = commit_activation(
+    let session_id = input.session_id;
+    let agent = input.agent;
+    let outcome = commit_activation_with_binding(
         pool,
         ActivationCommit {
             session_id,
@@ -518,6 +548,10 @@ async fn apply_prepared<B: DefinitionWorkspaceBinding>(
             }),
             reset_pane_label: true,
         },
+        Some(ExplicitBindingScope {
+            project_id: plan.project_id,
+            cli_source: input.cli_source,
+        }),
     )
     .await;
     let (variables, cleared_panes) = match outcome {
