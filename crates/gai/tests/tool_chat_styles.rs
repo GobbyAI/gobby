@@ -170,3 +170,182 @@ async fn loopback_mcp_server_matches_python() {
         .unwrap();
     assert!(TcpStream::connect_timeout(&address, IO_TIMEOUT).is_err());
 }
+
+mod claude {
+    use std::future::{Future, poll_fn};
+    use std::sync::{Mutex, mpsc};
+    use std::task::Poll;
+
+    use gobby_ai::llm::tool_chat::claude::{
+        ClaudeToolChatAnswer, ClaudeToolChatCompletion, ClaudeToolChatRequest,
+        ClaudeToolChatSession, ClaudeToolInvocation, run_claude_tool_chat,
+    };
+    use gobby_core::ai::generation::StopReason;
+    use gobby_core::ai_types::TokenUsage;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn request(max_tool_calls: usize) -> ClaudeToolChatRequest {
+        ClaudeToolChatRequest {
+            prompt: "Read the synthetic catalog entry".into(),
+            system_prompt: Some("Use the supplied catalog".into()),
+            model: Some("requested-model".into()),
+            reasoning_effort: Some("auto".into()),
+            limits: ToolLoopLimits {
+                max_turns: Some(2),
+                max_tool_calls,
+                ..ToolLoopLimits::default()
+            },
+        }
+    }
+
+    async fn exchange_call(session: &ClaudeToolChatSession, id: u32) -> Value {
+        let (status, response) = post(
+            session.address,
+            Some(session.authorization_header()),
+            serde_json::to_vec(&lookup(id)).unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    fn expected_trace() -> Vec<ClaudeToolInvocation> {
+        vec![ClaudeToolInvocation {
+            tool_name: "lookup".into(),
+            arguments: json!({"entry": "fixture"}),
+            result_size_bytes: "catalog entry: fixture".len(),
+            ok: true,
+        }]
+    }
+
+    #[tokio::test]
+    async fn claude_style_matches_python() {
+        let executor = Arc::new(Catalog::default());
+        let result = run_claude_tool_chat(executor.clone(), request(1), |session| async move {
+            assert_eq!(session.server_name, "repo");
+            assert_eq!(session.allowed_tools, ["mcp__repo__lookup"]);
+            assert_eq!(session.address.ip(), Ipv4Addr::LOCALHOST);
+            assert_eq!(session.request.prompt, "Read the synthetic catalog entry");
+            assert_eq!(
+                session.request.system_prompt.as_deref(),
+                Some("Use the supplied catalog")
+            );
+            assert_eq!(session.request.reasoning_effort, None);
+            assert_eq!(session.request.limits.max_turns, Some(2));
+            let called = exchange_call(&session, 1).await;
+            assert_eq!(
+                called["result"]["content"][0]["text"],
+                "catalog entry: fixture"
+            );
+            Ok(ClaudeToolChatCompletion::Answer(ClaudeToolChatAnswer {
+                text: "Fixture answer".into(),
+                tool_use_count: 1,
+                turns: Some(2),
+                tools: [("mcp__repo__lookup".into(), 1)].into(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                    total_tokens: Some(5),
+                }),
+                applied_reasoning_effort: Some("low".into()),
+                ..ClaudeToolChatAnswer::default()
+            }))
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "Claude-style exchange failed: {:?}",
+            result.as_ref().err()
+        );
+        let result = result.unwrap();
+        assert_eq!(result.answer.text, "Fixture answer");
+        assert_eq!(result.answer.model.as_deref(), Some("requested-model"));
+        assert_eq!(result.answer.turns, Some(2));
+        assert_eq!(result.answer.tool_use_count, 1);
+        assert_eq!(result.answer.tools["mcp__repo__lookup"], 1);
+        assert_eq!(result.answer.usage.unwrap().total_tokens, Some(5));
+        assert_eq!(
+            result.answer.applied_reasoning_effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(result.stop_reason, StopReason::MaxToolCalls);
+        assert!(result.budget_exhausted);
+        assert!(result.trace_available);
+        assert_eq!(result.trace, expected_trace());
+        assert_eq!(result.calls_used, 1);
+        assert_eq!(executor.0.load(Ordering::Relaxed), 1);
+    }
+
+    struct BoundedCatalog {
+        catalog: Catalog,
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl ToolExecutor for BoundedCatalog {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            self.catalog.schemas()
+        }
+
+        fn execute(&self, call: &ToolCall) -> Result<String, ToolError> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(IO_TIMEOUT)
+                .map_err(|_| ToolError::new("synthetic executor deadline elapsed"))?;
+            self.catalog.execute(call)
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_style_drains_bounded_executor_on_turn_limit() {
+        let (started, in_flight) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        let (reported, mut report) = oneshot::channel();
+        let executor = Arc::new(BoundedCatalog {
+            catalog: Catalog::default(),
+            started: Mutex::new(Some(started)),
+            release: Mutex::new(released),
+        });
+        let run = run_claude_tool_chat(executor, request(2), |session| async move {
+            let tool = tokio::spawn(async move { exchange_call(&session, 2).await });
+            in_flight.await.unwrap();
+            reported.send(tool).unwrap();
+            Ok(ClaudeToolChatCompletion::MaxTurns)
+        });
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result,
+            Ok(tool) = &mut report => {
+                let is_pending = poll_fn(|context| Poll::Ready(run.as_mut().poll(context).is_pending())).await;
+                assert!(is_pending, "the session must drain its in-flight executor");
+                release.send(()).unwrap();
+                let result = tokio::time::timeout(IO_TIMEOUT, &mut run).await.unwrap();
+                assert_eq!(tool.await.unwrap()["result"]["isError"], false);
+                result
+            }
+        };
+        assert!(
+            result.is_ok(),
+            "bounded Claude-style exchange failed: {:?}",
+            result.as_ref().err()
+        );
+        let result = result.unwrap();
+        assert_eq!(result.stop_reason, StopReason::MaxTurns);
+        assert_eq!(result.answer.text, "");
+        assert_eq!(result.answer.turns, Some(2));
+        assert_eq!(result.answer.tool_use_count, 1);
+        assert_eq!(result.calls_used, 1);
+        assert!(result.budget_exhausted);
+        assert_eq!(result.trace, expected_trace());
+    }
+}
