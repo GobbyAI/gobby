@@ -73,6 +73,8 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
+#[path = "ag4_checkouts_attribution.rs"]
+mod ag4_checkouts_attribution;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -149,6 +151,9 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_deferred_activation.rs"]
+mod hook_deferred_activation;
+
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
@@ -178,6 +183,9 @@ mod hooks_replay;
 
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
+
+#[path = "hook_webhook_adapter.rs"]
+mod hook_webhook_adapter;
 
 #[path = "http_contracts.rs"]
 mod http_contracts;

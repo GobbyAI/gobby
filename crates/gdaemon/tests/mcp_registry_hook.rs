@@ -236,6 +236,10 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "get_attachment".to_owned(),
         ],
     ));
+    expected.push((
+        "gobby-communications".to_owned(),
+        vec!["get_messages".to_owned()],
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");

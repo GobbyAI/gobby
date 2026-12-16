@@ -1,0 +1,224 @@
+//! Typed Git facts about a local checkout, read without Git ever loading the checkout's own
+//! configuration.
+//!
+//! [`Checkout::open`] holds the checkout root, verifies its `.git` marker and metadata identity,
+//! and copies `HEAD`, the refs and the index through descriptor-relative no-follow opens into a
+//! private snapshot directory whose `config` the daemon writes itself. Every Git command runs
+//! against that snapshot with a cleared environment, so the checkout's config, includes, hooks,
+//! filters and helpers are never consumed. Objects are read through the snapshot's own object
+//! directory, which links only the verified store's packs and loose fan-out and holds no
+//! alternates, and the seam returns counts, booleans and names only, never object content.
+
+mod snapshot;
+
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+use crate::files_home::Identity;
+use crate::git_child::run_git_in_held_directory;
+
+/// The status family's deadline, as Python's worktree status gives each command.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+/// The ref and ancestry family's deadline, as Python's merge-state reads give each command.
+const REF_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The read cannot answer: the checkout failed verification, holds metadata the snapshot does
+/// not carry, or Git failed or ran out of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unavailable;
+
+/// Commits on each side of `reference...HEAD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AheadBehind {
+    pub ahead: u64,
+    pub behind: u64,
+}
+
+/// A verified snapshot of one checkout's Git metadata.
+#[derive(Debug)]
+pub struct Checkout {
+    root_path: PathBuf,
+    root: File,
+    marker: Identity,
+    objects: PathBuf,
+    objects_identity: Identity,
+    snapshot: tempfile::TempDir,
+    current_branch: String,
+    holds_gitlink: bool,
+}
+
+impl Checkout {
+    /// Opens the checkout at `root` and takes its snapshot.
+    pub async fn open(root: &Path) -> Result<Self, Unavailable> {
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || snapshot::take(root))
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)
+    }
+
+    /// The branch `HEAD` names, or the empty string when `HEAD` is detached, as
+    /// `git branch --show-current` prints it.
+    pub fn current_branch(&self) -> &str {
+        &self.current_branch
+    }
+
+    /// Whether a tracked file differs from the index in the worktree: the second column of
+    /// `git status --porcelain`. Unavailable when the index holds a gitlink, whose submodule
+    /// the read does not enter.
+    pub async fn has_uncommitted(&self) -> Result<bool, Unavailable> {
+        if self.holds_gitlink {
+            return Err(Unavailable);
+        }
+        let output = self
+            .run(
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=no",
+                    "--no-renames",
+                    "--ignore-submodules=all",
+                ],
+                STATUS_TIMEOUT,
+            )
+            .await?;
+        let stdout = success(output)?;
+        Ok(stdout
+            .split(|&byte| byte == 0)
+            .filter(|record| !record.is_empty())
+            .any(|record| {
+                record
+                    .get(1)
+                    .is_some_and(|&column| column != b' ' && column != b'?')
+            }))
+    }
+
+    /// `git rev-list --count --left-right reference...HEAD`.
+    pub async fn ahead_behind(&self, reference: &str) -> Result<AheadBehind, Unavailable> {
+        let range = format!("{reference}...HEAD");
+        let output = self
+            .run(
+                &[
+                    "rev-list",
+                    "--count",
+                    "--left-right",
+                    "--end-of-options",
+                    &range,
+                ],
+                STATUS_TIMEOUT,
+            )
+            .await?;
+        let stdout = String::from_utf8(success(output)?).map_err(|_| Unavailable)?;
+        let (behind, ahead) = stdout.trim().split_once('\t').ok_or(Unavailable)?;
+        Ok(AheadBehind {
+            ahead: ahead.parse().map_err(|_| Unavailable)?,
+            behind: behind.parse().map_err(|_| Unavailable)?,
+        })
+    }
+
+    /// `git merge-base --is-ancestor ancestor descendant`.
+    pub async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Unavailable> {
+        let output = self
+            .run(
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    "--end-of-options",
+                    ancestor,
+                    descendant,
+                ],
+                REF_TIMEOUT,
+            )
+            .await?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(Unavailable),
+        }
+    }
+
+    /// `git for-each-ref --format=%(refname:short)`, one name per ref.
+    pub async fn short_ref_names(&self) -> Result<Vec<String>, Unavailable> {
+        let output = self
+            .run(&["for-each-ref", "--format=%(refname:short)"], REF_TIMEOUT)
+            .await?;
+        let stdout = String::from_utf8(success(output)?).map_err(|_| Unavailable)?;
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Runs `git args` against the snapshot in the held root, then confirms the checkout still
+    /// is the one the snapshot was taken from.
+    async fn run(&self, args: &[&str], timeout: Duration) -> Result<Output, Unavailable> {
+        self.confirm()?;
+        let root = OwnedFd::from(self.root.try_clone().map_err(|_| Unavailable)?);
+        let output = run_git_in_held_directory(&root, self.command(args), timeout)
+            .await
+            .map_err(|_| Unavailable)?;
+        self.confirm()?;
+        Ok(output)
+    }
+
+    /// Git with nothing inherited: no environment, no system or global config, and the
+    /// snapshot as its repository, so the checkout's own config is never read.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_DIR", self.snapshot.path())
+            .env("GIT_WORK_TREE", ".")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "--no-optional-locks",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.useReplaceRefs=false",
+            ])
+            .args(args);
+        command
+    }
+
+    /// The root still names the held directory, its `.git` marker is the one verified at open,
+    /// and the object directory path still names the verified object directory.
+    fn confirm(&self) -> Result<(), Unavailable> {
+        let same = crate::held_directory::still_names(&self.root_path, &self.root)
+            && snapshot::marker_identity(&self.root).ok() == Some(self.marker)
+            && snapshot::path_identity(&self.objects).ok() == Some(self.objects_identity);
+        same.then_some(()).ok_or(Unavailable)
+    }
+}
+
+fn success(output: Output) -> Result<Vec<u8>, Unavailable> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(Unavailable)
+    }
+}
+
+#[cfg(test)]
+#[path = "git_checkout/tests.rs"]
+mod tests;

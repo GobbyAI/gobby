@@ -187,12 +187,12 @@ pub(crate) fn validate_task_type(task_type: &str) -> Result<String, WriteError> 
 }
 
 /// `validate_category` (src/gobby/storage/tasks/_models.py:90-110).
-fn validate_category(category: &str) -> Result<String, WriteError> {
+pub(crate) fn validate_category(category: &str) -> Result<String, WriteError> {
     one_of(category, "category", &CATEGORIES)
 }
 
 /// `validate_implementation_domain` (src/gobby/storage/tasks/_models.py:113-123).
-fn validate_domain(domain: &str) -> Result<String, WriteError> {
+pub(crate) fn validate_domain(domain: &str) -> Result<String, WriteError> {
     one_of(domain, "implementation_domain", &DOMAINS)
 }
 

@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.160"
+version = "0.1.161"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.137"
+version = "1.9.138"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2814,6 +2814,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-test-support",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2900,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.189"
+version = "0.4.190"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2975,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.100"
+version = "0.9.101"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3019,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.64"
+version = "0.1.65"
 dependencies = [
  "anyhow",
  "clap",
@@ -3087,6 +3088,20 @@ dependencies = [
  "gobby-workflows",
  "postgres",
  "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-plans"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",
@@ -3310,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "base64 0.22.1",
  "bincode",

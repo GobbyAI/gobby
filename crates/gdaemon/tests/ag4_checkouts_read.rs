@@ -322,7 +322,12 @@ recorded_read!(
     "http-get-api-source-control-worktrees-stats"
 );
 recorded_read!(http_clone_list, "http-get-api-source-control-clones");
+recorded_read!(mcp_worktree_get, "mcp-gobby-worktrees-get-worktree");
 recorded_read!(mcp_worktree_list, "mcp-gobby-worktrees-list-worktrees");
+recorded_read!(
+    mcp_worktree_by_task,
+    "mcp-gobby-worktrees-get-worktree-by-task"
+);
 recorded_read!(mcp_worktree_stats, "mcp-gobby-worktrees-get-worktree-stats");
 recorded_read!(
     mcp_worktree_detect_stale,
