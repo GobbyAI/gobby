@@ -24,9 +24,9 @@
 //! exposed. Recipient status is not checked (Python parity), so a recipient that expires
 //! concurrently can still receive the claim.
 //!
-//! Activation prerequisite: the run teardown's claim check reads claims and later ends runs
-//! (`team_teardown.py:174-194`), a check-to-effect race this module does not close. The
-//! route stays dormant until the live teardown/claim policy resolves the overlap.
+//! Activation prerequisite: the Python team teardown read claims and later ended runs, a
+//! check-to-effect race this module does not close. That teardown is removed (#26032); the
+//! route stays dormant until its activation is reviewed against the remaining claim policy.
 
 mod edit_adoption;
 

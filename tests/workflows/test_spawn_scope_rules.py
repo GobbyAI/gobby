@@ -23,7 +23,7 @@ from gobby.workflows.engine.core import RuleEngine
 from gobby.workflows.state_manager import SessionVariableManager
 from tests.fixtures.agent_definitions import seed_seat
 from tests.fixtures.landing_case import make_landing_case
-from tests.fixtures.team_case import make_team_world, running_seat
+from tests.fixtures.seat_case import make_seat_case, running_seat
 
 pytestmark = pytest.mark.unit
 
@@ -745,91 +745,48 @@ def test_spawn_any_wildcard_stands_alone() -> None:
         )
 
 
-TEAM_SEAT_TYPES = (
-    "fixture-definition-c02389e4",
-    "fixture-worker",
-    "fixture-definition-e08ba693",
-    "custom-maker",
-)
+SEAT_TYPES = ("fixture-worker", "custom-maker")
 
 
 @dataclass
-class _Teams:
-    """A Dev Manager with a seat of each type in its admitted team, and another team's fixture-worker."""
+class _Seats:
+    """A manager seat and a running seat of each type under the same parent."""
 
     db: HubDatabase
     manager: Session
     seats: dict[str, Session]
-    outsider: Session
-
-    def target(self, name: str) -> Session:
-        return self.outsider if name == "outsider" else self.seats[name]
 
 
 @pytest.fixture
-async def teams(
+def seats(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> _Teams:
-    world = make_team_world(
+) -> _Seats:
+    case = make_seat_case(
         make_landing_case(temp_db, sample_project, tmp_path), tmp_path, monkeypatch
     )
-    runbooks = []
-    for title in ("Resume a seat of this team", "Another team's task"):
-        task = world.case.task(title)
-        runbook = world.child(task)
-        await world.admit(runbook, task)
-        runbooks.append(runbook)
-    own, other = runbooks
-    built = _Teams(
+    parent = case.session("parent")
+    return _Seats(
         db=temp_db,
-        manager=running_seat(world, own, "fixture-definition-f0ad0fd9"),
-        seats={
-            name: running_seat(world, own, name)
-            for name in (*TEAM_SEAT_TYPES, "fixture-coordinator")
-        },
-        outsider=running_seat(world, other, "fixture-worker"),
+        manager=running_seat(case, parent, "fixture-definition-f0ad0fd9"),
+        seats={name: running_seat(case, parent, name) for name in SEAT_TYPES},
     )
-    # A runbook completes once its seats launch; the team outlives the execution.
-    for runbook in runbooks:
-        world.finish(runbook)
-    return built
 
 
 @pytest.mark.asyncio
-async def test_seat_team_reads_uncommitted_lineage_on_the_active_transaction(teams: _Teams) -> None:
-    from gobby.agents.team_lifecycle import seat_team
-
-    original = seat_team(teams.db, teams.manager.id)
-    other = seat_team(teams.db, teams.outsider.id)
-    assert original is not None and other is not None and original.team_id != other.team_id
-    with pytest.raises(RuntimeError, match="roll back lineage"):
-        with teams.db.transaction() as conn:
-            conn.execute(
-                "UPDATE sessions SET agent_run_id = %s, parent_session_id = %s WHERE id = %s",
-                (teams.outsider.agent_run_id, teams.outsider.parent_session_id, teams.manager.id),
-            )
-            visible = seat_team(teams.db, teams.manager.id)
-            assert visible is not None and visible.team_id == other.team_id
-            raise RuntimeError("roll back lineage")
-    restored = seat_team(teams.db, teams.manager.id)
-    assert restored is not None and restored.team_id == original.team_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("seat_type", ["fixture-worker", "custom-maker"])
+@pytest.mark.parametrize("seat_type", SEAT_TYPES)
 async def test_resume_needs_a_spawnable_agents_grant(
-    teams: _Teams, session_manager: SessionManager, seat_type: str
+    seats: _Seats, session_manager: SessionManager, seat_type: str
 ) -> None:
-    _only_rules_enabled(teams.db, LIMIT_SPAWNABLE_AGENTS)
-    _define_agent(teams.db, "fixture-definition-f0ad0fd9", None, variables={"team_manager": True})
-    response = await RuleEngine(teams.db, session_manager=session_manager).evaluate(
+    _only_rules_enabled(seats.db, LIMIT_SPAWNABLE_AGENTS)
+    _define_agent(seats.db, "fixture-definition-f0ad0fd9", None, variables={"team_manager": True})
+    response = await RuleEngine(seats.db, session_manager=session_manager).evaluate(
         _spawn_event(
-            teams.manager.id, "spawn_agent", seat_type, resume_session_id=teams.seats[seat_type].id
+            seats.manager.id, "spawn_agent", seat_type, resume_session_id=seats.seats[seat_type].id
         ),
-        session_id=teams.manager.id,
+        session_id=seats.manager.id,
         variables={},
     )
     assert response.decision == "block"

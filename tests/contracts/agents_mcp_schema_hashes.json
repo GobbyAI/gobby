@@ -12,10 +12,6 @@
     "sha256": "920006258d14ef80c7071d59161af0eabd44eeeaad1cca6e288924a8d8b6ea97"
   },
   {
-    "tool": "gobby-agents:check_runbook_seats",
-    "sha256": "0fce0e89a852d83f77ee187b7930872da83443939bfdc3b50f19fc7f5b5cb953"
-  },
-  {
     "tool": "gobby-agents:evaluate_spawn",
     "sha256": "47f17c529739b637e2e27150f014ce12f8076b8e610cf60aaa9ce413d23e97a5"
   },

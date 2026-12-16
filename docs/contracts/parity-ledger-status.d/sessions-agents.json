@@ -424,8 +424,8 @@
     "note": "Python `src/gobby/mcp_proxy/tools/agents_lifecycle_tools.py::cancel_stale_helpers`; Rust blocker: implement native agent termination/completion cleanup and final-handoff MCP handlers. Owner: #21564 Attention, agents, dispatch, and worktrees. Registry flip: #21570 MCP registries."
   },
   "MCP gobby-agents:check_runbook_seats": {
-    "status": "proxied",
-    "note": "Python `src/gobby/mcp_proxy/tools/runbook_seat_tools.py::check_runbook_seats_tool`; Rust blocker: implement native live runbook seat/catalogue guard MCP handler. Owner: #21564 Attention, agents, dispatch, and worktrees. Registry flip: #21570 MCP registries."
+    "status": "dropped by decision #26032",
+    "note": "Removed with the runbook seat guard and team teardown by ruling 47 (#26032); the tool no longer registers."
   },
   "MCP gobby-agents:checkpoint_agent_worktree": {
     "status": "proxied",

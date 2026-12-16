@@ -1,4 +1,4 @@
-version: "5.2.1"
+version: "5.2.2"
 
 # This project's operating structure for seats: domain roots, worktrees, launch
 # defaults, tab layout, load and quiet hours. Bundled definitions carry roles
@@ -74,7 +74,6 @@ rules:
               "src/gobby/communications/adapters/telegram_inbound.py",
               "crates/gcore/assets/schema/migrations/487_comms_message_destination_key.sql",
               "src/gobby/workflows/condition_helpers_paths.py",
-              "src/gobby/agents/team_lifecycle.py",
               "src/gobby/install/shared/workflows/agents/dev-team-lead.yaml",
               "src/gobby/install/shared/workflows/rules/roles/seat-write-scope.yaml",
               "src/gobby/install/shared/workflows/rules/roles/seat-spawn-policy.yaml",
@@ -85,7 +84,6 @@ rules:
               "src/gobby/install/shared/workflows/rules/tool-hygiene/spawn-capability-authority.yaml",
               "crates/gdaemon/src/nodes/agents/removal_lock.rs",
               "src/gobby/worktrees/removal_lock.py",
-              "src/gobby/agents/team_tree_provisioning.py",
               "src/gobby/agents/isolation_repair.py",
               "src/gobby/utils/project_context.py",
               "crates/gcode/src/commands/pin.rs",
@@ -205,7 +203,6 @@ rules:
               "src/gobby/storage/project_checkouts.py",
               "src/gobby/runner_init/storage.py",
               "src/gobby/sessions/transcript_paths.py",
-              "src/gobby/agents/team_teardown.py",
               "src/gobby/agents/sandbox_policy.py",
               "src/gobby/agents/srt_runtime.py",
               "crates/gdaemon/src/nodes/agents/state.rs",

@@ -54,7 +54,6 @@ READS = (
     (SERVER, "get_inter_session_messages"),
 )
 WAIT = (SERVER, "wait_for_coordination")
-SEATS = (SERVER, "check_runbook_seats")
 MESSAGES_TABLE = "inter_session_messages"
 ATTACHMENTS_TABLE = "inter_session_attachments"
 WAITS_TABLE = "coordination_waits"
@@ -103,7 +102,6 @@ REFUSALS: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
         "owner_self": (TEXT, "The coordination owner must be another session"),
         "owner_missing": (TEXT, "Coordination owner session does not exist"),
     },
-    SEATS: {"runbook_seat_refused": (CODE, "runbook_seat_refused")},
 }
 TARGET_KINDS = ("session", "agent", "parent", "project", "global")
 FANOUT_KINDS = ("project", "global")

@@ -108,21 +108,6 @@ def _repair_state(db: HubDatabase, tree: Worktree) -> str:
     return "unknown" if row is None else f"#{row['seq_num']} {row['state']}"
 
 
-def _landing_target(db: HubDatabase, task_id: str, integration_branch: str) -> str | None:
-    """Project the admitted landing destination, independently of the tree's creation base."""
-    from gobby.agents.team_admission_records import team_binding
-    from gobby.agents.team_lifecycle import task_team
-    from gobby.storage.team_records import EPIC_MODE
-
-    team = task_team(db, task_id)
-    if team and team.parent_team_id:
-        parent = team_binding(db, team.parent_team_id)
-        return None if parent is None else parent.branch
-    if team and team.mode == EPIC_MODE and team.task_id != task_id:
-        return team.branch
-    return integration_branch
-
-
 def enrich_rows(
     db: HubDatabase,
     project_id: str,
@@ -177,7 +162,7 @@ def enrich_rows(
                 claimed_at=None if holder is None else holder.claimed_at,
                 stage=None if attestation is None else f"{attestation[0]}/{attestation[1]}",
                 open_leaf_count=open_leaves(task_id) if is_epic else None,
-                landing_target=_landing_target(db, task_id, integration_branch),
+                landing_target=integration_branch,
                 integration_leaf=_repair_state(db, tree) if is_epic else None,
             )
         )

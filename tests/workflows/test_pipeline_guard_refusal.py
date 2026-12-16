@@ -1,28 +1,49 @@
 """Designed guard refusals remain distinct from execution failures through logging."""
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gobby.agents.runbook_seats import RunbookSeatRefusal
 from gobby.config.logging import LoggingSettings
 from gobby.mcp_proxy.services.argument_validation import check_arguments
-from gobby.mcp_proxy.tools.agents_context import AgentsRegistryContext
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
-from gobby.mcp_proxy.tools.runbook_seat_tools import register_runbook_seat_tools
 from gobby.mcp_proxy.tools.workflows._pipeline_execution import _execute_pipeline_background
 from gobby.telemetry.logging import _create_formatted_handlers, _handler_config
 from gobby.workflows.definitions import MCPStepConfig, PipelineDefinition, PipelineStep
 from gobby.workflows.pipeline_executor import PipelineExecutor
-from gobby.workflows.pipeline_state import ExecutionStatus, PipelineStepError, StepStatus
+from gobby.workflows.pipeline_state import (
+    ExecutionStatus,
+    PipelineStepError,
+    PipelineStepRefusal,
+    StepStatus,
+)
 from tests._timing import drain_asyncio_tasks
 
 pytestmark = pytest.mark.unit
 
-REFUSAL = "workspace must resolve to exactly one candidate; candidates: runbooks, runbooks-2"
+REFUSAL = "workspace must resolve to exactly one candidate; candidates: alpha, alpha-2"
+GUARD_SERVER = "fixture-guards"
+GUARD_TOOL = "check_fixture_guard"
+
+
+def guard_registry() -> InternalToolRegistry:
+    """Register a synthetic guard tool whose schema requires a string workspace."""
+    registry = InternalToolRegistry(GUARD_SERVER)
+    registry.register(
+        name=GUARD_TOOL,
+        description="Synthetic guard for pipeline logging tests.",
+        input_schema={
+            "type": "object",
+            "properties": {"workspace": {"type": "string"}},
+            "required": ["workspace"],
+        },
+        func=lambda workspace: {"success": True, "workspace": workspace},
+    )
+    return registry
 
 
 class GuardProxy:
@@ -32,7 +53,7 @@ class GuardProxy:
         self.registry = registry
 
     async def get_tool_schema(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return self.registry.get_schema("check_runbook_seats") or {}
+        return self.registry.get_schema(GUARD_TOOL) or {}
 
     async def call_tool(
         self, server: str, tool: str, arguments: dict[str, Any], **kwargs: Any
@@ -56,13 +77,7 @@ async def test_guard_logging_preserves_refusal_and_real_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    registry = InternalToolRegistry("gobby-agents")
-    ctx = MagicMock(spec=AgentsRegistryContext)
-    ctx.db = MagicMock()
-    ctx.get_current_session_id.return_value = "caller"
-    ctx.resolve_session_id.return_value = "caller"
-    register_runbook_seat_tools(registry, ctx)
-    proxy = GuardProxy(registry)
+    proxy = GuardProxy(guard_registry())
     guard = PipelineDefinition(
         name="guard-pipeline",
         inputs={"workspace": {"type": "string", "default": "3"}},
@@ -70,13 +85,9 @@ async def test_guard_logging_preserves_refusal_and_real_failure(
             PipelineStep(
                 id="guard",
                 mcp=MCPStepConfig(
-                    server="gobby-agents",
-                    tool="check_runbook_seats",
-                    arguments={
-                        "requested": "fixture-worker",
-                        "catalogue": [],
-                        "workspace": "${{ inputs.workspace }}",
-                    },
+                    server=GUARD_SERVER,
+                    tool=GUARD_TOOL,
+                    arguments={"workspace": "${{ inputs.workspace }}"},
                 ),
             )
         ],
@@ -122,14 +133,18 @@ async def test_guard_logging_preserves_refusal_and_real_failure(
     log = logging.getLogger("gobby")
     for handler in handlers:
         log.addHandler(handler)
+    # A refused run raises the designed refusal from its MCP step; a real failure
+    # comes from the synthetic tool rejecting an integer workspace.
+    step_patch: AbstractContextManager[object] = (
+        patch(
+            "gobby.workflows.pipeline_executor.execute_mcp_step",
+            side_effect=PipelineStepRefusal(reason),
+        )
+        if refused
+        else nullcontext()
+    )
     try:
-        with (
-            caplog.at_level(logging.WARNING, logger="gobby"),
-            patch(
-                "gobby.mcp_proxy.tools.runbook_seat_tools.check_runbook_seats",
-                side_effect=RunbookSeatRefusal(reason),
-            ),
-        ):
+        with caplog.at_level(logging.WARNING, logger="gobby"), step_patch:
             if mode == "background":
                 await _execute_pipeline_background(
                     executor, pipeline, {}, "project", execution.id, pipeline.name
