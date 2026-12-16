@@ -1,7 +1,8 @@
-//! Non-block effect application (`effects.py`). The pass executes no external effect itself:
-//! an eligible `mcp_call` runs through the host's inline port when one is lent, other calls and
-//! `proxy_hook` are deferred to the caller, and `run_command` is not applied.
+//! Non-block effect application (`effects.py`). An eligible `mcp_call` runs through the host's
+//! inline port when one is lent; other calls and `proxy_hook` are deferred to the caller, and
+//! `run_command` runs through the caller's command runner port.
 
+mod command;
 mod external;
 mod inline;
 
@@ -155,8 +156,9 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                 }
                 Ok(true)
             }
-            // Blocks become gates in the pass; a command needs an executor the pass lacks.
-            EffectType::Block | EffectType::RunCommand => Ok(false),
+            EffectType::RunCommand => self.run_command(rule, effect).await,
+            // Blocks become gates in the pass.
+            EffectType::Block => Ok(false),
         }
     }
 

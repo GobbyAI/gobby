@@ -37,6 +37,20 @@ const CASES: &[&str] = &[
     "http_search_bad_mode",
     "http_stats_counts",
     "http_stats_project",
+    "http_get_ok",
+    "http_get_unknown",
+    "http_get_browser_scope",
+    "http_export_ok",
+    "http_export_unknown",
+    "http_export_browser_scope",
+    "http_files_list_ok",
+    "http_files_list_unknown",
+    "http_files_list_browser_scope",
+    "http_file_read_ok",
+    "http_file_read_nested_ok",
+    "http_file_read_binary",
+    "http_file_read_missing",
+    "http_file_read_browser_scope_case",
     "http_create_ok",
     "http_create_duplicate_name",
     "http_create_invalid_frontmatter",
@@ -82,9 +96,14 @@ const CASES: &[&str] = &[
     "http_scan_browser",
     "http_list_preflight",
     "http_create_preflight",
+    "http_files_list_preflight",
     "http_list_none",
     "http_search_none",
     "http_stats_none",
+    "http_get_none",
+    "http_export_none",
+    "http_files_list_none",
+    "http_file_read_none",
     "http_create_none",
     "http_update_none",
     "http_delete_none",
@@ -131,7 +150,7 @@ fn prepare(db: &mut postgres::Client, case: &Value) -> Result<()> {
         .as_str()
         .map(Uuid::parse_str)
         .transpose()?;
-    // Peer IDs referenced by the three project-scoped SQL recordings.
+    // Peer IDs referenced by the project-scoped SQL recordings.
     let peer = match case["name"].as_str() {
         Some("catalog_skills_http_list_browser_scope") => {
             Some("58543551-feab-5553-892f-624f0db2bf93")
@@ -141,6 +160,18 @@ fn prepare(db: &mut postgres::Client, case: &Value) -> Result<()> {
         }
         Some("catalog_skills_http_stats_browser_scope") => {
             Some("2b1251ad-dd01-532d-bad6-147b0dabc4f5")
+        }
+        Some("catalog_skills_http_get_browser_scope") => {
+            Some("3c398cf4-adf8-551e-a3e7-b096e94345ec")
+        }
+        Some("catalog_skills_http_export_browser_scope") => {
+            Some("87e1ccd8-e2ed-57bd-9268-e16f3590d2fa")
+        }
+        Some("catalog_skills_http_files_list_browser_scope") => {
+            Some("53916efd-21a6-5ee5-99d4-8b7a1383e379")
+        }
+        Some("catalog_skills_http_file_read_browser_scope_case") => {
+            Some("834cfa99-07cf-5414-87f8-9848c6d40375")
         }
         _ => None,
     }
@@ -478,7 +509,53 @@ fn skills_http_replay_selected_recordings() -> Result<()> {
             ),
             Some(ref event) => verify_write(&mut db, name, event, &body)?,
         }
+        if *name == "http_export_ok" {
+            let id = Uuid::parse_str(body["skill_id"].as_str().context("exported skill ID")?)?;
+            let metadata = json!({"date": "2026-01-01", "opt_in": "yes", "rate": 1e-8}).to_string();
+            db.execute(
+                "UPDATE skills SET version = 'on', metadata = $2::text::jsonb WHERE id = $1",
+                &[&id, &metadata],
+            )?;
+            let before = snapshot(&mut db)?;
+            let (status, payload) =
+                runtime.block_on(receive(&case, registry.clone(), scanner.clone(), None))?;
+            assert_eq!(status, StatusCode::OK);
+            let content = payload["content"].as_str().context("export content")?;
+            assert!(content.contains("\nversion: 'on'\n"), "{content}");
+            assert!(content.contains("\n  date: '2026-01-01'\n"), "{content}");
+            assert!(content.contains("\n  opt_in: 'yes'\n"), "{content}");
+            assert!(content.contains("\n  rate: 1.0e-8\n"), "{content}");
+            assert_eq!(snapshot(&mut db)?, before);
+            assert!(events.lock().expect("test events lock").is_empty());
+        }
+        if *name == "http_files_list_ok" {
+            let mut filtered = case.clone();
+            filtered["request"]["query"]["path_prefix"] = json!("guide.");
+            let (status, payload) =
+                runtime.block_on(receive(&filtered, registry.clone(), scanner.clone(), None))?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(payload, json!({"files": [expected["files"][0]]}));
+            assert_eq!(snapshot(&mut db)?, before);
+            assert!(events.lock().expect("test events lock").is_empty());
+        }
         if *name == "http_delete_ok" {
+            let mut deleted = case.clone();
+            deleted["request"]["method"] = json!("GET");
+            let id = body["id"].as_str().context("deleted skill ID")?;
+            let after_delete = snapshot(&mut db)?;
+            for suffix in ["", "/export", "/files", "/files/guide.md"] {
+                deleted["request"]["path"] = json!(format!("/api/skills/{id}{suffix}"));
+                let (status, payload) =
+                    runtime.block_on(receive(&deleted, registry.clone(), scanner.clone(), None))?;
+                assert_eq!(status, StatusCode::NOT_FOUND, "deleted read {suffix}");
+                let detail = if suffix == "/files/guide.md" {
+                    "Skill file not found: guide.md".to_owned()
+                } else {
+                    format!("Skill {id} not found")
+                };
+                assert_eq!(payload, json!({"detail": detail}));
+            }
+            assert_eq!(snapshot(&mut db)?, after_delete);
             let (status, purged) =
                 runtime.block_on(receive(&case, registry.clone(), scanner.clone(), None))?;
             assert_eq!(status, StatusCode::OK);

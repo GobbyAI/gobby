@@ -33,8 +33,9 @@ pub struct CallContext {
     pub cli_internal: bool,
     /// The one instant the policy pass must answer by, set by the dispatcher.
     pub policy_not_after: OnceLock<tokio::time::Instant>,
-    /// What the policy decision was made under, set by the policy.
+    /// The Python worker decision, including its generation and prepared ticket.
     pub policy_stamp: OnceLock<PolicyStamp>,
+    native_rewrite_stamp: OnceLock<CanonicalCall>,
     /// The scope an allowing policy pass authorized, set by the policy.
     pub authorized_scope: OnceLock<AuthorizedScope>,
 }
@@ -50,8 +51,32 @@ impl CallContext {
             cli_internal: false,
             policy_not_after: OnceLock::new(),
             policy_stamp: OnceLock::new(),
+            native_rewrite_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
         }
+    }
+
+    /// The final call authorized by the in-process hook rewrite.
+    pub fn native_rewrite_stamp(&self) -> Option<&CanonicalCall> {
+        self.native_rewrite_stamp.get()
+    }
+
+    pub(super) fn authorize_native_rewrite(
+        &self,
+        call: &CanonicalCall,
+        scope: AuthorizedScope,
+    ) -> Result<(), PolicyError> {
+        if self.policy_stamp.get().is_some()
+            || Some(scope.authority()) != self.effect_authority.as_ref()
+        {
+            return Err(PolicyError::Refused);
+        }
+        self.authorized_scope
+            .set(scope)
+            .map_err(|_| PolicyError::Refused)?;
+        self.native_rewrite_stamp
+            .set(call.clone())
+            .map_err(|_| PolicyError::Refused)
     }
 
     /// This context carrying `authority`.
@@ -105,6 +130,11 @@ pub enum PolicyOutcome {
     Allow,
     /// Dispatch nothing and answer this payload.
     Deny(Value),
+    /// Dispatch a complete replacement authorized by the native hook policy.
+    NativeRewrite {
+        call: CanonicalCall,
+        scope: Box<AuthorizedScope>,
+    },
     /// Merge `arguments` shallowly over the call's and resolve the route once more.
     Rewrite {
         server: String,
