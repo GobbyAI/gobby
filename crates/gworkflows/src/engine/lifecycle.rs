@@ -18,6 +18,7 @@ mod rewrite;
 mod state;
 mod stop_analysis;
 mod triggers;
+mod unclaimed_work;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -277,6 +278,8 @@ impl NativeLifecycle {
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
         }
+        // hooks.py:774-795 reads and latches before the rule pass and its early returns.
+        let unclaimed = unclaimed_work::observe(&context, pass, &mut state).await;
 
         // core.py:280-306.
         let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
@@ -365,6 +368,7 @@ impl NativeLifecycle {
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
+        unclaimed_work::write_facts(unclaimed, &mut facts);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
