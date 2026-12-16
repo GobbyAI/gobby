@@ -445,6 +445,7 @@ mod tests {
             .prepare(
                 &mut event,
                 EpochScope::Local,
+                None,
                 Instant::now() + Duration::from_secs(5),
             )
             .await;

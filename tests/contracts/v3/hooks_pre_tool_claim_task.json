@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "agent_run:seat",
   "tags": [
-    "head:6293580ed0232aa1fad08cd71d541fd471897662"
+    "head:c2d6658e6c89016dc4d9dccd71c035b029c2dc0e"
   ],
   "ledger_key": "HTTP POST /api/hooks/execute",
   "request": {
@@ -115,7 +115,7 @@
               "_agent_blocked_tools": [],
               "_agent_workspace_dir": "@mask@",
               "session_edited_files": [],
-              "_agent_definition_hash": "c1b7b1542468822728f61a3357d5637b2185871dd1a734d7be377a541f47cfd7",
+              "_agent_definition_hash": "f69b0dad1ecf4b2ca13a05d8ac84c6f44b95ccce9dc4aeb43dffcea9d48624b4",
               "_agent_definition_keys": [],
               "_agent_blocked_mcp_tools": [],
               "_agent_workspace_injected": false,

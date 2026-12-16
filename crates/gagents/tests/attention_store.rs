@@ -21,6 +21,9 @@ use tokio::sync::Notify;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
+#[path = "attention_store/turn_lifecycle.rs"]
+mod turn_lifecycle;
+
 const SESSION: &str = "fixture-session";
 const RUN: &str = "fixture-run";
 const SELECT_ROW: &str =

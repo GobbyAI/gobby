@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "reads",
   "tags": [
-    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+    "head:c2d6658e6c89016dc4d9dccd71c035b029c2dc0e"
   ],
   "ledger_key": "HTTP GET /api/agents/definitions",
   "request": {
@@ -56,7 +56,6 @@
             },
             "enabled": true,
             "spawnable_agents": [],
-            "resumable_team_agents": [],
             "reviews": [],
             "blocked_tools": [],
             "blocked_mcp_tools": [],
@@ -135,7 +134,6 @@
             },
             "enabled": true,
             "spawnable_agents": [],
-            "resumable_team_agents": [],
             "reviews": [],
             "blocked_tools": [],
             "blocked_mcp_tools": [],
@@ -214,7 +212,6 @@
             },
             "enabled": true,
             "spawnable_agents": [],
-            "resumable_team_agents": [],
             "reviews": [],
             "blocked_tools": [],
             "blocked_mcp_tools": [],

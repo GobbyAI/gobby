@@ -10,6 +10,7 @@ use serde::de::{self, Deserializer};
 use serde_json::Value;
 
 use super::checkout_read::CheckoutReadCommand;
+use super::skills::{SkillsCancelCommand, SkillsLocalCommand};
 use super::{
     CancelCommand, CommandFrame, ErrReply, MergeCommand, OkReply, RemoveCommand, ReplyFrame,
     SpawnCommand, StatusCommand, WriteCommand,
@@ -49,6 +50,8 @@ fn command_frame(value: &Value) -> Result<CommandFrame, serde_json::Error> {
         "workspace.remove" => CommandFrame::Remove(RemoveCommand::deserialize(value)?),
         "checkout.status" => CommandFrame::Status(StatusCommand::deserialize(value)?),
         "checkout.read" => CommandFrame::Read(CheckoutReadCommand::deserialize(value)?),
+        "skills.local" => CommandFrame::SkillsLocal(SkillsLocalCommand::deserialize(value)?),
+        "skills.cancel" => CommandFrame::SkillsCancel(SkillsCancelCommand::deserialize(value)?),
         other => return Err(de::Error::custom(format!("unknown command `{other}`"))),
     })
 }

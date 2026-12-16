@@ -1,5 +1,7 @@
 //! Speech-to-text engine contract for the Voice family.
 
+pub mod artifact;
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;

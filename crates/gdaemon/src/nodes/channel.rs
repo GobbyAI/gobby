@@ -173,9 +173,11 @@ struct Hello {
     kind: String,
     node_version: String,
     platform: String,
+    #[serde(default)]
+    skills_local: bool,
 }
 
-fn hello_version(message: Message) -> Option<String> {
+fn parse_hello(message: Message) -> Option<Hello> {
     let Message::Text(text) = message else {
         return None;
     };
@@ -183,7 +185,7 @@ fn hello_version(message: Message) -> Option<String> {
     (hello.kind == "hello"
         && hello.node_version.chars().count() <= 64
         && hello.platform.chars().count() <= 64)
-        .then_some(hello.node_version)
+        .then_some(hello)
 }
 
 /// Writes one hello's or ping's heartbeat under the serve pool's binding as the frame arrived.
@@ -224,9 +226,9 @@ async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid,
     let admission_end = hello_deadline + timing.recheck_deadline;
     let mut rechecks = tokio::time::interval_at(upgraded + timing.key_recheck, timing.key_recheck);
     rechecks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let version = match tokio::time::timeout_at(hello_deadline, socket.recv()).await {
-        Ok(Some(Ok(message))) => match hello_version(message) {
-            Some(version) => version,
+    let hello = match tokio::time::timeout_at(hello_deadline, socket.recv()).await {
+        Ok(Some(Ok(message))) => match parse_hello(message) {
+            Some(hello) => hello,
             None => {
                 close_until(&mut socket, 1008, Instant::now() + timing.recheck_deadline).await;
                 return;
@@ -238,7 +240,10 @@ async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid,
         }
         _ => return,
     };
-    let (connection, mut close, mut commands) = nodes.registry.register(machine);
+    let (connection, mut close, mut commands) = nodes
+        .registry
+        .register_with_capabilities(machine, hello.skills_local);
+    let version = hello.node_version;
     let mut last_write = Instant::now();
     let mut write = persist_heartbeat(nodes.clone(), machine, connection, version.clone());
     let admission = tokio::select! {
@@ -357,7 +362,8 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ChannelIo f
 #[cfg(unix)]
 async fn connect_client(
     node: &crate::state::NodeServices,
-) -> anyhow::Result<tokio_tungstenite::WebSocketStream<Box<dyn ChannelIo>>> {
+    skills_local: bool,
+) -> anyhow::Result<(tokio_tungstenite::WebSocketStream<Box<dyn ChannelIo>>, Uuid)> {
     use anyhow::Context;
     use tokio_tungstenite::tungstenite::{Message as PeerMessage, client::IntoClientRequest};
     let key = gobby_core::local_token::read_api_key_at(
@@ -385,26 +391,24 @@ async fn connect_client(
         .insert("authorization", format!("Bearer {key}").parse()?);
     let (mut socket, _) =
         tokio_tungstenite::client_async_with_config(request, stream, None).await?;
+    let mut hello = serde_json::json!({
+        "type": "hello", "node_version": env!("CARGO_PKG_VERSION"),
+        "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+    });
+    if skills_local {
+        hello["skills_local"] = true.into();
+    }
     socket
-        .send(PeerMessage::Text(
-            serde_json::json!({
-                "type": "hello", "node_version": env!("CARGO_PKG_VERSION"),
-                "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-            })
-            .to_string()
-            .into(),
-        ))
+        .send(PeerMessage::Text(hello.to_string().into()))
         .await?;
     let message = socket.next().await.context("channel closed before ack")??;
     let ack: serde_json::Value = serde_json::from_str(message.to_text()?)?;
-    anyhow::ensure!(
-        ack["type"] == "ack"
-            && ack["machine_id"]
-                .as_str()
-                .is_some_and(|id| id.parse::<Uuid>().is_ok()),
-        "invalid channel ack"
-    );
-    Ok(socket)
+    anyhow::ensure!(ack["type"] == "ack", "invalid channel ack");
+    let machine = ack["machine_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .context("invalid channel ack machine")?;
+    Ok((socket, machine))
 }
 
 /// The frame a text message carries when it is a node command; `None` for any other message.
@@ -416,21 +420,51 @@ fn command_frame(text: &str) -> Option<serde_json::Value> {
 
 #[cfg(unix)]
 pub async fn run_client(node: Arc<crate::state::NodeServices>, timing: ChannelTiming) {
+    run_client_inner(node, timing, None, None).await;
+}
+
+/// Opt into the local Skills capability with a concrete receiver and a shutdown
+/// signal owned by the caller. Await the client on shutdown so it can drain.
+#[cfg(unix)]
+pub async fn run_client_with_skills(
+    node: Arc<crate::state::NodeServices>,
+    timing: ChannelTiming,
+    effect: Arc<dyn super::skills::SkillsEffect>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_client_inner(node, timing, Some(effect), Some(shutdown)).await;
+}
+
+#[cfg(unix)]
+async fn run_client_inner(
+    node: Arc<crate::state::NodeServices>,
+    timing: ChannelTiming,
+    effect: Option<Arc<dyn super::skills::SkillsEffect>>,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let mut backoff = timing.backoff_start;
     let mut failure_reported = false;
     loop {
-        let attempt = tokio::time::timeout(timing.attempt_timeout, connect_client(&node))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity);
-        if let Ok(socket) = attempt {
+        let attempt = tokio::select! {
+            biased;
+            _ = client_shutdown(shutdown.as_mut()) => break,
+            result = tokio::time::timeout(timing.attempt_timeout, connect_client(&node, effect.is_some())) => {
+                result.map_err(anyhow::Error::from).and_then(std::convert::identity)
+            }
+        };
+        if let Ok((socket, machine)) = attempt {
             failure_reported = false;
             backoff = timing.backoff_start;
-            serve_channel(
+            let receiver = effect.clone().map(|effect| {
+                super::skills::Connection::new(machine, Arc::clone(&node.agents), effect)
+            });
+            serve_channel_inner(
                 socket,
                 Arc::clone(&node.agents),
                 Arc::clone(&node.launch),
                 timing,
+                receiver,
+                shutdown.as_mut(),
             )
             .await;
         } else if let Err(error) = attempt
@@ -442,21 +476,75 @@ pub async fn run_client(node: Arc<crate::state::NodeServices>, timing: ChannelTi
             );
             failure_reported = true;
         }
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            biased;
+            _ = client_shutdown(shutdown.as_mut()) => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
         backoff = backoff.saturating_mul(2).min(timing.backoff_max);
+    }
+}
+
+#[cfg(unix)]
+async fn client_shutdown(shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    match shutdown {
+        Some(shutdown) => {
+            let _ = shutdown.wait_for(|value| *value).await;
+        }
+        None => std::future::pending().await,
     }
 }
 
 /// Serves one connected channel until it closes: command frames, the replies they earn, and pings.
 #[cfg(unix)]
 pub async fn serve_channel<S>(
-    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    socket: tokio_tungstenite::WebSocketStream<S>,
     agents: Arc<crate::nodes::agents::NodeAgents>,
     launch: Arc<crate::nodes::agents::launch::LaunchContext>,
     timing: ChannelTiming,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    serve_channel_inner(socket, agents, launch, timing, None, None).await;
+}
+
+/// Serve a channel whose `machine` was proven by its authenticated handshake.
+#[cfg(unix)]
+pub async fn serve_channel_with_skills<S>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    agents: Arc<crate::nodes::agents::NodeAgents>,
+    launch: Arc<crate::nodes::agents::launch::LaunchContext>,
+    timing: ChannelTiming,
+    machine: Uuid,
+    effect: Arc<dyn super::skills::SkillsEffect>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let receiver = super::skills::Connection::new(machine, Arc::clone(&agents), effect);
+    serve_channel_inner(
+        socket,
+        agents,
+        launch,
+        timing,
+        Some(receiver),
+        Some(&mut shutdown),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn serve_channel_inner<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    agents: Arc<crate::nodes::agents::NodeAgents>,
+    launch: Arc<crate::nodes::agents::launch::LaunchContext>,
+    timing: ChannelTiming,
+    mut skills: Option<super::skills::Connection>,
+    mut shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use super::skills::{CANCEL, LOCAL};
     use tokio_tungstenite::tungstenite::Message as PeerMessage;
     let mut idle = Instant::now() + timing.idle_timeout;
     let mut pings =
@@ -465,33 +553,68 @@ pub async fn serve_channel<S>(
     use crate::nodes::agents::commands;
     // Command replies leave through this loop, the socket's only writer. A sent reply releases its
     // run's next turn and any preparation it started; an unsent one cancels a run it accepted.
-    let (replies_tx, mut replies) = tokio::sync::mpsc::unbounded_channel::<commands::Dispatched>();
-    loop {
+    let (replies_tx, mut replies) =
+        tokio::sync::mpsc::unbounded_channel::<(Option<Uuid>, commands::Dispatched)>();
+    // The socket owns correlation IDs until emission. On a Skills-capable
+    // socket, all UUID replies share this namespace, including legacy commands.
+    let mut reserved = std::collections::HashSet::new();
+    'channel: loop {
         tokio::select! {
             biased;
+            _ = client_shutdown(shutdown.as_deref_mut()) => break,
             _ = tokio::time::sleep_until(idle) => break,
+            completed = super::skills::next_replies(skills.as_mut()) => {
+                let Some(completed) = completed else { break; };
+                for (id, reply) in completed {
+                    if !send_skills_reply(&mut socket, idle, &reply).await { break 'channel; }
+                    reserved.remove(&id);
+                }
+            },
             frame = socket.next() => {
                 match frame {
                     Some(Ok(PeerMessage::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(PeerMessage::Text(text))) => {
                         idle = Instant::now() + timing.idle_timeout;
                         if let Some(command) = command_frame(text.as_str()) {
+                            let id = command["request_id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+                            let reservation = id.filter(|_| skills.is_some());
+                            if reservation.is_some_and(|id| !reserved.insert(id)) {
+                                continue;
+                            }
+                            if let Some(kind @ (LOCAL | CANCEL)) = command["command"].as_str() {
+                                let Some(id) = id else { continue; };
+                                let reply = if text.len() > crate::node_commands::skills::MAX_FRAME_BYTES {
+                                    Some(super::skills::oversized(id))
+                                } else if let Some(receiver) = skills.as_mut() {
+                                    receiver.handle(kind, text.as_str(), id)
+                                } else {
+                                    Some(super::skills::unavailable(id))
+                                };
+                                if let Some(reply) = reply {
+                                    if !send_skills_reply(&mut socket, idle, &reply).await { break; }
+                                    reserved.remove(&id);
+                                }
+                                continue;
+                            }
                             // Admission commits in arrival order; the run is answered off the loop.
                             let admitted = commands::admit(&agents, &launch, command).await;
                             let reply_tx = replies_tx.clone();
                             tokio::spawn(async move {
-                                let _ = reply_tx.send(admitted.run().await);
+                                let _ = reply_tx.send((reservation, admitted.run().await));
                             });
                         }
                     }
                     Some(Ok(_)) => idle = Instant::now() + timing.idle_timeout,
                 }
             },
-            Some(dispatched) = replies.recv() => {
+            Some((reservation, dispatched)) = replies.recv() => {
                 let sent = tokio::time::timeout_at(idle,
                     socket.send(PeerMessage::Text(dispatched.reply.to_string().into()))).await;
                 if !matches!(sent, Ok(Ok(()))) {
                     break;
+                }
+                if let Some(id) = reservation {
+                    reserved.remove(&id);
                 }
                 dispatched.delivered();
             },
@@ -503,4 +626,27 @@ pub async fn serve_channel<S>(
             },
         }
     }
+    if let Some(receiver) = skills.as_mut() {
+        drop(socket);
+        receiver.drain().await;
+    }
+}
+
+#[cfg(unix)]
+async fn send_skills_reply<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    idle: Instant,
+    reply: &crate::node_commands::ReplyFrame,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Ok(text) = serde_json::to_string(reply) else {
+        return false;
+    };
+    let message = tokio_tungstenite::tungstenite::Message::Text(text.into());
+    matches!(
+        tokio::time::timeout_at(idle, socket.send(message)).await,
+        Ok(Ok(()))
+    )
 }
