@@ -765,3 +765,159 @@ async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -
     assert_eq!(written, vec!["armed".to_owned()]);
     Ok(())
 }
+
+/// How long a deadline-bound write may wait before the test gives up on it.
+const BOUNDED: Duration = Duration::from_secs(3);
+
+/// Sessions of `name` waiting on an advisory lock at the moment of the query, as the admin
+/// sees them: a point-in-time count.
+async fn fence_waits(admin: &tokio_postgres::Client, name: &str) -> Result<i64> {
+    Ok(admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 \
+             AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+            &[&name],
+        )
+        .await?
+        .get(0))
+}
+
+/// Holds the write fence exclusively, as a takeover does, until the returned client commits.
+async fn held_fence(scratch: &Scratch) -> Result<tokio_postgres::Client> {
+    let (barrier, connection) = tokio_postgres::connect(&scratch.pool_url, NoTls).await?;
+    tokio::spawn(connection);
+    barrier.batch_execute("BEGIN").await?;
+    barrier
+        .query_one(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&scratch.fence(0).key()],
+        )
+        .await?;
+    Ok(barrier)
+}
+
+fn named_pool(scratch: &Scratch, name: &str) -> Result<Pool> {
+    Ok(Pool::build(
+        &scratch.pool_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: name.to_owned(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(scratch.fence(1)))
+}
+
+async fn insert_until(
+    pool: &Pool,
+    deadline: tokio::time::Instant,
+    id: &str,
+) -> Result<(), TransactionError> {
+    pool.fenced_transaction_until(deadline, None, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+async fn fenced_transaction_until_refuses_a_spent_deadline_before_the_prelude() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let name = "gobby-gdaemon-fence-spent-deadline";
+    let pool = named_pool(&scratch, name)?;
+    let barrier = held_fence(&scratch).await?;
+
+    let started = Instant::now();
+    let spent = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(BOUNDED, insert_until(&pool, spent, "late")).await;
+    let elapsed = started.elapsed();
+    let left_waiting = fence_waits(&scratch.admin, name).await?;
+    barrier.batch_execute("COMMIT").await?;
+    let after = insert_fenced(&pool, "after").await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        matches!(outcome, Ok(Err(TransactionError::DeadlinePassed))),
+        "{outcome:?}"
+    );
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(left_waiting, 0, "a spent deadline queued a fence wait");
+    assert!(
+        after.is_ok(),
+        "the refused transaction rolled back: {after:?}"
+    );
+    assert_eq!(written, vec!["after".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_until_ends_its_fence_wait_at_the_deadline() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let name = "gobby-gdaemon-fence-wait-deadline";
+    let pool = named_pool(&scratch, name)?;
+    let barrier = held_fence(&scratch).await?;
+
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let outcome = tokio::time::timeout(BOUNDED, insert_until(&pool, deadline, "late")).await;
+    let elapsed = started.elapsed();
+    let left_waiting = fence_waits(&scratch.admin, name).await?;
+    barrier.batch_execute("COMMIT").await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    let code = match &outcome {
+        Ok(Err(TransactionError::Server(error))) => error.code().map(|code| code.code().to_owned()),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("55P03"), "{outcome:?}");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    assert_eq!(left_waiting, 0, "the fence wait outlived the deadline");
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_until_rechecks_its_deadline_after_a_slow_checkout() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let name = "gobby-gdaemon-fence-slow-checkout";
+    let pool = named_pool(&scratch, name)?;
+    let taken = (pool.get().await?, pool.get().await?);
+    let barrier = held_fence(&scratch).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    // Both connections come back only after the deadline, so the checkout spends it.
+    let (outcome, ()) = tokio::join!(
+        tokio::time::timeout(BOUNDED, insert_until(&pool, deadline, "late")),
+        async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            drop(taken);
+        },
+    );
+    let left_waiting = fence_waits(&scratch.admin, name).await?;
+    barrier.batch_execute("COMMIT").await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        matches!(outcome, Ok(Err(TransactionError::DeadlinePassed))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        left_waiting, 0,
+        "a deadline spent in checkout queued a fence wait"
+    );
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}

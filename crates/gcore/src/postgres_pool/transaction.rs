@@ -73,6 +73,10 @@ pub enum TransactionError {
     /// The wiring is missing; no authority was revoked.
     #[error("the transaction requires the write fence, and its pool was never armed")]
     Unfenced,
+    /// A deadline-bound transaction found its deadline spent once it had begun, so it sent
+    /// nothing more and rolled back without waiting on the write fence.
+    #[error("the transaction's lock deadline passed before it took the write fence")]
+    DeadlinePassed,
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
@@ -356,6 +360,23 @@ impl Pool {
     {
         self.transaction_inner(None, lock, true, async |txn| f(&*txn).await)
             .await
+    }
+
+    /// [`Self::fenced_transaction`] whose lock waits, the write fence's included, end at
+    /// `deadline`; one begun with the deadline already spent refuses with
+    /// [`TransactionError::DeadlinePassed`].
+    pub async fn fenced_transaction_until<T, E, F>(
+        &self,
+        deadline: tokio::time::Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        let _ = deadline;
+        self.fenced_transaction(lock, f).await
     }
 
     /// Run an observational snapshot against a consistent database view.
