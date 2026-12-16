@@ -301,7 +301,7 @@ mod endpoint {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["model"], "requested-model");
         assert_eq!(requests[0]["max_tokens"], 42);
-        assert_eq!(requests[0]["tool_choice"], "required");
+        assert_eq!(requests[0]["tool_choice"], "auto");
         assert_eq!(requests[0]["tools"][0]["function"]["name"], "lookup");
         assert_eq!(
             requests[0]["messages"][1],
@@ -316,6 +316,37 @@ mod endpoint {
             requests[1]["messages"][3],
             json!({"role": "tool", "tool_call_id": "lookup-1", "content": "catalog result for fixture"})
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_tool_loop_accepts_a_direct_answer_with_tools() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let send = move |body: Value| {
+            captured.lock().unwrap().push(body);
+            future::ready(Ok(completion(
+                json!({"role": "assistant", "content": "Direct answer"}),
+                "stop",
+            )))
+        };
+        let outcome = run_endpoint_tool_loop(
+            send,
+            "fixture-model".into(),
+            Arc::new(Lookup),
+            vec![ChatMessage::user("A question that needs no lookup.")],
+            ToolLoopLimits::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+        assert_eq!(outcome.content.as_deref(), Some("Direct answer"));
+        assert_eq!(outcome.observability.tool_call_count, 0);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["tool_choice"], "auto");
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "lookup");
     }
 
     #[tokio::test]
