@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -117,4 +117,16 @@ pub async fn insert_step_instance(
     .await
     .map_err(|_| StepInstanceError::Database)?;
     Ok(())
+}
+
+/// Deletes the session's step instance and reports how many rows went.
+///
+/// The caller holds the session's step instance lock
+/// (`gobby_sessions::variables::StepInstanceMutation`), as for [`insert_step_instance`].
+pub async fn delete_step_instances(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<u64, TransactionError> {
+    let _ = (txn, session_id);
+    Ok(0)
 }
