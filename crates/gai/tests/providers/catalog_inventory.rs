@@ -10,8 +10,11 @@ use gobby_ai::providers::capabilities::{
     ReasoningSupport, read_provider_catalog,
 };
 use gobby_core::route_family::BoxFut;
+use serde_json::json;
 
-use super::catalog_store;
+use super::{
+    FixtureHost, HealthyFixture, catalog, catalog_provider, catalog_store, state_with_store,
+};
 
 const CATALOG_FIXTURE: &str = "
     INSERT INTO provider_model_capabilities (
@@ -122,6 +125,39 @@ async fn invalid_persisted_catalog_is_a_read_error() {
     )
     .await
     .expect("isolated hub required");
+    assert_eq!(
+        read_provider_catalog(&store.pool, "codex")
+            .await
+            .unwrap_err(),
+        ProviderCatalogReadError::InvalidSnapshot,
+    );
+}
+
+#[tokio::test]
+async fn http_catalog_keeps_visible_models_with_a_malformed_hidden_row() {
+    let (_database, store) = catalog_store(
+        "
+        INSERT INTO provider_model_capabilities (
+            provider, canonical_model, display_name, aliases, hidden, generation, provenance
+        ) VALUES
+            ('codex', 'visible', 'Visible', '[\"alternate\"]', FALSE, 7, '{}'),
+            ('codex', 'hidden', 'Hidden', '{}', TRUE, 8, '{}');
+    ",
+    )
+    .await
+    .expect("isolated hub required");
+    let ai = state_with_store(
+        json!({}),
+        Arc::new(FixtureHost::default()),
+        Some(store.clone()),
+    );
+    let body = catalog(ai, HealthyFixture).await;
+    let codex = catalog_provider(&body, "codex");
+    let models = codex["models"].as_array().expect("catalog model list");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["canonical_model"], "visible");
+    assert_eq!(models[0]["aliases"], json!(["alternate"]));
+    assert_eq!(codex["refresh"]["generation"], 8);
     assert_eq!(
         read_provider_catalog(&store.pool, "codex")
             .await

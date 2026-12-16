@@ -8,6 +8,7 @@ pub mod coverage;
 mod seed;
 mod store;
 
+pub(super) use catalog::read_catalog_snapshot;
 pub use catalog::{
     CatalogAuthority, CatalogMatchKind, CatalogModel, CatalogModelMatch, ProviderCatalog,
     ProviderCatalogReadError, read_provider_catalog,
