@@ -1,12 +1,12 @@
 //! Agent instructions and their receipt effects on an isolated migrated hub.
 
-#[path = "../src/hook_deferred_activation/agent_instructions.rs"]
-mod agent_instructions;
-
 use std::sync::Arc;
 
 use anyhow::Result;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_daemon::hook_deferred_activation::{
+    AgentInstructions, agent_instructions::HubAgentInstructions,
+};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
@@ -14,7 +14,6 @@ use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSour
 use serde_json::{Value, json};
 
 use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
-use agent_instructions::HubAgentInstructions;
 
 const EFFECTS: &str = "_gobby_staged_effects";
 
@@ -48,6 +47,7 @@ fn fixture(variables: Value, turn_count: i32) -> Result<Hub> {
     ] {
         let mut body = json!({"name":name,"prompts":{},"workflows":{"rule_selectors":{}}});
         if let Some(persona) = persona {
+            body["surfaces"] = json!(["persona"]);
             body["prompts"]["persona"] = json!(persona);
         }
         if let Some(agent) = agent {

@@ -73,6 +73,8 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
+#[path = "ag4_checkouts_attribution.rs"]
+mod ag4_checkouts_attribution;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -190,6 +192,9 @@ mod hook_webhook_adapter;
 
 #[path = "http_contracts.rs"]
 mod http_contracts;
+
+#[cfg(unix)]
+mod sandbox_reaper;
 
 #[cfg(unix)]
 mod session_terminals;

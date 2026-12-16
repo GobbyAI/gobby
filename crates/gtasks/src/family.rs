@@ -1,7 +1,7 @@
-//! The Tasks route family under `/api/tasks`: the four task reads, and the create, delete
-//! and dependency edge writes.
+//! The Tasks route family under `/api/tasks`: the four task reads, and the create, update,
+//! delete and dependency edge writes.
 //!
-//! Every other request under the prefix, PATCH included, is proxied unchanged whatever the
+//! Every other request under the prefix is proxied unchanged whatever the
 //! family's backend, and the default backend is Proxy. A caller a browser cookie confines to
 //! one project is served the reads only: the writes declare no browser scope yet, so under a
 //! native class B owner they answer that caller 403.
@@ -98,9 +98,8 @@ fn read(method: &Method, path: &str) -> Option<Read> {
         .then_some(Read::Object)
 }
 
-/// The native writes: create, delete, the two dependency edge routes, comment create and
-/// delete, and the release-claim, escalate, de-escalate and reopen transitions. PATCH stays
-/// with Python until the shared field-presence contract lands.
+/// The native writes: create, update, delete, the two dependency edge routes, comment create
+/// and delete, and the release-claim, escalate, de-escalate and reopen transitions.
 fn write(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix(PREFIX) else {
         return false;
@@ -129,7 +128,8 @@ fn write(method: &Method, path: &str) -> bool {
                     | "de-escalate"
                     | "reopen"
             ]
-        ) | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
+        ) | (&Method::PATCH, [_])
+            | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
     )
 }
 
@@ -245,7 +245,7 @@ mod tests {
             (Method::DELETE, "/api/tasks/%239", true),
             (Method::POST, "/api/tasks/1.2/dependencies", true),
             (Method::DELETE, "/api/tasks/1.2/dependencies/%233", true),
-            (Method::PATCH, "/api/tasks/%239", false),
+            (Method::PATCH, "/api/tasks/%239", true),
             (Method::PUT, "/api/tasks/%239", false),
             (Method::DELETE, "/api/tasks", false),
             (Method::POST, "/api/tasks/%239", false),

@@ -30,7 +30,7 @@ use std::{
 const SOCKET_DIR_OVERRIDE: &str = "GOBBY_SRT_SOCKET_DIR";
 /// Reserves 40 bytes of macOS's 104-byte `sun_path` for SRT's PID and sequence name.
 const SOCKET_DIRECTORY_BUDGET: usize = 63;
-const LOCK_NAME: &str = "violations.lock";
+pub(super) const LOCK_NAME: &str = "violations.lock";
 const LOG_NAME: &str = "violations-monitor.log";
 const PROBE_REQUEST: &[u8] = b"{\"suffix\":\"_gobbyprobe_SBX\"}\n";
 const PROBE_LINE_LIMIT: u64 = 4096;
@@ -107,7 +107,7 @@ pub(super) fn mux_tmpdir(gobby: &Path, env: &BTreeMap<String, String>) -> Result
 
 /// `srt_socket_directory`: the override when set, else the gobby-home root when its path
 /// fits the socket budget, else a directory keyed by the home under the shared root.
-fn socket_directory(gobby: &Path, env: &BTreeMap<String, String>) -> PathBuf {
+pub(super) fn socket_directory(gobby: &Path, env: &BTreeMap<String, String>) -> PathBuf {
     if let Some(raw) = env.get(SOCKET_DIR_OVERRIDE).filter(|raw| !raw.is_empty()) {
         return resolve_parent(Path::new(raw));
     }
@@ -166,7 +166,7 @@ fn lock_directory(directory: &Path) -> Result<FileLock> {
     Ok(FileLock::from_locked(lock))
 }
 
-fn validate_run_key(run_key: &str) -> Result<()> {
+pub(super) fn validate_run_key(run_key: &str) -> Result<()> {
     let valid = (1..=128).contains(&run_key.len())
         && run_key
             .bytes()
@@ -356,7 +356,7 @@ fn open_log(directory: &Path) -> Result<File> {
         .with_context(|| format!("open {}", directory.join(LOG_NAME).display()))
 }
 
-fn violations_dir(gobby: &Path) -> PathBuf {
+pub(super) fn violations_dir(gobby: &Path) -> PathBuf {
     gobby.join("logs").join("sandbox-violations")
 }
 
@@ -366,7 +366,7 @@ fn path_env(env: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(|| "/bin:/usr/bin".to_string())
 }
 
-fn current_uid() -> u32 {
+pub(super) fn current_uid() -> u32 {
     // SAFETY: getuid takes no pointers and cannot fail.
     unsafe { libc::getuid() }
 }

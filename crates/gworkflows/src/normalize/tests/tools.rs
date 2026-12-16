@@ -239,3 +239,33 @@ fn sed_window_numeric_boundaries_preserve_navigation_scope() {
         );
     }
 }
+
+/// `_normalize_tool_fields` assigns in place and pops, so a repeat pass keeps the key order
+/// Python's dict gives (probed on `{tool_name, tool_input, note}`).
+#[test]
+fn repeat_passes_keep_python_key_order() {
+    let python_order = [
+        "tool_name",
+        "tool_input",
+        "note",
+        "_raw_tool_input",
+        "command",
+        "canonical_tool_kind",
+        "canonical_tool_confidence",
+        "canonical_read_only",
+        "canonical_code_navigation_segments",
+        "tool_outcome",
+    ];
+    let mut data = object(&json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "note": "kept in place"
+    }));
+    for pass in ["first", "second"] {
+        without_checkout(|reads| {
+            normalize_tool_fields(reads, &mut data, false).map_err(|error| format!("{error:?}"))
+        });
+        let keys: Vec<&str> = data.keys().map(String::as_str).collect();
+        assert_eq!(keys, python_order, "{pass} pass");
+    }
+}

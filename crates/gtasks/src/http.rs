@@ -56,8 +56,8 @@ impl FromRef<Handles> for Reads {
     }
 }
 
-/// The four read routes and the create, delete, edge and comment writes. axum answers
-/// HEAD from a GET handler, so HEAD is refused by name.
+/// The four read routes and the create, update, delete, edge and comment writes. axum
+/// answers HEAD from a GET handler, so HEAD is refused by name.
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Router<S> {
     let only_get = |route: axum::routing::MethodRouter<Handles>| {
         route.head(method_not_allowed).fallback(method_not_allowed)
@@ -66,7 +66,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Rout
         .route("/api/tasks", only_get(get(list).post(write::create)))
         .route(
             "/api/tasks/{task_id}",
-            only_get(get(task).delete(write::delete)),
+            only_get(get(task).patch(write::update).delete(write::delete)),
         )
         .route(
             "/api/tasks/{task_id}/comments",
@@ -222,6 +222,8 @@ fn confined(parts: &Parts) -> Result<Option<&str>, Failure> {
 
 /// The query parameters as FastAPI validates them: the last value of a repeated parameter
 /// counts, and every refused parameter is reported, in the order the route declares them.
+/// A refusal answers the `Validation` class's 400 with FastAPI's `detail` list unchanged,
+/// where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
 struct Query {
     pairs: Vec<(String, String)>,
     errors: Vec<Value>,
@@ -317,7 +319,7 @@ impl Query {
             return Ok(());
         }
         Err(Failure::Detail(
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             Value::Array(self.errors),
         ))
     }

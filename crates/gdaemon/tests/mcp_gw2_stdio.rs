@@ -16,7 +16,7 @@
 use std::convert::Infallible;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Request;
@@ -289,10 +289,47 @@ fn successful_stdio_cases_match_pythons_recordings() {
         })),
         ..HarnessOptions::default()
     }));
+    // Health GET can succeed while public admission still fences the recorded POST.
+    let deadline = Instant::now() + STDIO_REPLY;
+    let admission_before = loop {
+        let (status, body) = harness.request("GET", "/api/health", json!({}), Value::Null);
+        let admission = &body["gdaemon"]["admission"];
+        let state = admission["state"].as_str();
+        if status == 200 && state == Some("open") {
+            break admission.clone();
+        }
+        let waiting = (status == 200 && matches!(state, Some("pending" | "sealed")))
+            || (status == 503 && body["backend"]["state"] == "starting");
+        assert!(
+            waiting && Instant::now() < deadline,
+            "fixture admission did not open: HTTP {status}, backend {}, admission {}, generation {}",
+            body["backend"]["state"],
+            admission["state"],
+            admission["generation"]
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
     let replayed = replayed(&harness.gmcp_stdio(), &SUCCESSFUL_CASES);
+    let admission_after = if replayed
+        .iter()
+        .any(|(_, observed, recorded)| observed != recorded)
+    {
+        let (_, body) = harness.request("GET", "/api/health", json!({}), Value::Null);
+        body["gdaemon"]["admission"].clone()
+    } else {
+        Value::Null
+    };
     teardown(harness);
     for (name, observed, recorded) in replayed {
-        assert_eq!(observed, recorded, "{name}: Python's recorded answer");
+        assert_eq!(
+            observed,
+            recorded,
+            "{name}: Python's recorded answer (admission {} generation {} before replay; {} generation {} after)",
+            admission_before["state"],
+            admission_before["generation"],
+            admission_after["state"],
+            admission_after["generation"]
+        );
     }
 }
 

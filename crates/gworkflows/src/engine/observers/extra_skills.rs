@@ -30,24 +30,37 @@ pub(super) async fn refresh(
     claimed: Option<&Value>,
 ) -> Result<Map<String, Value>, ReadDeadline> {
     let declared = reads.tdd_skill();
-    let mut extras: Vec<String> = Vec::new();
-    let mut requires_tdd = false;
-    let mut is_source_work = false;
+    let mut tasks = Vec::new();
     let claimed = claimed.and_then(Value::as_object);
     for task_id in claimed.into_iter().flat_map(Map::keys) {
         // `_load_task` (:127-142) logs a task that is gone or a store raise, and skips it.
-        let ObserverRead::Available(task) = reads.task(task_id).await.check_deadline()? else {
-            continue;
-        };
+        if let ObserverRead::Available(task) = reads.task(task_id).await.check_deadline()? {
+            tasks.push(task);
+        }
+    }
+    Ok(skill_state(&tasks, declared.as_deref(), variables))
+}
+
+/// `build_claimed_task_extra_skill_state` (:55-97) over the loaded claimed tasks in claim order,
+/// with `declared` the TDD skill name and `variables` the post-change variables.
+pub(crate) fn skill_state(
+    tasks: &[TaskRow],
+    declared: Option<&str>,
+    variables: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut extras: Vec<String> = Vec::new();
+    let mut requires_tdd = false;
+    let mut is_source_work = false;
+    for task in tasks {
         let skills = string_list(task.additional_skills.as_ref());
-        let needs_tdd = task_requires_tdd(&task, &skills, declared.as_deref());
+        let needs_tdd = task_requires_tdd(task, &skills, declared);
         is_source_work |= task.category.as_deref().is_some_and(|category| {
             SOURCE_WORK.contains(&py_strip(category).to_lowercase().as_str())
         });
         extend_unique(&mut extras, skills);
         if needs_tdd {
             requires_tdd = true;
-            extend_unique(&mut extras, declared.clone());
+            extend_unique(&mut extras, declared.map(str::to_owned));
         }
     }
     // A malformed identity can never load, so it must not hold the gate (:88-90).
@@ -65,7 +78,7 @@ pub(super) async fn refresh(
     merge.insert(UNRESOLVABLE.into(), unresolvable.into());
     merge.insert("claimed_task_requires_tdd".into(), requires_tdd.into());
     merge.insert("claimed_task_is_source_work".into(), is_source_work.into());
-    Ok(merge)
+    merge
 }
 
 /// `task_requires_tdd` (:36-51).

@@ -4,7 +4,7 @@
 //! ledger keys are reread from the store before the dirty facts are answered.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,8 +20,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::eval_context::{ProjectRecord, ReleaseBounds};
 use gobby_workflows::engine::native_driver::{
-    BaseMergeBranches, BlockAuditRow, CheckoutRoots, ClaimMerge, DriverStore, HubDriverStore,
-    ReleaseError,
+    BlockAuditRow, CheckoutRoots, ClaimMerge, DriverStore, HubDriverStore, ReleaseError,
 };
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -315,14 +314,15 @@ struct LedgerStore<'p> {
 }
 
 impl DriverStore for LedgerStore<'_> {
-    fn base_merge_branches<'a>(
+    fn base_merge_checkout<'a>(
         &'a self,
         session_id: Uuid,
         project_id: Uuid,
         checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        origin: EpochScope,
+    ) -> BoxFut<'a, Option<PathBuf>> {
         self.inner
-            .base_merge_branches(session_id, project_id, checkout_root)
+            .base_merge_checkout(session_id, project_id, checkout_root, origin)
     }
 
     fn checkout_roots<'a>(
