@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode};
 use gobby_core::admission::{Admission, Caller, of};
 use gobby_core::route_family::ProxiedCheck;
 
-use crate::{ProjectServices, attachments, files_owner::AttachmentRoute, user_document};
+use crate::{ProjectServices, attachments, files_owner::AttachmentRoute, projects, user_document};
 
 pub(crate) async fn check_proxied(
     services: Option<&ProjectServices>,
@@ -27,6 +27,9 @@ pub(crate) async fn check_proxied(
     }
     if AttachmentRoute::of(&parts.method, path) == Some(AttachmentRoute::Delete) {
         return attachments::check_delete(services, path, status, response).await;
+    }
+    if parts.method == Method::POST {
+        return projects::check_checkout_proxied(services, parts, request, status, response).await;
     }
     ProxiedCheck::Skipped
 }
