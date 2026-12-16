@@ -138,6 +138,10 @@ impl WsClaimPort for ChatRuntime {
                 .await
             {
                 result
+            } else if let Some(result) =
+                self.handle_decision(connection, message_type, &frame).await
+            {
+                result
             } else {
                 self.handle_configuration(connection, message_type, &frame)
                     .await

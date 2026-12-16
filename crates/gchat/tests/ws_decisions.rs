@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use gobby_chat::ws_config::ChatMode;
+use gobby_chat::ws_config::{
+    AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
+    PersonaDelivery, WorktreeSelector,
+};
 use gobby_chat::ws_decisions::{
     ChatDecision, DecisionError, DecisionHost, DecisionOutcome, DecisionRequest, PlanDecision,
     ToolDecision,
@@ -134,6 +137,9 @@ enum Resolution {
     Answer(Value),
     Tool(ToolDecision),
     Plan(Option<String>),
+    PlanApproved(Option<String>),
+    SyncMode(ChatMode),
+    PersistMode(ChatMode),
 }
 
 #[derive(Default)]
@@ -152,6 +158,7 @@ impl DecisionHost for Host {
         request: DecisionRequest<'a>,
     ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
         Box::pin(async move {
+            tokio::task::yield_now().await;
             let mut state = self.0.lock().expect("host state");
             state.calls += 1;
             if request.project_id != PROJECT
@@ -179,7 +186,21 @@ impl DecisionHost for Host {
                 } => (
                     Resolution::Plan(feedback.map(str::to_owned)),
                     2,
-                    DecisionOutcome::ModeChanged(ChatMode::Plan),
+                    DecisionOutcome::PlanResolved {
+                        mode: ChatMode::Plan,
+                        notify_client: true,
+                    },
+                ),
+                ChatDecision::Plan {
+                    tool_call_id: Some("exit-plan"),
+                    decision: PlanDecision::Approve { option_id },
+                } => (
+                    Resolution::PlanApproved(option_id.map(str::to_owned)),
+                    0,
+                    DecisionOutcome::PlanResolved {
+                        mode: ChatMode::Normal,
+                        notify_client: false,
+                    },
                 ),
                 _ => return Ok(DecisionOutcome::Quiet),
             };
@@ -192,14 +213,84 @@ impl DecisionHost for Host {
     }
 }
 
+impl ConfigHost for Host {
+    fn attached<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<AttachedConfig>, ConfigError>> {
+        Box::pin(async { panic!("unexpected attached session lookup") })
+    }
+
+    fn worktree<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: WorktreeSelector<'a>,
+    ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
+        Box::pin(async { panic!("unexpected worktree lookup") })
+    }
+
+    fn validate_agent<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async { panic!("unexpected agent lookup") })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Caller,
+        effect: ConfigEffect<'a>,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async move {
+            let resolution = match effect {
+                ConfigEffect::SyncLiveMode {
+                    conversation_id: CONVERSATION,
+                    mode,
+                } => Resolution::SyncMode(mode),
+                ConfigEffect::PersistModeVariables {
+                    session_id: SESSION,
+                    mode,
+                } => Resolution::PersistMode(mode),
+                _ => panic!("unexpected configuration effect: {effect:?}"),
+            };
+            self.0
+                .lock()
+                .expect("host state")
+                .resolutions
+                .push(resolution);
+            Ok(())
+        })
+    }
+
+    fn dispatch_persona<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, PersonaDelivery> {
+        Box::pin(async { panic!("unexpected persona dispatch") })
+    }
+}
+
 fn live_runtime(host: Arc<Host>) -> ChatRuntime {
-    let runtime = ChatRuntime::default().with_decision_host(host);
-    runtime.register_conversation(
+    let runtime = ChatRuntime::with_config_host(host.clone()).with_decision_host(host);
+    runtime.register_configured_conversation(
         CONVERSATION.into(),
         LiveConversation {
             session_id: SESSION.into(),
             project_id: PROJECT.into(),
             last_activity: Utc::now(),
+        },
+        LiveConfig {
+            mode: ChatMode::Plan,
+            plan_waiting: true,
+            ..LiveConfig::default()
         },
     );
     runtime
@@ -246,4 +337,79 @@ async fn foreign_conversation_decisions_cannot_reach_the_host() {
     })).await;
     assert!(replies(&output).is_empty());
     assert_eq!(host.0.lock().expect("host state").calls, 0);
+}
+
+#[tokio::test]
+async fn quiet_plan_resolution_updates_live_configuration() {
+    let host = Arc::new(Host::default());
+    let runtime = live_runtime(host.clone());
+    let (owner, output) = connection(1, PROJECT);
+    dispatch(
+        &runtime,
+        &owner,
+        json!({
+            "type":"plan_approval_response","conversation_id":CONVERSATION,
+            "tool_call_id":"exit-plan","decision":"approve","option_id":"fixture-option",
+        }),
+    )
+    .await;
+    assert!(replies(&output).is_empty());
+    assert_eq!(
+        host.0.lock().expect("host state").resolutions,
+        [Resolution::PlanApproved(Some("fixture-option".into())),]
+    );
+    let configuration = runtime
+        .live_configuration(CONVERSATION)
+        .expect("live configuration");
+    assert_eq!(configuration.mode, ChatMode::Normal);
+    assert!(!configuration.plan_waiting);
+}
+
+#[tokio::test]
+async fn attached_plan_decision_requires_the_connections_observation_binding() {
+    let host = Arc::new(Host::default());
+    let runtime = live_runtime(host.clone());
+    let (owner, output) = connection(1, PROJECT);
+    dispatch(
+        &runtime,
+        &owner,
+        json!({
+            "type":"plan_approval_response","target_session_id":SESSION,
+            "decision":"approve","option_id":"fixture-option",
+        }),
+    )
+    .await;
+    assert_eq!(replies(&output)[0]["code"], "FORBIDDEN");
+    assert_eq!(host.0.lock().expect("host state").calls, 0);
+}
+
+#[tokio::test]
+async fn plan_resolution_and_mode_change_use_the_same_conversation_lock() {
+    let host = Arc::new(Host::default());
+    let runtime = live_runtime(host.clone());
+    let (first, _) = connection(1, PROJECT);
+    let (second, _) = connection(2, PROJECT);
+    tokio::join!(
+        biased;
+        dispatch(&runtime, &first, json!({
+            "type":"plan_approval_response","conversation_id":CONVERSATION,
+            "tool_call_id":"exit-plan","decision":"approve",
+        })),
+        dispatch(&runtime, &second, json!({
+            "type":"set_mode","conversation_id":CONVERSATION,"mode":"plan",
+        })),
+    );
+    assert_eq!(
+        host.0.lock().expect("host state").resolutions,
+        [
+            Resolution::PlanApproved(None),
+            Resolution::SyncMode(ChatMode::Plan),
+            Resolution::PersistMode(ChatMode::Plan),
+        ]
+    );
+    let configuration = runtime
+        .live_configuration(CONVERSATION)
+        .expect("live configuration");
+    assert_eq!(configuration.mode, ChatMode::Plan);
+    assert!(!configuration.plan_waiting);
 }
