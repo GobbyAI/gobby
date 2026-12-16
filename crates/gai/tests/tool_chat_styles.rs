@@ -5,9 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
+use gobby_ai::llm::tool_chat::droid::{
+    DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
+};
+use gobby_ai::llm::tool_chat::grok::{
+    GrokToolChatOutcome, GrokToolChatOutput, GrokToolChatSessionLog, run_grok_tool_chat,
+};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
-    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolPolicy, ToolSchema,
 };
 use serde_json::{Value, json};
 
@@ -289,6 +295,261 @@ async fn codex_style_interrupts_before_dispatching_over_budget() {
         }})
     );
     assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn droid_style_matches_python() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(8);
+    let (responses, inbound) = tokio::sync::mpsc::channel(8);
+    let (connection, mcp) = tokio::sync::oneshot::channel::<DroidToolChatSession>();
+    let request = DroidToolChatRequest {
+        prompt: "Read catalog entry A".into(),
+        system_prompt: Some("Use the catalog".into()),
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 1,
+            ..ToolLoopLimits::default()
+        },
+    };
+    let exchange = |session| {
+        assert!(connection.send(session).is_ok());
+        DroidToolChatStream { outbound, inbound }
+    };
+    let peer = async {
+        let session = mcp.await.ok()?;
+        let line = requests.recv().await?;
+        let request: Value = serde_json::from_str(&line).expect("valid JSON-RPC request");
+        responses
+            .send(format!(
+                "{}\n",
+                droid_notification(json!({
+                    "type":"droid_working_state_changed", "newState":"executing_tool"
+                }))
+            ))
+            .await
+            .ok()?;
+        let mut tool_request = lookup(1);
+        tool_request["params"]["arguments"]["entry"] = json!("A");
+        let (status, body) = post(
+            session.address,
+            Some(session.authorization_header()),
+            serde_json::to_vec(&tool_request).unwrap(),
+        )
+        .await;
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+                "type":"response", "id":request["id"], "result":{"messageId":"fixture-message"}}),
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response",
+                "id":request["id"], "error":{"code":-32000, "message":"stale duplicate"}}),
+            droid_notification(json!({"type":"create_message", "message":{
+                "role":"assistant", "content":[{"type":"text", "text":"Found "}, {"type":"text", "text":"A."}]
+            }})),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        Some((session.address, line, request, status, body))
+    };
+    let (outcome, transcript) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_droid_tool_chat(catalog.clone(), request, exchange),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    assert!(outcome.is_ok(), "Droid exchange failed: {outcome:?}");
+    let outcome = outcome.unwrap();
+    let (address, line, request, status, body) = transcript.expect("complete fixture exchange");
+    assert!(line.ends_with('\n'));
+    assert_eq!(
+        request,
+        json!({
+            "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+            "type":"request", "id":"1", "method":"droid.add_user_message",
+            "params":{"text":"Use the catalog\n\nRead catalog entry A"}
+        })
+    );
+    assert_eq!(status, 200);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["result"]["content"][0]["text"], "catalog entry: A");
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 1);
+    assert_eq!(outcome.text, "Found A.");
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(outcome.calls_used, 1);
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert!(TcpStream::connect_timeout(&address, IO_TIMEOUT).is_err());
+}
+
+fn droid_notification(notification: Value) -> Value {
+    json!({
+        "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+        "type":"notification", "method":"droid.session_notification", "params":{"notification":notification}
+    })
+}
+
+#[tokio::test]
+async fn droid_style_interrupts_on_a_refused_mcp_reservation() {
+    let catalog = Arc::new(Catalog::default());
+    let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(4);
+    let (responses, inbound) = tokio::sync::mpsc::channel(4);
+    let (connection, mcp) = tokio::sync::oneshot::channel::<DroidToolChatSession>();
+    let request = DroidToolChatRequest {
+        prompt: "Read one catalog entry".into(),
+        system_prompt: None,
+        limits: ToolLoopLimits {
+            max_turns: None,
+            max_tool_calls: 1,
+            ..ToolLoopLimits::default()
+        },
+    };
+    let exchange = |session| {
+        assert!(connection.send(session).is_ok());
+        DroidToolChatStream { outbound, inbound }
+    };
+    let peer = async {
+        let session = mcp.await.ok()?;
+        let line = requests.recv().await?;
+        let prompt: Value = serde_json::from_str(&line).unwrap();
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response",
+                "id":prompt["id"], "result":{"messageId":"fixture-message"}}),
+            droid_notification(
+                json!({"type":"droid_working_state_changed", "newState":"executing_tool"}),
+            ),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        let mut replies = Vec::new();
+        for id in [1, 2] {
+            let (status, body) = post(
+                session.address,
+                Some(session.authorization_header()),
+                serde_json::to_vec(&lookup(id)).unwrap(),
+            )
+            .await;
+            assert_eq!(status, 200);
+            replies.push(serde_json::from_slice::<Value>(&body).unwrap());
+        }
+        let line = requests.recv().await?;
+        let interrupt: Value = serde_json::from_str(&line).unwrap();
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response", "id":interrupt["id"], "result":{}}),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.send(format!("{frame}\n")).await.ok()?;
+        }
+        Some((interrupt, replies))
+    };
+    let (outcome, transcript) = tokio::time::timeout(IO_TIMEOUT, async {
+        tokio::join!(
+            run_droid_tool_chat(catalog.clone(), request, exchange),
+            peer
+        )
+    })
+    .await
+    .expect("fixture exchange is bounded");
+    let outcome = outcome.expect("budget refusal returns a stopped outcome");
+    let (interrupt, replies) = transcript.expect("an interrupt followed the MCP refusal");
+    assert_eq!(
+        interrupt,
+        json!({
+            "jsonrpc":"2.0", "factoryApiVersion":"1.0.0", "factoryProtocolVersion":"1.131.0",
+            "type":"request", "id":"2", "method":"droid.interrupt_session", "params":{}
+        })
+    );
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["content"][0]["text"],
+        "[error: max_tool_calls exhausted before tool execution]"
+    );
+    assert_eq!(outcome.calls_used, 1);
+    assert_eq!(catalog.0.load(Ordering::Relaxed), 1);
+    assert_eq!(outcome.stop_reason, StopReason::MaxToolCalls);
+    assert!(outcome.text.is_empty());
+}
+
+#[tokio::test]
+async fn droid_style_terminates_on_disabled_native_interactions() {
+    for method in ["droid.request_permission", "droid.ask_user"] {
+        let (outbound, mut requests) = tokio::sync::mpsc::channel::<String>(2);
+        let (responses, inbound) = tokio::sync::mpsc::channel(5);
+        let request = DroidToolChatRequest {
+            prompt: "Read a catalog entry".into(),
+            system_prompt: None,
+            limits: ToolLoopLimits::default(),
+        };
+        for frame in [
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"response", "id":"1", "result":{}}),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"working"})),
+            json!({"jsonrpc":"2.0", "factoryProtocolVersion":"1.131.0", "type":"request", "id":"peer", "method":method, "params":{}}),
+            droid_notification(json!({"type":"create_message", "message":{
+                "role":"assistant", "content":[{"type":"text", "text":"Ignored after refusal"}]
+            }})),
+            droid_notification(json!({"type":"droid_working_state_changed", "newState":"idle"})),
+        ] {
+            responses.try_send(format!("{frame}\n")).unwrap();
+        }
+        drop(responses);
+        let error = tokio::time::timeout(
+            IO_TIMEOUT,
+            run_droid_tool_chat(Arc::new(Catalog::default()), request, |_| {
+                DroidToolChatStream { outbound, inbound }
+            }),
+        )
+        .await
+        .expect("fixture exchange is bounded")
+        .expect_err("disabled native interaction is terminal");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let prompt: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+        assert_eq!(prompt["method"], "droid.add_user_message");
+        let refusal: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["id"], "peer");
+        assert_eq!(refusal["error"]["code"], -32000);
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn grok_style_matches_python() {
+    let policy = grok_policy();
+    let expected_policy = policy.clone();
+    let result = run_grok_tool_chat(policy, |policy| async move {
+        assert_eq!(policy, expected_policy);
+        let update = |title| {
+            json!({"method":"session/update", "params":{"update":{
+                "sessionUpdate":"tool_call", "title":title,
+            }}})
+            .to_string()
+        };
+        Ok(GrokToolChatOutput {
+            result: json!({"text":"  Found A.  ", "sessionId":"fixture", "stopReason":"EndTurn"})
+                .to_string(),
+            session_log: Some(GrokToolChatSessionLog {
+                session_id: "fixture".into(),
+                signals: Some(json!({"toolCallCount":9, "turnCount":3}).to_string()),
+                updates: vec![
+                    "malformed".into(),
+                    update("gcode search"),
+                    update("gcode grep"),
+                    update("gcode search"),
+                ],
+            }),
+        })
+    })
+    .await;
+    assert_eq!(
+        result.ok(),
+        Some(GrokToolChatOutcome {
+            text: "Found A.".into(),
+            stop_reason: Some(StopReason::Completed),
+            tool_use_count: 3,
+            tools: [("gcode grep".into(), 1), ("gcode search".into(), 2)].into(),
+            turns: Some(3),
+        })
+    );
 }
 
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
@@ -627,5 +888,92 @@ mod claude {
         assert_eq!(result.calls_used, 1);
         assert!(result.budget_exhausted);
         assert_eq!(result.trace, expected_trace());
+    }
+}
+
+#[tokio::test]
+async fn grok_uses_signal_counts_only_for_the_reported_session() {
+    for session_id in ["fixture", "other"] {
+        let outcome = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: json!({"text":"Partial answer", "sessionId":"fixture", "stopReason":"MaxTurnRequests"}).to_string(),
+                session_log: Some(GrokToolChatSessionLog {
+                    session_id: session_id.into(),
+                    signals: Some(json!({"toolCallCount":4, "toolsUsed":["search", "grep"]}).to_string()),
+                    updates: vec![json!({"method":"session/update", "params":{"update":{
+                        "sessionUpdate":"tool_call_update", "title":"search",
+                    }}}).to_string()],
+                }),
+            })
+        })
+        .await
+        .expect("valid final result");
+        assert_eq!(outcome.stop_reason, Some(StopReason::MaxTurns));
+        assert_eq!(outcome.turns, None);
+        if session_id == "fixture" {
+            assert_eq!(outcome.tool_use_count, 4);
+            assert_eq!(
+                outcome.tools,
+                [("grep".into(), 1), ("search".into(), 1)].into()
+            );
+        } else {
+            assert_eq!(outcome.tool_use_count, 0);
+            assert!(outcome.tools.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn grok_rejects_mutating_or_unlisted_policy_before_the_exchange() {
+    let policies = [
+        ToolPolicy {
+            allow_mutation: true,
+            ..grok_policy()
+        },
+        ToolPolicy {
+            tools: vec!["search;invalid".into()],
+            ..grok_policy()
+        },
+    ];
+    let mut exchanges = 0;
+    for policy in policies {
+        let error = run_grok_tool_chat(policy, |_| {
+            exchanges += 1;
+            std::future::ready(Ok(GrokToolChatOutput {
+                result: String::new(),
+                session_log: None,
+            }))
+        })
+        .await
+        .expect_err("policy must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(exchanges, 0);
+}
+
+#[tokio::test]
+async fn grok_rejects_a_malformed_or_missing_answer() {
+    for result in [
+        "{",
+        r#"{"text":"  ","stopReason":"EndTurn"}"#,
+        r#"{"text":3}"#,
+    ] {
+        let error = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: result.into(),
+                session_log: None,
+            })
+        })
+        .await
+        .expect_err("final answer must be a nonempty string");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+fn grok_policy() -> ToolPolicy {
+    ToolPolicy {
+        cli: "gcode".into(),
+        tools: vec!["search".into(), "grep".into()],
+        allow_mutation: false,
     }
 }

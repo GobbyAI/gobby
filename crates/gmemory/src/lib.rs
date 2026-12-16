@@ -45,6 +45,15 @@ pub static MEMORY: MemoryFamily = MemoryFamily {
     gate: OnceLock::new(),
 };
 
+/// A trusted policy selection for one canonical Memory write.
+#[derive(Clone, Copy)]
+pub enum MemoryWritePolicy {
+    /// Apply the compiled policy for the caller.
+    Compiled,
+    /// Limit a verified session or agent to its project's write reach.
+    Restrict,
+}
+
 /// Failure from the isolated restore fixture entry point.
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -171,6 +180,18 @@ impl MemoryFamily {
         context: &gobby_core::mcp::ToolContext,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
+        self.write_tool_with_policy(tool, context, arguments, MemoryWritePolicy::Compiled)
+            .await
+    }
+
+    /// Run a recognized write with a scope decision for this exact canonical invocation.
+    pub async fn write_tool_with_policy(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+        policy: MemoryWritePolicy,
+    ) -> Option<serde_json::Value> {
         use mcp::write_tools::WriteTool;
         let tool = match tool {
             "create_memory" => WriteTool::Create,
@@ -183,7 +204,7 @@ impl MemoryFamily {
             _ => return None,
         };
         let store = self.state().get().filter(|_| self.records_bound)?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments).await)
+        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy).await)
     }
 
     /// Resolve a memory reference in an isolated record fixture.

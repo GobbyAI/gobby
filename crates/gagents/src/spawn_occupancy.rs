@@ -48,6 +48,18 @@ pub struct SpawnOccupancy {
 }
 
 impl SpawnOccupancy {
+    /// Checks exact attempt ownership for every claim in one snapshot.
+    pub fn holds_all(&self, expected: &[SpawnClaim]) -> Result<bool, OccupancyError> {
+        let claims = self
+            .claims
+            .lock()
+            .map_err(|_| OccupancyError::Unavailable)?;
+        let claims = claims.as_ref().ok_or(OccupancyError::Unavailable)?;
+        Ok(expected
+            .iter()
+            .all(|claim| claims.get(&claim.resource) == Some(&claim.attempt_id)))
+    }
+
     /// Install the complete snapshot after fencing the previous owner and
     /// reconciling durable placement and host outcomes. Leave this instance
     /// uninitialized while the snapshot is incomplete or uncertain.

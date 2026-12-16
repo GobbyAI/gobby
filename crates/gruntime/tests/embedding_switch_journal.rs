@@ -117,7 +117,14 @@ fn with_journal(
     let run = start_run_database(&guard).expect("create an isolated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
     SchemaRunner::new(&mut client, "public")
-        .and_then(|mut runner| runner.apply())
+        .and_then(|runner| {
+            runner
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()
+        })
         .expect("apply the schema");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

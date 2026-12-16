@@ -2,4 +2,6 @@
 
 pub mod claude;
 pub mod codex;
+pub mod droid;
+pub mod grok;
 pub mod mcp_server;

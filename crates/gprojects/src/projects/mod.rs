@@ -11,7 +11,7 @@ pub mod purge;
 mod read;
 mod repository;
 mod update;
-pub(crate) use update::check_proxied as check_update_proxied;
+pub(crate) use update::{check_proxied as check_update_proxied, check_soft_delete_proxied};
 #[cfg(unix)]
 pub mod update_recovery;
 

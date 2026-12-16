@@ -1,11 +1,13 @@
 //! The interim closure-policy evaluator (D41): native closes, ancestor auto-closes and
 //! landings ask Python's `evaluate_closure_policy` through one dormant worker op.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::closure::{
-    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureEvaluatorPort,
+    ClosureSnapshot,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +40,11 @@ struct EncodedDecision {
 pub struct WorkerClosureEvaluator<C>(pub WorkerOps<C>);
 
 impl<C: WorkerChannel + Send + Sync + 'static> WorkerClosureEvaluator<C> {
+    /// Packages this worker evaluator for the Tasks family's startup context.
+    pub fn family_port(self) -> ClosureEvaluatorPort {
+        ClosureEvaluatorPort(Arc::new(self))
+    }
+
     async fn ask(
         &self,
         snapshot: &ClosureSnapshot,

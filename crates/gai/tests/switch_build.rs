@@ -65,7 +65,14 @@ impl TestDb {
         let run = start_run_database(&guard).expect("isolated switch build database");
         let mut client = connect_readwrite_without_grant(run.url()).expect("connect to test DB");
         SchemaRunner::new(&mut client, "public")
-            .and_then(|mut runner| runner.apply())
+            .and_then(|runner| {
+                runner
+                    .with_catalog_lock_wait(
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    )
+                    .apply()
+            })
             .expect("apply test schema");
         let pool = Arc::new(
             Pool::build(

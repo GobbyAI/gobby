@@ -5,9 +5,12 @@
 
 use std::time::Duration;
 
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::route_family::RouteFamily;
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
+use gobby_tasks::family::TasksFamily;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -75,6 +78,43 @@ async fn evaluate(
     evaluator: &WorkerClosureEvaluator<FakeWorker>,
 ) -> Result<ClosureDecision, ClosureEvaluationError> {
     evaluator.evaluate(&snapshot(), &agent(), &rules()).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn tasks_family_uses_the_worker_evaluator_supplied_at_startup() {
+    let rig = rig([Answer::Reply(decision(false, &["first", "second"]))]);
+    let family = TasksFamily::new();
+    assert!(family.closure_evaluator().is_none());
+
+    let mut extensions = Extensions::new();
+    extensions.insert(attached(&rig).family_port());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let unbound = FamilyContext::unconfigured();
+    let bound = FamilyContext::new(ContextParts {
+        publisher: unbound.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: unbound.home().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    RouteFamily::<()>::start(&family, &bound).await.unwrap();
+    let evaluator = family.closure_evaluator().expect("Tasks family evaluator");
+    let result = evaluator
+        .evaluate(&snapshot(), &agent(), &rules())
+        .await
+        .unwrap();
+    assert!(!result.allowed);
+    assert_eq!(result.blockers, ["first", "second"]);
+    assert_eq!(rig.worker.frames().len(), 1);
+
+    RouteFamily::<()>::start(&family, &unbound).await.unwrap();
+    assert!(family.closure_evaluator().is_none());
 }
 
 fn decision(allowed: bool, blockers: &[&str]) -> Value {

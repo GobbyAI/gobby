@@ -53,6 +53,7 @@ impl ToolRuntimeMcpServer {
             budget: Mutex::new(Budget::default()),
             active_calls: AtomicUsize::new(0),
             calls_drained: Notify::new(),
+            budget_refused: Notify::new(),
             shutdown: shutdown_signal.clone(),
         });
         let router = Router::new()
@@ -94,6 +95,16 @@ impl ToolRuntimeMcpServer {
         budget.turns = budget.turns.saturating_add(1);
     }
 
+    /// Reports the first refused reservation to the single owning exchange.
+    pub(super) async fn wait_for_budget_refusal(&self) -> StopReason {
+        loop {
+            if let Some(reason) = self.run.budget().refused {
+                return reason;
+            }
+            self.run.budget_refused.notified().await;
+        }
+    }
+
     /// Stops the listener and awaits its teardown.
     pub async fn stop(self) -> io::Result<()> {
         self.stop_and_count().await.map(|_| ())
@@ -125,6 +136,7 @@ struct Run {
     budget: Mutex<Budget>,
     active_calls: AtomicUsize,
     calls_drained: Notify,
+    budget_refused: Notify,
     shutdown: watch::Receiver<()>,
 }
 
@@ -132,6 +144,7 @@ struct Run {
 struct Budget {
     turns: usize,
     calls: usize,
+    refused: Option<StopReason>,
 }
 
 impl Run {
@@ -141,18 +154,23 @@ impl Run {
 
     fn reserve_call(&self) -> Result<(), StopReason> {
         let mut budget = self.budget();
-        if self
+        let reason = if self
             .limits
             .max_turns
             .is_some_and(|limit| budget.turns >= limit)
         {
-            return Err(StopReason::MaxTurns);
+            StopReason::MaxTurns
+        } else if budget.calls >= self.limits.max_tool_calls {
+            StopReason::MaxToolCalls
+        } else {
+            budget.calls += 1;
+            return Ok(());
+        };
+        if budget.refused.is_none() {
+            budget.refused = Some(reason);
+            self.budget_refused.notify_one();
         }
-        if budget.calls >= self.limits.max_tool_calls {
-            return Err(StopReason::MaxToolCalls);
-        }
-        budget.calls += 1;
-        Ok(())
+        Err(reason)
     }
 }
 

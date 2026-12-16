@@ -1,6 +1,8 @@
 //! PUT, PATCH and soft DELETE for logical projects.
 
 use std::collections::HashSet;
+use std::convert::Infallible;
+use std::future::ready;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +10,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Response, StatusCode};
-use gobby_core::admission::py_strip;
+use gobby_core::admission::{py_strip, scoped_get};
 use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::ProxiedCheck;
@@ -19,7 +21,7 @@ use uuid::Uuid;
 use super::checkouts::CheckoutMutationError;
 #[cfg(unix)]
 use super::metadata_lock::{LockedMetadata, unavailable};
-use super::{MUTATION_BODY_LIMIT, Route, one, read, require_owned};
+use super::{MUTATION_BODY_LIMIT, Route, mutation_access, one, read, repository, require_owned};
 use crate::attachments::database;
 #[cfg(unix)]
 use crate::checkout_files::CHECKOUT_FREE;
@@ -177,6 +179,64 @@ pub(crate) async fn check_proxied(
             || answer["validation_detection"] != detection)
     {
         return Mismatch("/validation_detection".into());
+    }
+    Verified
+}
+
+pub(crate) async fn check_soft_delete_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    let Some(Route::Project(project)) = Route::of(parts.uri.path()) else {
+        return Skipped;
+    };
+    if !status.is_success() {
+        return Skipped;
+    }
+    let Ok((_, pool)) = mutation_access(Some(services), parts).await else {
+        return Skipped;
+    };
+    let Some(id) = project else {
+        return Mismatch("project ID in path".into());
+    };
+    let Ok(project) = scoped_get(parts, || {
+        ready(Ok::<_, Infallible>(Some((id, Some(id.to_string())))))
+    })
+    .await
+    else {
+        return Skipped;
+    };
+    // Soft delete removes the checkout rows. Read the surviving project and
+    // check for leftover checkout rows only after admitting the path project.
+    let state = match repository::archive_state(pool, project.into_inner()).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return Mismatch("project tombstone missing".into()),
+        Err(_) => return Skipped,
+    };
+    if status != StatusCode::OK {
+        return Mismatch("project delete response status".into());
+    }
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("project delete response body".into());
+    };
+    let response_id = answer["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if response_id != Some(id) {
+        return Mismatch("/id".into());
+    }
+    if answer["status"] != "deleted" {
+        return Mismatch("/status".into());
+    }
+    if super::protected_project_name(&state.name) || !state.archived {
+        return Mismatch("project tombstone invalid".into());
+    }
+    if state.has_checkouts {
+        return Mismatch("project checkouts remain".into());
     }
     Verified
 }
