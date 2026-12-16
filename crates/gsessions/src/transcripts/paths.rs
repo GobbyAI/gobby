@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
-use super::raw_read::{TranscriptFile, open_regular_io, regular_file_metadata};
+use super::raw_read::{ConfinedPrimary, TranscriptFile, open_regular_io, regular_file_metadata};
 use crate::transcript_service::{MISSING_TRANSCRIPT_PATH, configured_folder};
 
 /// Each source, the config key that names its transcript folder, and the folder under the user's
@@ -199,6 +199,49 @@ pub fn find_hook_transcript_replacement(
     )
 }
 
+/// Resolve a local deferred session's transcript using a held provider directory.
+/// Prefer a session-bound reported path, then its recorded path, then bounded hook discovery.
+pub fn find_deferred_hook_transcript(
+    folders: &TranscriptFolders,
+    source: &str,
+    external_id: &str,
+    cwd: Option<&Path>,
+    reported: Option<&Path>,
+    stored: Option<&Path>,
+) -> Option<PathBuf> {
+    if !matches!(source, "claude" | "codex" | "grok")
+        || matches!(external_id, "" | "." | "..")
+        || external_id.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let root = folders.of(source)?.to_path_buf();
+    let open = |path: &Path| {
+        if !path.is_absolute() || !path.starts_with(&root) {
+            return None;
+        }
+        ConfinedPrimary::new(path.to_path_buf(), std::slice::from_ref(&root))
+            .ok()?
+            .open()
+            .ok()
+    };
+    let candidate = hook_candidate(&root, source, external_id, cwd);
+    if let Some(path) = reported {
+        let bound = if source == "codex" {
+            open(path).is_some_and(|file| codex_reader_matches(file, external_id))
+        } else {
+            candidate.as_deref() == Some(path) && open(path).is_some()
+        };
+        if bound {
+            return Some(path.to_path_buf());
+        }
+    }
+    if let Some(path) = stored.filter(|path| open(path).is_some()) {
+        return Some(path.to_path_buf());
+    }
+    candidate.filter(|path| open(path).is_some())
+}
+
 fn codex_header_matches(path: &Path, external_id: &str) -> bool {
     if external_id.is_empty() {
         return false;
@@ -206,6 +249,10 @@ fn codex_header_matches(path: &Path, external_id: &str) -> bool {
     let Ok(file) = open_regular_io(path) else {
         return false;
     };
+    codex_reader_matches(file, external_id)
+}
+
+fn codex_reader_matches(file: impl Read, external_id: &str) -> bool {
     let mut line = Vec::new();
     if BufReader::new(file)
         .take((MAX_CODEX_HEADER_BYTES + 1) as u64)
