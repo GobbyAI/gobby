@@ -345,7 +345,10 @@ struct SyncGuard((PathBuf, Uuid));
 impl SyncGuard {
     fn take(home: &Path, id: Uuid) -> Option<Self> {
         let key = (home.to_path_buf(), id);
-        held_clones().insert(key.clone()).then_some(Self(key))
+        // The set's lock ends with this statement, and a guard exists only for an insert
+        // that took the clone: a refused take builds no guard whose drop would free it.
+        let taken = held_clones().insert(key.clone());
+        taken.then(|| Self(key))
     }
 }
 
@@ -902,6 +905,21 @@ fn sync_clone(path: &Path, direction: Direction) -> GitResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused take leaves the holder's entry: the clone stays held until the holder drops.
+    #[test]
+    fn a_refused_take_leaves_the_clone_held() {
+        let home = Path::new("/sync-guard-refusal-home");
+        let id = Uuid::from_u128(0x5afe);
+        let holder = SyncGuard::take(home, id).expect("the first sync takes the clone");
+        assert!(SyncGuard::take(home, id).is_none());
+        assert!(
+            SyncGuard::take(home, id).is_none(),
+            "the refused take kept the holder's entry"
+        );
+        drop(holder);
+        assert!(SyncGuard::take(home, id).is_some());
+    }
 
     /// A sync that panics while it holds a clone releases the clone as the panic unwinds.
     #[test]
