@@ -1,5 +1,6 @@
 //! Read-only capability status and embedding diagnostics.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -9,7 +10,10 @@ use serde_json::{Value, json};
 
 use crate::AiState;
 use crate::config::AiConfigSnapshot;
-use crate::registry::{CapabilityRegistry, embedding_binding};
+use crate::registry::{
+    AdapterStyle, Capability, CapabilityBinding, CapabilityRegistry, binding, display_api_base,
+    embedding_binding,
+};
 
 const OPENAI_CLOUD_ENDPOINT: &str = "https://api.openai.com/v1";
 
@@ -48,8 +52,85 @@ pub struct OpenAiAudioStatus {
 }
 
 /// Returns the read-only capability snapshot for a supplied Voice status.
-pub fn llm_status(state: &AiState, _voice: &VoiceAudioStatus) -> Value {
-    CapabilityRegistry::build(state).status_snapshot()
+pub fn llm_status(state: &AiState, voice: &VoiceAudioStatus) -> Value {
+    CapabilityRegistry::build(state)
+        .with_audio_bindings(audio_bindings(voice))
+        .status_snapshot()
+}
+
+fn audio_bindings(voice: &VoiceAudioStatus) -> Vec<CapabilityBinding> {
+    use Capability::{AudioTranscribe, AudioTranslate};
+
+    let mut bindings = vec![
+        whisper_binding(AudioTranscribe, voice.whisper.as_ref()),
+        whisper_binding(AudioTranslate, voice.whisper.as_ref()),
+    ];
+    // Each configured provider declares both capabilities, including disabled rows.
+    let mut providers = BTreeSet::from([String::from("whisper")]);
+    for endpoint in &voice.openai_compatible {
+        let provider = endpoint.provider.trim().to_lowercase();
+        if provider.is_empty() || !providers.insert(provider.clone()) {
+            continue;
+        }
+        let url = display_api_base(&endpoint.url);
+        for (capability, enabled) in [
+            (AudioTranscribe, endpoint.transcription_enabled),
+            (AudioTranslate, endpoint.translation_enabled),
+        ] {
+            bindings.push(binding(
+                capability,
+                &provider,
+                AdapterStyle::OpenaiCompatible,
+                (!enabled).then(|| {
+                    format!(
+                        "{} is disabled for this OpenAI-compatible binding.",
+                        capability.value()
+                    )
+                }),
+                vec![endpoint.model.clone()],
+                json!({"url": url, "timeout_seconds": endpoint.timeout_seconds}),
+            ));
+        }
+    }
+    bindings
+}
+
+fn whisper_binding(
+    capability: Capability,
+    whisper: Option<&WhisperAudioStatus>,
+) -> CapabilityBinding {
+    let Some(whisper) = whisper else {
+        return binding(
+            capability,
+            "whisper",
+            AdapterStyle::Local,
+            Some("No daemon voice config supplied.".into()),
+            Vec::new(),
+            json!({}),
+        );
+    };
+
+    let mut metadata = json!({"device": whisper.device, "compute_type": whisper.compute_type});
+    let reason = match whisper.availability {
+        WhisperAvailability::VoiceDisabled => Some("voice.enabled is false."),
+        WhisperAvailability::SttDisabled => Some("voice.stt_enabled is false."),
+        WhisperAvailability::RuntimeUnavailable => {
+            metadata["runtime_available"] = json!(false);
+            Some("faster-whisper is not installed.")
+        }
+        WhisperAvailability::Available => {
+            metadata["runtime_available"] = json!(true);
+            None
+        }
+    };
+    binding(
+        capability,
+        "whisper",
+        AdapterStyle::Local,
+        reason.map(str::to_owned),
+        vec![whisper.model.clone()],
+        metadata,
+    )
 }
 
 fn endpoint(config: &AiConfigSnapshot) -> String {

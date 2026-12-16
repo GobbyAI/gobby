@@ -9,7 +9,7 @@ use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::llm::status::{
-    VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability, llm_status,
+    OpenAiAudioStatus, VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability, llm_status,
 };
 use gobby_ai::providers::version_gate::{peek, publish};
 use gobby_ai::registry::{AdapterStyle, Capability, CapabilityRegistry};
@@ -612,4 +612,112 @@ fn llm_status_matches_python() {
             recorded["response"]["body"]["capabilities"][capability].clone();
     }
     assert_eq!(llm_status(&ai, &voice), expected);
+}
+
+#[test]
+fn audio_bindings_use_voice_seam() {
+    let host = Arc::new(FixtureHost::default());
+    let ai = state(json!({}), host.clone());
+    let cases = [
+        (None, Some("No daemon voice config supplied."), None),
+        (
+            Some(WhisperAvailability::SttDisabled),
+            Some("voice.stt_enabled is false."),
+            None,
+        ),
+        (
+            Some(WhisperAvailability::RuntimeUnavailable),
+            Some("faster-whisper is not installed."),
+            Some(json!(false)),
+        ),
+        (
+            Some(WhisperAvailability::Available),
+            None,
+            Some(json!(true)),
+        ),
+    ];
+    for (availability, reason, runtime_available) in cases {
+        let voice = VoiceAudioStatus {
+            whisper: availability.map(|availability| WhisperAudioStatus {
+                model: "tiny".into(),
+                device: "cpu".into(),
+                compute_type: "int8".into(),
+                availability,
+            }),
+            ..VoiceAudioStatus::default()
+        };
+        let snapshot = llm_status(&ai, &voice);
+        for capability in ["audio_transcribe", "audio_translate"] {
+            let status = &snapshot["capabilities"][capability];
+            assert_eq!(status["available"], json!(reason.is_none()));
+            assert_eq!(status["reason"], json!(reason));
+            let bindings = status["bindings"].as_array().expect("audio bindings");
+            assert_eq!(bindings.len(), 1);
+            let whisper = &bindings[0];
+            assert_eq!(whisper["provider"], "whisper");
+            assert_eq!(whisper["adapter_style"], "local");
+            assert_eq!(whisper["reason"], json!(reason));
+            if availability.is_some() {
+                assert_eq!(whisper["models"], json!(["tiny"]));
+                assert_eq!(whisper["metadata"]["device"], "cpu");
+                assert_eq!(whisper["metadata"]["compute_type"], "int8");
+            } else {
+                assert_eq!(whisper["models"], json!([]));
+                assert_eq!(whisper["metadata"], json!({}));
+            }
+            assert_eq!(
+                whisper["metadata"].get("runtime_available"),
+                runtime_available.as_ref()
+            );
+        }
+    }
+    assert_eq!(host.calls(), 0);
+}
+
+#[test]
+fn audio_status_preserves_remote_binding_order_flags_and_public_url() {
+    let ai = state(json!({}), Arc::new(FixtureHost::default()));
+    let endpoint = |provider: &str, model: &str, transcription_enabled, translation_enabled| {
+        OpenAiAudioStatus {
+            provider: provider.into(),
+            url:
+                "https://demo:fixture-userinfo@audio.example/v1?tag=fixture-query#fixture-fragment"
+                    .into(),
+            model: model.into(),
+            transcription_enabled,
+            translation_enabled,
+            timeout_seconds: 30.5,
+        }
+    };
+    let voice = VoiceAudioStatus {
+        whisper: None,
+        openai_compatible: vec![
+            endpoint(" Fixture ", "audio-model", false, true),
+            endpoint("fixture", "duplicate", true, false),
+            endpoint("whisper", "duplicate-local", true, true),
+        ],
+    };
+    let snapshot = llm_status(&ai, &voice);
+    for (capability, enabled) in [("audio_transcribe", false), ("audio_translate", true)] {
+        let status = &snapshot["capabilities"][capability];
+        assert_eq!(status["available"], json!(enabled));
+        let bindings = status["bindings"].as_array().expect("audio bindings");
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0]["provider"], "whisper");
+        let reason = (!enabled)
+            .then(|| format!("{capability} is disabled for this OpenAI-compatible binding."));
+        assert_eq!(
+            bindings[1],
+            json!({
+                "capability": capability,
+                "provider": "fixture",
+                "adapter_style": "openai_compatible",
+                "available": enabled,
+                "reason": reason,
+                "models": ["audio-model"],
+                "strict_models": false,
+                "metadata": {"url":"https://audio.example/v1", "timeout_seconds":30.5},
+            })
+        );
+    }
 }
