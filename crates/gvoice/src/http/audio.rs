@@ -1,7 +1,7 @@
 //! Active configuration, provider selection, and audio responses.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use gobby_core::family::FamilyContext;
@@ -262,18 +262,22 @@ async fn local_audio(
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         .filter(|duration| !duration.is_zero())
         .unwrap_or(Duration::from_secs(120));
+    let deadline = Instant::now()
+        .checked_add(duration)
+        .ok_or(SttError::Timeout)?;
     let engine_task = match task {
         Task::Transcribe => TranscriptionTask::Transcribe,
         Task::Translate => TranscriptionTask::Translate,
     };
-    let output = tokio::time::timeout(
-        duration,
+    let output = tokio::time::timeout_at(
+        deadline.into(),
         engine.transcribe(TranscribeRequest {
             audio: &file.bytes,
             mime_type: &file.content_type,
             task: engine_task,
             language: form.language.as_deref(),
             prompt: form.prompt.as_deref(),
+            deadline,
         }),
     )
     .await
