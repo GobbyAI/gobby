@@ -12,20 +12,23 @@
 //! `tests/fixtures/lifecycle_validation_waivers.json`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_tasks::family::TasksFamily;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
 
 use super::support::{BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, PROJECT, ROOT};
-use super::{RecordingPublisher, family_router, with_relations};
+use super::{FENCE, RecordingPublisher, family_router, with_relations};
 
 macro_rules! recording {
     ($name:literal) => {
@@ -40,6 +43,9 @@ macro_rules! recording {
 const MACHINE: &str = "53000000-0000-4000-8000-000000000001";
 const HOLDER: &str = "53000000-0000-4000-8000-000000000002";
 const PARENT: &str = "53000000-0000-4000-8000-000000000003";
+/// An expected status and body.
+type Expected = (u16, Value);
+
 /// A task id no fixture row has.
 const MISSING: &str = "53000000-0000-4000-8000-0000000000ff";
 
@@ -59,16 +65,40 @@ async fn lifecycle(
     action: &str,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value)> {
-    let request = Request::builder()
+    match body {
+        Some(body) => {
+            let bytes = body.to_string().into_bytes();
+            raw(
+                router,
+                admission,
+                task,
+                action,
+                Some("application/json"),
+                bytes,
+            )
+            .await
+        }
+        None => raw(router, admission, task, action, None, Vec::new()).await,
+    }
+}
+
+/// One lifecycle POST of `bytes` as sent, with `content_type` if any.
+async fn raw(
+    router: &mut Router,
+    admission: Admission,
+    task: &str,
+    action: &str,
+    content_type: Option<&str>,
+    bytes: Vec<u8>,
+) -> Result<(StatusCode, Value)> {
+    let mut request = Request::builder()
         .method(Method::POST)
         .uri(format!("/api/tasks/{task}/{action}"))
         .extension(admission);
-    let request = match body {
-        Some(body) => request
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))?,
-        None => request.body(Body::empty())?,
-    };
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let request = request.body(Body::from(bytes))?;
     std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(router, cx)).await?;
     let response = router.call(request).await?;
     let status = response.status();
@@ -830,6 +860,164 @@ fn a_refused_publication_keeps_the_write_and_warns() -> Result<()> {
             .await?
             .get(0);
         ensure!(escalated, "the escalation did not commit");
+        Ok(())
+    })
+}
+
+#[test]
+fn bodies_are_read_as_fastapi_reads_them() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        let publisher = probe(&url, "(SELECT id FROM tasks) AS any_row");
+        let mut router = family_router(pool, publisher.clone()).await?;
+        let before = state(&client).await?;
+        // Source-derived from FastAPI's body read: `json.loads`' error position and message,
+        // the raw text when the media type is not JSON, and its 400 for undecodable bytes.
+        let decode = |at: usize, error: &str| {
+            (
+                400,
+                json!({"detail": [{
+                    "type": "json_invalid", "loc": ["body", at], "msg": "JSON decode error",
+                    "input": {}, "ctx": {"error": error},
+                }]}),
+            )
+        };
+        let json = Some("application/json");
+        let cases: [(&str, Option<&str>, &[u8], Expected); 6] = [
+            (
+                "escalate",
+                json,
+                br#"{"reason":"#,
+                decode(10, "Expecting value"),
+            ),
+            (
+                "de-escalate",
+                json,
+                b"{bad",
+                decode(1, "Expecting property name enclosed in double quotes"),
+            ),
+            (
+                "reopen",
+                json,
+                br#"{"reason": "a"} x"#,
+                decode(16, "Extra data"),
+            ),
+            (
+                "reopen",
+                None,
+                b"{bad",
+                decode(1, "Expecting property name enclosed in double quotes"),
+            ),
+            (
+                "escalate",
+                Some("text/plain"),
+                br#"{"reason":"a"}"#,
+                (
+                    400,
+                    json!({"detail": [{
+                        "type": "model_attributes_type", "loc": ["body"],
+                        "msg": "Input should be a valid dictionary or object to extract fields from",
+                        "input": r#"{"reason":"a"}"#,
+                    }]}),
+                ),
+            ),
+            (
+                "escalate",
+                json,
+                b"{\"reason\":\"\xff\"}",
+                (
+                    400,
+                    json!({"detail": "There was an error parsing the body"}),
+                ),
+            ),
+        ];
+        for (action, content_type, bytes, expected) in cases {
+            let actual = raw(
+                &mut router,
+                api_key(),
+                ROOT,
+                action,
+                content_type,
+                bytes.to_vec(),
+            )
+            .await?;
+            let label = format!("{action} {}", String::from_utf8_lossy(bytes));
+            refused(&client, &before, &publisher, 0, &label, actual, expected).await?;
+        }
+        // The waived parser limit: Python ignores `n` and escalates; serde_json refuses the
+        // number, and the answer carries serde_json's message at position 0.
+        let (status, body) = raw(
+            &mut router,
+            api_key(),
+            ROOT,
+            "escalate",
+            json,
+            br#"{"reason": "x", "n": 1e999}"#.to_vec(),
+        )
+        .await?;
+        let error = &body["detail"][0];
+        ensure!(
+            status == StatusCode::BAD_REQUEST
+                && body["detail"].as_array().map(Vec::len) == Some(1)
+                && error["type"] == "json_invalid"
+                && error["loc"] == json!(["body", 0])
+                && error["msg"] == "JSON decode error"
+                && error["ctx"]["error"].is_string(),
+            "out-of-range number answered {status} {body}"
+        );
+        ensure!(
+            state(&client).await? == before,
+            "an out-of-range number changed state"
+        );
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "an out-of-range number published"
+        );
+        // The extractor's limit is the transport's 413.
+        let oversized = vec![b' '; 2_097_153];
+        let (status, _) = raw(&mut router, api_key(), ROOT, "escalate", json, oversized).await?;
+        ensure!(
+            status == StatusCode::PAYLOAD_TOO_LARGE,
+            "oversized body answered {status}"
+        );
+        ensure!(
+            state(&client).await? == before,
+            "an oversized body changed state"
+        );
+        Ok(())
+    })
+}
+
+/// The admission read returns its connection before the write takes one, so a pool with one
+/// free connection completes the route. The pool's floor is two, so the test holds the other.
+#[test]
+fn a_pool_with_one_free_connection_completes_a_transition() -> Result<()> {
+    with_relations(async |_client, _pool, url| {
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-task-lifecycle-pool-test".into(),
+                acquire_timeout: Duration::from_secs(2),
+            },
+        )?
+        .with_fence(WriteFence::new(FENCE, 1));
+        let held = pool.get().await?;
+        let publisher = probe(
+            &url,
+            "(SELECT id FROM tasks WHERE is_escalated) AS escalated",
+        );
+        let mut router = family_router(pool, publisher.clone()).await?;
+        let reason = Some(json!({"reason": "Needs a decision."}));
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(20),
+            lifecycle(&mut router, api_key(), ROOT, "escalate", reason),
+        )
+        .await??;
+        ensure!(
+            status == StatusCode::OK && body["is_escalated"] == true,
+            "escalate with one free connection answered {status} {body}"
+        );
+        drop(held);
         Ok(())
     })
 }
