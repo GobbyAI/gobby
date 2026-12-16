@@ -27,6 +27,8 @@ mod stop_analysis;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
 mod support;
+#[path = "driver_hub/unclaimed_work.rs"]
+mod unclaimed_work;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
