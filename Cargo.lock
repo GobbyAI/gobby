@@ -2622,6 +2622,7 @@ dependencies = [
  "axum",
  "chrono",
  "form_urlencoded",
+ "gobby-ai",
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
