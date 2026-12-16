@@ -20,43 +20,54 @@ pub async fn escalate_task(
     validation_override_reason: Option<&str>,
 ) -> Result<Value, WriteError> {
     pool.transaction(None, async |tx| {
-        let updated = tx
-            .execute(
-                "UPDATE tasks SET claimed_by_session_id = NULL, escalated_at = now(),
-                     escalation_reason = $2, is_escalated = TRUE,
-                     validation_override_reason = COALESCE($3, validation_override_reason),
-                     updated_at = now()
-                 WHERE id = $1::text::uuid AND closed_at IS NULL AND escalated_at IS NULL",
-                &[&task_id, &reason, &validation_override_reason],
-            )
-            .await?;
-        if updated == 0 {
-            // _transitions.py:447-454.
-            let row = tx
-                .query_opt(
-                    "SELECT is_escalated IS TRUE OR escalated_at IS NOT NULL,
-                            closed_at IS NOT NULL
-                     FROM tasks WHERE id = $1::text::uuid",
-                    &[&task_id],
-                )
-                .await?
-                .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-            let escalated: bool = column(&row, 0)?;
-            let closed: bool = column(&row, 1)?;
-            return Err(if escalated {
-                WriteError::AlreadyEscalated(task_id.to_owned())
-            } else if closed {
-                WriteError::Invalid(format!("Cannot escalate task {task_id}: task is closed."))
-            } else {
-                // Python's RuntimeError: a concurrent reopen between the two statements.
-                WriteError::Invalid(format!(
-                    "Task {task_id} escalation failed without a conflicting transition"
-                ))
-            });
-        }
+        escalate_in(tx, task_id, reason, validation_override_reason).await?;
         task_json(tx, task_id).await
     })
     .await
+}
+
+/// [`escalate_task`] inside the caller's transaction.
+pub(crate) async fn escalate_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    reason: &str,
+    validation_override_reason: Option<&str>,
+) -> Result<(), WriteError> {
+    let updated = tx
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL, escalated_at = now(),
+                 escalation_reason = $2, is_escalated = TRUE,
+                 validation_override_reason = COALESCE($3, validation_override_reason),
+                 updated_at = now()
+             WHERE id = $1::text::uuid AND closed_at IS NULL AND escalated_at IS NULL",
+            &[&task_id, &reason, &validation_override_reason],
+        )
+        .await?;
+    if updated > 0 {
+        return Ok(());
+    }
+    // _transitions.py:447-454.
+    let row = tx
+        .query_opt(
+            "SELECT is_escalated IS TRUE OR escalated_at IS NOT NULL,
+                    closed_at IS NOT NULL
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    let escalated: bool = column(&row, 0)?;
+    let closed: bool = column(&row, 1)?;
+    Err(if escalated {
+        WriteError::AlreadyEscalated(task_id.to_owned())
+    } else if closed {
+        WriteError::Invalid(format!("Cannot escalate task {task_id}: task is closed."))
+    } else {
+        // Python's RuntimeError: a concurrent reopen between the two statements.
+        WriteError::Invalid(format!(
+            "Task {task_id} escalation failed without a conflicting transition"
+        ))
+    })
 }
 
 /// Clear an escalation, noting `reason` in the description; the claim is kept.
@@ -66,36 +77,46 @@ pub async fn de_escalate_task(
     reason: &str,
 ) -> Result<Value, WriteError> {
     pool.transaction(None, async |tx| {
-        let row = tx
-            .query_opt(
-                "SELECT description, is_escalated IS TRUE OR escalated_at IS NOT NULL
-                 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
-                &[&task_id],
-            )
-            .await?
-            .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-        let description: Option<String> = column(&row, 0)?;
-        let escalated: bool = column(&row, 1)?;
-        if !escalated {
-            return Err(WriteError::Invalid(format!(
-                "Task {task_id} is not escalated"
-            )));
-        }
-        let note = format!("De-escalated: {reason}");
-        let description = match description.filter(|text| !text.is_empty()) {
-            Some(text) => format!("{text}\n\n{note}"),
-            None => note,
-        };
-        tx.execute(
-            "UPDATE tasks SET description = $2, escalated_at = NULL, escalation_reason = NULL,
-                 is_escalated = FALSE, updated_at = now()
-             WHERE id = $1::text::uuid",
-            &[&task_id, &description],
-        )
-        .await?;
+        de_escalate_in(tx, task_id, reason).await?;
         task_json(tx, task_id).await
     })
     .await
+}
+
+/// [`de_escalate_task`] inside the caller's transaction.
+pub(crate) async fn de_escalate_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    reason: &str,
+) -> Result<(), WriteError> {
+    let row = tx
+        .query_opt(
+            "SELECT description, is_escalated IS TRUE OR escalated_at IS NOT NULL
+             FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    let description: Option<String> = column(&row, 0)?;
+    let escalated: bool = column(&row, 1)?;
+    if !escalated {
+        return Err(WriteError::Invalid(format!(
+            "Task {task_id} is not escalated"
+        )));
+    }
+    let note = format!("De-escalated: {reason}");
+    let description = match description.filter(|text| !text.is_empty()) {
+        Some(text) => format!("{text}\n\n{note}"),
+        None => note,
+    };
+    tx.execute(
+        "UPDATE tasks SET description = $2, escalated_at = NULL, escalation_reason = NULL,
+             is_escalated = FALSE, updated_at = now()
+         WHERE id = $1::text::uuid",
+        &[&task_id, &description],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Reopen a closed, escalated or claimed task and its closed ancestors in one transaction

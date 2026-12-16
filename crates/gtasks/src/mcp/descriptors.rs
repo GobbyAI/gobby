@@ -83,6 +83,14 @@ pub(super) const REOPEN_TASK_DESCRIPTION: &str = r#"Reopen a closed or escalated
 pub(super) const REOPEN_TASK_BRIEF: &str =
     r#"Reopen a closed or escalated task. Requires: task_id"#;
 pub(super) const REOPEN_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference to reopen: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"reason":{"type":"string","description":"Optional reason for reopening the task","default":null}},"required":["task_id"]}"#;
+pub(super) const ESCALATE_TASK_DESCRIPTION: &str =
+    r#"Escalate a task for human intervention. Sets escalation metadata and releases ownership."#;
+pub(super) const ESCALATE_TASK_BRIEF: &str =
+    r#"Escalate a task for human intervention. Requires: task_id, reason"#;
+pub(super) const ESCALATE_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"reason":{"type":"string","description":"Why the task is being escalated (e.g., 'blocked by external dependency', 'needs architectural decision')"}},"required":["task_id","reason"]}"#;
+pub(super) const DE_ESCALATE_TASK_DESCRIPTION: &str = r#"Clear explicit escalation after its owner or coordinator records the resolution. Preserves the claim, task metadata and attestation history."#;
+pub(super) const DE_ESCALATE_TASK_BRIEF: &str = r#"Clear explicit escalation after its owner or coordinator records the resolution. Requires: task_i..."#;
+pub(super) const DE_ESCALATE_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"reason":{"type":"string","description":"Why the task is being de-escalated (e.g., 'dependency resolved', 'workaround applied')"}},"required":["task_id","reason"]}"#;
 pub(super) const DELETE_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"cascade":{"type":"boolean","description":"If True, delete subtasks and dependent tasks. Defaults to False.","default":false},"unlink":{"type":"boolean","description":"If True, remove dependency links but preserve dependent tasks. Ignored if cascade=True.","default":false}},"required":["task_id"]}"#;
 pub(super) const ADD_DEPENDENCY_DESCRIPTION: &str = r#"Add a dependency between tasks. Creates a blocking relationship where depends_on must complete before task_id."#;
 pub(super) const ADD_DEPENDENCY_BRIEF: &str =
