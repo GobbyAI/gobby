@@ -68,9 +68,6 @@ mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
 
-#[path = "suite/ag4_tree_adoption.rs"]
-mod ag4_tree_adoption;
-
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
 #[path = "ai_family_shells.rs"]
@@ -149,6 +146,9 @@ mod heartbeat;
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
+#[path = "hooks_activation_reconcile.rs"]
+mod hooks_activation_reconcile;
+
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
@@ -157,6 +157,9 @@ mod hooks_node;
 
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
+
+#[path = "hooks_receipts.rs"]
+mod hooks_receipts;
 
 #[path = "hooks_replay.rs"]
 mod hooks_replay;
@@ -388,6 +391,9 @@ mod service_drain;
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 
+mod skills_family;
+#[cfg(unix)]
+mod skills_node;
 mod skills_node_transport;
 
 #[path = "src_admission.rs"]

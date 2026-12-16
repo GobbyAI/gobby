@@ -213,10 +213,13 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
         &daemon,
         operator.clone(),
         allowed.0,
-        "ai.generation.endpoints.fixture.model",
+        "ai.generation.endpoints.fixture.probed_model",
         json!("fixture-model"),
     );
-    assert_eq!(status, 403, "native endpoint patch must be refused: {body}");
+    assert_eq!(
+        status, 422,
+        "native probe evidence patch must be refused: {body}"
+    );
     assert_eq!(body["error"]["code"], "probe_required");
     assert_eq!(stored_config(&daemon), allowed);
 

@@ -26,10 +26,7 @@ const CRATES: [&str; 6] = [
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
 /// Dormant writers whose listed activation pairs must remove these exceptions.
-const ALLOWED: [(&str, &str); 1] = [(
-    "gtpl/src/sync/mcp_templates/instances.rs::refresh_all",
-    "DORMANT, no live caller. Remove in 29–30 before managed MCP refresh.",
-)];
+const ALLOWED: [(&str, &str); 0] = [];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
 const WRITING_FUNCTIONS: [&str; 12] = [

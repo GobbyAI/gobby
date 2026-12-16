@@ -31,6 +31,94 @@ use uuid::Uuid;
 
 use crate::fixture_database;
 
+#[tokio::test]
+async fn activity_pulse_tracks_committed_expiry_and_prune() {
+    use gobby_daemon::sessions_jobs::{empty_sessions, idle_inactive, prune_empty, stale_sessions};
+    use gobby_sessions::activity_pulse::ActivityPulse;
+
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let pulse = ActivityPulse::default();
+    let now = chrono::Utc::now();
+    let cases = [
+        ("stale", "paused", 1, 3000, 0),
+        ("empty", "active", 0, 180, 0),
+        ("pruned", "expired", 0, 0, 120),
+        ("idle", "active", 1, 60, 0),
+    ];
+    let mut ids = BTreeMap::new();
+    for (name, status, messages, activity_age, update_age) in cases {
+        let id = seed_session(
+            &client,
+            &json!({
+                "name": name, "status": status, "message_count": messages,
+                "last_activity_minutes_ago": activity_age, "updated_minutes_ago": update_age,
+            }),
+            None,
+        )
+        .await;
+        pulse.record(&id.to_string(), now);
+        ids.insert(name, id.to_string());
+    }
+
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(pulse.clone());
+    let family = FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let fence = WriteFence::new(DEPLOYMENT, EPOCH);
+    let context = NativeContext {
+        database_url: database.url(),
+        home: home.path(),
+        fence: Some(&fence),
+        family: Some(&family),
+        clock: None,
+    };
+    let steps = [
+        stale_sessions(&context),
+        empty_sessions(&context),
+        prune_empty(&context),
+        idle_inactive(&context),
+    ];
+    for step in steps {
+        let outcome = run(&step.expect("construct the native expiry step")).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+    }
+    assert_eq!(
+        statuses(&client).await,
+        BTreeMap::from([
+            ("stale".to_owned(), "expired".to_owned()),
+            ("empty".to_owned(), "expired".to_owned()),
+            ("idle".to_owned(), "idle".to_owned()),
+        ])
+    );
+    assert_eq!(pulse.last(&ids["idle"]), Some(now));
+    let retained: Vec<_> = ["empty", "stale", "pruned"]
+        .into_iter()
+        .filter(|name| pulse.last(&ids[name]).is_some())
+        .collect();
+    assert!(
+        retained.is_empty(),
+        "committed terminal effects left pulses for {retained:?}"
+    );
+}
+
 const CASES: &str = include_str!("../../../tests/contracts/sessions_3b/cases/jobs.json");
 const DEPLOYMENT: &str = "expiry-fixture-deployment";
 const EPOCH: i64 = 2;

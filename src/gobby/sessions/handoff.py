@@ -72,6 +72,18 @@ _RUNG_THREE_LABELS = frozenset({"needs-decision", "needs-planning", "clean-windo
 DISPATCH_OWNER = uuid4().hex
 
 
+def handoff_compact_text(source: str | None, command: str) -> str:
+    """Exact terminal input for a saved handoff, also used to acknowledge its submit."""
+    # Only these CLIs treat the suffix as summary guidance. Never interpolate handoff data.
+    if source in ("claude", "droid"):
+        return (
+            f"{command} Gobby saved a structured handoff. Skip the recap. Keep only essential "
+            "user instructions, active holds and unsaved state. If the handoff is unavailable, "
+            "stay paused."
+        )
+    return command
+
+
 def build_handoff_continue_prompt() -> str:
     """Return the pull-only continuation directive used after compact and clear."""
     return (

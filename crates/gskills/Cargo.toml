@@ -12,10 +12,17 @@ description = "Workspace-private gdaemon Skills family"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false }
+bzip2 = "=0.6.1"
+crc32fast = "=1.5.0"
 fancy-regex = "=0.11.0"
+flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 gobby-core = { path = "../gcore", features = ["child-process", "route-family", "search"] }
+lzma-rust2 = { version = "=0.24.0", default-features = false, features = ["std"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
+rawzip = "=0.5.3"
 rustix = { version = "=1.1.4", features = ["fs"] }
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "hash"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }

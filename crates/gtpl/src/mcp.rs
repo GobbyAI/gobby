@@ -4,7 +4,8 @@
 //!
 //! Each tool answers as Python's registry hands its result on: the answer without its `success`
 //! key, a refusal as a failed answer, and an exception as an execution error. The call's project
-//! scopes every lookup by name. The family is dormant: no production registry contributes it.
+//! scopes every lookup by name. The production composer contributes the family when serve supplies
+//! the resolved Gobby home. Compiled dispatch uses Proxy.
 //!
 //! [`crate::auto_export`] writes and removes the YAML files of the rows these tools change.
 

@@ -27,6 +27,13 @@ pub trait NativeTerminalRepair: Send + Sync {
 
 pub struct NativeTerminalRepairPort(pub std::sync::Arc<dyn NativeTerminalRepair>);
 
+/// Verify and repair a saved native seat without a caller-selected terminal.
+/// The terminal owner must recheck the stored session and prove a unique native
+/// foreground before making any binding change.
+pub trait AutomaticTerminalRepair: Send + Sync {
+    fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>>;
+}
+
 /// One summary generation request: the rendered prompt, Python's fixed system prompt, the
 /// caller label and the `session_summary` feature configuration, passed through unread.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,9 +53,9 @@ pub enum SummaryModelFailure {
     Failed,
 }
 
-/// The text model the generate-summary route calls. Dormant: nothing constructs one yet. The
-/// route reads it through `FamilyContext::extension::<SummaryModelPort>()`, and the daemon's
-/// adapter over `gobby_ai`'s text-generation service arrives with the route.
+/// The text model summary generation calls, read through
+/// `FamilyContext::extension::<SummaryModelPort>()`. The daemon inserts its adapter over
+/// `gobby_ai`'s shared text-generation service.
 pub trait SummaryModel: Send + Sync {
     fn generate(
         &self,
@@ -218,8 +225,6 @@ pub struct Worktree {
 
 pub trait AgentsRead: Send + Sync {
     fn active_run_sessions<'a>(&'a self, session_ids: &'a [Uuid]) -> Read<'a, Vec<Uuid>>;
-
-    fn session_run_parent(&self, run_id: Uuid) -> Read<'_, Option<Uuid>>;
 
     fn session_worktrees<'a>(
         &'a self,

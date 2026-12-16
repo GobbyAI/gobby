@@ -26,6 +26,9 @@ use crate::write::{WriteError, claims, ops};
 
 recorded!(ClaimTask, CLAIM_TASK_SCHEMA);
 recorded!(LinkTaskToSession, LINK_TASK_TO_SESSION_SCHEMA);
+recorded!(ReopenTask, REOPEN_TASK_SCHEMA);
+recorded!(EscalateTask, ESCALATE_TASK_SCHEMA);
+recorded!(DeEscalateTask, DE_ESCALATE_TASK_SCHEMA);
 recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
 recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
@@ -230,7 +233,7 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     )]
 }
 
-pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+pub(super) fn claim_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<ToolDefinition> {
     vec![
         tool::<ClaimTask, _, _>(
             pool,
@@ -244,7 +247,34 @@ pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
             "link_task_to_session",
             LINK_TASK_TO_SESSION_DESCRIPTION,
             LINK_TASK_TO_SESSION_BRIEF,
-            link_task_to_session,
+            move |pool, context, args| link_task_to_session(pool, current_machine, context, args),
+        ),
+        tool::<ReopenTask, _, _>(
+            pool,
+            "reopen_task",
+            REOPEN_TASK_DESCRIPTION,
+            REOPEN_TASK_BRIEF,
+            move |pool, context, args| reopen_task(pool, current_machine, context, args),
+        ),
+        tool::<EscalateTask, _, _>(
+            pool,
+            "escalate_task",
+            ESCALATE_TASK_DESCRIPTION,
+            ESCALATE_TASK_BRIEF,
+            move |pool, context, args: Arguments<EscalateTask>| async move {
+                let call = (args.str("task_id"), args.str("reason"));
+                escalation(pool, current_machine, context, call, Direction::Escalate).await
+            },
+        ),
+        tool::<DeEscalateTask, _, _>(
+            pool,
+            "de_escalate_task",
+            DE_ESCALATE_TASK_DESCRIPTION,
+            DE_ESCALATE_TASK_BRIEF,
+            move |pool, context, args: Arguments<DeEscalateTask>| async move {
+                let call = (args.str("task_id"), args.str("reason"));
+                escalation(pool, current_machine, context, call, Direction::DeEscalate).await
+            },
         ),
     ]
 }
@@ -389,8 +419,207 @@ async fn remove_dependency(
     Ok(json!({"removed": true, "task_id": task_id, "depends_on": depends_on}))
 }
 
+/// `reopen_task` (`_lifecycle_status.py:47-117`). Python answers a refused reopen with its bare
+/// `{"error": ...}` mapping.
+async fn reopen_task(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    context: ToolContext,
+    arguments: Arguments<ReopenTask>,
+) -> Result<Value, ToolError> {
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Ok(json!({
+            "success": false,
+            "status": "error",
+            "error": "No session context available. Ensure session_id is set.",
+            "error_code": "SESSION_REQUIRED",
+        }));
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(
+            "reopen_task requires the verified session and project",
+        ));
+    }
+    let caller = Uuid::parse_str(session_id).map_err(raised)?;
+    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let reference = arguments
+        .str("task_id")
+        .ok_or_else(|| raised("task_id is required"))?;
+    let task = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        match scope::task_id(&client, &context, reference, Some(project_id)).await? {
+            Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+            Err(error) => return Ok(json!({"error": error.to_string()})),
+        }
+    };
+    let reopen = claims::TaskReopen {
+        project_id: project,
+        task_id: task,
+        caller,
+        reason: arguments.str("reason"),
+        current_machine,
+    };
+    match claims::reopen_claimed(&pool, &reopen).await {
+        Ok(claims::ReopenOutcome::Reopened) => Ok(json!({})),
+        Ok(claims::ReopenOutcome::ClaimConflict { owner, seq }) => {
+            let task_ref = seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
+            Ok(json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot reopen_task: task {task_ref} is claimed by session '{owner}'."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "claimed_by": owner.to_string(),
+                "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+            }))
+        }
+        Err(WriteError::NotFound(_)) => Ok(json!({"error": format!("Task {reference} not found")})),
+        Err(WriteError::Invalid(message)) => Ok(json!({"error": message})),
+        Err(error) => Err(write_failure(error)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    Escalate,
+    DeEscalate,
+}
+
+impl Direction {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Escalate => "escalate_task",
+            Self::DeEscalate => "de_escalate_task",
+        }
+    }
+}
+
+/// Python's `task_error` (`tasks/_errors.py:19-27`).
+fn task_error(error: impl Into<String>, code: &str) -> Value {
+    json!({"success": false, "status": "error", "error": error.into(), "error_code": code})
+}
+
+/// `escalate_task` and `de_escalate_task` (`_lifecycle_status.py:140-345`). The parent-session
+/// notice Python broadcasts after a transition has no native seam yet.
+async fn escalation(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    context: ToolContext,
+    (reference, reason): (Option<&str>, Option<&str>),
+    direction: Direction,
+) -> Result<Value, ToolError> {
+    let tool = direction.tool();
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Ok(task_error(
+            "No session context available. Ensure session_id is set.",
+            "SESSION_REQUIRED",
+        ));
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(format!(
+            "{tool} requires the verified session and project"
+        )));
+    }
+    let caller = Uuid::parse_str(session_id).map_err(raised)?;
+    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let reference = reference.ok_or_else(|| raised("task_id is required"))?;
+    let reason = reason.ok_or_else(|| raised("reason is required"))?;
+    let resolved = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        scope::task_id(&client, &context, reference, Some(project_id)).await?
+    };
+    // Python's `TaskNotFoundError` from a project-scoped reference, else a `ValueError`.
+    let unresolved = |error: String| {
+        let error = match direction {
+            Direction::Escalate => error,
+            Direction::DeEscalate => format!("Invalid task_id: {error}"),
+        };
+        if crate::detail::is_scoped_reference(reference) {
+            task_error(error, "TASK_NOT_FOUND")
+        } else {
+            json!({"error": error})
+        }
+    };
+    let task = match resolved {
+        Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+        Err(error) => return Ok(unresolved(error)),
+    };
+    let escalation = claims::TaskEscalation {
+        project_id: project,
+        task_id: task,
+        caller,
+        reason,
+        current_machine,
+    };
+    let outcome = match direction {
+        Direction::Escalate => claims::escalate_claimed(&pool, &escalation).await,
+        Direction::DeEscalate => claims::de_escalate_claimed(&pool, &escalation).await,
+    };
+    let task_ref = |seq: Option<i32>| seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
+    match outcome {
+        Ok(
+            claims::EscalationOutcome::Applied(claims::ParentNotice::Unavailable)
+            | claims::EscalationOutcome::ClaimReleased,
+        ) => Ok(json!({})),
+        Ok(claims::EscalationOutcome::ClaimConflict { owner, seq }) => Ok(json!({
+            "success": false,
+            "status": "error",
+            "error": format!("Cannot {tool}: task {} is claimed by session '{owner}'.", task_ref(seq)),
+            "error_code": "TASK_CLAIM_CONFLICT",
+            "claimed_by": owner.to_string(),
+            "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+        })),
+        Ok(claims::EscalationOutcome::State { state, seq }) => {
+            // `_state_error` (`_lifecycle_status.py:29-35`).
+            let code = if state == "closed" {
+                "TASK_CLOSED"
+            } else {
+                "TASK_INVALID_STATUS"
+            };
+            Ok(task_error(
+                match direction {
+                    Direction::Escalate if state == "closed" => {
+                        format!("Cannot escalate task in state '{state}'.")
+                    }
+                    Direction::Escalate => {
+                        let task_ref = task_ref(seq);
+                        format!(
+                            "Cannot escalate task {task_ref}: it is already escalated and this \
+                             session does not hold its claim. Use de_escalate_task(task_id=\
+                             \"{task_ref}\", reason=\"<why it can resume>\") to resume it."
+                        )
+                    }
+                    Direction::DeEscalate => {
+                        format!("Task {reference} is not escalated (current state: {state})")
+                    }
+                },
+                code,
+            ))
+        }
+        // A UUID resolves without project scope, and the row lock confines it to the caller's
+        // project, so a task of another project is refused here with the resolver's answer
+        // for a UUID that names no task.
+        Err(WriteError::NotFound(_)) => Ok(unresolved(format!("Task {reference} not found"))),
+        Err(error) => Err(write_failure(error)),
+    }
+}
+
 async fn link_task_to_session(
     pool: Arc<Pool>,
+    current_machine: Uuid,
     context: ToolContext,
     arguments: Arguments<LinkTaskToSession>,
 ) -> Result<Value, ToolError> {
@@ -419,11 +648,7 @@ async fn link_task_to_session(
             "link_task_to_session requires the verified session and project",
         ));
     }
-    if arguments.str("action") != Some("discovered") {
-        return Ok(failure(
-            "The dormant link candidate accepts only discovered links",
-        ));
-    }
+    let action = arguments.str("action").unwrap_or("worked_on");
     let caller = Uuid::parse_str(session_id).map_err(raised)?;
     let project = Uuid::parse_str(project_id).map_err(raised)?;
     let reference = arguments
@@ -435,23 +660,31 @@ async fn link_task_to_session(
             Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
             Err(error) => return Ok(failure(error)),
         };
-        let target = if let Some(reference) = target_ref {
-            match scope::session_id(&client, &context, reference).await? {
-                Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
-                Err(error) => {
-                    return Ok(failure(format!(
-                        "Invalid session_id '{reference}': {error}"
-                    )));
-                }
-            }
-        } else {
-            caller
+        // An unresolved session is refused only after the claim check, as Python refuses it.
+        let target = match target_ref {
+            Some(reference) => match scope::session_id(&client, &context, reference).await? {
+                Ok(id) => Ok(Uuid::parse_str(&id).map_err(raised)?),
+                Err(error) => Err(format!("Invalid session_id '{reference}': {error}")),
+            },
+            None => Ok(caller),
         };
         (task, target)
     };
-    match claims::link_discovered_task(&pool, project, task, caller, target).await {
-        Ok(true) => Ok(json!({})),
-        Ok(false) => {
+    let link = claims::TaskSessionLink {
+        project_id: project,
+        task_id: task,
+        caller,
+        target: target.as_ref().ok().copied(),
+        action,
+        current_machine,
+    };
+    match claims::link_task(&pool, &link).await {
+        Ok(claims::LinkOutcome::Linked) => Ok(json!({})),
+        Ok(claims::LinkOutcome::InvalidTarget) => match target {
+            Err(message) => Ok(failure(message)),
+            Ok(_) => Err(raised("link_task_to_session refused a resolved session")),
+        },
+        Ok(claims::LinkOutcome::TargetConflict { target }) => {
             let reference = target_ref.unwrap_or(session_id);
             Ok(json!({
                 "success": false,
@@ -461,7 +694,19 @@ async fn link_task_to_session(
                 "target_session": target.to_string(),
             }))
         }
+        Ok(claims::LinkOutcome::ClaimConflict { owner, seq }) => {
+            let task_ref = seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
+            Ok(json!({
+                "success": false,
+                "status": "error",
+                "error": format!("Cannot link_task_to_session: task {task_ref} is claimed by session '{owner}'."),
+                "error_code": "TASK_CLAIM_CONFLICT",
+                "claimed_by": owner.to_string(),
+                "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+            }))
+        }
         Err(WriteError::NotFound(_)) => Ok(failure(format!("Task {reference} not found"))),
+        Err(WriteError::Invalid(message)) => Ok(failure(message)),
         Err(error) => Err(write_failure(error)),
     }
 }

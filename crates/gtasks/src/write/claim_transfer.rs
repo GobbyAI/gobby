@@ -8,8 +8,7 @@
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
 //! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body without the ordinary team-lineage gate. Before that
-//! body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
+//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
 //! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read is
 //! rechecked under the transfer lock. A recipient whose pending edits could not be observed
 //! keeps them, and the shared body refuses it as an ordinary claim would.

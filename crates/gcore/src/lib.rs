@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+#[cfg(feature = "child-process")]
 pub mod git_child;
 pub mod process_identity;
 pub mod project;
@@ -91,6 +92,9 @@ pub mod ai;
 
 #[cfg(feature = "break-glass")]
 pub mod break_glass;
+
+mod constant_time;
+pub use constant_time::constant_time_eq;
 
 #[cfg(feature = "hook-ledger")]
 pub mod hook_ledger;

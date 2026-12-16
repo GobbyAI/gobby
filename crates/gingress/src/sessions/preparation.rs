@@ -103,6 +103,25 @@ pub trait PreparationOwner: StartupRegistration {
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
 
+    /// Called for an admitted local binding after terminal backfill and revival.
+    /// Owners with stored-session access can decide eligibility from the current row.
+    fn repair_codex_seat<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        session: &'a BoundSession,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        if event.source == SessionSource::Codex {
+            self.effect(
+                event,
+                EpochScope::Local,
+                Some(session),
+                PreparationEffect::RepairCodexSeat,
+            )
+        } else {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
     fn record_post_compact<'a>(
         &'a self,
         _event: &'a HookEvent,
@@ -340,11 +359,8 @@ impl CoordinatedPreparation<'_> {
             return Ok(Some(response));
         }
         if matches!(scope, EpochScope::Local)
-            && event.source == SessionSource::Codex
             && event.event_type != HookEventType::SessionEnd
-            && let Some(response) = self
-                .run_effects(event, scope, session, &[RepairCodexSeat])
-                .await?
+            && let Some(response) = self.owner.repair_codex_seat(event, binding).await?
         {
             return Ok(Some(response));
         }

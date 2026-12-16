@@ -57,13 +57,25 @@ enum Outbound {
 }
 
 /// A carrier's hold on its receipt.
-struct Lease(Weak<Receipt>, Option<ToolScope>);
+/// Carries invocation identity and, for a restriction, the exact canonical call it governs.
+struct Lease(Weak<Receipt>, Option<CanonicalCall>);
 
-#[cfg(test)]
-fn dispatch_tool_scope(authority: &DispatchAuthority) -> Option<ToolScope> {
+/// Reads the restriction for the admitted session, project and final normalized call.
+/// The dispatch must retain its `BoundDispatch` through the authorized use.
+pub fn dispatch_tool_scope(
+    authority: &DispatchAuthority,
+    session_id: &str,
+    project_id: &str,
+    call: &CanonicalCall,
+) -> Option<ToolScope> {
     let lease = authority.receipt::<Lease>()?;
     let receipt = lease.0.upgrade()?;
-    lease.1.filter(|_| !receipt.ended.load(Ordering::Acquire))
+    (lease.1.as_ref() == Some(call)
+        && receipt.session_id.as_deref() == Some(session_id)
+        && receipt.project_id.as_deref() == Some(project_id)
+        && receipt.dispatch_project_id.as_deref() == Some(project_id)
+        && !receipt.ended.load(Ordering::Acquire))
+    .then_some(ToolScope::Restrict)
 }
 
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
@@ -101,6 +113,24 @@ impl BoundDispatch {
     }
 }
 
+/// Canonical agent identity carried by a verified native invocation.
+pub struct VerifiedScopeCaller<'a> {
+    session_id: &'a str,
+    project_id: &'a str,
+    machine_id: &'a str,
+    run_id: Option<&'a str>,
+}
+
+impl<'a> VerifiedScopeCaller<'a> {
+    pub(super) fn ids(&self) -> (&'a str, &'a str, &'a str) {
+        (self.session_id, self.project_id, self.machine_id)
+    }
+
+    pub(super) fn run_id(&self) -> Option<&'a str> {
+        self.run_id
+    }
+}
+
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
 pub(super) async fn bind_native_dispatch(
     inbound: &Parts,
@@ -125,16 +155,24 @@ pub(super) async fn bind_native_dispatch(
         && scope.project_id() == Some(claims.project_id.as_str())
         && scope.dispatch_project_id() == Some(claims.project_id.as_str())
     {
-        let tool_scope =
-            tokio::time::timeout_at(*deadline, policy.evaluate_tool_scope(context, call))
-                .await
-                .map_err(|_| PolicyError::Unavailable)?;
+        let caller = VerifiedScopeCaller {
+            session_id: &claims.session_id,
+            project_id: &claims.project_id,
+            machine_id: &claims.machine_id,
+            run_id: claims.agent_run_id.as_deref(),
+        };
+        let tool_scope = tokio::time::timeout_at(
+            *deadline,
+            policy.evaluate_tool_scope(context, &caller, call),
+        )
+        .await
+        .map_err(|_| PolicyError::Unavailable)??;
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }
-        if let Some(tool_scope) = tool_scope {
+        if tool_scope == Some(ToolScope::Restrict) {
             bound.authority =
-                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(tool_scope)));
+                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(call.clone())));
         }
     }
     Ok(Some(bound))

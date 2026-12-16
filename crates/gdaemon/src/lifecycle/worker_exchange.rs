@@ -26,7 +26,7 @@ use super::worker_handshake::{
     COMMAND_REPLY_DEADLINE, ErrorBody, WorkerCallError, WorkerChannel, WorkerSession,
     perform_recovery_invoke,
 };
-use super::worker_ops::Unadmitted;
+use super::worker_ops::{Dispatch, Unadmitted};
 use crate::periodic::{
     Delivered, NativeFuture, NativeOutcome, PeriodicRequest, PortError, PortFuture, WorkerPort,
     agent_monitor,
@@ -45,6 +45,8 @@ pub const LEND_DEADLINE: Duration = Duration::from_secs(300);
 /// generation. The worker answers its one unadmitted op within that op's own budget, so this
 /// bound fires only on a stalled worker; 60 s keeps a stall under a minute from replacing it.
 pub const UNADMITTED_BOUND: Duration = Duration::from_secs(60);
+/// The exchange holds a written read-only frame for its reply up to this bound.
+pub const READ_ONLY_BOUND: Duration = Duration::from_secs(60);
 /// At drain, the in-flight request runs at most this long past the drain.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(30);
 /// Lease loss aborts the in-flight request and joins the driver within this bound.
@@ -53,6 +55,7 @@ pub const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
 const SCHEDULE_OP: &str = "periodic.schedule";
 const START_OP: &str = "periodic.start";
 const POLL_OP: &str = "periodic.poll";
+const READ_ONLY_OPS: &[&str] = &["workspace_spawns_in_flight", "terminal_spawns_in_doubt"];
 
 /// The exchange's request to the supervisor to replace `generation`'s worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,11 +176,20 @@ pub enum Request<C = WorkerLink> {
         params: Value,
         not_after: Option<Instant>,
     },
+    /// A single allowlisted invocation, held to [`READ_ONLY_BOUND`].
+    ReadOnly(ReadOnlyRequest),
     /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
     Lend(Lend<C>),
     /// A lent sequence for a caller whose credential is not yet proven, held to
     /// [`UNADMITTED_BOUND`] as a whole.
     Unadmitted(Unadmitted<C>),
+}
+
+/// A request built only after the exchange checks the op against its read-only table.
+pub struct ReadOnlyRequest {
+    op: String,
+    params: Value,
+    dispatch: Dispatch,
 }
 
 /// One accepted request's outcome.
@@ -253,6 +265,8 @@ pub struct ExchangeClient<C = WorkerLink> {
     generation: u64,
     queue: mpsc::Sender<Item<C>>,
     state: SharedState,
+    #[cfg(test)]
+    read_only_ops: &'static [&'static str],
 }
 
 impl<C> Clone for ExchangeClient<C> {
@@ -261,6 +275,8 @@ impl<C> Clone for ExchangeClient<C> {
             generation: self.generation,
             queue: self.queue.clone(),
             state: Arc::clone(&self.state),
+            #[cfg(test)]
+            read_only_ops: self.read_only_ops,
         }
     }
 }
@@ -274,6 +290,33 @@ impl<C> ExchangeClient<C> {
     /// Whether this client's exchange still admits requests.
     pub fn is_open(&self) -> bool {
         read(&self.state) == ExchangeState::Open
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_read_only_ops(self, ops: &'static [&'static str]) -> Self {
+        Self {
+            read_only_ops: ops,
+            ..self
+        }
+    }
+
+    pub(super) fn read_only_request(
+        &self,
+        op: &str,
+        params: Value,
+        dispatch: Dispatch,
+    ) -> Option<Request<C>> {
+        #[cfg(not(test))]
+        let read_only_ops = READ_ONLY_OPS;
+        #[cfg(test)]
+        let read_only_ops = self.read_only_ops;
+        read_only_ops.contains(&op).then(|| {
+            Request::ReadOnly(ReadOnlyRequest {
+                op: op.to_owned(),
+                params,
+                dispatch,
+            })
+        })
     }
 }
 
@@ -616,6 +659,20 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                     INVOKE_DEADLINE,
                 )
             }
+            Request::ReadOnly(ReadOnlyRequest {
+                op,
+                params,
+                dispatch,
+            }) => {
+                let session = &mut *session;
+                (
+                    Box::pin(async move {
+                        dispatch.begin()?;
+                        perform_recovery_invoke(channel, session, &op, params).await
+                    }),
+                    READ_ONLY_BOUND,
+                )
+            }
             Request::Lend(sequence) => (sequence(channel, session), LEND_DEADLINE),
             Request::Unadmitted(sequence) => {
                 (sequence.into_lend()(channel, session), UNADMITTED_BOUND)
@@ -701,6 +758,8 @@ impl ExchangeDriver {
             generation,
             queue,
             state: Arc::clone(&state),
+            #[cfg(test)]
+            read_only_ops: READ_ONLY_OPS,
         };
         (
             Self {

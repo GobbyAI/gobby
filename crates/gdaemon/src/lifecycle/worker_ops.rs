@@ -6,7 +6,7 @@
 //! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
-//! worker, except an unadmitted call, which the exchange alone bounds.
+//! worker. The exchange alone bounds unadmitted calls, read-only calls and notice wakes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -32,14 +32,14 @@ pub enum OpError {
     UnknownCommand,
     /// The op ran and raised, with the worker's message.
     OpFailed(String),
-    /// The call's frame was written and its deadline passed first; the worker is retired.
+    /// The call's frame was written and its caller's deadline passed first.
     Deadline,
     /// No frame was written: the queue was full, or the deadline or the caller went first.
     /// Nothing reached the worker, so the call may be made again.
     Unwritten,
     /// The exchange cannot take the call: a stop has begun, or it is closed or lost.
     Channel,
-    /// The op is not one a caller without a proven credential may send. Nothing was written.
+    /// The op is outside the fixed set for the requested class. Nothing was written.
     Inadmissible,
 }
 
@@ -51,6 +51,11 @@ pub const UNADMITTED_OPS: &[&str] = &["admit_managed_activation"];
 /// less writes nothing and answers [`OpError::Unwritten`], so it is never written only to miss
 /// its deadline and retire the worker.
 pub const MIN_WRITE_BUDGET: Duration = Duration::from_millis(100);
+
+pub(crate) enum NoticeWakeOp {
+    Submit,
+    Poll,
+}
 
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
@@ -113,6 +118,19 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.call(op, params, deadline, Admission::Admitted).await
     }
 
+    pub(crate) async fn invoke_notice_wake(
+        &self,
+        op: NoticeWakeOp,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        let op = match op {
+            NoticeWakeOp::Submit => "submit_notice_wakes",
+            NoticeWakeOp::Poll => "poll_live_wakes",
+        };
+        self.call(op, params, deadline, Admission::NoticeWake).await
+    }
+
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
     ///
     /// An op outside [`UNADMITTED_OPS`] is refused [`OpError::Inadmissible`] with no frame.
@@ -133,6 +151,17 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.call(op, params, deadline, Admission::Unadmitted).await
     }
 
+    /// Invoke an op from the exchange's fixed read-only table on the admitted worker.
+    /// After a written call's deadline, the exchange holds the link for the reply or its bound.
+    pub async fn invoke_read_only(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(op, params, deadline, Admission::ReadOnly).await
+    }
+
     async fn call(
         &self,
         op: &str,
@@ -145,29 +174,28 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         }
         let phase = Phase::default();
         let guard = AbandonOnDrop(phase.clone());
-        let stop = self.stop.clone();
-        let sent_op = op.to_owned();
-        let sequence = lend(move |channel: &mut C, session| -> LendFuture<'_> {
-            Box::pin(async move {
-                // The stop and deadline checks, the begin and the frame's write share one
-                // poll, with no await between them.
-                if stop.is_set() {
-                    return Err(local_refusal(STOP_BEGUN));
-                }
-                // A deadline that passed in the queue, or that leaves less than the minimum
-                // write budget, abandons the call even when its caller has not been polled since.
-                if deadline.saturating_duration_since(Instant::now()) < MIN_WRITE_BUDGET {
-                    phase.abandon();
-                }
-                if !phase.begin() {
-                    return Err(local_refusal(CALLER_GONE));
-                }
-                perform_recovery_invoke(channel, session, &sent_op, params).await
-            })
-        });
-        let request = match admission {
-            Admission::Admitted => Request::Lend(sequence),
-            Admission::Unadmitted => Request::Unadmitted(Unadmitted(sequence)),
+        let dispatch = Dispatch {
+            phase,
+            stop: self.stop.clone(),
+            deadline,
+        };
+        let request = if admission == Admission::ReadOnly {
+            self.client
+                .read_only_request(op, params, dispatch)
+                .ok_or(OpError::Inadmissible)?
+        } else {
+            let sent_op = op.to_owned();
+            let sequence = lend(move |channel: &mut C, session| -> LendFuture<'_> {
+                Box::pin(async move {
+                    dispatch.begin()?;
+                    perform_recovery_invoke(channel, session, &sent_op, params).await
+                })
+            });
+            if admission == Admission::Unadmitted {
+                Request::Unadmitted(Unadmitted(sequence))
+            } else {
+                Request::Lend(sequence)
+            }
         };
         let reply = self
             .client
@@ -181,7 +209,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 return Err(OpError::Unwritten);
             }
             // The frame was written and its outcome is unknown. An admitted caller's deadline
-            // replaces the worker; an unadmitted frame is left to the exchange's bound.
+            // replaces the worker for ordinary admitted calls. Notice wakes keep admission
+            // checks, and the exchange retains responsibility for transport failure and bounds.
             if admission == Admission::Admitted {
                 log_retire(self.generation, Some(op), "caller deadline");
                 let _ = self.retire.send(Retire {
@@ -209,7 +238,31 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Admitted,
+    NoticeWake,
     Unadmitted,
+    ReadOnly,
+}
+
+pub(super) struct Dispatch {
+    phase: Phase,
+    stop: StopFlag,
+    deadline: Instant,
+}
+
+impl Dispatch {
+    pub(super) fn begin(self) -> Result<(), WorkerCallError> {
+        // Check stop and the minimum budget, claim the frame, then write in the same poll.
+        if self.stop.is_set() {
+            return Err(local_refusal(STOP_BEGUN));
+        }
+        if self.deadline.saturating_duration_since(Instant::now()) < MIN_WRITE_BUDGET {
+            self.phase.abandon();
+        }
+        if !self.phase.begin() {
+            return Err(local_refusal(CALLER_GONE));
+        }
+        Ok(())
+    }
 }
 
 /// A lent sequence sent for a caller whose credential is not yet proven. Only
@@ -314,6 +367,19 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
     ) -> Result<Value, OpError> {
         match self.current() {
             Some(client) => client.invoke_unadmitted(op, params, deadline).await,
+            None => Err(OpError::NotServing),
+        }
+    }
+
+    /// Invoke an allowlisted read-only op on the attached generation.
+    pub async fn invoke_read_only(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        match self.current() {
+            Some(client) => client.invoke_read_only(op, params, deadline).await,
             None => Err(OpError::NotServing),
         }
     }

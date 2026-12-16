@@ -40,7 +40,14 @@ fn with_state(test: impl AsyncFnOnce(&Arc<Pool>, &EmbeddingGenerationState)) {
     let run = start_run_database(&guard).expect("start an isolated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
     SchemaRunner::new(&mut client, "public")
-        .and_then(|mut runner| runner.apply())
+        .and_then(|runner| {
+            runner
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()
+        })
         .expect("apply the schema");
     client
         .batch_execute("CREATE TABLE fixture_projection_sources (id text PRIMARY KEY)")

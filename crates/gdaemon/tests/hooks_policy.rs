@@ -175,6 +175,7 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
             seq_num: Some(1),
             source: "claude".to_owned(),
             session_ref: None,
+            pulse_fence: None,
         }),
     });
     let published = frames.take();
@@ -493,7 +494,7 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
             let hook = tokio::task::spawn_local(async move { execution.execute(admitted).await });
             tokio::time::timeout(WAIT, async {
                 while gate.entries.load(Ordering::SeqCst) <= entered {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    gate.entered.notified().await;
                 }
             })
             .await
@@ -1157,10 +1158,11 @@ impl PendingToolContexts for NotPending {
 
 /// The proxy hooks the pass runs inside its session's FIFO slot: each run is an entry and
 /// leaves the input unchanged. With `hold` set, the next run takes `hold` and waits for
-/// `release`.
+/// `release`. Each entry signals `entered`.
 #[derive(Default)]
 struct Gate {
     entries: AtomicUsize,
+    entered: Notify,
     hold: AtomicBool,
     release: Notify,
 }
@@ -1174,6 +1176,7 @@ impl ProxyHooks for Gate {
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async move {
             self.entries.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
             if self.hold.swap(false, Ordering::SeqCst) {
                 self.release.notified().await;
             }

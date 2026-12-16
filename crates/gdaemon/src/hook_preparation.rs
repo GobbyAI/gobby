@@ -3,9 +3,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_agents::activation::ActivationOutcome;
+use gobby_agents::session_start_activation::{
+    VerifiedSessionStartActivation, reconcile_session_start_activation,
+};
 use gobby_core::{
     hook_ledger::EpochScope,
-    postgres_pool::Pool,
+    postgres_pool::{Pool, TransactionError},
     route_family::BoxFut,
     session_variables::{SessionVariableMutation, mutate_in},
 };
@@ -17,8 +21,11 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
+use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcripts::paths::{
     TranscriptFolders, find_hook_transcript_replacement, usable_hook_transcript,
@@ -29,16 +36,70 @@ use gobby_workflows::{
         driver::{DriverError, PassProject},
         tool_class::ToolClassPolicy,
     },
-    event::{HookEvent, HookEventType, HookResponse},
+    event::{HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
+
+/// Dormant activation binding for verified local SessionStart definitions.
+pub struct SessionStartDefinitionActivation {
+    pool: Arc<Pool>,
+    workspace: AgentWorkspaceBinding,
+    hub_machine: Uuid,
+}
+
+impl SessionStartDefinitionActivation {
+    pub fn new(pool: Arc<Pool>, workspace: AgentWorkspaceBinding, hub_machine: Uuid) -> Self {
+        Self {
+            pool,
+            workspace,
+            hub_machine,
+        }
+    }
+}
+
+impl SessionActivation for SessionStartDefinitionActivation {
+    fn reconcile<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session_id: Uuid,
+        project: Option<Uuid>,
+        hook_scope: Option<EpochScope>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if (event.event_type, hook_scope)
+                != (HookEventType::SessionStart, Some(EpochScope::Local))
+            {
+                return Ok(());
+            }
+            let input = VerifiedSessionStartActivation {
+                session_id,
+                project_id: project,
+                machine_id: self.hub_machine,
+                source: event.source,
+            };
+            let outcome = reconcile_session_start_activation(&self.pool, &self.workspace, input)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(?error, "SessionStart definition activation failed");
+                    DriverError::SeamUnavailable
+                })?;
+            // The owner has completed any authorized writes. The rule pass has no
+            // definition fallback to apply for a held or unbound session here.
+            if let Some(ActivationOutcome::Held { status, .. }) = outcome {
+                tracing::debug!(status, "SessionStart definition activation held");
+            }
+            Ok(())
+        })
+    }
+}
 
 /// Dormant activation binding for the SessionStart transcript recheck.
 pub struct SessionStartTranscriptActivation {
@@ -139,6 +200,75 @@ impl<'a> HookPreparationOwner<'a> {
         self.processor.is_some()
     }
 
+    pub(crate) async fn record_activity_pulse(
+        &self,
+        scope: EpochScope,
+        session: &BoundSession,
+        pulse: &ActivityPulse,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let PassProject::Project(project_id) = self.project else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let session_id = &session.row().id;
+        let id = Uuid::parse_str(session_id).map_err(|_| DispatchError::CallerScopeRefused)?;
+        let machine_id = scope.machine().unwrap_or(self.hub_machine);
+        self.pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                // An end or prune must take the row after this pulse, or commit first
+                // and make this lookup ineligible. No pulse survives an ended-row replay.
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions
+                         WHERE id = $1 AND machine_id = $2 AND project_id = $3 AND status = ANY($4)
+                         FOR SHARE",
+                        &[
+                            &id,
+                            &machine_id,
+                            &project_id,
+                            &TERMINAL_OWNER_STATUSES.as_slice(),
+                        ],
+                    )
+                    .await?
+                    .is_some()
+                {
+                    pulse.record(session_id, chrono::Utc::now());
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|_| DispatchError::SeamUnavailable)
+    }
+
+    pub(crate) async fn record_machine_ingress(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        let machine = scope.machine().unwrap_or(self.hub_machine);
+        let field = |aliases: &[&str]| {
+            aliases.iter().find_map(|key| {
+                event
+                    .data
+                    .get(*key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+        };
+        let metadata = gobby_sessions::register::MachineIngressMetadata {
+            hostname: field(&["hostname", "host_name", "host"]),
+            os: field(&["os", "platform", "operating_system"]),
+            label: field(&["machine_label", "machineLabel"]),
+            tailscale_name: field(&["tailscale_name", "tailscaleName"]),
+        };
+        if let Err(error) =
+            gobby_sessions::register::refresh_machine_ingress(self.pool, machine, metadata).await
+        {
+            tracing::debug!(%machine, %error, "Could not refresh machine from hook ingress");
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn settle_receipts(
         &self,
         inbox: &Path,
@@ -202,6 +332,29 @@ impl<'a> HookPreparationOwner<'a> {
             })
             .await
             .map_err(storage_unavailable)
+    }
+
+    pub(crate) async fn repair_codex_seat(
+        &self,
+        session: &BoundSession,
+        repair: &dyn AutomaticTerminalRepair,
+    ) -> Result<(), DispatchError> {
+        let PassProject::Project(project_id) = self.project else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let id =
+            Uuid::parse_str(&session.row().id).map_err(|_| DispatchError::CallerScopeRefused)?;
+        let row = self
+            .rows
+            .get(id)
+            .await
+            .map_err(storage_unavailable)?
+            .filter(|row| row.machine_id == self.hub_machine && row.project_id == project_id)
+            .ok_or(DispatchError::CallerScopeRefused)?;
+        if row.source == SessionSource::Codex.as_str() && row.session_type == "terminal" {
+            repair.repair(&row).await.map_err(storage_unavailable)?;
+        }
+        Ok(())
     }
 
     async fn enrich_task_context(&self, event: &mut HookEvent, session: &BoundSession) {

@@ -105,6 +105,34 @@ impl Fixture {
         pool: Option<Arc<Pool>>,
         publisher: Arc<dyn FramePublisher>,
     ) -> ProjectsFamily {
+        self.start_family(ProjectsFamily::new(), owner, epoch, pool, publisher)
+            .await
+    }
+
+    pub(super) async fn start_in_namespace(
+        &self,
+        namespace: gobby_projects::ProjectsNamespace,
+        epoch: ConfigEpoch,
+        pool: Arc<Pool>,
+    ) -> ProjectsFamily {
+        self.start_family(
+            ProjectsFamily::with_namespace(namespace),
+            None,
+            epoch,
+            Some(pool),
+            Arc::new(NoFrames),
+        )
+        .await
+    }
+
+    async fn start_family(
+        &self,
+        family: ProjectsFamily,
+        owner: Option<SocketAddr>,
+        epoch: ConfigEpoch,
+        pool: Option<Arc<Pool>>,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> ProjectsFamily {
         let path = serde_json::to_string(self.files.to_str().unwrap()).unwrap();
         // A remote bootstrap with a files_home is refused.
         let bootstrap = match owner {
@@ -132,7 +160,6 @@ impl Fixture {
             startup: None,
             extensions,
         });
-        let family = ProjectsFamily::new();
         let routes: &dyn RouteFamily<()> = &family;
         routes.start(&context).await.unwrap();
         family
@@ -161,6 +188,10 @@ pub(super) async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
             .unwrap();
         SchemaRunner::new(&mut client, "public")
             .unwrap()
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
             .apply()
             .unwrap();
         database
@@ -318,11 +349,91 @@ async fn upload_matches_python() {
     let family = fixture
         .start(None, configured_limits(), Some(Arc::clone(&pool)))
         .await;
-    let png = upload(
-        Body::from(multipart("pixel.png", "image/png", PNG)),
-        Caller::BreakGlass,
+    check_upload_fixture(&family, &fixture, &pool, UPLOAD, "_personal/attachments").await;
+}
+
+#[tokio::test]
+async fn canonical_upload_and_delete_match_python_state() {
+    let (_database, pool) = database().await.expect("the isolated test hub is required");
+    let fixture = Fixture::new();
+    let family = fixture
+        .start_in_namespace(
+            gobby_projects::ProjectsNamespace::Hub,
+            configured_limits(),
+            Arc::clone(&pool),
+        )
+        .await;
+    let prefix = "/api/hub/chat/attachments";
+    let id = check_upload_fixture(&family, &fixture, &pool, prefix, "attachments").await;
+    let uri = format!("{prefix}/{id}");
+    let delete = || request(Method::DELETE, &uri, Body::empty(), Caller::BreakGlass);
+    let stored_path = fixture
+        .files
+        .join(format!("attachments/{PROJECT}/{}/{id}/pixel.png", &id[..2]));
+    let attachment_id = uuid::Uuid::parse_str(&id).unwrap();
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET message_id = 'fixture-message' WHERE id = $1",
+            &[&attachment_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&family, delete()).await,
+        (
+            StatusCode::CONFLICT,
+            json!({"detail": "Only unbound queued attachments can be deleted"}),
+        )
     );
-    let (status, mut body) = reply(&family, png).await;
+    assert_eq!(attachment_count(&pool).await, 1);
+    assert_eq!(fs::read(&stored_path).unwrap(), PNG);
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET message_id = NULL WHERE id = $1",
+            &[&attachment_id],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        reply(&family, delete()).await,
+        (StatusCode::OK, json!({"ok": true}))
+    );
+    assert_eq!(attachment_count(&pool).await, 0);
+    assert!(stored_files(&fixture.files).is_empty());
+
+    let routes: &dyn RouteFamily<()> = &family;
+    let (parts, _) = delete().into_parts();
+    assert_eq!(
+        routes
+            .check_proxied(&parts, b"", StatusCode::OK, br#"{"ok":true}"#)
+            .await,
+        gobby_core::route_family::ProxiedCheck::Skipped,
+    );
+    assert_eq!(attachment_count(&pool).await, 0);
+    assert!(stored_files(&fixture.files).is_empty());
+}
+
+async fn check_upload_fixture(
+    family: &dyn RouteFamily<()>,
+    fixture: &Fixture,
+    pool: &Pool,
+    prefix: &str,
+    layout: &str,
+) -> String {
+    let upload_png = |bytes: &[u8]| {
+        let mut put = upload(
+            Body::from(multipart("pixel.png", "image/png", bytes)),
+            Caller::BreakGlass,
+        );
+        *put.uri_mut() = prefix.parse().unwrap();
+        put
+    };
+    let (status, mut body) = reply(family, upload_png(PNG)).await;
     assert_eq!(status, StatusCode::OK, "PNG upload: {body}");
     let id = body["id"].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 36);
@@ -336,17 +447,14 @@ async fn upload_matches_python() {
             "id": id, "project_id": PROJECT, "draft_id": null, "conversation_id": null,
             "message_id": null, "target_session_id": null, "filename": "pixel.png",
             "mime_type": "image/png", "size_bytes": 16,
-            "content_url": format!("{UPLOAD}/{id}/content"), "bound_at": null,
+            "content_url": format!("{prefix}/{id}/content"), "bound_at": null,
         })
     );
     let row = pool.get().await.unwrap().query_one(
         "SELECT id::text, project_id::text, filename, mime_type, size_bytes, local_path, published,
                 claim_token IS NULL AND claimed_at IS NULL AS lease_released FROM chat_attachments", &[],
     ).await.unwrap();
-    let locator = format!(
-        "_personal/attachments/{PROJECT}/{}/{id}/pixel.png",
-        &id[..2]
-    );
+    let locator = format!("{layout}/{PROJECT}/{}/{id}/pixel.png", &id[..2]);
     assert_eq!(row.get::<_, String>("id"), id);
     assert_eq!(row.get::<_, String>("project_id"), PROJECT);
     assert_eq!(row.get::<_, String>("filename"), "pixel.png");
@@ -360,19 +468,16 @@ async fn upload_matches_python() {
 
     let mut oversized = PNG.to_vec();
     oversized.push(0);
-    let too_large = upload(
-        Body::from(multipart("pixel.png", "image/png", &oversized)),
-        Caller::BreakGlass,
-    );
     assert_eq!(
-        reply(&family, too_large).await,
+        reply(family, upload_png(&oversized)).await,
         (
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({"detail": "Attachment exceeds configured 16 byte limit"})
         )
     );
-    assert_eq!(attachment_count(&pool).await, 1);
+    assert_eq!(attachment_count(pool).await, 1);
     assert_eq!(stored_files(&fixture.files), [fixture.files.join(locator)]);
+    id
 }
 
 #[tokio::test]
@@ -607,21 +712,23 @@ async fn confined_attachment_limits_are_served() {
     let fixture = Fixture::new();
     let family = fixture.start(None, configured_limits(), None).await;
     let routes: &dyn RouteFamily<()> = &family;
-    assert_eq!(
-        reply(
-            routes,
-            request(Method::GET, LIMITS, Body::empty(), confined_caller())
-        )
-        .await,
-        (StatusCode::OK, json!({"max_file_bytes": 16}))
-    );
-    assert_eq!(
-        routes
-            .browser_scope()
-            .unwrap()
-            .object_scope(&Method::GET, LIMITS),
-        Some(ObjectScope::ProjectSelector)
-    );
+    for path in [LIMITS, "/api/hub/chat/attachments/limits"] {
+        assert_eq!(
+            reply(
+                routes,
+                request(Method::GET, path, Body::empty(), confined_caller())
+            )
+            .await,
+            (StatusCode::OK, json!({"max_file_bytes": 16})),
+        );
+        assert_eq!(
+            routes
+                .browser_scope()
+                .unwrap()
+                .object_scope(&Method::GET, path),
+            Some(ObjectScope::ProjectSelector),
+        );
+    }
 }
 
 #[tokio::test]

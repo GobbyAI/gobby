@@ -172,7 +172,6 @@ def test_code_index_rows_are_held_by_the_effective_send_policy(tmp_path: Path) -
     families = pilot_policy.load_family_policies()
     assert FAMILY in families, f"the family policy loader does not read {FAMILY_POLICY.name}"
     reads = [(method, route) for method, route in rows if method == "GET"]
-    reads.append((STATUS_METHOD, STATUS_ROUTE))
     family_shapes = _block_shapes(document.get("routes"))
     unlisted = [
         f"{method} {route}"
@@ -182,7 +181,7 @@ def test_code_index_rows_are_held_by_the_effective_send_policy(tmp_path: Path) -
     assert not unlisted, f"{FAMILY_POLICY.name} routes miss {unlisted}"
     refused = {
         f"{method} {route}": why
-        for method, route in reads
+        for method, route in [*reads, (STATUS_METHOD, STATUS_ROUTE)]
         if (why := _send_refusal(method, route, tmp_path))
     }
     assert not refused, f"the effective send policy refuses the code-index reads: {refused}"

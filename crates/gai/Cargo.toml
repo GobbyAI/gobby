@@ -20,18 +20,18 @@ test-seams = []
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 bytes = "1"
 chrono = "0.4"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family", "qdrant"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["ai", "child-process", "postgres-pool", "route-family", "qdrant"] }
 gobby-runtime = { path = "../gruntime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tower-service = "0.3"
 tracing = "0.1.44"
 url = "2"

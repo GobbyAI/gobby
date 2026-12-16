@@ -57,6 +57,10 @@ fn run_database(fixture: &Json, schema: bool) -> RunDatabase {
             connect_readwrite_without_grant(run.url()).expect("connect the run database");
         SchemaRunner::new(&mut client, "public")
             .expect("a schema runner")
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
             .apply()
             .expect("apply the schema");
         let owner = text(&fixture["owner_user_id"]);

@@ -416,6 +416,7 @@ where
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
             match &native_routes {
@@ -430,6 +431,7 @@ where
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
+        extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -474,6 +476,7 @@ where
             std::env::home_dir().as_deref(),
         ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
+        extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
@@ -819,6 +822,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
             daemon_port: DEFAULT_DAEMON_PORT,
             websocket_port: DEFAULT_WEBSOCKET_PORT,
             ui_port: gobby_core::bootstrap::DEFAULT_UI_PORT,
+            lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
             front_door: FrontDoorBootstrap::default(),
         });
     if !bootstrap.front_door.enabled {

@@ -4,6 +4,54 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use uuid::Uuid;
 
+/// Archive a project whose row the caller has locked, releasing its checkouts.
+pub(super) async fn archive_project(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<(), TransactionError> {
+    tx.execute(
+        "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        &[&id],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM project_checkouts WHERE project_id = $1",
+        &[&id],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) struct ArchiveState {
+    pub name: String,
+    pub archived: bool,
+    pub has_checkouts: bool,
+}
+
+pub(super) async fn archive_state(
+    pool: &Pool,
+    id: Uuid,
+) -> Result<Option<ArchiveState>, TransactionError> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT p.name, p.deleted_at IS NOT NULL,
+                    EXISTS (SELECT FROM project_checkouts c WHERE c.project_id = p.id)
+             FROM projects p WHERE p.id = $1",
+            &[&id],
+        )
+        .await?;
+    row.map(|row| {
+        Ok(ArchiveState {
+            name: row.try_get(0)?,
+            archived: row.try_get(1)?,
+            has_checkouts: row.try_get(2)?,
+        })
+    })
+    .transpose()
+}
+
 pub(super) enum CheckoutWrite {
     Inserted,
     Existing,

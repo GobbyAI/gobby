@@ -622,7 +622,7 @@ impl Fixture {
     /// A REST request `method path` with JSON `body`, as an API key: its status and body.
     async fn rest(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
         let key = [("authorization", bearer_key())];
-        self.rest_as(&key, method, path, body).await
+        Self::rest_as(&self.door, &key, method, path, body).await
     }
 
     /// The same request from the agent bearer bound to [`AGENT_SESSION`], with the identity
@@ -633,12 +633,12 @@ impl Fixture {
             ("x-gobby-session-id", AGENT_SESSION.to_owned()),
             ("x-gobby-caller-project-id", CALLER_PROJECT.to_owned()),
         ];
-        self.rest_as(&agent, method, path, body).await
+        Self::rest_as(&self.door, &agent, method, path, body).await
     }
 
     /// A REST request `method path` with JSON `body` and `headers`: its status and body.
     async fn rest_as(
-        &self,
+        door: &FrontDoor,
         headers: &[(&str, String)],
         method: Method,
         path: &str,
@@ -661,8 +661,7 @@ impl Fixture {
             }
             None => Body::empty(),
         };
-        let response = self
-            .door
+        let response = door
             .handle(
                 request.body(body).unwrap(),
                 "127.0.0.1:31337".parse().unwrap(),
@@ -887,6 +886,42 @@ async fn writes_and_unmarked_tools_run_python_once() {
         );
     }
     assert!(fixture.records().is_empty());
+}
+
+#[tokio::test]
+async fn unreachable_python_rest_tools_answer_the_whole_proxy_mount_response() {
+    let mut fixture = Fixture::new().await;
+    fixture._endpoint.abort();
+    assert!((&mut fixture._endpoint).await.unwrap_err().is_cancelled());
+
+    let state = fixture.state.clone();
+    let routes = RouteTable::new(
+        &GatewayMount::Proxy.families(FAMILIES),
+        &BTreeMap::new(),
+        &state,
+    );
+    let whole_proxy = FrontDoor::new(state, routes);
+    let headers = [("authorization", bearer_key())];
+    let path = "/api/mcp/tools/call";
+    for (tool, backend) in [(READ, "Compare"), (PROXIED, "Proxy")] {
+        let body =
+            json!({"server_name": SERVER, "tool_name": tool, "arguments": {"sample": "original"}});
+        let expected = Fixture::rest_as(
+            &whole_proxy,
+            &headers,
+            Method::POST,
+            path,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(expected.0, 503);
+        assert_eq!(expected.1["status"], "unavailable");
+        assert_eq!(expected.1["backend"]["state"], "down");
+
+        let observed = fixture.rest(Method::POST, path, Some(body)).await;
+        assert!(fixture.trace.take().is_empty(), "{backend} dispatched work");
+        assert_eq!(observed, expected, "{backend} REST outage response");
+    }
 }
 
 #[tokio::test]

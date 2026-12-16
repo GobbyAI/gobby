@@ -163,19 +163,9 @@ async fn list_attestations(
         Ok(task_id) => task_id,
         Err(error) => return Ok(json!({"error": error})),
     };
-    let mut attestations = detail::attestations(&client, &task_id)
+    let attestations = detail::attestations(&client, &task_id)
         .await
         .map_err(raised)?;
-    for record in &mut attestations {
-        // Python's JSON serialization spells the UTC offset of a timestamp as `Z`.
-        if let Some(timestamp) = record.get_mut("created_at")
-            && let Some(utc) = timestamp
-                .as_str()
-                .and_then(|text| text.strip_suffix("+00:00"))
-        {
-            *timestamp = Value::String(format!("{utc}Z"));
-        }
-    }
     Ok(json!({"attestations": attestations}))
 }
 

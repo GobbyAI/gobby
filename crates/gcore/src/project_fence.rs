@@ -5,7 +5,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
-use crate::postgres_pool::{DedicatedSession, Pool, PoolError};
+use crate::postgres_pool::{DedicatedSession, Pool, PoolError, Transaction, TransactionError};
 
 // The prepared Python fence uses these same keys and hash seed.
 const GLOBAL_KEY: &str = "gobby:project-write-fence:v1:global";
@@ -60,7 +60,7 @@ impl Drop for PendingExclusive {
 struct Admission {
     pool: Arc<Pool>,
     scope: Scope,
-    session: Arc<FenceSession>,
+    session: Option<Arc<FenceSession>>,
     parent: Option<Arc<Admission>>,
 }
 
@@ -145,6 +145,98 @@ impl ProjectWriteFence {
         Ok(self.run(Scope::Exclusive, session, parent, work).await)
     }
 
+    /// Run a write transaction under the project fence. The same connection
+    /// holds both advisory locks and any row locks the callback needs. Work
+    /// that uses the pool can use the connection reserved for ordinary work.
+    pub async fn exclusive_transaction<T, E>(
+        &self,
+        project_id: Uuid,
+        timeout: Duration,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<ProjectFenceError> + From<TransactionError>,
+    {
+        let parent = ADMISSION.try_with(Arc::clone).ok();
+        if self.owned_admissions(&parent).next().is_some() {
+            return Err(ProjectFenceError::Busy.into());
+        }
+        if timeout.is_zero() {
+            return Err(ProjectFenceError::DrainTimeout(project_id).into());
+        }
+        let _slot = tokio::time::timeout(
+            self.pool.acquire_timeout(),
+            self.pool.project_fence_permit(),
+        )
+        .await
+        .map_err(|_| ProjectFenceError::Pool(PoolError::AcquireTimeout))?
+        .map_err(ProjectFenceError::from)?;
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128);
+        let project = project_key(project_id);
+        // Only a fixed namespace, a typed UUID and an integer enter this SQL.
+        // Acquire global before project in one bounded statement, matching the
+        // session fence. The daemon authority prelude follows the local prelude.
+        let prelude = format!(
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             SET LOCAL statement_timeout = '{timeout_ms}ms';
+             WITH global_gate AS MATERIALIZED
+                (SELECT pg_advisory_xact_lock(hashtextextended('{GLOBAL_KEY}', 0)))
+             SELECT pg_advisory_xact_lock(hashtextextended('{project}', 0)) FROM global_gate;
+             SET LOCAL statement_timeout TO DEFAULT"
+        );
+        let admission = self.admission(Scope::Exclusive, None, parent);
+        self.pool
+            .transaction_with_local(Some(&prelude), None, async |tx| {
+                ADMISSION.scope(admission, work(tx)).await
+            })
+            .await
+    }
+
+    /// Wait for shared write admission on one project. The callback owns any
+    /// existence and liveness checks, including when it creates the project.
+    pub async fn shared_transaction<T, E>(
+        &self,
+        project_id: Uuid,
+        timeout: Duration,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<ProjectFenceError> + From<TransactionError>,
+    {
+        let parent = ADMISSION.try_with(Arc::clone).ok();
+        if self.owned_admissions(&parent).next().is_some() {
+            return Err(ProjectFenceError::Busy.into());
+        }
+        if timeout.is_zero() {
+            return Err(TransactionError::DeadlinePassed.into());
+        }
+        let _slot = tokio::time::timeout(
+            self.pool.acquire_timeout(),
+            self.pool.project_fence_permit(),
+        )
+        .await
+        .map_err(|_| ProjectFenceError::Pool(PoolError::AcquireTimeout))?
+        .map_err(ProjectFenceError::from)?;
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128);
+        let project = project_key(project_id);
+        // Both locks are shared and transaction-scoped. Taking the global key
+        // first excludes a global drain, even when its project differs.
+        let prelude = format!(
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             SET LOCAL statement_timeout = '{timeout_ms}ms';
+             WITH global_gate AS MATERIALIZED
+                (SELECT pg_advisory_xact_lock_shared(hashtextextended('{GLOBAL_KEY}', 0)))
+             SELECT pg_advisory_xact_lock_shared(hashtextextended('{project}', 0)) FROM global_gate;
+             SET LOCAL statement_timeout TO DEFAULT"
+        );
+        let admission = self.admission(Scope::Project(project_id), None, parent);
+        self.pool
+            .transaction_with_local(Some(&prelude), None, async |tx| {
+                ADMISSION.scope(admission, work(tx)).await
+            })
+            .await
+    }
+
     async fn shared<T>(
         &self,
         scope: Scope,
@@ -159,7 +251,7 @@ impl ProjectWriteFence {
             if admission.scope == Scope::Global || admission.scope == scope {
                 return Ok(work.await);
             }
-            existing = Some(&admission.session);
+            existing = admission.session.as_ref();
         }
 
         let key = match scope {
@@ -193,7 +285,7 @@ impl ProjectWriteFence {
                 }
             }
             if nested {
-                let admission = self.admission(scope, Arc::clone(&session), parent);
+                let admission = self.admission(scope, Some(Arc::clone(&session)), parent);
                 Ok(ADMISSION.scope(admission, work).await)
             } else {
                 Ok(self.run(scope, Arc::clone(&session), parent, work).await)
@@ -232,7 +324,7 @@ impl ProjectWriteFence {
     fn admission(
         &self,
         scope: Scope,
-        session: Arc<FenceSession>,
+        session: Option<Arc<FenceSession>>,
         parent: Option<Arc<Admission>>,
     ) -> Arc<Admission> {
         Arc::new(Admission {
@@ -251,7 +343,10 @@ impl ProjectWriteFence {
         work: impl Future<Output = T>,
     ) -> T {
         let output = ADMISSION
-            .scope(self.admission(scope, Arc::clone(&session), parent), work)
+            .scope(
+                self.admission(scope, Some(Arc::clone(&session)), parent),
+                work,
+            )
             .await;
         self.release(&session, "SELECT pg_advisory_unlock_all()", &[])
             .await;

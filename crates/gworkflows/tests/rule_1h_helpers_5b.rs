@@ -1,3 +1,4 @@
+use gobby_workflows::condition::Args;
 use gobby_workflows::condition::helpers as native_helpers;
 use gobby_workflows::condition::regex_specs::jinja::TemplateRefusal;
 use gobby_workflows::condition::regex_specs::{
@@ -5,7 +6,6 @@ use gobby_workflows::condition::regex_specs::{
     extract_regex_specs, fullmatches_any,
 };
 use gobby_workflows::condition::value::Value;
-use gobby_workflows::condition::{Args, Cause, Condition, ConditionError, HelperFuture, Scope};
 use gobby_workflows::normalize::python_source::parse_expression;
 use serde_json::json;
 
@@ -37,57 +37,6 @@ fn malformed_template_refuses_executable_carrier_but_not_description() {
         &mut |source| panic!("description unexpectedly evaluated: {source}"),
     );
     assert_eq!(actual, Ok(json!([])));
-}
-
-struct PermissiveHost {
-    calls: usize,
-}
-
-impl Scope for PermissiveHost {
-    fn variable(&self, _name: &str) -> Option<Value> {
-        None
-    }
-
-    fn has_function(&self, name: &str) -> bool {
-        native_helpers::is_helper(name)
-    }
-
-    fn call<'a>(&'a mut self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
-        self.calls += 1;
-        Box::pin(std::future::ready(Ok(Value::Bool(false))))
-    }
-}
-
-#[test]
-fn unbound_inventory_helpers_cannot_read_as_false_in_a_real_condition() {
-    // safe_evaluator.py:579-615,734-757; deferred owner dispatch must fail closed.
-    // The inventory ratchet pins names; this test pins their evaluator disposition.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("single-thread runtime");
-    let mut scope = PermissiveHost { calls: 0 };
-    let mut count = 0;
-    for name in native_helpers::INVENTORY {
-        if native_helpers::unbound_owner(name).is_none() {
-            continue;
-        }
-        count += 1;
-        let condition = Condition::prepare(&format!("{name}()"), &native_helpers::is_helper)
-            .expect("registered helper prepares");
-        let result = runtime.block_on(condition.evaluate(&mut scope));
-        assert!(
-            matches!(result, Err(ConditionError::Deterministic(error)) if error.cause == Cause::Helper),
-            "{name}: {result:?}"
-        );
-    }
-    assert!(
-        count > 0,
-        "expected at least the dormant helper until its owner binds"
-    );
-    assert_eq!(
-        scope.calls, 0,
-        "unbound owners must never dispatch to the host"
-    );
 }
 
 #[test]

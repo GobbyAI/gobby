@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, TypeIs, cast
 from unittest.mock import patch
@@ -41,7 +41,13 @@ from gobby.servers.websocket.terminal_ws import WRITE_FAULT_NAME
 from gobby.shutdown_intent import ShutdownIntent, write_shutdown_intent
 from gobby.storage.terminals import AttachLocator, TerminalManager
 from gobby.terminals.frame_client import FrameClient
-from gobby.terminals.host_client import CommitTransportError, HostClient, encode_control_line
+from gobby.terminals.host_client import (
+    CommitTransportError,
+    HostClient,
+    HostUnavailableError,
+    PingResult,
+    encode_control_line,
+)
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     control_socket_path,
@@ -80,6 +86,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.seat_refusal]
 
 READY = "STACK-READY"
 HEARTBEAT = "HEARTBEAT"
+VIEWERS_PER_PANE = 8
 _STUB = f"""\
 #!{sys.executable}
 import select
@@ -152,6 +159,7 @@ def e2e_pre_daemon_setup(
     postgres_db: Any,
     e2e_config: tuple[Path, int, int],
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> Iterator[None]:
     monkeypatch.setenv("GOBBY_NATIVE_BIN_DIR", str(_gterm_bin_dir()))
     socket_dir = create_host_socket_dir()
@@ -177,8 +185,8 @@ def e2e_pre_daemon_setup(
         patch=ConfigPatch(
             values={
                 "terminal_host.socket_dir": str(socket_dir),
-                "terminal_host.max_attachments_total": 64,
-                "terminal_host.max_attachments_per_terminal": 8,
+                "terminal_host.max_attachments_total": getattr(request, "param", 64),
+                "terminal_host.max_attachments_per_terminal": VIEWERS_PER_PANE,
                 "terminals.auto_enter_approval_prompts": False,
                 "terminals.auto_enter_agent_terminals": False,
                 # The stub never registers its child session; keep the
@@ -624,6 +632,44 @@ async def _open_control(socket_dir: Path) -> HostClient:
     client = await HostClient.connect(control_socket_path(socket_dir))
     await client.hello(CONTROL_PROTOCOL_VERSION, token)
     return client
+
+
+async def _exec_isolated_host(socket_dir: Path) -> None:
+    attempt = uuid.uuid4().hex
+    token = control_token_path(socket_dir).read_text(encoding="utf-8").strip()
+    host = await _open_control(socket_dir)
+    try:
+        before = await host.ping()
+        accepted = await host.host_upgrade(str(_gterm_bin_dir() / "gterm"), attempt)
+        assert accepted.get("accepted") is True, accepted
+    finally:
+        await host.close()
+
+    async def completed() -> PingResult | None:
+        try:
+            async with asyncio.timeout(2):
+                current = await HostClient.connect(control_socket_path(socket_dir))
+                try:
+                    await current.hello(CONTROL_PROTOCOL_VERSION, token)
+                    ping = await current.ping()
+                finally:
+                    await current.close()
+        except (HostUnavailableError, TimeoutError):
+            return None
+        upgrade = ping.upgrade
+        if upgrade and upgrade.last_outcome and upgrade.last_outcome.attempt_id == attempt:
+            assert upgrade.last_outcome.outcome == "succeeded", upgrade.last_outcome
+            return ping
+        return None
+
+    after = await wait_for_awaited_condition(
+        completed, timeout=30.0, interval=0.05, description="isolated gterm exec"
+    )
+    assert after is not None
+    assert after.host_pid == before.host_pid
+    assert after.host_epoch == before.host_epoch
+    assert before.generation is not None
+    assert after.generation == before.generation + 1
 
 
 async def _ws_create(daemon: DaemonInstance, command: list[str]) -> dict[str, Any]:
@@ -1771,6 +1817,7 @@ class ClientWire:
         self.responses: dict[str, str] = {}
         self.host_version: int | None = None
         self.frame_socket: str | None = None
+        self.connections = 0
         self.url = ""
 
     async def http(self, _connection: ServerConnection, request: Request) -> Response | None:
@@ -1805,6 +1852,7 @@ class ClientWire:
                 "Authorization": downstream.request.headers.get("Authorization", "")
             },
         ) as upstream:
+            self.connections += 1
 
             async def forward_client() -> None:
                 async for raw in downstream:
@@ -2270,6 +2318,97 @@ async def test_gclient_remote_session_uses_proxy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("e2e_pre_daemon_setup", [None], indirect=True)
+async def test_three_websocket_viewers_receive_live_output_from_52_panes_after_exec(
+    daemon_instance: DaemonInstance,
+) -> None:
+    with _http(daemon_instance) as http:
+        await asyncio.to_thread(_wait_for_host, http, daemon_instance)
+    terminal_ids = [await _shell(daemon_instance) for _ in range(52)]
+    assert len(set(terminal_ids)) == 52
+
+    async with AsyncExitStack() as stack:
+        viewers = [WsSession(daemon_instance) for _ in range(3)]
+        for viewer in viewers:
+            stack.push_async_callback(viewer.close)
+            await viewer.connect()
+        for terminal_id in terminal_ids:
+            for viewer in viewers:
+                await viewer.attach(terminal_id, delivery="proxy", request_id=f"view-{terminal_id}")
+
+        # The existing sockets must carry output from every pane after the host execs.
+        socket_dir = Path(os.environ["GOBBY_E2E_HOST_SOCKET_DIR"])
+        await _exec_isolated_host(socket_dir)
+        host = await _open_control(socket_dir)
+        stack.push_async_callback(host.close)
+        host_ids = {row.terminal_id: row.host_terminal_id for row in await host.list_terminals()}
+        assert set(terminal_ids) <= host_ids.keys()
+        for index, terminal_id in enumerate(terminal_ids):
+            marker = f"MULTIVIEW-LIVE-{index:02d}"
+            # The command's terminal echo cannot contain the completed marker.
+            await host.write(
+                host_terminal_id=host_ids[terminal_id],
+                kind="input",
+                data=f"echo MULTIVIEW-LIVE-'{index:02d}'\r".encode(),
+            )
+            for viewer in viewers:
+                output = await viewer.wait_for(
+                    lambda item, terminal_id=terminal_id, marker=marker: (
+                        item.get("type") == "terminal_output"
+                        and item.get("terminal_id") == terminal_id
+                        and marker in item.get("data", "")
+                    ),
+                    timeout=8.0,
+                    description=f"live output for pane {index}",
+                )
+                assert marker in output["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("e2e_pre_daemon_setup", [None], indirect=True)
+async def test_gclient_recovers_live_and_capacity_refused_panes_after_exec(
+    daemon_instance: DaemonInstance,
+) -> None:
+    with _http(daemon_instance) as http:
+        await asyncio.to_thread(_wait_for_host, http, daemon_instance)
+    socket_dir = Path(os.environ["GOBBY_E2E_HOST_SOCKET_DIR"])
+    live_id = await _shell(daemon_instance, marker="GCLIENT-LIVE-READY")
+    blocked_id = await _shell(daemon_instance, marker="GCLIENT-CAPACITY-READY")
+    with _http(daemon_instance) as http:
+        response = http.get(f"/api/terminals/{blocked_id}")
+        response.raise_for_status()
+        locator = _attach_locator(response.json())
+    assert locator.host_socket is not None
+    assert Path(locator.host_socket).parent == socket_dir
+    token = daemon_token(daemon_instance.gobby_home)
+
+    async with AsyncExitStack() as held, ClientWire(daemon_instance).running() as wire:
+        for _ in range(VIEWERS_PER_PANE):
+            viewer = await _open_viewer(locator, token, cols=VIEWER_COLS, rows=VIEWER_ROWS)
+            held.push_async_callback(viewer.close)
+        async with _running_gclient(daemon_instance, local_url=wire.url) as client:
+            live_address = await _adopt(daemon_instance, live_id)
+            await _activate_terminal(client, live_address)
+            await _screen(client, "GCLIENT-LIVE-READY")
+            await _delivery(wire, "direct")
+            await _type_and_echo(client, "GCLIENT-LIVE-BEFORE")
+
+            blocked_address = await _adopt(daemon_instance, blocked_id)
+            await _activate_terminal(client, blocked_address)
+            await _screen(client, "capacity: terminal host attachment capacity is full")
+            await _exec_isolated_host(socket_dir)
+            await held.aclose()
+
+            await _screen(client, "GCLIENT-CAPACITY-READY", timeout=30.0)
+            await _type_and_echo(client, "GCLIENT-CAPACITY-RECOVERED")
+            await _activate_terminal(client, live_address)
+            await _screen(client, "GCLIENT-LIVE-BEFORE")
+            await _type_and_echo(client, "GCLIENT-LIVE-RECOVERED")
+            assert wire.connections == 1, "gclient reconnected its daemon WebSocket"
+        assert client.poll() is not None, "the isolated gclient did not exit"
+
+
+@pytest.mark.asyncio
 async def test_gclient_direct_stream_loss_recovers_to_host(daemon_instance: DaemonInstance) -> None:
     with _http(daemon_instance) as http:
         await asyncio.to_thread(_wait_for_host, http, daemon_instance)
@@ -2356,6 +2495,7 @@ async def test_gclient_direct_stream_loss_recovers_to_host(daemon_instance: Daem
                     if item.get("type") == "terminal_attach_result"
                     and item.get("frame_delivery") == "proxy"
                 ]
+
     finally:
         server.close()
         await server.wait_closed()

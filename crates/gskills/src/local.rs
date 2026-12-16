@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 /// Python `skills/limits.py` `MAX_LOADED_FILE_BYTES`.
 pub const MAX_LOADED_FILE_BYTES: usize = 1024 * 1024;
+/// Python `_loader_files.py` samples this prefix before applying text size limits.
+pub(crate) const BINARY_SAMPLE_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectTarget {
@@ -33,6 +35,7 @@ pub enum LocalEffectError {
     UnsafePath,
     IdentityChanged,
     TooLarge,
+    Cancelled,
     Io(io::ErrorKind),
 }
 
@@ -44,12 +47,54 @@ impl std::fmt::Display for LocalEffectError {
             Self::UnsafePath => f.write_str("Path is outside the selected checkout"),
             Self::IdentityChanged => f.write_str("Selected file identity changed"),
             Self::TooLarge => write!(f, "File exceeds {MAX_LOADED_FILE_BYTES} byte limit"),
+            Self::Cancelled => f.write_str("Local file effect was cancelled"),
             Self::Io(kind) => write!(f, "Local file effect failed: {kind}"),
         }
     }
 }
 
 impl std::error::Error for LocalEffectError {}
+
+/// Write a document in the checkout admitted by the node transport.
+///
+/// The transport selected `checkout` for `project_id`; that selection is checked again
+/// here through the pinned checkout handle, so a checkout replaced after admission is
+/// refused as foreign. `cancelled` is read once, after every check and immediately
+/// before the staged write begins: a cancellation seen there returns
+/// [`LocalEffectError::Cancelled`] and writes nothing. A cancellation that arrives
+/// after that point is not observed, and the atomic replace leaves either the old or
+/// the new bytes.
+pub fn write_node_document(
+    project_id: Uuid,
+    checkout: &Path,
+    relative_path: &Path,
+    document: &[u8],
+    cancelled: impl Fn() -> bool,
+) -> Result<(), LocalEffectError> {
+    let root = LocalRoot::open(project_id, project_id, EffectTarget::NodeLocal, checkout)?;
+    if checkout_project(&root)? != Some(project_id) {
+        return Err(LocalEffectError::ForeignProject);
+    }
+    let file = root.select_file(relative_path)?;
+    if cancelled() {
+        return Err(LocalEffectError::Cancelled);
+    }
+    root.write(&file, document)
+}
+
+/// The project id recorded in the checkout's `.gobby/project.json`, read without
+/// following links from the pinned checkout.
+pub(crate) fn checkout_project(root: &LocalRoot) -> Result<Option<Uuid>, LocalEffectError> {
+    #[derive(serde::Deserialize)]
+    struct ProjectFile {
+        id: Uuid,
+    }
+    let metadata = root.select_file(Path::new(".gobby/project.json"))?;
+    let bytes = root.read(&metadata)?;
+    Ok(serde_json::from_slice::<ProjectFile>(&bytes)
+        .ok()
+        .map(|project| project.id))
+}
 
 impl From<io::Error> for LocalEffectError {
     fn from(error: io::Error) -> Self {
@@ -99,6 +144,55 @@ struct Reached {
 }
 
 impl LocalRoot {
+    /// List a directory beneath the pinned checkout without following links.
+    #[cfg(unix)]
+    pub(crate) fn list_directory(
+        &self,
+        relative: &Path,
+    ) -> Result<Option<Vec<(OsString, rustix::fs::FileType)>>, LocalEffectError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut dir = sys::open_root(&self.path)?;
+        if sys::identity(&dir)?.0 != self.identity {
+            return Err(LocalEffectError::IdentityChanged);
+        }
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Err(LocalEffectError::UnsafePath);
+            };
+            dir = match sys::open_at(&dir, name) {
+                Ok(child) => child,
+                Err(error)
+                    if components.peek().is_none() && error.kind() == io::ErrorKind::NotFound =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !sys::identity(&dir)?.1 {
+                return Err(LocalEffectError::UnsafePath);
+            }
+        }
+        let mut entries = Vec::new();
+        let directory = rustix::fs::Dir::read_from(&dir).map_err(io::Error::from)?;
+        for entry in directory {
+            let entry = entry.map_err(io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                let name = std::ffi::OsStr::from_bytes(name);
+                let kind = rustix::fs::statat(&dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(io::Error::from)?;
+                entries.push((
+                    name.to_owned(),
+                    rustix::fs::FileType::from_raw_mode(kind.st_mode),
+                ));
+            }
+        }
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(Some(entries))
+    }
+
     /// Admit a checkout for local effects. Scope and target are refused before any
     /// filesystem access, and an unavailable node never falls back to a hub-side path.
     pub fn open(
@@ -167,6 +261,24 @@ impl LocalRoot {
             return Err(LocalEffectError::TooLarge);
         }
         Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_companion(
+        &self,
+        file: &SelectedFile,
+    ) -> Result<Option<Vec<u8>>, LocalEffectError> {
+        let mut file = self.reopen(file)?.file;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(BINARY_SAMPLE_BYTES as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Ok(None);
+        }
+        file.take((MAX_LOADED_FILE_BYTES + 1 - bytes.len()) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
     }
 
     /// Replace the selected file's content (ruling O2).

@@ -65,7 +65,14 @@ impl TestDb {
         let run = start_run_database(&guard).expect("isolated switch build database");
         let mut client = connect_readwrite_without_grant(run.url()).expect("connect to test DB");
         SchemaRunner::new(&mut client, "public")
-            .and_then(|mut runner| runner.apply())
+            .and_then(|runner| {
+                runner
+                    .with_catalog_lock_wait(
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    )
+                    .apply()
+            })
             .expect("apply test schema");
         let pool = Arc::new(
             Pool::build(
@@ -228,7 +235,10 @@ else:
         let port = endpoint
             .strip_prefix("http://127.0.0.1:")
             .and_then(|port| port.parse::<u16>().ok());
-        if !port.is_some_and(|port| ![0, 6333, 6334, 26333, 60891, 60892].contains(&port)) {
+        if !port.is_some_and(|port| {
+            ![0, 6333, 6334, 26333].contains(&port)
+                && !gobby_test_support::ports::HUB_PORTS.contains(&port)
+        }) {
             drop(child.stdin.take());
             let status = child.wait().expect("reap failed fixture");
             panic!("disposable Qdrant fixture did not supply an isolated endpoint: {status}");

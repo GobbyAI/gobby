@@ -20,6 +20,10 @@ const OBJECT_GETS: &[(&str, &str)] = &[
         "/api/chat/attachments/{attachment_id}/content",
         "attachment",
     ),
+    (
+        "/api/hub/chat/attachments/{attachment_id}/content",
+        "attachment",
+    ),
 ];
 
 /// The scope of the Projects routes.
@@ -27,9 +31,7 @@ pub struct ProjectsScope;
 
 impl BrowserScope for ProjectsScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        let row = ROUTES
-            .iter()
-            .find(|row| row.method == method.as_str() && segments_match(row.path, path))?;
+        let row = route(method, path)?;
         if row.method != "GET" {
             return Some(ObjectScope::Refuse);
         }
@@ -40,6 +42,12 @@ impl BrowserScope for ProjectsScope {
             },
         )
     }
+}
+
+pub(crate) fn route(method: &Method, path: &str) -> Option<&'static crate::inventory::RouteRow> {
+    ROUTES
+        .iter()
+        .find(|row| row.method == method.as_str() && segments_match(row.path, path))
 }
 
 /// True when `path` has the shape of `pattern`: the same number of segments, each literal

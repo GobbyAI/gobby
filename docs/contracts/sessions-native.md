@@ -384,9 +384,10 @@ waiver and ledger updates.
 ### Jobs: controls, placement and recovery
 
 Sessions ports two Python loops, the session expiry pass and transcript
-processing. Neither runs in `ActiveServices`. The expiry pass is a set of native steps
-that the lease's periodic driver binds before admission, so at most one daemon owns it
-at a time. Transcript processing has no native step yet (below).
+processing. Neither runs in `ActiveServices`. Both are native steps that the lease's
+periodic driver binds before admission, so at most one daemon owns each at a time. Both
+are dormant: the `sessions` family defaults to Proxy, so neither binds and Python owns
+both loops.
 
 - Expiry controls. `NATIVE_STEPS` (`crates/gdaemon/src/periodic/natives.rs`)
   registers five steps of the `session-expire` group: `idle-inactive-sessions`,
@@ -408,14 +409,31 @@ at a time. Transcript processing has no native step yet (below).
   `expired-session-variables` step is built but never bound, because Python's
   `expired-session-state` runs the same delete together with the pending-interaction
   update its owners hold.
-- Transcript processing. The `session-process` group has no native registration yet,
-  so Python's `transcript-processing` op stays its owner. The live message processor
-  is built dormant: no composition constructs it.
-- Placement. Only a hub or standalone lease can bind the expiry steps, and only under
-  the conditions above: `sessions` resolves Native, the lease has the family context
-  and the whole cohort builds. A node lease never binds them, and its worker's
-  hub-only rule keeps the pass off the node, so the hub expires every session,
-  including those of remote machines.
+- Transcript processing. `NATIVE_STEPS` registers `transcript-processing` of the
+  `session-process` group, gated on family `sessions` and cut `CP-WAVE2-CUT`, and
+  hub-only. It binds alone, under the same conditions as the expiry cohort; otherwise
+  Python's `transcript-processing` op stays its owner. Each attempt reads
+  `session_lifecycle.transcript_processing_interval_minutes` from the current epoch;
+  a value outside 1 to 1440 minutes keeps Python's default of 5 minutes, and a failed
+  pass waits the same interval. The step writes through the lease-fenced pool and
+  keeps its page cursor between passes. The live message processor is still built
+  dormant: no production composition constructs it.
+- Owner read adapters. `crates/gdaemon/src/sessions_ports.rs` builds the memory and
+  pipelines owner reads, but no daemon composition builds the Sessions read services,
+  so neither a hub nor a standalone daemon exposes them; Python serves those reads
+  while `sessions` is Proxy. Composing them waits for the skills count read and lands
+  in a later pair.
+- Placement. Only a hub or standalone lease can bind the expiry steps or transcript
+  processing, and only under the conditions above: `sessions` resolves Native and the
+  lease has the family context, and for expiry the whole cohort builds. A node lease
+  never binds them; on a node the Python worker keeps both loops under its own rules.
+  Once bound, the expiry steps cover every machine's sessions, including those of
+  remote machines, while transcript processing takes only the serving machine's own
+  sessions: expired, unprocessed and under the failure limit.
+  `crates/gdaemon/tests/sessions_ports.rs` pins the dormant default and the hub-only
+  registration. The lease tests in
+  `crates/gdaemon/src/lifecycle/backend/periodic_tests.rs` pin binding by role and
+  backend.
 - Activation and recovery. The steps take ownership only through the `sessions`
   activation commit's compiled default, delivered by `gobby cutover`. A cutover that
   goes wrong is fixed forward (ruling 36 in `docs/port/rulings.md`); no rollback is

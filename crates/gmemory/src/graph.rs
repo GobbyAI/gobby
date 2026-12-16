@@ -1,3 +1,4 @@
+mod clustering;
 mod code_linker;
 pub(crate) mod crossrefs;
 mod densify;
@@ -7,7 +8,7 @@ mod maintenance;
 #[path = "prompts.rs"]
 pub(crate) mod prompts;
 pub(crate) mod reads;
-mod writer;
+pub(crate) mod writer;
 
 #[doc(hidden)]
 pub use maintenance::GraphQueue;

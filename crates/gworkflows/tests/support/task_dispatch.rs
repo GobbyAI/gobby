@@ -11,14 +11,12 @@ use super::{
 };
 
 const ANSWER: &str = "task_helper_answer";
-const CALLER: &str = "11111111-1111-4111-8111-111111111111";
 const FAILED_TASK: &str = "#91";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Read {
     Task(String),
     TaskId(String),
-    LabelUpdateAllowed(String, String),
 }
 
 #[derive(Default)]
@@ -46,21 +44,9 @@ impl TaskQueries for Queries {
         self.reads.push(Read::TaskId(reference.to_owned()));
         Box::pin(ready(Ok(None)))
     }
-
-    fn label_update_allowed<'a>(
-        &'a mut self,
-        session_id: &'a str,
-        reference: &'a str,
-    ) -> QueryFuture<'a, bool> {
-        self.reads.push(Read::LabelUpdateAllowed(
-            session_id.to_owned(),
-            reference.to_owned(),
-        ));
-        Box::pin(ready(Ok(session_id == CALLER && reference == "#17")))
-    }
 }
 
-fn cases() -> [(&'static str, Vec<Value>); 6] {
+fn cases() -> [(&'static str, Vec<Value>); 5] {
     [
         ("task_has_no_commits", vec![json!(17)]),
         (
@@ -72,13 +58,6 @@ fn cases() -> [(&'static str, Vec<Value>); 6] {
         (
             "task_type_in",
             vec![json!(["#17", "#18"]), json!("feature")],
-        ),
-        (
-            "task_label_update_allowed",
-            vec![
-                json!(CALLER),
-                json!({"task_id": "#17", "labels": ["fixture-label"]}),
-            ],
         ),
     ]
 }

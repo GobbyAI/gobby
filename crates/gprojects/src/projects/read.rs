@@ -153,7 +153,7 @@ fn policy(root: &Path) -> Option<Map<String, Value>> {
 }
 
 /// The allowed rules, trimmed, without empty or repeated ones, in their order.
-fn approval_rules(policy: &Map<String, Value>) -> Vec<String> {
+pub(super) fn approval_rules(policy: &Map<String, Value>) -> Vec<String> {
     let allow = policy
         .get("tool_approvals")
         .and_then(|approvals| approvals.get("allow"))

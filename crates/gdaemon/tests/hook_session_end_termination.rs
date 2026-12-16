@@ -2,17 +2,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use gobby_agents::release::SandboxRetention;
 use gobby_agents::runs::RunStatus;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
-use gobby_agents::termination::{EndedRunAction, EndedRunOutcome, EndedSessionRun};
+use gobby_agents::termination::{
+    EndedRunAction, EndedRunOutcome, EndedSessionRun, SandboxViolations,
+};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::hook_session_end::{
-    SessionEndRelease, SessionEndReleases, SessionEndTermination, terminate_admitted_session_end,
-    terminate_session_end,
+    OwnerScopedSessionEndStatus, OwnerSessionEndReleases, ReapedSessionEndSandbox,
+    ScopedSessionEndStatus, SessionEndRelease, SessionEndReleases, SessionEndSandboxReaping,
+    SessionEndSandboxRequest, SessionEndScope, SessionEndTermination,
+    terminate_admitted_session_end, terminate_session_end,
 };
 use gobby_ingress::{
     pipeline::DispatchError,
@@ -24,8 +29,12 @@ use gobby_ingress::{
         },
     },
 };
+use gobby_sessions::{
+    end_status::{EndDisposition, EndStatusOutcome},
+    events::StatusEffects,
+};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -93,6 +102,32 @@ const PARENT: Uuid = Uuid::from_u128(301);
 const ENDED: Uuid = Uuid::from_u128(302);
 const ADMITTED: Uuid = Uuid::from_u128(401);
 const REPLACEMENT: Uuid = Uuid::from_u128(402);
+const CLONE: Uuid = Uuid::from_u128(403);
+const RETAINED_LOG: &str = "sandbox-retention/fixture/violations.log";
+
+#[derive(Default)]
+struct SandboxReaping(Mutex<Vec<SessionEndSandboxRequest>>);
+
+impl SessionEndSandboxReaping for SandboxReaping {
+    fn reap(
+        &self,
+        request: SessionEndSandboxRequest,
+    ) -> BoxFut<'_, anyhow::Result<ReapedSessionEndSandbox>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(request);
+            Ok(ReapedSessionEndSandbox {
+                retained: SandboxRetention {
+                    violation_path: Some(RETAINED_LOG.to_owned()),
+                    settings_path: None,
+                },
+                violations: Some(SandboxViolations {
+                    count: 3,
+                    truncated: true,
+                }),
+            })
+        })
+    }
+}
 
 struct DurableRun;
 
@@ -365,5 +400,218 @@ fn dormant_session_end_continues_ordered_releases_after_owner_failure() -> anyho
 #[tokio::test]
 async fn dormant_session_end_does_not_issue_identity_for_a_stale_delivery() -> anyhow::Result<()> {
     assert!(admit(REPLACEMENT).await?.is_none());
+    Ok(())
+}
+
+fn seed_release_owners(admin: &mut postgres::Client, project: Uuid) -> anyhow::Result<()> {
+    let task = Uuid::from_u128(404);
+    admin.batch_execute(&format!(
+        "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, agent_session_id)
+         VALUES (gen_random_uuid(), '{project}', '{MACHINE}', 'fixture-worktree', '{ENDED}');
+         INSERT INTO clones (id, project_id, machine_id, clone_path, agent_session_id)
+         VALUES ('{CLONE}', '{project}', '{MACHINE}', 'fixture-clone', '{ENDED}');
+         INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{task}', '{project}', 'Fixture release task', 31);
+         INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id, action_kind)
+         VALUES ('{task}', now() + interval '1 hour', 'fixture-holder', '{ADMITTED}', 'spawn');
+         INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
+         VALUES (gen_random_uuid(), '{ENDED}', 'fixture-release', '{{}}'::jsonb);
+         UPDATE agent_runs SET status = 'running', child_session_id = NULL, clone_id = '{CLONE}',
+             resume_metadata_json = jsonb_build_object('spawn_lease_run_id', '{ADMITTED}')
+         WHERE id = '{ADMITTED}';"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn dormant_session_end_status_preserves_the_scoped_owner_outcome() -> anyhow::Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    seed_runs(database.url())?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    let scope = SessionEndScope {
+        machine_id: Uuid::parse_str(MACHINE)?,
+        project_id: admin
+            .query_one(
+                "UPDATE sessions SET status = 'awaiting_handoff' WHERE id = $1 RETURNING project_id",
+                &[&ENDED],
+            )?
+            .try_get(0)?,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-end-status-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(DEPLOYMENT, 1));
+    let effects = Arc::new(Mutex::new(Vec::<StatusEffects>::new()));
+    let observed = Arc::clone(&effects);
+    let writer = OwnerScopedSessionEndStatus::new(
+        &pool,
+        Arc::new(move |effect| observed.lock().unwrap().push(effect)),
+    );
+    let end = |scope, disposition| runtime.block_on(writer.write(scope, ENDED, disposition));
+    let foreign = SessionEndScope {
+        project_id: Uuid::new_v4(),
+        ..scope
+    };
+    assert!(matches!(
+        end(foreign, EndDisposition::SpawnedClear)?,
+        EndStatusOutcome::NotFoundInScope
+    ));
+    assert!(effects.lock().unwrap().is_empty());
+    assert!(
+        matches!(
+            end(scope, EndDisposition::Ordinary)?,
+            EndStatusOutcome::AwaitingHandoff
+        ),
+        "an admitted ordinary end must report the owner's handoff hold"
+    );
+    assert!(effects.lock().unwrap().is_empty());
+
+    let EndStatusOutcome::Applied(row) = end(scope, EndDisposition::SpawnedClear)? else {
+        anyhow::bail!("an admitted spawned clear must expire the awaiting session");
+    };
+    assert_eq!(row.status.as_deref(), Some("expired"));
+    assert!(matches!(
+        end(scope, EndDisposition::SpawnedClear)?,
+        EndStatusOutcome::AlreadyTerminal
+    ));
+    let status: String = admin
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&ENDED])?
+        .try_get(0)?;
+    assert_eq!(status, "expired");
+    let effects = effects.lock().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].event, "session_expired");
+    assert_eq!(effects[0].session_id, ENDED);
+    assert_eq!(effects[0].project_id, scope.project_id);
+    drop(admin);
+    database.teardown()?;
+    Ok(())
+}
+
+fn release_snapshot(admin: &mut postgres::Client) -> anyhow::Result<Value> {
+    Ok(admin
+        .query_one(
+            "SELECT jsonb_build_object(
+                'worktrees', (SELECT count(*) FROM worktrees WHERE agent_session_id = $2),
+                'clones', (SELECT count(*) FROM clones WHERE agent_session_id = $2),
+                'dispatch_leases', (SELECT count(*) FROM task_dispatch_mutex WHERE run_id = $1),
+                'steps', (SELECT count(*) FROM agent_step_instances WHERE session_id = $2),
+                'metadata', resume_metadata_json)
+             FROM agent_runs WHERE id = $1",
+            &[&ADMITTED, &ENDED],
+        )?
+        .try_get(0)?)
+}
+
+#[test]
+fn dormant_session_end_releases_through_the_landed_owners() -> anyhow::Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    seed_runs(database.url())?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    let scope = SessionEndScope {
+        machine_id: Uuid::parse_str(MACHINE)?,
+        project_id: admin
+            .query_one("SELECT project_id FROM sessions WHERE id = $1", &[&ENDED])?
+            .try_get(0)?,
+    };
+    seed_release_owners(&mut admin, scope.project_id)?;
+    let seeded = release_snapshot(&mut admin)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-end-release-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(DEPLOYMENT, 1));
+    let sandbox = SandboxReaping::default();
+    let effects = SessionEndEffects::default();
+    let end = |admission| {
+        let release = OwnerSessionEndReleases::new(&pool, scope, &admission, &sandbox);
+        runtime.block_on(terminate_admitted_session_end(
+            &pool,
+            &effects,
+            Arc::new(|_| {}),
+            admission,
+            SessionEndTermination {
+                action: EndedRunAction::Complete,
+                result: None,
+                tool_calls_count: 0,
+                turns_used: 0,
+                sandbox_violations: None,
+                held_terminals: &[],
+            },
+            &release,
+        ))
+    };
+    let stale = runtime
+        .block_on(admit(ADMITTED))?
+        .context("stale admission fixture")?;
+    admin.execute(
+        "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+        &[&REPLACEMENT, &ENDED],
+    )?;
+    assert_eq!(end(stale)?, EndedRunOutcome::SessionNotBound);
+    assert_eq!(release_snapshot(&mut admin)?, seeded);
+    assert!(sandbox.0.lock().unwrap().is_empty());
+
+    admin.execute(
+        "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+        &[&ADMITTED, &ENDED],
+    )?;
+    let admitted = runtime
+        .block_on(admit(ADMITTED))?
+        .context("exact admission")?;
+    let outcome = end(admitted)?;
+    let released = release_snapshot(&mut admin)?;
+    drop(admin);
+    database.teardown()?;
+
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_eq!(
+        released["worktrees"], 0,
+        "admitted SessionEnd must return its worktree"
+    );
+    assert_eq!(released["clones"], 0);
+    assert_eq!(released["dispatch_leases"], 0);
+    assert_eq!(released["steps"], 0);
+    assert_eq!(released["metadata"]["spawn_lease_run_id"], Value::Null);
+    assert_eq!(
+        released["metadata"]["sandbox"],
+        json!({
+            "retained_violation_path": RETAINED_LOG,
+            "violation_count": 3,
+            "violation_count_truncated": true,
+        })
+    );
+    assert_eq!(
+        *sandbox.0.lock().unwrap(),
+        [SessionEndSandboxRequest {
+            scope,
+            session_id: ENDED,
+            run_id: ADMITTED,
+        }]
+    );
     Ok(())
 }

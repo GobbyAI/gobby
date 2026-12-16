@@ -572,6 +572,18 @@ fn client_frames() -> Vec<(&'static str, ClientMessage)> {
 }
 
 #[test]
+fn proxy_attach_frame_uses_the_host_wire_tag() -> Result<()> {
+    // The host adds this variant immediately after SetTerminalTheme in its bincode enum.
+    let theme = bin_fixture("set_terminal_theme.bin")?;
+    let tag = theme[4] + 1;
+    let frame = frames::encode_frame(&ClientMessage::AttachProxyTerminal {
+        host_terminal_id: "pane".into(),
+    })?;
+    assert_eq!(frame, [6, 0, 0, 0, tag, 4, b'p', b'a', b'n', b'e']);
+    Ok(())
+}
+
+#[test]
 fn attached_decoder_retains_the_host_owned_stream_identifier() -> Result<()> {
     let bytes = std::fs::read(golden("attach_terminal_created.bin"))?;
     let attached = frames::decode_frame::<ServerMessage>(&bytes)
