@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod delete;
 mod descriptors;
 mod evidence;
 mod isoformat;
@@ -37,6 +38,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 
@@ -240,6 +242,44 @@ impl ToolFamily for ClaimCandidate {
                 self.current_machine,
                 self.publisher.clone(),
                 self.probe.clone(),
+            ),
+        )
+    }
+}
+
+/// The dormant delete candidate, separate from the production registry until activation,
+/// where its `delete_task` replaces the waiting one of [`write_fragments`]. `evaluator`
+/// closes the parent a delete vacates.
+pub fn delete_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksLifecycle,
+        family: Box::new(DeleteCandidate {
+            pool,
+            current_machine,
+            evaluator,
+        }),
+    }
+}
+
+struct DeleteCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+}
+
+impl ToolFamily for DeleteCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            delete::tools(
+                &self.pool,
+                self.current_machine,
+                Arc::clone(&self.evaluator),
             ),
         )
     }
