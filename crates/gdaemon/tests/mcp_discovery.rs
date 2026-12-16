@@ -88,6 +88,26 @@ impl ToolFamily for Family {
             .iter()
             .map(|(name, description, brief)| {
                 let dispatched = Arc::clone(&self.dispatched);
+                if *name == "fixture_list" {
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, arguments: MemoryReadArguments<false>| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { Ok(arguments.0) }
+                        },
+                    );
+                }
+                if *name == "fixture_search" {
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, arguments: MemoryReadArguments<true>| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { Ok(arguments.0) }
+                        },
+                    );
+                }
                 if *name == "native_only" {
                     // A typed input with no required field and no declared property: Python's
                     // argument check refuses every argument before the handler runs, and the
@@ -181,6 +201,30 @@ impl ToolFamily for Family {
 
 fixture_args!(FirstToolArgs { "invalid", "refuse", "raise", "returned_failure" });
 
+// Publish the dormant memory descriptors without invoking either memory handler.
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct MemoryReadArguments<const SEARCH: bool>(Value);
+
+impl<const SEARCH: bool> schemars::JsonSchema for MemoryReadArguments<SEARCH> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        if SEARCH { "MemorySearch" } else { "MemoryList" }.into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let name = if SEARCH {
+            "search_memories"
+        } else {
+            "list_memories"
+        };
+        let descriptor = gobby_memory::mcp::descriptors::descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.name == name)
+            .expect("memory read descriptor");
+        schemars::Schema::try_from(descriptor.input_schema).expect("an input schema object")
+    }
+}
+
 /// A default fixture tool's answer to `arguments`.
 fn fixture_answer(arguments: &Value) -> Result<Value, gobby_core::mcp::ToolError> {
     if arguments["invalid"] == true {
@@ -271,6 +315,8 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
                 ("bounded", "Bounded. Detail.", None),
                 ("scoped", "Scoped. Detail.", None),
                 ("empty_schema", "Empty schema. Detail.", None),
+                ("fixture_list", "Fixture list.", None),
+                ("fixture_search", "Fixture search.", None),
             ],
         ),
         family(
@@ -2101,6 +2147,48 @@ fn an_unknown_parameter_named_with_an_unassigned_code_point_prints_escaped_as_py
         (observed, wanted)
     });
     assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn gateway_checks_memory_read_descriptor_argument_types() {
+    let gateway = Discovery::new(Arc::new(RecordingStore::default())).await;
+    let door = gateway.door("key-1");
+    let rows = [
+        (
+            "fixture_list",
+            json!({"memory_type": true}),
+            json!({"memory_type": "fact"}),
+        ),
+        (
+            "fixture_search",
+            json!({"query": "fixture", "memory_type": true}),
+            json!({"query": "fixture", "memory_type": "fact"}),
+        ),
+    ];
+    let expected_error = r#"Error: Invalid arguments: ["Invalid type for parameter 'memory_type': expected string, got boolean"]"#;
+    for (id, (tool, invalid, valid)) in (2..).step_by(2).zip(rows) {
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let refused = send(&door, &native_call(id, TYPED, tool, invalid)).await;
+        assert_eq!(refused.status, 200, "{tool}");
+        let (is_error, error) = served_result(&refused.body);
+        assert_eq!(is_error, json!(true), "{tool}");
+        assert_eq!(
+            error.as_str().and_then(|text| text.lines().next()),
+            Some(expected_error),
+            "{tool}"
+        );
+        assert_eq!(gateway.effects().dispatched, 0, "{tool}");
+
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let accepted = send(&door, &native_call(id + 1, TYPED, tool, valid.clone())).await;
+        assert_eq!(accepted.status, 200, "{tool}");
+        assert_eq!(
+            served_result(&accepted.body),
+            (json!(false), valid),
+            "{tool}"
+        );
+        assert_eq!(gateway.effects().dispatched, 1, "{tool}");
+    }
 }
 
 /// A tool that raises a message Python's classifier reads as an argument error gets the

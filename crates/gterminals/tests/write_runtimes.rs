@@ -152,6 +152,7 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
 /// What the fixture host does with one request other than hello and ping.
 enum Answer {
     Reply(Value),
+    ReplyThenClose(Value),
     Hangup,
 }
 
@@ -304,6 +305,7 @@ async fn serve(
                     request: request.clone(),
                 });
                 let current = *epoch.lock().unwrap();
+                let mut close_after_reply = false;
                 let mut reply = match request["method"].as_str() {
                     Some("hello") if request["control_token"] == TOKEN => json!({
                         "ok": true, "protocol_version": PROTOCOL_VERSION,
@@ -315,13 +317,17 @@ async fn serve(
                     }),
                     _ => match script(&request) {
                         Answer::Reply(reply) => reply,
+                        Answer::ReplyThenClose(reply) => {
+                            close_after_reply = true;
+                            reply
+                        }
                         Answer::Hangup => return,
                     },
                 };
                 reply["id"] = request["id"].clone();
                 let mut bytes = serde_json::to_vec(&reply).unwrap();
                 bytes.push(b'\n');
-                if writer.write_all(&bytes).await.is_err() {
+                if writer.write_all(&bytes).await.is_err() || close_after_reply {
                     return;
                 }
             }
@@ -820,6 +826,39 @@ async fn native_write_reopens_once_after_host_epoch_changes() {
         .await;
     assert_eq!(outcome, Ok(Delivery::Delivered));
     assert_eq!(host.writes_to("after").len(), 1);
+    assert_eq!(host.connections(), 2, "exactly one reopen");
+}
+
+#[tokio::test]
+async fn native_write_retries_unwritten_request_after_same_epoch_connection_closes() {
+    let host = FakeHost::new(|request| {
+        if request["host_terminal_id"] == "before" {
+            Answer::ReplyThenClose(json!({"ok": true, "written": true}))
+        } else {
+            ok()
+        }
+    });
+    let runtime = NativeWrite::new(host.options());
+    let before = runtime
+        .write(
+            &row(Some("before"), Some(EPOCH)),
+            &step(Kind::Input, "before", false),
+        )
+        .await;
+    assert_eq!(before, Ok(Delivery::Delivered));
+    assert_eq!(host.connections(), 1);
+
+    let after = runtime
+        .write(
+            &row(Some("after"), Some(EPOCH)),
+            &step(Kind::Input, "after", false),
+        )
+        .await;
+    assert_eq!(after, Ok(Delivery::Delivered));
+    assert_eq!(host.writes_to("before").len(), 1);
+    let writes = host.writes_to("after");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].connection, 2);
     assert_eq!(host.connections(), 2, "exactly one reopen");
 }
 
