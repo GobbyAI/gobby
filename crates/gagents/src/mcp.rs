@@ -71,6 +71,11 @@ async fn dispatch(
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     if let Some(result) =
+        crate::checkout_cleanup::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
         checkout_attribution::mcp(context, project, caller, session, server, tool, arguments).await
     {
         return result;
