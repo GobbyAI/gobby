@@ -3,10 +3,10 @@
 //! (`servers/routes/tasks.py:305-332,394-417`, `tasks_dependency_routes.py:23-29,160-186`,
 //! `tasks_comment_routes.py:74-185`).
 //!
-//! Python's routes call storage directly, with no session protection policy. The
-//! vacated parent a delete reports goes to closure only once B0-CLOSE binds the
-//! walk, and `task_created`/`task_deleted` frames wait on the plan's change events,
-//! so the family stays proxied until both land.
+//! Python's routes call storage directly, with no session protection policy. A
+//! committed create or delete publishes its `task_created` or `task_deleted` frame.
+//! The vacated parent a delete reports goes to closure only once B0-CLOSE binds the
+//! walk, so the family stays proxied until it lands.
 
 use std::time::SystemTime;
 
@@ -45,7 +45,14 @@ fn route_internal(error: impl std::fmt::Display) -> Failure {
     )
 }
 
-pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes) -> Response<Body> {
+/// `POST /api/tasks` (`tasks.py:305-332`). The task is committed before its
+/// `task_created` frame is published.
+pub(super) async fn create(
+    State(handles): State<Handles>,
+    parts: Parts,
+    body: Bytes,
+) -> Response<Body> {
+    let pool = &handles.pool;
     let write = async {
         let mut body = JsonBody::of(&body)?;
         let title = body.string("title", false);
@@ -61,7 +68,7 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
         body.finish()?;
 
         let confined = confined(&parts)?;
-        let client = connect(&pool).await?;
+        let client = connect(pool).await?;
         let project_id = project(&client, &parts, confined, project_id.flatten())
             .await?
             .map_err(|message| Failure::value_error(StatusCode::BAD_REQUEST, message))?;
@@ -100,14 +107,25 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
                 other => route_internal(other),
             })?;
         let created = Uuid::parse_str(&created).map_err(route_internal)?;
-        let client = connect(&pool).await?;
+        let client = connect(pool).await?;
         let reader: &Client = &client;
-        hydrate(reader, &[created])
+        let mut task = hydrate(reader, &[created])
             .await
             .map_err(route_internal)?
             .pop()
             .map(|(full, _)| full)
-            .ok_or_else(|| route_internal("the created task did not read back"))
+            .ok_or_else(|| route_internal("the created task did not read back"))?;
+        // `_apply_owner_ref` mutates the broadcast dict in place, so the body carries it too.
+        super::add_owner_refs(reader, std::slice::from_mut(&mut task)).await;
+        if let Some(publisher) = &handles.publisher {
+            publish_task_event(
+                publisher.as_ref(),
+                "task_created",
+                &task["id"],
+                task.clone(),
+            );
+        }
+        Ok(task)
     };
     match write.await {
         Ok(task) => reply(StatusCode::CREATED, &task),
@@ -115,22 +133,25 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
     }
 }
 
+/// `DELETE /api/tasks/{id}` (`tasks.py:394-417`). The deletion is committed before its
+/// `task_deleted` frame is published.
 pub(super) async fn delete(
-    State(pool): State<Reads>,
+    State(handles): State<Handles>,
     Path(reference): Path<String>,
     parts: Parts,
 ) -> Response<Body> {
+    let pool = &handles.pool;
     let write = async {
         let cascade = cascade(&parts)?;
-        let client = connect(&pool).await?;
+        let client = connect(pool).await?;
         let task = admitted_task(&client, &parts, &reference, StatusCode::NOT_FOUND).await?;
-        let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
+        let store = pool.as_ref().ok_or(Failure::Unavailable)?;
         drop(client);
         let mode = DeleteMode {
             cascade,
             unlink: false,
         };
-        let deleted = delete_task(pool, id(&task), mode)
+        let deleted = delete_task(store, id(&task), mode)
             .await
             .map_err(|error| match error {
                 WriteError::HasChildren(message) | WriteError::HasDependents(message) => {
@@ -146,6 +167,10 @@ pub(super) async fn delete(
                 StatusCode::NOT_FOUND,
                 "Task not found".into(),
             ));
+        }
+        if let Some(publisher) = &handles.publisher {
+            let payload = json!({"id": id(&task), "owner_session_ref": null});
+            publish_task_event(publisher.as_ref(), "task_deleted", &task["id"], payload);
         }
         Ok(json!({"deleted": true, "id": id(&task)}))
     };
@@ -316,8 +341,7 @@ fn create_refusal(author_type: &str, author: &str) -> Option<&'static str> {
     }
 }
 
-/// `broadcast_task("task_comment_added", {**row, "task_ref": ...})`. Python's broadcast
-/// is best-effort, so a refused publication leaves the committed comment as it is.
+/// `broadcast_task("task_comment_added", {**row, "task_ref": ...})`.
 fn publish_comment_added(publisher: &dyn FramePublisher, task: &Value, row: &Value) {
     let task_ref = match task["seq_num"].as_i64() {
         Some(seq) if seq != 0 => format!("#{seq}"),
@@ -326,12 +350,18 @@ fn publish_comment_added(publisher: &dyn FramePublisher, task: &Value, row: &Val
     let mut payload = row.clone();
     payload["task_ref"] = json!(task_ref);
     payload["owner_session_ref"] = Value::Null;
+    publish_task_event(publisher, "task_comment_added", &row["id"], payload);
+}
+
+/// The `task_event` frame of `broadcast_task` (`websocket/broadcast.py:570-583`). Python's
+/// broadcast is best-effort, so a refused publication leaves the committed write as it is.
+fn publish_task_event(publisher: &dyn FramePublisher, event: &str, task_id: &Value, task: Value) {
     let message = json!({
         "type": "task_event",
-        "event": "task_comment_added",
-        "task_id": row["id"],
+        "event": event,
+        "task_id": task_id,
         "timestamp": isoformat(SystemTime::now().into()),
-        "task": payload,
+        "task": task,
     });
     let _refused = publisher.publish_frames(&message, vec![message.to_string()]);
 }
