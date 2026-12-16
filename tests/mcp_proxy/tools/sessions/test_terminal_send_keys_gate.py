@@ -140,8 +140,12 @@ def _terminal(pgid: int | None = 4321) -> SimpleNamespace:
 
 
 @pytest.fixture(autouse=True)
-def _installed_clis(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    install_agent_clis(monkeypatch, tmp_path)
+def _installed_clis(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[pytest.MonkeyPatch]:
+    with monkeypatch.context() as installed_clis:
+        install_agent_clis(installed_clis, tmp_path)
+        yield installed_clis
 
 
 def _installed_executable(name: str) -> str:
@@ -386,6 +390,53 @@ def test_only_the_installed_grok_or_a_sibling_build_beside_it_is_an_agent_cli(
 
     assert gate._agent_cli(str(build)) == expected
     assert gate._agent_cli(str(tmp_path / "missing" / build.name)) is None
+
+
+@pytest.mark.parametrize(
+    ("installed", "foreground", "expected"),
+    [
+        ("direct", "direct", "claude"),
+        ("bundle", "direct", "claude"),
+        ("bundle", "older-bundle", "claude"),
+        ("bundle", "newer-bundle", "claude"),
+        ("direct", "older-bundle", None),
+        ("bundle", "foreign-bundle", None),
+        ("bundle", "foreign-version", None),
+    ],
+)
+def test_claude_builds_follow_the_path_launchers_install_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _installed_clis: pytest.MonkeyPatch,
+    installed: str,
+    foreground: str,
+    expected: str | None,
+) -> None:
+    _installed_clis.undo()
+    tmp_path = tmp_path.resolve(strict=True)
+    versions = tmp_path / "share" / "claude" / "versions"
+    suffix = Path("claude.app/Contents/MacOS/claude")
+    builds = {
+        "direct": _file(versions / "2.1.348"),
+        "older-bundle": _file(versions / "bundles" / "2.1.348@aaa.bbb" / suffix),
+        "newer-bundle": _file(versions / "bundles" / "2.1.350@eee.fff" / suffix),
+        "foreign-bundle": _file(tmp_path / "other/versions/bundles/2.1.348@aaa.bbb" / suffix),
+        "foreign-version": _file(tmp_path / "other/versions/2.1.348"),
+    }
+    current = _file(versions / "bundles" / "2.1.349@ccc.ddd" / suffix)
+    for build in (*builds.values(), current):
+        build.chmod(0o700)
+    version_link = versions / "2.1.349"
+    version_link.symlink_to(current.relative_to(versions))
+    launcher = tmp_path / "bin" / "claude"
+    launcher.parent.mkdir()
+    launcher.symlink_to(version_link if installed == "bundle" else builds["direct"])
+    monkeypatch.setenv("PATH", str(launcher.parent))
+    assert gate.shutil.which("claude") == str(launcher)
+    assert launcher.resolve(strict=True) == (current if installed == "bundle" else builds["direct"])
+    assert builds[foreground].resolve(strict=True) == builds[foreground]
+
+    assert gate._agent_cli(str(builds[foreground])) == expected
 
 
 @pytest.mark.parametrize("cli", sorted(gate._AGENT_CLIS))
