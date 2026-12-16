@@ -362,29 +362,11 @@ async fn close_task_before_tool_answers_dirty_facts_false() {
     assert_eq!(seen(&outcome), (Some("clear"), Some("clear")));
 }
 
-/// hooks.py:716-737 releases clean ledger paths after git activity before these facts, and no
-/// native reconcile exists yet: such an after-tool event leaves both names unknown. Any other
-/// after-tool event answers from the ledger.
+/// An after-tool event without git activity answers both facts from the ledger. After git
+/// activity the ledger is first reconciled against git (hooks.py:716-737); that path needs the
+/// hub store and is pinned in `ledger_reconcile.rs`.
 #[tokio::test]
-async fn after_tool_git_activity_leaves_dirty_facts_unknown() {
-    let link = json!({
-        "tool_name": "mcp__gobby__call_tool",
-        "mcp_server": "gobby-tasks",
-        "mcp_tool": "link_commit",
-        "tool_input": {
-            "server_name": "gobby-tasks",
-            "tool_name": "link_commit",
-            "arguments": {"task_id": DIRTY_TASK.to_string(), "commit_sha": "abc1234"},
-        },
-    });
-    for (label, data) in [
-        ("git status", bash("git status --short")),
-        ("chained git", bash("cd src && git commit -m fixture")),
-        ("commit link", link),
-    ] {
-        let outcome = witnessed(HookEventType::AfterTool, data, dirty_ledger(), ADMITTED).await;
-        assert_eq!(seen(&outcome), (None, None), "{label}");
-    }
+async fn after_tool_without_git_activity_answers_from_the_ledger() {
     for (label, data) in [
         ("plain shell", bash("ls src")),
         ("git inside a word", bash("echo digit")),

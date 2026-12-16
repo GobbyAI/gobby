@@ -13,6 +13,7 @@
 
 mod current_step;
 mod dirty_facts;
+mod ledger_reconcile;
 mod recovery;
 mod response;
 mod review_facts;
@@ -293,6 +294,8 @@ impl NativeLifecycle {
         if reconcile_failed && event.event_type == HookEventType::Stop {
             return Ok(stop_refusal::refuse(pass, &data, state));
         }
+        // hooks.py:714-737 releases clean ledger paths after git activity, before any fact.
+        ledger_reconcile::reconcile(&context, pass, &mut state).await?;
         // hooks.py:774-795 reads and latches before the rule pass and its early returns.
         let unclaimed = unclaimed_work::observe(&context, pass, &mut state).await;
 

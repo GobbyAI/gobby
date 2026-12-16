@@ -1,12 +1,13 @@
 //! Row types of the communications tables, as Python's `communications/models.py` reads them.
 
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 /// The direction a message travelled, `comms_messages_direction_check`'s two values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Inbound,
@@ -40,4 +41,15 @@ pub struct CommsMessage {
     pub status: String,
     pub error: Option<String>,
     pub metadata_json: Value,
+}
+
+impl CommsMessage {
+    /// `created_at` as Python's `datetime.isoformat()` writes it: no fraction when the
+    /// microsecond is 0.
+    pub fn python_created_at(&self) -> String {
+        self.created_at
+            .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
+            .to_string()
+            .replacen(".000000+", "+", 1)
+    }
 }
