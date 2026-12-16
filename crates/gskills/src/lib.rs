@@ -12,3 +12,4 @@ pub mod runtime;
 pub mod scanner;
 pub mod script_cache;
 pub mod search;
+pub mod startup;

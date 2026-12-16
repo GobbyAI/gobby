@@ -53,9 +53,9 @@ pub enum SummaryModelFailure {
     Failed,
 }
 
-/// The text model the generate-summary route calls. Dormant: nothing constructs one yet. The
-/// route reads it through `FamilyContext::extension::<SummaryModelPort>()`, and the daemon's
-/// adapter over `gobby_ai`'s text-generation service arrives with the route.
+/// The text model summary generation calls, read through
+/// `FamilyContext::extension::<SummaryModelPort>()`. The daemon inserts its adapter over
+/// `gobby_ai`'s shared text-generation service.
 pub trait SummaryModel: Send + Sync {
     fn generate(
         &self,
