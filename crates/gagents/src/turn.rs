@@ -102,14 +102,6 @@ pub async fn begin_turn(
             .map_or(evidence.event_time, |stored| {
                 stored.max(evidence.event_time)
             });
-        let nanos = started_at.timestamp_subsec_nanos();
-        let precision = if nanos == 0 {
-            SecondsFormat::Secs
-        } else if nanos.is_multiple_of(1_000) {
-            SecondsFormat::Micros
-        } else {
-            SecondsFormat::Nanos
-        };
         let lifecycle = Json::Object(vec![
             ("generation".into(), Json::Int(generation.to_string())),
             (
@@ -139,10 +131,7 @@ pub async fn begin_turn(
                     .map_or(Json::Null, |cursor| cursor.as_ref().clone()),
             ),
             ("provider_error".into(), provider_error(fields)),
-            (
-                "started_at".into(),
-                Json::Str(started_at.to_rfc3339_opts(precision, false)),
-            ),
+            ("started_at".into(), Json::Str(turn_timestamp(started_at))),
             ("open_tools".into(), Json::Array(Vec::new())),
         ]);
         write_turn_lifecycle(tx, &entry_id, &session_key, &lifecycle).await?;
@@ -306,39 +295,240 @@ pub enum ResumedTool {
 
 /// Apply a resolution to one exact wait.
 pub async fn resolve_wait(
-    _pool: &Pool,
+    pool: &Pool,
     session_id: Uuid,
-    _token: &str,
-    _resolution: WaitResolution,
-    _evidence: TurnEvidence,
-    _status_sink: StatusSink,
+    token: &str,
+    resolution: WaitResolution,
+    evidence: TurnEvidence,
+    status_sink: StatusSink,
 ) -> Result<TurnTransition, DomainError> {
-    Ok(TurnTransition {
-        applied: false,
+    if token.is_empty() {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "wait token is required",
+        ));
+    }
+    apply_wait_observation(
+        pool,
         session_id,
-        generation: 0,
-        status: None,
-        reason: None,
-        queued_prompt_adopted: false,
-    })
+        WaitObservation::Resolve { token, resolution },
+        evidence,
+        status_sink,
+    )
+    .await
 }
 
 /// Confirm resumed provider work.
 pub async fn resumed_work(
-    _pool: &Pool,
+    pool: &Pool,
     session_id: Uuid,
-    _evidence: TurnEvidence,
-    _tool: Option<ResumedTool>,
-    _status_sink: StatusSink,
+    evidence: TurnEvidence,
+    tool: Option<ResumedTool>,
+    status_sink: StatusSink,
 ) -> Result<TurnTransition, DomainError> {
-    Ok(TurnTransition {
-        applied: false,
+    apply_wait_observation(
+        pool,
         session_id,
-        generation: 0,
-        status: None,
-        reason: None,
-        queued_prompt_adopted: false,
+        WaitObservation::Resume(tool),
+        evidence,
+        status_sink,
+    )
+    .await
+}
+
+enum WaitObservation<'a> {
+    Resolve {
+        token: &'a str,
+        resolution: WaitResolution,
+    },
+    Resume(Option<ResumedTool>),
+}
+
+async fn apply_wait_observation(
+    pool: &Pool,
+    session_id: Uuid,
+    observation: WaitObservation<'_>,
+    evidence: TurnEvidence,
+    status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    let session_key = session_id.to_string();
+    let entry_id = format!("session:{session_key}");
+    pool.transaction(None, async |tx| -> Result<_, TurnWriteError> {
+        let (lifecycle, inserted) = lock_turn_lifecycle(tx, &entry_id, &session_key).await?;
+        let fields = match lifecycle {
+            Json::Object(fields) => fields,
+            _ => Vec::new(),
+        };
+        let generation = turn_generation(&fields)?;
+        let status = lock_session_status(tx, session_id).await?;
+        let mut waits: Vec<_> = match field(&fields, "outstanding_wait_tokens") {
+            Some(Json::Array(waits)) => waits.iter().filter(|wait| wait_fields(wait).is_some()).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let accepts_resolving_key = matches!(observation, WaitObservation::Resume(_))
+            && !waits.is_empty()
+            && waits.iter().all(|wait| {
+                matches!(wait, Json::Object(fields) if text_field(fields, "state") == Some("resolving"))
+            });
+        let reason = match status.as_deref() {
+            None => Some(TransitionReason::SessionNotFound),
+            Some("expired" | "deleted") => Some(TransitionReason::SessionTerminal),
+            Some(_) if evidence.generation.is_some_and(|value| value != generation) => {
+                Some(TransitionReason::StaleGeneration)
+            }
+            Some(_) if !accepts_resolving_key && evidence.provider_turn_key.as_deref()
+                .zip(text_field(&fields, "provider_turn_key"))
+                .is_some_and(|(incoming, stored)| incoming != stored) =>
+            {
+                Some(TransitionReason::StaleProviderTurn)
+            }
+            Some(_) => None,
+        };
+        let mut result = TurnTransition {
+            applied: false,
+            session_id,
+            generation,
+            status,
+            reason,
+            queued_prompt_adopted: false,
+        };
+        let Some(prior_status) = result.status.as_deref().filter(|_| result.reason.is_none()) else {
+            discard_reservation(tx, &entry_id, inserted).await?;
+            return Ok(result);
+        };
+        let mut updated = fields.clone();
+        let next_status = match observation {
+            WaitObservation::Resolve { token, resolution } => {
+                if !waits.iter().filter_map(wait_fields).any(|(value, _)| value == token) {
+                    discard_reservation(tx, &entry_id, inserted).await?;
+                    result.reason = Some(TransitionReason::Duplicate);
+                    return Ok(result);
+                }
+                match resolution {
+                    WaitResolution::Ambiguous => {
+                        for wait in &mut waits {
+                            if let Json::Object(entry) = wait
+                                && matches!(field(entry, "token"), Some(Json::Str(value)) if value == token)
+                            {
+                                put_field(entry, "state", Json::Str("resolving".into()));
+                            }
+                        }
+                        wait_status(&waits).unwrap_or(prior_status)
+                    }
+                    WaitResolution::Resumed | WaitResolution::Abandoned => {
+                        waits.retain(|wait| wait_fields(wait).is_some_and(|(value, _)| value != token));
+                        wait_status(&waits).unwrap_or(match resolution {
+                            WaitResolution::Resumed => "active",
+                            _ => "idle",
+                        })
+                    }
+                }
+            }
+            WaitObservation::Resume(tool) => {
+                waits.clear();
+                put_field(&mut updated, "turn_state", Json::Str("open".into()));
+                if let Some(tool) = tool {
+                    update_open_tools(&mut updated, tool, &evidence);
+                }
+                "active"
+            }
+        };
+        put_field(&mut updated, "outstanding_wait_tokens", Json::Array(waits));
+        apply_turn_evidence(&mut updated, &evidence, generation);
+        if updated == fields && next_status == prior_status {
+            discard_reservation(tx, &entry_id, inserted).await?;
+            result.reason = Some(TransitionReason::Duplicate);
+            return Ok(result);
+        }
+        write_turn_lifecycle(tx, &entry_id, &session_key, &Json::Object(updated)).await?;
+        write_turn_status(tx, session_id, prior_status, next_status, status_sink).await?;
+        result.applied = true;
+        result.status = Some(next_status.into());
+        Ok(result)
     })
+    .await
+    .map_err(|error| error.0)
+}
+
+fn apply_turn_evidence(fields: &mut Vec<(String, Json)>, evidence: &TurnEvidence, generation: i64) {
+    let mut requests = take_array(fields, "request_ids");
+    requests.retain(|value| matches!(value, Json::Str(_)));
+    if let Some(request) = evidence
+        .request_id
+        .as_deref()
+        .filter(|request| !request.is_empty() && !contains_request(&requests, request))
+    {
+        requests.push(Json::Str(request.into()));
+    }
+    put_field(fields, "request_ids", Json::Array(requests));
+    put_field(fields, "generation", Json::Int(generation.to_string()));
+    if text_field(fields, "provider_turn_key").is_none() {
+        put_field(
+            fields,
+            "provider_turn_key",
+            evidence
+                .provider_turn_key
+                .clone()
+                .map_or(Json::Null, Json::Str),
+        );
+    }
+    put_field(
+        fields,
+        "evidence_source",
+        Json::Str(evidence.source.clone()),
+    );
+    if let Some(cursor) = &evidence.cursor {
+        put_field(fields, "cursor", cursor.as_ref().clone());
+    }
+    for (key, value) in [
+        ("turn_state", Json::Str("terminal".into())),
+        ("prior_status", Json::Str("idle".into())),
+        ("disposition", Json::Null),
+        ("provider_error", Json::Null),
+        ("started_at", Json::Null),
+        ("cursor", Json::Null),
+        ("open_tools", Json::Array(Vec::new())),
+    ] {
+        if field(fields, key).is_none() {
+            fields.push((key.into(), value));
+        }
+    }
+}
+
+fn update_open_tools(fields: &mut Vec<(String, Json)>, tool: ResumedTool, evidence: &TurnEvidence) {
+    let request = evidence.request_id.as_deref().unwrap_or_default();
+    let mut tools = take_array(fields, "open_tools");
+    tools.retain(|entry| {
+        matches!(entry, Json::Array(values)
+            if matches!(values.as_slice(), [Json::Str(_), Json::Str(time)] if parse_turn_start(time).is_some()))
+    });
+    if (tool == ResumedTool::Finish || !request.is_empty())
+        && let Some(position) = tools.iter().position(|entry| {
+            matches!(entry, Json::Array(values)
+                if matches!(values.as_slice(), [Json::Str(id), _] if id == request))
+        })
+    {
+        tools.remove(position);
+    }
+    if tool == ResumedTool::Start {
+        tools.push(Json::Array(vec![
+            Json::Str(request.into()),
+            Json::Str(turn_timestamp(evidence.event_time)),
+        ]));
+    }
+    put_field(fields, "open_tools", Json::Array(tools));
+}
+
+fn turn_timestamp(timestamp: DateTime<Utc>) -> String {
+    let nanos = timestamp.timestamp_subsec_nanos();
+    let precision = if nanos == 0 {
+        SecondsFormat::Secs
+    } else if nanos.is_multiple_of(1_000) {
+        SecondsFormat::Micros
+    } else {
+        SecondsFormat::Nanos
+    };
+    timestamp.to_rfc3339_opts(precision, false)
 }
 
 struct TurnWriteError(DomainError);
