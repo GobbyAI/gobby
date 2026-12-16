@@ -25,6 +25,7 @@ const PROJECT: Uuid = Uuid::from_u128(101);
 const FOREIGN_PROJECT: Uuid = Uuid::from_u128(102);
 const SESSION: Uuid = Uuid::from_u128(201);
 const FOREIGN_SESSION: Uuid = Uuid::from_u128(202);
+const TERMINAL_ONLY_SESSION: Uuid = Uuid::from_u128(203);
 const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 
@@ -187,7 +188,11 @@ async fn operator_roster_returns_current_entries_and_claimed_task() -> Result<()
     );
     assert_eq!(roster["seq"], 0);
     let entries = roster["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries.len(),
+        2,
+        "omit the unclaimed session whose terminal cannot be projected"
+    );
     assert_eq!(entries[0]["entry_id"], format!("session:{SESSION}"));
     assert_eq!(entries[0]["status_line"], "ready for review");
     assert_eq!(entries[0]["task"]["title"], "owned claim");
@@ -250,12 +255,16 @@ async fn seeded_family() -> Result<(AttentionFamily, RunDatabase)> {
             ('{PROJECT}', 'own'), ('{FOREIGN_PROJECT}', 'foreign');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, status_line) VALUES
             ('{SESSION}', 'own', '{MACHINE}', 'codex', '{PROJECT}', 'idle', 'ready for review'),
-            ('{FOREIGN_SESSION}', 'foreign', '{MACHINE}', 'codex', '{FOREIGN_PROJECT}', 'idle', NULL);
+            ('{FOREIGN_SESSION}', 'foreign', '{MACHINE}', 'codex', '{FOREIGN_PROJECT}', 'idle', NULL),
+            ('{TERMINAL_ONLY_SESSION}', 'terminal-only', '{MACHINE}', 'codex', '{PROJECT}', 'idle', NULL);
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id, session_id) VALUES
+            ('{terminal}', 'native', 'gobby', 'pending', 'fixture-terminal', '{MACHINE}', '{PROJECT}', '{TERMINAL_ONLY_SESSION}');
          INSERT INTO tasks (id, project_id, title, claimed_by_session_id) VALUES
             ('{own_task}', '{PROJECT}', 'owned claim', '{SESSION}'),
             ('{foreign_task}', '{FOREIGN_PROJECT}', 'foreign claim', '{FOREIGN_SESSION}');",
         own_task = Uuid::from_u128(301),
         foreign_task = Uuid::from_u128(302),
+        terminal = Uuid::from_u128(401),
     )).await?;
     let pool = Pool::build(
         database.url(),

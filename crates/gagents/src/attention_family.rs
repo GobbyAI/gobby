@@ -1,17 +1,104 @@
 //! Dormant HTTP attention family.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use gobby_core::route_family::RouteFamily;
+use axum::body::Body;
+use axum::http::header::{CONTENT_TYPE, HeaderValue};
+use axum::http::request::Parts;
+use axum::http::{Method, Request, Response, StatusCode};
+use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope, Refusal};
+use gobby_core::route_family::{
+    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
+use gobby_terminals::inventory;
+use gobby_terminals::ws::TerminalLease;
+use gobby_terminals::ws_protocol::isoformat;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::attention::AttentionStore;
+use crate::attention::{AttentionRoster, AttentionState, AttentionStore, RosterEntry, RosterScope};
 
-pub struct AttentionFamily;
+const ROSTER_PATH: &str = "/api/attention/roster";
+const ROSTER_CLAIM: RouteClaim = RouteClaim {
+    method: Some(Method::GET),
+    path: PathMatch::Exact(ROSTER_PATH),
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::Any,
+};
+const CLAIMS: &[RouteClaim] = &[ROSTER_CLAIM];
+
+/// The dormant attention family uses the shared store and front-door admission.
+pub struct AttentionFamily {
+    store: Option<Arc<AttentionStore>>,
+    terminal_lease: Option<Arc<TerminalLease>>,
+}
 
 impl AttentionFamily {
-    pub fn new(_store: Option<Arc<AttentionStore>>) -> Self {
-        Self
+    pub fn new(store: Option<Arc<AttentionStore>>) -> Self {
+        Self {
+            store,
+            terminal_lease: None,
+        }
+    }
+
+    /// Project attach details through the installed terminal inventory when available.
+    pub fn with_terminal_lease(mut self, lease: Arc<TerminalLease>) -> Self {
+        self.terminal_lease = Some(lease);
+        self
+    }
+
+    async fn roster_response(&self, parts: &Parts) -> Response<Body> {
+        let scope = match roster_scope(parts) {
+            Ok(scope) => scope,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let Some(store) = &self.store else {
+            return unavailable();
+        };
+        match store.roster(scope).await {
+            Ok(roster) => json_response(StatusCode::OK, self.roster_payload(roster).await),
+            Err(_) => unavailable(),
+        }
+    }
+
+    async fn roster_payload(&self, roster: AttentionRoster) -> Value {
+        let states: HashMap<_, _> = roster
+            .snapshot
+            .states
+            .iter()
+            .map(|state| (state.entry_id.as_str(), state))
+            .collect();
+        let mut entries = Vec::with_capacity(roster.entries.len());
+        for entry in &roster.entries {
+            let direct = states.get(entry.entry_id.as_str()).copied();
+            let session = if entry.run_id.is_some() {
+                entry
+                    .session_id
+                    .and_then(|id| states.get(format!("session:{id}").as_str()).copied())
+            } else {
+                direct
+            };
+            let terminal = match &self.terminal_lease {
+                Some(lease) => terminal_payload(lease, entry).await,
+                None => None,
+            };
+            if entry.run_id.is_none() && terminal.is_none() && entry.task.is_none() {
+                continue;
+            }
+            let mut payload = entry_payload(entry, direct, session, terminal);
+            if let Some(metadata) = roster.snapshot.metadata.get(&entry.entry_id) {
+                payload["metadata"] = json!({
+                    "text": metadata.text, "expires_at": metadata.expires_at,
+                });
+            }
+            entries.push(payload);
+        }
+        json!({"epoch": roster.snapshot.epoch, "seq": roster.snapshot.seq, "entries": entries})
     }
 }
 
@@ -21,10 +108,155 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &["/api/attention"]
     }
 
     fn router(&self) -> Router<S> {
         Router::new()
     }
+
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        CLAIMS
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false)
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
+    }
+
+    fn serve_claim<'a>(
+        &'a self,
+        _state: &'a S,
+        _peer: SocketAddr,
+        request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            if ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false) {
+                Err(self.roster_response(&parts).await)
+            } else {
+                Ok(Request::from_parts(parts, body))
+            }
+        })
+    }
+}
+
+impl BrowserScope for AttentionFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        ROSTER_CLAIM
+            .matches(method, path, false)
+            .then_some(ObjectScope::ProjectSelector)
+    }
+}
+
+fn roster_scope(parts: &Parts) -> Result<RosterScope, Refusal> {
+    let unauthorized = |code| Refusal::new(StatusCode::UNAUTHORIZED, Some(code));
+    match admission::of(parts) {
+        Admission::Rejected(refusal) => Err(refusal.clone()),
+        Admission::Unauthenticated => Err(unauthorized("missing_auth")),
+        Admission::Admitted(caller) => match caller {
+            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => {
+                Ok(RosterScope::AllProjects)
+            }
+            Caller::BrowserConfined(confinement) => Uuid::parse_str(&confinement.project_id)
+                .map(RosterScope::Project)
+                .map_err(|_| Refusal::new(StatusCode::FORBIDDEN, Some("browser_project_mismatch"))),
+            Caller::AgentRenewal(_) => Err(unauthorized("capability_expired")),
+            Caller::Agent(_)
+            | Caller::RuntimeGrant(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. } => Err(unauthorized("route_not_permitted")),
+        },
+    }
+}
+
+fn entry_payload(
+    entry: &RosterEntry,
+    direct: Option<&AttentionState>,
+    session: Option<&AttentionState>,
+    terminal: Option<Value>,
+) -> Value {
+    json!({
+        "entry_id": entry.entry_id,
+        "run_id": entry.run_id,
+        "session_id": entry.session_id,
+        "machine_id": entry.machine_id,
+        "project_id": entry.project_id,
+        "lifecycle_status": entry.lifecycle_status,
+        "definition": entry.definition,
+        "attention": direct.and_then(attention_payload).or_else(|| session.and_then(attention_payload)),
+        "provider_error": session.and_then(provider_error_payload),
+        "task": entry.task.as_ref().map(|task| json!({
+            "id": task.id, "ref": task.reference, "title": task.title, "claim_holder": task.claimed,
+        })),
+        "status_line": entry.status_line,
+        "parent_session_id": entry.parent_session_id,
+        "provider": entry.provider,
+        "model": entry.model,
+        "model_display_name": entry.model_display_name,
+        "terminal": terminal,
+        "last_activity_at": isoformat(&entry.updated_at),
+    })
+}
+
+fn attention_payload(state: &AttentionState) -> Option<Value> {
+    Some(json!({
+        "attention_id": state.attention_id,
+        "state": state.state.as_deref()?,
+        "reason": state.reason,
+        "kind": state.kind,
+        "fingerprint": state.fingerprint,
+        "payload": state.payload,
+        "since": state.since.as_ref().map(isoformat),
+        "seen_at": state.seen_at.as_ref().map(isoformat),
+    }))
+}
+
+fn provider_error_payload(state: &AttentionState) -> Option<Value> {
+    let failure = state.payload.pointer("/turn_lifecycle/provider_error")?;
+    let error_type = failure["error_type"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let message = failure["message"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let attempts = failure["attempts"].as_u64().filter(|&value| value > 0)?;
+    let retryable = failure["retryable"].as_bool()?;
+    let generation = failure["generation"].as_u64()?;
+    Some(json!({
+        "error_type": error_type, "message": message, "attempts": attempts,
+        "retryable": retryable, "generation": generation,
+    }))
+}
+
+async fn terminal_payload(lease: &TerminalLease, entry: &RosterEntry) -> Option<Value> {
+    let terminal = lease.effects().terminal(entry.terminal_id?).await.ok()??;
+    // Recheck the project after the roster snapshot, before resolving any locator.
+    if terminal.project_id != entry.project_id || terminal.machine_id != entry.machine_id {
+        return None;
+    }
+    let item = inventory::item(lease, &terminal, true).await;
+    Some(json!({
+        "terminal_id": item["terminal_id"], "backend": item["backend"],
+        "state": item["state"], "attach": item["attach"],
+    }))
+}
+
+fn unavailable() -> Response<Body> {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": {"code": "attention_unavailable"}}),
+    )
+}
+
+fn json_response(status: StatusCode, payload: Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(payload.to_string()));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
