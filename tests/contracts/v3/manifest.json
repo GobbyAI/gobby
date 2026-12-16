@@ -5197,6 +5197,10 @@
       "origin": "python"
     },
     "projects": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "skills": {
       "parity": "proxy",
       "origin": "python"
     },
