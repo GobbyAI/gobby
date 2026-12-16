@@ -149,6 +149,9 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_deferred_activation.rs"]
+mod hook_deferred_activation;
+
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
