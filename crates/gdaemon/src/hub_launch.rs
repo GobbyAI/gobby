@@ -3,12 +3,17 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOpClient;
+use crate::lifecycle::worker_ops::{OpError, WorkerOpClient};
 
+const LAUNCH_OP: &str = "agent_runtime_spawn";
+
+/// Admitted launch facts, including the sandbox-wrapped command and replacement environment.
+#[derive(Serialize)]
 pub struct HubLaunchRequest<'a> {
     pub argv: &'a [String],
     pub env: &'a BTreeMap<String, String>,
@@ -24,7 +29,8 @@ pub struct HubLaunchRequest<'a> {
     pub retry_terminal_id: Option<&'a str>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Worker `SpawnResult`, including ordinary refusals that finished with a reply.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct HubLaunchReply {
     pub success: bool,
     pub run_id: String,
@@ -44,16 +50,50 @@ pub struct HubLaunchReply {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HubLaunchError {
+    /// The runtime operation could not have started.
     NotDispatched,
+    /// The worker may have acted. Reconcile owned state before any further launch action.
     InDoubt,
 }
 
+/// Invoke the hub worker once. The caller owns durable run and placement state.
+/// The exchange deadline is independent of the runtime timeout carried in the request.
 pub async fn launch_on_hub<C: WorkerChannel + Send + 'static>(
-    _worker: &WorkerOpClient<C>,
-    _request: HubLaunchRequest<'_>,
-    _deadline: Instant,
+    worker: &WorkerOpClient<C>,
+    request: HubLaunchRequest<'_>,
+    deadline: Instant,
 ) -> Result<HubLaunchReply, HubLaunchError> {
-    Err(HubLaunchError::NotDispatched)
+    if request.argv.first().is_none_or(String::is_empty) {
+        return Err(HubLaunchError::NotDispatched);
+    }
+    let params = serde_json::to_value(&request).map_err(|_| HubLaunchError::NotDispatched)?;
+    let reply = worker
+        .invoke(LAUNCH_OP, params, deadline)
+        .await
+        .map_err(|error| match error {
+            OpError::NotServing
+            | OpError::UnknownCommand
+            | OpError::Unwritten
+            | OpError::Inadmissible => HubLaunchError::NotDispatched,
+            // A channel error does not prove whether the request reached the worker.
+            OpError::OpFailed(_) | OpError::Deadline | OpError::Channel => HubLaunchError::InDoubt,
+        })?;
+    if reply.get("_type").and_then(Value::as_str) != Some("SpawnResult") {
+        return Err(HubLaunchError::InDoubt);
+    }
+    let reply: HubLaunchReply =
+        serde_json::from_value(reply).map_err(|_| HubLaunchError::InDoubt)?;
+    if reply.run_id != request.agent_run_id
+        || reply.child_session_id.as_deref() != Some(request.child_session_id)
+        || (reply.success && reply.terminal_id.as_deref().is_none_or(str::is_empty))
+        || matches!(
+            (request.retry_terminal_id, reply.terminal_id.as_deref()),
+            (Some(expected), Some(actual)) if expected != actual
+        )
+    {
+        return Err(HubLaunchError::InDoubt);
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
