@@ -17,16 +17,17 @@ use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
+use crate::closure::{ClosureEvaluator, ClosureEvaluatorPort};
 use crate::{AssignmentNotifierPort, http};
 
 const PREFIX: &str = "/api/tasks";
 
-/// The Tasks family and the serve pool and frame publisher its start hook takes from the
-/// context.
+/// The Tasks family and the services its start hook takes from the context.
 pub struct TasksFamily {
     pool: Mutex<Option<Arc<Pool>>>,
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
     assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
+    closure_evaluator: Mutex<Option<Arc<dyn ClosureEvaluator>>>,
 }
 
 /// The one Tasks family the daemon registers.
@@ -44,6 +45,7 @@ impl TasksFamily {
             pool: Mutex::new(None),
             publisher: Mutex::new(None),
             assignment: Mutex::new(None),
+            closure_evaluator: Mutex::new(None),
         }
     }
 
@@ -56,6 +58,14 @@ impl TasksFamily {
 
     fn assignment(&self) -> Option<Arc<AssignmentNotifierPort>> {
         self.assignment
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The evaluator for the family's close and implicit ancestor writes.
+    pub fn closure_evaluator(&self) -> Option<Arc<dyn ClosureEvaluator>> {
+        self.closure_evaluator
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -88,8 +98,9 @@ fn read(method: &Method, path: &str) -> Option<Read> {
         .then_some(Read::Object)
 }
 
-/// The native writes: create, delete, the two dependency edge routes and comment create
-/// and delete. PATCH stays with Python until the shared field-presence contract lands.
+/// The native writes: create, delete, the two dependency edge routes, comment create and
+/// delete, and the release-claim, escalate, de-escalate and reopen transitions. PATCH stays
+/// with Python until the shared field-presence contract lands.
 fn write(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix(PREFIX) else {
         return false;
@@ -107,8 +118,18 @@ fn write(method: &Method, path: &str) -> bool {
     }
     matches!(
         (method, segments.as_slice()),
-        (&Method::POST, [] | [_, "dependencies" | "comments"])
-            | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
+        (
+            &Method::POST,
+            [] | [
+                _,
+                "dependencies"
+                    | "comments"
+                    | "release-claim"
+                    | "escalate"
+                    | "de-escalate"
+                    | "reopen"
+            ]
+        ) | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
     )
 }
 
@@ -133,6 +154,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
             pool: self.pool(),
             publisher,
             assignment: self.assignment(),
+            closure: self.closure_evaluator(),
         })
     }
 
@@ -163,6 +185,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 ctx.extension::<AssignmentNotifierPort>();
+            *self
+                .closure_evaluator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = ctx
+                .extension::<ClosureEvaluatorPort>()
+                .map(|port| Arc::clone(&port.0));
             Ok(())
         })
     }

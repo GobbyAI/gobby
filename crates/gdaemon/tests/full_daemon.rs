@@ -600,9 +600,8 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
-fn admission_open(daemon: &FullDaemon) -> bool {
-    agent()
+fn admission(daemon: &FullDaemon) -> Option<Value> {
+    let body = agent()
         .get(&format!("{}/api/health", daemon.front_door()))
         .set(
             "Authorization",
@@ -610,8 +609,13 @@ fn admission_open(daemon: &FullDaemon) -> bool {
         )
         .call()
         .ok()
-        .and_then(|response| response.into_json::<Value>().ok())
-        .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
+        .and_then(|response| response.into_json::<Value>().ok())?;
+    body["gdaemon"].get("admission").cloned()
+}
+
+/// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
+fn admission_open(daemon: &FullDaemon) -> bool {
+    admission(daemon).is_some_and(|report| report["state"] == "open")
 }
 
 /// The gdaemon binary itself, at its compiled default, serves the Rust runner: its worker shakes
@@ -1461,10 +1465,6 @@ main()
             wait_for(|| held.exists()),
             "the order parked before cron reconciliation"
         );
-        assert!(
-            wait_for(|| admission_open(&daemon)),
-            "the generation is open while cron is parked"
-        );
         let mut db = test_db(&daemon);
         seed_cron(&mut db);
         let count = |db: &mut postgres::Client| -> i64 {
@@ -1478,17 +1478,19 @@ main()
         fs::write(home.join(format!("service-release-1-{CRON_STEP}")), "")
             .expect("release the parked order");
         assert_eq!(refused.0, 503, "manual request while parked: {refused:?}");
-        assert_eq!(refused.1["detail"]["code"], "cron_reconciliation_pending");
-        assert_eq!(refused.1["detail"]["retryable"], true);
+        let sealed = &refused.1["backend"]["admission"];
+        assert_eq!(sealed["state"], "sealed", "{refused:?}");
+        let generation = sealed["generation"].as_u64().expect("sealed generation");
         assert_eq!(after, before, "refused manual request wrote no cron row");
-        let mut response = (0, Value::Null);
         assert!(
-            wait_for(|| {
-                response = manual_cron(&daemon);
-                response.0 == 200
-            }),
-            "the manual request is admitted after reconciliation: {response:?}"
+            wait_for(|| admission_open(&daemon)),
+            "admission opened after release"
         );
+        let opened = admission(&daemon).expect("open admission report");
+        assert_eq!(opened["state"], "open", "{opened}");
+        assert_eq!(opened["generation"], json!(generation), "{opened}");
+        let response = manual_cron(&daemon);
+        assert_eq!(response.0, 200, "the manual run is admitted: {response:?}");
         assert_eq!(response.1["run"]["cron_job_id"], MANUAL_JOB);
         let linked: Option<String> = db
             .query_one(

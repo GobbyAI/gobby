@@ -26,7 +26,12 @@ fn fixture() -> anyhow::Result<Option<(RunDatabase, Uuid)>> {
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = start_run_database(&guard)?;
     let mut client = connect_readwrite_without_grant(database.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let project_id = Uuid::new_v4();
     client.execute(
         "INSERT INTO projects (id, name) VALUES ($1, 'project-fence-test')",

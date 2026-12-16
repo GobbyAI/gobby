@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+#[cfg(feature = "child-process")]
 pub mod git_child;
 pub mod process_identity;
 pub mod project;
@@ -139,6 +140,8 @@ pub mod admission;
 pub mod capability_signing_key;
 #[cfg(feature = "route-family")]
 pub mod capability_token;
+#[cfg(feature = "route-family")]
+pub mod comms_mirror_read;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]

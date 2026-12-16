@@ -19,12 +19,15 @@ mod scope;
 mod tools;
 mod write;
 
+pub(crate) use write::notify_parent;
+
 use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use gobby_core::daemon_git::DaemonGit;
+use gobby_core::family::FramePublisher;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -197,12 +200,18 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 }
 
 /// The dormant claim candidate, separate from the production registry until activation.
-pub fn claim_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
+/// `publisher` carries the `task_progress` frames an escalation or de-escalation sends.
+pub fn claim_candidate_fragments(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    publisher: Option<Arc<dyn FramePublisher>>,
+) -> Vec<Fragment> {
     vec![Fragment {
         slot: Slot::TasksLifecycle,
         family: Box::new(ClaimCandidate {
             pool,
             current_machine,
+            publisher,
         }),
     }]
 }
@@ -210,6 +219,7 @@ pub fn claim_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<
 struct ClaimCandidate {
     pool: Arc<Pool>,
     current_machine: Uuid,
+    publisher: Option<Arc<dyn FramePublisher>>,
 }
 
 impl ToolFamily for ClaimCandidate {
@@ -217,7 +227,7 @@ impl ToolFamily for ClaimCandidate {
         ToolServer::new(
             TASKS_SERVER,
             TASKS_DESCRIPTION,
-            write::claim_candidate(&self.pool, self.current_machine),
+            write::claim_candidate(&self.pool, self.current_machine, self.publisher.clone()),
         )
     }
 }

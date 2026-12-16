@@ -49,6 +49,20 @@ impl Reports {
             .collect()
     }
 
+    pub(super) fn last_beat_with_slack(&self, window: Duration) -> (u128, u128) {
+        let beats = self.stamps("beat.log");
+        let last = *beats.last().expect("the fixture never beat");
+        let interval = beats
+            .windows(2)
+            .map(|pair| pair[1].saturating_sub(pair[0]))
+            .max()
+            .expect("the fixture never completed a beat interval");
+        // TERM can arrive between two beats and the final beat can precede force by
+        // another interval. Always require evidence for at least half the window.
+        let slack = interval.saturating_mul(2).min(window.as_millis() / 2);
+        (last, slack)
+    }
+
     pub(super) fn pid(&self, name: &str) -> i32 {
         let path = self.path().join(name);
         assert!(
@@ -417,7 +431,8 @@ async fn assert_term_is_observable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn term_ignorer_gets_full_grace() {
     let reports = Reports::new();
-    let ladder = StopLadder::graceful(Duration::from_secs(1), REAP_BUDGET);
+    let grace = Duration::from_secs(1);
+    let ladder = StopLadder::graceful(grace, REAP_BUDGET);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(1500);
     let outcome = run(
@@ -436,12 +451,9 @@ async fn term_ignorer_gets_full_grace() {
         .stamps("term.log")
         .first()
         .expect("the stop ladder never sent TERM");
-    let last_beat = *reports
-        .stamps("beat.log")
-        .last()
-        .expect("the fixture never beat");
+    let (last_beat, slack) = reports.last_beat_with_slack(grace);
     assert!(
-        last_beat >= term + 900,
+        last_beat.saturating_sub(term) >= grace.as_millis() - slack,
         "the TERM ignorer was forced {} ms after TERM, inside its 1 s grace",
         last_beat.saturating_sub(term)
     );
@@ -488,9 +500,10 @@ async fn force_at_deadline_does_not_signal_early() {
     assert_term_is_observable().await;
     let reports = Reports::new();
     let ladder = StopLadder::force_at_deadline(REAP_BUDGET);
+    let timeout = Duration::from_millis(1500);
     let started = Instant::now();
-    let deadline_ms = now_ms() + 1500;
-    let deadline = started + Duration::from_millis(1500);
+    let deadline_ms = now_ms() + timeout.as_millis();
+    let deadline = started + timeout;
     let outcome = run(
         term_spec(&reports, "exit", ladder),
         deadline,
@@ -498,7 +511,7 @@ async fn force_at_deadline_does_not_signal_early() {
     )
     .await;
     assert!(
-        started.elapsed() >= Duration::from_millis(1500),
+        started.elapsed() >= timeout,
         "the run returned before its deadline"
     );
     assert!(
@@ -511,12 +524,9 @@ async fn force_at_deadline_does_not_signal_early() {
         None,
         "force at deadline sent TERM"
     );
-    let last_beat = *reports
-        .stamps("beat.log")
-        .last()
-        .expect("the fixture never beat");
+    let (last_beat, slack) = reports.last_beat_with_slack(timeout);
     assert!(
-        last_beat + 100 >= deadline_ms,
+        last_beat >= deadline_ms.saturating_sub(slack),
         "the fixture stopped beating {} ms before the deadline",
         deadline_ms.saturating_sub(last_beat)
     );

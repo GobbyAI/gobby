@@ -93,7 +93,14 @@ fn switch_routes_match_python() {
     let mut client =
         connect_readwrite_without_grant(database.url()).expect("connect to test database");
     SchemaRunner::new(&mut client, "public")
-        .and_then(|mut runner| runner.apply())
+        .and_then(|runner| {
+            runner
+                .with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+                .apply()
+        })
         .expect("apply the test schema");
     drop(client);
 

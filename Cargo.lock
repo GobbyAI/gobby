@@ -2623,6 +2623,7 @@ dependencies = [
  "chrono",
  "form_urlencoded",
  "gobby-core",
+ "gobby-runtime",
  "gobby-sessions",
  "gobby-templates",
  "gobby-terminals",
@@ -2695,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.157"
+version = "0.1.158"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2726,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.134"
+version = "1.9.135"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2880,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.186"
+version = "0.4.187"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2954,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.97"
+version = "0.9.98"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2998,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "anyhow",
  "clap",
@@ -3046,6 +3047,7 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
+ "form_urlencoded",
  "gobby-core",
  "serde_json",
  "sha2 0.11.0",
@@ -3185,6 +3187,7 @@ dependencies = [
  "rawzip",
  "rustix",
  "ruzstd",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3226,6 +3229,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tower-service",
  "tracing",
  "uuid",

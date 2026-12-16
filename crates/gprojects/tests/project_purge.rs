@@ -3,13 +3,20 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
+use gobby_core::admission::Caller;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project_fence::ProjectWriteFence;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+use gobby_projects::ProjectsFamily;
 use gobby_projects::projects::purge::{PurgeCleanup, PurgeGrants, PurgeLease, PurgeOutcome, purge};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::attachment_upload::{MACHINE, PROJECT, database, json_response};
+use super::attachment_upload::{
+    Fixture, MACHINE, PROJECT, configured_limits, database, json_response, request,
+};
 
 const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
 const TERMINAL: &str = "cd78ae22-8215-4cf8-8c58-26e99052b3e3";
@@ -165,6 +172,134 @@ fn failed(message: &str) -> (StatusCode, Value) {
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({"detail":{"project_id":PROJECT,"status":"failed","message":message}}),
     )
+}
+
+async fn compare_purge(
+    routes: &ProjectsFamily,
+    project: &str,
+    status: StatusCode,
+    answer: &Value,
+) -> ProxiedCheck {
+    let path = format!("/api/projects/{project}/purge");
+    let (parts, _) = request(Method::POST, &path, Body::empty(), Caller::BreakGlass).into_parts();
+    let routes: &dyn RouteFamily<()> = routes;
+    let answer = serde_json::to_vec(answer).unwrap();
+    routes.check_proxied(&parts, b"", status, &answer).await
+}
+
+#[tokio::test]
+async fn compare_purge_leaves_refused_state_untouched() {
+    let (_database, pool) = database().await.expect("isolated test hub required");
+    let home = Fixture::new();
+    let routes = home
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let ports = Ports::new(Arc::clone(&pool));
+    let unknown = Uuid::new_v4().to_string();
+    for (id, expected) in [
+        (unknown.as_str(), StatusCode::NOT_FOUND),
+        (PERSONAL, StatusCode::FORBIDDEN),
+    ] {
+        let (status, answer) = ports.request(id, true).await;
+        assert_eq!(status, expected);
+        assert_eq!(
+            compare_purge(&routes, id, status, &answer).await,
+            ProxiedCheck::Skipped
+        );
+    }
+    assert_eq!(project_deleted(&pool).await, Some(false));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM projects WHERE name = '_personal' AND deleted_at IS NULL"
+        )
+        .await,
+        1
+    );
+
+    seed_terminal(&pool).await;
+    let (status, answer) = ports.request(PROJECT, true).await;
+    assert_eq!(
+        (status, &answer),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &failed("Project still has active terminals").1
+        )
+    );
+    assert_eq!(project_deleted(&pool).await, Some(true));
+    let check = ProjectWriteFence::new(Arc::clone(&pool))
+        .exclusive(
+            PROJECT.parse().unwrap(),
+            Duration::from_secs(10),
+            compare_purge(&routes, PROJECT, status, &answer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check, ProxiedCheck::Skipped);
+    assert_eq!(project_deleted(&pool).await, Some(true));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM terminals WHERE state = 'pending'"
+        )
+        .await,
+        1
+    );
+    assert!(ports.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn compare_verifies_resumed_purge_without_replaying() {
+    let (_database, pool) = database().await.expect("isolated test hub required");
+    let home = Fixture::new();
+    let routes = home
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let mut ports = Ports::new(Arc::clone(&pool));
+    ports.prepare_fails = true;
+    let (status, answer) = ports.request(PROJECT, true).await;
+    assert_eq!(
+        (status, &answer),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &failed("Projection cleanup is unavailable").1
+        )
+    );
+    assert_eq!(
+        compare_purge(&routes, PROJECT, status, &answer).await,
+        ProxiedCheck::Skipped
+    );
+    assert_eq!(project_deleted(&pool).await, Some(true));
+    assert_eq!(*ports.calls.lock().unwrap(), ["prepare"]);
+
+    ports.prepare_fails = false;
+    let (status, answer) = ports.request(PROJECT, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer,
+        json!({"project_id":PROJECT,"status":"purged","message":"Project purge completed"})
+    );
+    assert_eq!(project_deleted(&pool).await, None);
+    let check = compare_purge(&routes, PROJECT, status, &answer).await;
+    assert!(
+        matches!(check, ProxiedCheck::Verified),
+        "POST /api/projects/{PROJECT}/purge: {check:?}"
+    );
+
+    let wrong =
+        json!({"project_id":PERSONAL,"status":"purged","message":"Project purge completed"});
+    let check = compare_purge(&routes, PROJECT, status, &wrong).await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "wrong project: {check:?}"
+    );
+    assert_eq!(project_deleted(&pool).await, None);
+    assert_eq!(
+        *ports.calls.lock().unwrap(),
+        [
+            "prepare", "prepare", "drain", "issue", "code", "revoke", "vectors", "graph"
+        ]
+    );
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@
 //! Python runs the prior owner's release and the session link best-effort after its transition
 //! commits; here they share its transaction, so a failure refuses the whole call.
 
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::SessionVariableTransfer;
 use uuid::Uuid;
@@ -12,8 +13,15 @@ use super::{
     ClaimedTransition, LinkRefusal, has_link_delegation, holds_claim_grant, insert_session_task,
     release_locked, release_projection,
 };
+use crate::model::isoformat;
 use crate::query::projected_state;
 use crate::write::{WriteError, column, transitions};
+
+/// `f"#{task.seq_num}" if task.seq_num else task.id`.
+fn reference(task_id: &str, seq: Option<i32>) -> String {
+    seq.filter(|seq| *seq != 0)
+        .map_or_else(|| task_id.to_owned(), |seq| format!("#{seq}"))
+}
 
 /// An escalation or de-escalation of one task by a verified session.
 pub(crate) struct TaskEscalation<'a> {
@@ -24,15 +32,18 @@ pub(crate) struct TaskEscalation<'a> {
     pub current_machine: Uuid,
 }
 
-/// Python tells the parent session of the task's live agent run about the new state with a
-/// WebSocket `task_progress` broadcast (`tasks/_notifications.py:17-74`). No native broadcast
-/// seam exists yet; supplying one is an activation prerequisite.
-pub(crate) enum ParentNotice {
-    Unavailable,
+/// What Python tells the parent session of the task's live agent run once the transition
+/// commits (`tasks/_notifications.py:17-75`): the projected state, the task's `#N` (its id
+/// without one) and, for an escalation, the event id derived from the stored `escalated_at`
+/// (`_escalation_coordinator.py:18-21`).
+pub(crate) struct ParentNotice {
+    pub state: String,
+    pub reference: String,
+    pub event_id: Option<String>,
 }
 
 pub(crate) enum EscalationOutcome {
-    /// The transition committed; Python would now notify the parent session.
+    /// The transition committed; the parent session of the task's live run is told.
     Applied(ParentNotice),
     /// The owner's claim on an already escalated task was released; the escalation is kept.
     ClaimReleased,
@@ -159,7 +170,22 @@ pub(crate) async fn escalate_claimed(
                     if let Some(owner) = owner {
                         release_projection(tx, owner, &task_id).await?;
                     }
-                    EscalationOutcome::Applied(ParentNotice::Unavailable)
+                    let escalated_at: DateTime<Utc> = column(
+                        &tx.query_one(
+                            "SELECT escalated_at FROM tasks WHERE id = $1",
+                            &[&escalation.task_id],
+                        )
+                        .await?,
+                        0,
+                    )?;
+                    EscalationOutcome::Applied(ParentNotice {
+                        state: "escalated".into(),
+                        reference: reference(&task_id, locked.seq),
+                        event_id: Some(format!(
+                            "task-escalated:{task_id}:{}",
+                            isoformat(escalated_at)
+                        )),
+                    })
                 }
             };
             insert_session_task(tx, escalation.caller, escalation.task_id, "escalated").await?;
@@ -191,7 +217,23 @@ pub(crate) async fn de_escalate_claimed(
             }
             transitions::de_escalate_in(tx, &task_id, escalation.reason).await?;
             insert_session_task(tx, escalation.caller, escalation.task_id, "de_escalated").await?;
-            Ok(EscalationOutcome::Applied(ParentNotice::Unavailable))
+            // `projected_task_state(updated)`: the state triggers have run on the update.
+            let state: String = column(
+                &tx.query_one(
+                    &format!(
+                        "SELECT ({}) FROM tasks t WHERE t.id = $1",
+                        projected_state()
+                    ),
+                    &[&escalation.task_id],
+                )
+                .await?,
+                0,
+            )?;
+            Ok(EscalationOutcome::Applied(ParentNotice {
+                state,
+                reference: reference(&task_id, locked.seq),
+                event_id: None,
+            }))
         })
         .await,
     )

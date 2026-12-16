@@ -11,6 +11,7 @@ from gobby.mcp_proxy.tools.worktrees._context import RegistryContext
 from gobby.mcp_proxy.tools.worktrees._helpers import resolve_project_context
 from gobby.mcp_proxy.tools.worktrees._merge_state import is_worktree_git_merged
 from gobby.storage.worktrees import WorktreeStatus
+from gobby.utils.git import run_thread_to_completion
 from gobby.utils.session_context import get_current_session_id
 from gobby.worktrees.deletion import (
     DeletionSurface,
@@ -344,7 +345,7 @@ def create_lifecycle_registry(ctx: RegistryContext) -> InternalToolRegistry:
                 ),
             }
 
-        updated = ctx.worktree_storage.mark_merged(worktree_id)
+        updated = await run_thread_to_completion(ctx.worktree_storage.mark_merged, worktree_id)
         if not updated:
             return {"success": False, "error": "Failed to mark worktree as merged"}
 

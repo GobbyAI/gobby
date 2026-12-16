@@ -8,19 +8,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
+use gobby_core::admission::scoped_get;
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::project_fence::{ProjectFenceError, ProjectWriteFence};
-use serde_json::json;
+use gobby_core::route_family::ProxiedCheck;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Refused, reply};
+use super::{Refused, mutation_access, reply, repository};
+use crate::services::ProjectServices;
 
 // The active implementation gives both CRON draining and fence admission
 // this same deadline (src/gobby/projects/purge.py).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_AUTHORITY: PurgeError =
     PurgeError::Failed("Project purge maintenance authority is unavailable");
+const PURGE_COMPLETE: &str = "Project purge completed";
 
 /// Downstream cleanup. Port errors are safe, fixed public messages.
 ///
@@ -99,7 +105,7 @@ impl PurgeOutcome {
             .into_response();
         };
         let (code, status, message) = match result {
-            Ok(()) => (StatusCode::OK, "purged", "Project purge completed".into()),
+            Ok(()) => (StatusCode::OK, "purged", PURGE_COMPLETE.into()),
             Err(PurgeError::NotFound) => (
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -126,6 +132,65 @@ impl PurgeOutcome {
             reply(code, &json!({"detail": detail}))
         }
     }
+}
+
+pub(crate) fn project_in_path(path: &str) -> Option<&str> {
+    path.strip_prefix(super::BELOW)?
+        .strip_suffix("/purge")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+pub(crate) async fn check_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    project: &str,
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    if !status.is_success() {
+        return Skipped;
+    }
+    let Ok((_, pool)) = mutation_access(Some(services), parts).await else {
+        return Skipped;
+    };
+    let Ok(id) = Uuid::parse_str(project) else {
+        return Mismatch("project ID in path".into());
+    };
+    // The proxied leg owns the fence and cleanup. Compare observes only the
+    // committed project state, with the same scope as a project read.
+    let Ok(state) = scoped_get(parts, || async {
+        repository::archive_state(pool, id)
+            .await
+            .map(|state| Some((state, Some(id.to_string()))))
+    })
+    .await
+    else {
+        return Skipped;
+    };
+    if status != StatusCode::OK {
+        return Mismatch("project purge response status".into());
+    }
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("project purge response body".into());
+    };
+    let response_id = answer["project_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if response_id != Some(id) {
+        return Mismatch("/project_id".into());
+    }
+    if answer["status"] != "purged" || answer["message"] != PURGE_COMPLETE {
+        return Mismatch("project purge response outcome".into());
+    }
+    if id.to_string() == PERSONAL_PROJECT_ID {
+        return Mismatch("protected project purge".into());
+    }
+    if state.into_inner().is_some() {
+        return Mismatch("project remains after purge".into());
+    }
+    Verified
 }
 
 /// Run one hard-purge attempt against the hub.

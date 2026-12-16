@@ -9,13 +9,13 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_sessions::detail::{ContextOverrides, session_detail};
+use gobby_sessions::detail::session_detail;
 use gobby_sessions::list::{
     HttpListFilters, McpListFilters, SessionCursor, list_http_sessions, list_mcp_sessions,
     session_stats,
 };
 use gobby_sessions::model::{HttpSession, SessionRow, TaskRefs};
-use gobby_sessions::owner::{CommitCountRead, DetailOwners, ListOwners};
+use gobby_sessions::owner::{CommitCountRead, ContextOverridesRead, DetailOwners, ListOwners};
 use gobby_sessions::ports::{
     AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead,
     TaskRead, VariableDefaultsRead, WebChatRead, WebChatResume, Worktree,
@@ -134,22 +134,8 @@ impl TaskRead for ListFixture {
         })
     }
 
-    fn sessions_with_task_refs(&self, task_ref: i32, _: ProjectScope) -> OwnerRead<'_, Vec<Uuid>> {
-        Box::pin(async move {
-            Ok(self
-                .created_tasks
-                .iter()
-                .filter_map(|(id, task)| (*task == task_ref).then_some(*id))
-                .collect())
-        })
-    }
-
     fn closed_task_count(&self, _: Uuid, _: ProjectScope) -> OwnerRead<'_, i64> {
         Box::pin(async { self.closed_tasks.ok_or_else(internal_fault) })
-    }
-
-    fn checkout_worktree(&self, _: Uuid, _: ProjectScope) -> OwnerRead<'_, Option<Worktree>> {
-        Box::pin(async { Ok(None) })
     }
 }
 
@@ -781,6 +767,8 @@ struct DetailFixture {
     commits: Option<i64>,
     stored: Map<String, Value>,
     defaults: Map<String, Value>,
+    /// `None` is an owner that has never read the overrides successfully.
+    overrides: Option<Vec<(String, i32)>>,
 }
 
 impl Default for DetailFixture {
@@ -795,7 +783,21 @@ impl Default for DetailFixture {
             commits: Some(2),
             stored: Map::new(),
             defaults: Map::new(),
+            overrides: Some(Vec::new()),
         }
+    }
+}
+
+impl ContextOverridesRead for DetailFixture {
+    fn context_window_overrides(&self) -> OwnerRead<'_, Vec<(String, i32)>> {
+        Box::pin(async {
+            self.overrides.clone().ok_or_else(|| {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "context window overrides are unavailable",
+                )
+            })
+        })
     }
 }
 
@@ -844,21 +846,21 @@ impl VariableDefaultsRead for DetailFixture {
     }
 }
 
-async fn detail(
-    pool: &Pool,
-    fixture: &DetailFixture,
-    overrides: ContextOverrides<'_>,
-) -> Result<HttpSession> {
-    let owners = DetailOwners {
+fn owners(fixture: &DetailFixture) -> DetailOwners<'_> {
+    DetailOwners {
         tasks: &fixture.tasks,
         memory: fixture,
         skills: fixture,
         commits: fixture,
         variable_defaults: fixture,
         variables: fixture,
-    };
+        overrides: fixture,
+    }
+}
+
+async fn detail(pool: &Pool, fixture: &DetailFixture) -> Result<HttpSession> {
     Ok(
-        session_detail(pool, FIRST, ProjectScope::Unconfined, overrides, &owners)
+        session_detail(pool, FIRST, ProjectScope::Unconfined, &owners(fixture))
             .await?
             .expect("seeded session detail"),
     )
@@ -889,30 +891,25 @@ INSERT INTO token_events (session_id, project_id, source, origin, event_at, cont
             .defaults
             .insert("context_window".into(), json!(61_000));
         // The configured order puts the specific key first; sorted keys would not.
-        let server = [
+        fixture.overrides = Some(vec![
             ("context-fixture".to_owned(), 96_000),
             ("context".to_owned(), 40_000),
-        ];
-        let services = [("context-fixture".to_owned(), 98_000)];
-        let both = || ContextOverrides {
-            server: Some(&server),
-            services: Some(&services),
-        };
-        let found = detail(pool, &fixture, both()).await?;
+        ]);
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(62_000),
             "stored values override definition defaults"
         );
         fixture.stored.clear();
-        let found = detail(pool, &fixture, both()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(61_000),
             "installed defaults precede events"
         );
         fixture.defaults.clear();
-        let found = detail(pool, &fixture, both()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(72_000),
@@ -922,7 +919,7 @@ INSERT INTO token_events (session_id, project_id, source, origin, event_at, cont
             .await?
             .execute("DELETE FROM token_events WHERE session_id = $1", &[&FIRST])
             .await?;
-        let found = detail(pool, &fixture, both()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(80_000),
@@ -935,26 +932,24 @@ INSERT INTO token_events (session_id, project_id, source, origin, event_at, cont
                 &[&FIRST],
             )
             .await?;
-        let found = detail(pool, &fixture, both()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(96_000),
-            "server override wins over services config"
+            "the first configured match wins"
         );
-        let found = detail(
-            pool,
-            &fixture,
-            ContextOverrides {
-                server: None,
-                services: Some(&services),
-            },
-        )
-        .await?;
+        fixture.overrides = Some(vec![("context-fixture".to_owned(), 98_000)]);
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window,
             Some(98_000),
-            "services config is the fallback"
+            "each detail request reads the overrides again"
         );
+        fixture.overrides = None;
+        let refused = session_detail(pool, FIRST, ProjectScope::Unconfined, &owners(&fixture))
+            .await
+            .expect_err("an owner with no good read fails the detail, never an empty map");
+        assert_eq!(refused.class(), DomainErrorClass::Unavailable);
         Ok(())
     })
 }
@@ -992,22 +987,18 @@ UPDATE sessions SET is_local = true, model = 'endpoint:metal/resolved-model', co
         fixture
             .stored
             .insert("_local_context_observation".into(), observation.clone());
-        let found = detail(pool, &fixture, ContextOverrides::default()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(found.session.context_window, Some(32_768));
         fixture
             .stored
             .insert("context_window".into(), json!(28_000));
-        let found = detail(pool, &fixture, ContextOverrides::default()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(found.session.context_window, Some(28_000));
-        let server = [("resolved-model".to_owned(), 26_000)];
-        let override_only = || ContextOverrides {
-            server: Some(&server),
-            services: None,
-        };
-        let found = detail(pool, &fixture, override_only()).await?;
+        fixture.overrides = Some(vec![("resolved-model".to_owned(), 26_000)]);
+        let found = detail(pool, &fixture).await?;
         assert_eq!(found.session.context_window, Some(26_000));
         fixture.stored.remove("_local_context_observation");
-        let found = detail(pool, &fixture, override_only()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window, None,
             "an override cannot establish local evidence"
@@ -1017,7 +1008,7 @@ UPDATE sessions SET is_local = true, model = 'endpoint:metal/resolved-model', co
         fixture
             .stored
             .insert("_local_context_observation".into(), mismatch);
-        let found = detail(pool, &fixture, override_only()).await?;
+        let found = detail(pool, &fixture).await?;
         assert_eq!(
             found.session.context_window, None,
             "the observation must match the session route"
@@ -1029,7 +1020,7 @@ UPDATE sessions SET is_local = true, model = 'endpoint:metal/resolved-model', co
 #[test]
 fn detail_tasks_closed_uses_gtasks() -> Result<()> {
     with_fixture(&three_session_seed(), async |pool| {
-        let found = detail(pool, &DetailFixture::default(), ContextOverrides::default()).await?;
+        let found = detail(pool, &DetailFixture::default()).await?;
         assert_eq!(serde_json::to_value(found)?["tasks_closed"], json!(2));
         Ok(())
     })
@@ -1038,7 +1029,7 @@ fn detail_tasks_closed_uses_gtasks() -> Result<()> {
 #[test]
 fn detail_memories_created_uses_memory_port() -> Result<()> {
     with_fixture(&three_session_seed(), async |pool| {
-        let found = detail(pool, &DetailFixture::default(), ContextOverrides::default()).await?;
+        let found = detail(pool, &DetailFixture::default()).await?;
         assert_eq!(serde_json::to_value(found)?["memories_created"], json!(3));
         Ok(())
     })
@@ -1047,7 +1038,7 @@ fn detail_memories_created_uses_memory_port() -> Result<()> {
 #[test]
 fn detail_skills_used_uses_skills_port() -> Result<()> {
     with_fixture(&three_session_seed(), async |pool| {
-        let found = detail(pool, &DetailFixture::default(), ContextOverrides::default()).await?;
+        let found = detail(pool, &DetailFixture::default()).await?;
         assert_eq!(serde_json::to_value(found)?["skills_used"], json!(2));
         Ok(())
     })
@@ -1070,7 +1061,7 @@ fn detail_stats_faults_fall_back_to_zero_independently() -> Result<()> {
                 "commit_count" => fixture.commits = None,
                 _ => unreachable!(),
             }
-            let found = detail(pool, &fixture, ContextOverrides::default()).await?;
+            let found = detail(pool, &fixture).await?;
             let json = serde_json::to_value(found)?;
             for (key, count) in [
                 ("tasks_closed", 2),

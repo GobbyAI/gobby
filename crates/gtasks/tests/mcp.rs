@@ -1102,7 +1102,11 @@ fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> R
             )
             .await?
             .get(0);
-        let registry = registry(claim_candidate_fragments(pool(&url)?, MACHINE.parse()?))?;
+        let registry = registry(claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+            None,
+        ))?;
         let call = |caller: &str, target: Option<&str>, task_ref: &str| {
             let context = ToolContext {
                 session_id: Some(caller.to_owned()),
@@ -1226,6 +1230,7 @@ fn guarded_task_links_default_to_worked_on_and_admit_pending_delegation() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         assert_eq!(
             call_guarded_link(&registry, LINK_OWNER, json!({"task_id": "#1"})).await?,
@@ -1315,6 +1320,7 @@ fn reviewing_task_links_replace_only_the_target_sessions_current_review() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let reviewing = |task| json!({"task_id": task, "action": "reviewing"});
         for (caller, task) in [(LINK_OWNER, "#1"), (LINK_CALLER, "#1"), (LINK_CALLER, "#2")] {
@@ -1395,6 +1401,7 @@ fn guarded_task_links_require_an_enabled_local_root_grant_for_claim_override() -
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let link = |task| json!({"task_id": task, "action": "mentioned"});
         assert_eq!(
@@ -1477,6 +1484,7 @@ fn guarded_task_links_refuse_claim_conflict_before_invalid_target() -> Result<()
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let args = json!({"task_id": "#1", "session_id": "#99"});
         let denied = call_guarded_link(&registry, LINK_CALLER, args.clone()).await?;
@@ -1501,6 +1509,7 @@ fn guarded_task_links_refuse_during_installed_grant_revocation() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         // The installed grant authorizes before the revocation, so a refusal below is the
         // revocation's and not an inert fixture's.
@@ -1567,6 +1576,7 @@ async fn assert_role_selection_held(
     let registry = &registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool(url)?,
         MACHINE.parse()?,
+        None,
     ))?;
     let args = json!({"task_id": "#1", "action": "mentioned"});
     let granted = call_guarded_link(registry, LINK_CALLER, args.clone()).await?;
@@ -1672,6 +1682,7 @@ fn reopen_task_descriptor_matches_python_listing() -> Result<()> {
     let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool("postgresql://test@127.0.0.1:1/test")?,
         MACHINE.parse()?,
+        None,
     ))?;
     let registered = registry.tool(TASKS, "reopen_task").expect("reopen_task");
     let schema = recorded_schema("reopen_task");
@@ -1715,6 +1726,7 @@ fn reopen_task_replays_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
             ))?;
             call(
                 &registry,
@@ -1775,6 +1787,7 @@ fn reopen_task_overrides_another_sessions_claim_only_with_delegation_or_grant() 
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let reopen = |task: &'static str| {
             registry.call(
@@ -1875,6 +1888,7 @@ fn reopen_task_without_a_session_answers_session_required() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let context = ToolContext {
             project_id: Some(LINK_PROJECT.to_owned()),
@@ -1975,6 +1989,7 @@ fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let reopen = |caller: &'static str, task: &'static str| {
             registry.call(
@@ -2109,6 +2124,7 @@ fn escalation_descriptors_match_python_listing() -> Result<()> {
     let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool("postgresql://test@127.0.0.1:1/test")?,
         MACHINE.parse()?,
+        None,
     ))?;
     let listing = recorded_listing(TASKS);
     for name in ["escalate_task", "de_escalate_task"] {
@@ -2164,6 +2180,7 @@ fn escalation_tools_replay_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
             ))?;
             call(
                 &registry,
@@ -2225,6 +2242,7 @@ fn escalate_task_overrides_another_sessions_claim_only_with_authority() -> Resul
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let escalate = |caller: &'static str, task: &'static str, reason: &'static str| {
             registry.call(
@@ -2315,6 +2333,7 @@ fn de_escalate_task_admits_the_creator_and_delegator_and_keeps_the_claim() -> Re
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let de_escalate = |task: &'static str| {
             registry.call(
@@ -2400,6 +2419,7 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
         let sessionless = ToolContext {
             project_id: Some(LINK_PROJECT.to_owned()),
@@ -2529,6 +2549,7 @@ fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed()
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
         ))?;
 
         // The gate holds both task rows until both transitions wait on a lock, then lets them
@@ -2596,6 +2617,195 @@ fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed()
                 "{owner}"
             );
         }
+        Ok(())
+    })
+}
+
+/// Records each published frame; the filter of a `task_progress` frame is the frame itself.
+#[derive(Default)]
+struct ProgressPublisher {
+    frames: std::sync::Mutex<Vec<Value>>,
+}
+
+impl gobby_core::family::FramePublisher for ProgressPublisher {
+    fn publish_frames(
+        &self,
+        filter: &Value,
+        frames: Vec<String>,
+    ) -> std::result::Result<(), gobby_core::family::PublishRefused> {
+        assert_eq!(
+            frames,
+            [filter.to_string()],
+            "one frame, equal to its filter"
+        );
+        self.frames.lock().unwrap().push(filter.clone());
+        Ok(())
+    }
+}
+
+const PROGRESS_TASK: &str = "d5000000-0000-4000-8000-000000000006";
+
+/// `escalated_at` as Python's `datetime.isoformat()` renders it in UTC.
+async fn escalated_at_isoformat(client: &Client, task: &str) -> Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT to_char(escalated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')
+                 || CASE WHEN date_part('microseconds', escalated_at)::bigint % 1000000 = 0
+                         THEN '' ELSE to_char(escalated_at AT TIME ZONE 'UTC', '.US') END
+                 || '+00:00'
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .get(0))
+}
+
+/// `notify_parent_on_task_state_change` (`tasks/_notifications.py:17-75`): an applied
+/// escalation or de-escalation tells the parent session of the task's newest live agent run,
+/// once the transition commits. A refusal, a claim release on an already escalated task and
+/// a task with no live run send nothing.
+#[test]
+fn escalation_tools_send_python_task_progress_to_the_live_runs_parent() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        // #3, unclaimed, with only a finished run.
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'progress fixture', 3)",
+                &[&PROGRESS_TASK, &LINK_PROJECT],
+            )
+            .await?;
+        let mut runs = Vec::new();
+        for (task, parent, status, age) in [
+            (LINK_TASK, LINK_OWNER, "running", "2 hours"),
+            (LINK_TASK, LINK_CALLER, "pending", "1 hour"),
+            (LINK_TASK, LINK_OWNER, "completed", "1 minute"),
+            (LINK_OTHER_TASK, LINK_CALLER, "running", "1 hour"),
+            (PROGRESS_TASK, LINK_CALLER, "completed", "1 hour"),
+        ] {
+            let run: String = client
+                .query_one(
+                    "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status,
+                                             prompt, task_id, created_at)
+                     VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'codex', $3,
+                             'fixture', $4::text::uuid, now() - $5::text::interval)
+                     RETURNING id::text",
+                    &[&MACHINE, &parent, &status, &task, &age],
+                )
+                .await?
+                .get(0);
+            runs.push(run);
+        }
+        let live_run = &runs[1];
+        let publisher = Arc::new(ProgressPublisher::default());
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+            Some(publisher.clone()),
+        ))?;
+        let call = |tool: &'static str, caller: &'static str, task: &'static str| {
+            registry.call(
+                TASKS,
+                tool,
+                session_context(caller, LINK_PROJECT),
+                json!({"task_id": task, "reason": "progress"}),
+            )
+        };
+        let published = || publisher.frames.lock().unwrap().clone();
+
+        // A refused escalation sends nothing.
+        assert_eq!(
+            call("escalate_task", LINK_CALLER, "#1").await?,
+            claim_conflict("escalate_task", "#1", LINK_OWNER)
+        );
+        assert_eq!(published(), [] as [Value; 0]);
+
+        // The owner's escalation reaches the parent of the newest pending or running run.
+        assert_eq!(call("escalate_task", LINK_OWNER, "#1").await?, json!({}));
+        let frames = published();
+        assert_eq!(frames.len(), 1, "escalate published no task_progress");
+        let escalated_at = escalated_at_isoformat(&client, LINK_TASK).await?;
+        let mut escalated = frames[0].clone();
+        let timestamp = escalated["timestamp"].take();
+        assert!(
+            timestamp
+                .as_str()
+                .is_some_and(|stamp| stamp.ends_with("+00:00")),
+            "timestamp is not isoformat UTC: {timestamp}"
+        );
+        assert_eq!(
+            escalated,
+            json!({
+                "type": "task_event",
+                "event": "task_progress",
+                "task_id": LINK_TASK,
+                "timestamp": null,
+                "state": "escalated",
+                "ref": "#1",
+                "parent_session_id": LINK_CALLER,
+                "run_id": live_run,
+                "event_id": format!("task-escalated:{LINK_TASK}:{escalated_at}"),
+            })
+        );
+
+        // Already escalated: a second escalation is refused, and the owner escalating its
+        // escalated claim only releases the claim. Neither sends progress.
+        assert_eq!(
+            call("escalate_task", LINK_OWNER, "#1").await?["error_code"],
+            "TASK_INVALID_STATUS"
+        );
+        mark_escalated(&client, LINK_OTHER_TASK, "first").await?;
+        assert_eq!(call("escalate_task", LINK_OWNER, "#2").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_OTHER_TASK).await?, None);
+        // A task whose runs have all finished has no parent to tell.
+        assert_eq!(call("escalate_task", LINK_CALLER, "#3").await?, json!({}));
+        assert_eq!(published().len(), 1);
+
+        // De-escalation sends the projected state, with no event_id.
+        assert_eq!(
+            call("de_escalate_task", LINK_CALLER, "#1").await?,
+            json!({})
+        );
+        let frames = published();
+        assert_eq!(frames.len(), 2, "de-escalate published no task_progress");
+        let mut resumed = frames[1].clone();
+        resumed["timestamp"].take();
+        assert_eq!(
+            resumed,
+            json!({
+                "type": "task_event",
+                "event": "task_progress",
+                "task_id": LINK_TASK,
+                "timestamp": null,
+                "state": "open",
+                "ref": "#1",
+                "parent_session_id": LINK_CALLER,
+                "run_id": live_run,
+            })
+        );
+
+        // The frame keys are those of Python's recorded close notice.
+        let recorded = parsed(contract!("tasks_mcp_authority_lineage_close"))["side_effects"]
+            .as_array()
+            .and_then(|effects| {
+                effects
+                    .iter()
+                    .find(|effect| effect["channel"] == "ws_publish")
+            })
+            .map(|effect| effect["recorded"][0].clone())
+            .expect("recorded task_progress");
+        assert_eq!(recorded["event"], "task_progress");
+        let keys = |frame: &Value| {
+            let mut keys: Vec<String> = frame.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&frames[1]), keys(&recorded));
+        let mut with_event_id = keys(&recorded);
+        with_event_id.push("event_id".into());
+        with_event_id.sort();
+        assert_eq!(keys(&frames[0]), with_event_id);
         Ok(())
     })
 }

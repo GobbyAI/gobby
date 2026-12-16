@@ -21,13 +21,14 @@ use gobby_core::family::FamilyContext;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_workflows::definitions::ToolScope;
 use serde_json::{Map, Value};
 
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatError};
-use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch};
+use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch, ToolScopeEvaluation};
 use super::intercept::{self, Invoked, NativeTools};
 use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
@@ -57,8 +58,8 @@ enum Outbound {
 }
 
 /// A carrier's hold on its receipt.
-/// Carries invocation identity and, for a restriction, the exact canonical call it governs.
-struct Lease(Weak<Receipt>, Option<CanonicalCall>);
+/// Carries invocation identity and the classification for an exact canonical call, if present.
+struct Lease(Weak<Receipt>, Option<(CanonicalCall, ToolScopeEvaluation)>);
 
 /// Reads the restriction for the admitted session, project and final normalized call.
 /// The dispatch must retain its `BoundDispatch` through the authorized use.
@@ -68,14 +69,96 @@ pub fn dispatch_tool_scope(
     project_id: &str,
     call: &CanonicalCall,
 ) -> Option<ToolScope> {
+    let (_, scope) = classified_receipt(authority, session_id, project_id, call)?;
+    (scope == ToolScopeEvaluation::Decision(ToolScope::Restrict)).then_some(ToolScope::Restrict)
+}
+
+fn classified_receipt(
+    authority: &DispatchAuthority,
+    session_id: &str,
+    project_id: &str,
+    call: &CanonicalCall,
+) -> Option<(Arc<Receipt>, ToolScopeEvaluation)> {
     let lease = authority.receipt::<Lease>()?;
+    let (classified_call, scope) = lease.1.as_ref()?;
     let receipt = lease.0.upgrade()?;
-    (lease.1.as_ref() == Some(call)
+    (classified_call == call
         && receipt.session_id.as_deref() == Some(session_id)
         && receipt.project_id.as_deref() == Some(project_id)
         && receipt.dispatch_project_id.as_deref() == Some(project_id)
         && !receipt.ended.load(Ordering::Acquire))
-    .then_some(ToolScope::Restrict)
+    .then_some((receipt, *scope))
+}
+
+pub(crate) fn memory_write_policy(
+    context: &ToolContext,
+    call: &CanonicalCall,
+) -> Result<MemoryWritePolicy, PolicyError> {
+    let Some(
+        caller @ (ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        }),
+    ) = context.caller.as_ref()
+    else {
+        return Err(PolicyError::Refused);
+    };
+    if context.session_id.as_ref() != Some(session_id)
+        || context.project_id.as_ref() != Some(project_id)
+    {
+        return Err(PolicyError::Refused);
+    }
+    let authority = context
+        .dispatch_authority
+        .as_ref()
+        .ok_or(PolicyError::Refused)?;
+    let (receipt, scope) =
+        classified_receipt(authority, session_id, project_id, call).ok_or(PolicyError::Refused)?;
+    if &receipt.caller != caller {
+        return Err(PolicyError::Refused);
+    }
+    match scope {
+        ToolScopeEvaluation::NoMatch => Ok(MemoryWritePolicy::Compiled),
+        ToolScopeEvaluation::Decision(ToolScope::Restrict) => Ok(MemoryWritePolicy::Restrict),
+        ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal) => {
+            visible_global_memory_policy(call).ok_or(PolicyError::Refused)
+        }
+        ToolScopeEvaluation::NotEvaluated => Err(PolicyError::Refused),
+    }
+}
+
+fn visible_global_memory_policy(call: &CanonicalCall) -> Option<MemoryWritePolicy> {
+    if call.server != "gobby-memory" {
+        return None;
+    }
+    MemoryWritePolicy::visible_global_for(&call.tool)
+}
+
+/// Execute a native Memory write using the classification of this exact live call.
+/// The Memory family resolves the write tool and owns its transaction.
+pub async fn dispatch_memory_write(
+    memory: &MemoryFamily,
+    context: &ToolContext,
+    call: &CanonicalCall,
+) -> Result<Option<Value>, PolicyError> {
+    if call.server != "gobby-memory" {
+        return Err(PolicyError::Refused);
+    }
+    let policy = memory_write_policy(context, call)?;
+    Ok(memory
+        .write_tool_with_policy(
+            &call.tool,
+            context,
+            Value::Object(call.arguments.clone()),
+            policy,
+        )
+        .await)
 }
 
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
@@ -170,9 +253,16 @@ pub(super) async fn bind_native_dispatch(
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }
-        if tool_scope == Some(ToolScope::Restrict) {
-            bound.authority =
-                DispatchAuthority::new(Lease(Arc::downgrade(&bound.receipt), Some(call.clone())));
+        if matches!(
+            tool_scope,
+            ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
+        ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+            && visible_global_memory_policy(call).is_some())
+        {
+            bound.authority = DispatchAuthority::new(Lease(
+                Arc::downgrade(&bound.receipt),
+                Some((call.clone(), tool_scope)),
+            ));
         }
     }
     Ok(Some(bound))

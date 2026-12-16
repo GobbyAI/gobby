@@ -1,5 +1,6 @@
 //! Native memory route family.
 
+pub mod background;
 mod backup;
 mod config;
 pub mod graph;
@@ -44,6 +45,26 @@ pub static MEMORY: MemoryFamily = MemoryFamily {
     records_bound: false,
     gate: OnceLock::new(),
 };
+
+/// A trusted policy selection for one canonical Memory write.
+#[derive(Clone, Copy)]
+pub enum MemoryWritePolicy {
+    /// Apply the compiled policy for the caller.
+    Compiled,
+    /// Limit a verified session or agent to its project's write reach.
+    Restrict,
+    /// Permit eligible writes to the caller's project and already-global rows.
+    VisibleGlobal,
+}
+
+impl MemoryWritePolicy {
+    /// Select the policy for an eligible tool after the gateway verifies the decision.
+    pub fn visible_global_for(tool: &str) -> Option<Self> {
+        mcp::write_tools::WriteTool::from_name(tool)
+            .filter(|tool| tool.supports_visible_global())
+            .map(|_| Self::VisibleGlobal)
+    }
+}
 
 /// Failure from the isolated restore fixture entry point.
 #[doc(hidden)]
@@ -171,19 +192,21 @@ impl MemoryFamily {
         context: &gobby_core::mcp::ToolContext,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
-        use mcp::write_tools::WriteTool;
-        let tool = match tool {
-            "create_memory" => WriteTool::Create,
-            "update_memory" => WriteTool::Update,
-            "delete_memory" => WriteTool::Delete,
-            "restore_memory" => WriteTool::Restore,
-            "promote_memory_to_global" => WriteTool::Promote,
-            "demote_memory_from_global" => WriteTool::Demote,
-            "move_memory" => WriteTool::Move,
-            _ => return None,
-        };
+        self.write_tool_with_policy(tool, context, arguments, MemoryWritePolicy::Compiled)
+            .await
+    }
+
+    /// Run a recognized write with a scope decision for this exact canonical invocation.
+    pub async fn write_tool_with_policy(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+        policy: MemoryWritePolicy,
+    ) -> Option<serde_json::Value> {
+        let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.state().get().filter(|_| self.records_bound)?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments).await)
+        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy).await)
     }
 
     /// Resolve a memory reference in an isolated record fixture.

@@ -5,13 +5,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_ai::llm::tool_chat::codex::{CodexToolChatRequest, run_codex_tool_chat};
+use gobby_ai::llm::tool_chat::dispatch::run_tool_chat_candidates;
 use gobby_ai::llm::tool_chat::droid::{
     DroidToolChatRequest, DroidToolChatSession, DroidToolChatStream, run_droid_tool_chat,
 };
+use gobby_ai::llm::tool_chat::grok::{
+    GrokToolChatOutcome, GrokToolChatOutput, GrokToolChatSessionLog, run_grok_tool_chat,
+};
 use gobby_ai::llm::tool_chat::mcp_server::ToolRuntimeMcpServer;
 use gobby_core::ai::generation::{
-    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolSchema,
+    StopReason, ToolCall, ToolError, ToolExecutor, ToolLoopLimits, ToolPolicy, ToolSchema,
 };
+use gobby_core::ai_types::AiError;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -509,6 +514,46 @@ async fn droid_style_terminates_on_disabled_native_interactions() {
     }
 }
 
+#[tokio::test]
+async fn grok_style_matches_python() {
+    let policy = grok_policy();
+    let expected_policy = policy.clone();
+    let result = run_grok_tool_chat(policy, |policy| async move {
+        assert_eq!(policy, expected_policy);
+        let update = |title| {
+            json!({"method":"session/update", "params":{"update":{
+                "sessionUpdate":"tool_call", "title":title,
+            }}})
+            .to_string()
+        };
+        Ok(GrokToolChatOutput {
+            result: json!({"text":"  Found A.  ", "sessionId":"fixture", "stopReason":"EndTurn"})
+                .to_string(),
+            session_log: Some(GrokToolChatSessionLog {
+                session_id: "fixture".into(),
+                signals: Some(json!({"toolCallCount":9, "turnCount":3}).to_string()),
+                updates: vec![
+                    "malformed".into(),
+                    update("gcode search"),
+                    update("gcode grep"),
+                    update("gcode search"),
+                ],
+            }),
+        })
+    })
+    .await;
+    assert_eq!(
+        result.ok(),
+        Some(GrokToolChatOutcome {
+            text: "Found A.".into(),
+            stop_reason: Some(StopReason::Completed),
+            tool_use_count: 3,
+            tools: [("gcode grep".into(), 1), ("gcode search".into(), 2)].into(),
+            turns: Some(3),
+        })
+    );
+}
+
 async fn post(address: SocketAddr, authorization: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
     let authorization = authorization
         .map(|value| format!("Authorization: {value}\r\n"))
@@ -846,4 +891,199 @@ mod claude {
         assert!(result.budget_exhausted);
         assert_eq!(result.trace, expected_trace());
     }
+}
+
+#[tokio::test]
+async fn grok_uses_signal_counts_only_for_the_reported_session() {
+    for session_id in ["fixture", "other"] {
+        let outcome = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: json!({"text":"Partial answer", "sessionId":"fixture", "stopReason":"MaxTurnRequests"}).to_string(),
+                session_log: Some(GrokToolChatSessionLog {
+                    session_id: session_id.into(),
+                    signals: Some(json!({"toolCallCount":4, "toolsUsed":["search", "grep"]}).to_string()),
+                    updates: vec![json!({"method":"session/update", "params":{"update":{
+                        "sessionUpdate":"tool_call_update", "title":"search",
+                    }}}).to_string()],
+                }),
+            })
+        })
+        .await
+        .expect("valid final result");
+        assert_eq!(outcome.stop_reason, Some(StopReason::MaxTurns));
+        assert_eq!(outcome.turns, None);
+        if session_id == "fixture" {
+            assert_eq!(outcome.tool_use_count, 4);
+            assert_eq!(
+                outcome.tools,
+                [("grep".into(), 1), ("search".into(), 1)].into()
+            );
+        } else {
+            assert_eq!(outcome.tool_use_count, 0);
+            assert!(outcome.tools.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn grok_rejects_mutating_or_unlisted_policy_before_the_exchange() {
+    let policies = [
+        ToolPolicy {
+            allow_mutation: true,
+            ..grok_policy()
+        },
+        ToolPolicy {
+            tools: vec!["search;invalid".into()],
+            ..grok_policy()
+        },
+    ];
+    let mut exchanges = 0;
+    for policy in policies {
+        let error = run_grok_tool_chat(policy, |_| {
+            exchanges += 1;
+            std::future::ready(Ok(GrokToolChatOutput {
+                result: String::new(),
+                session_log: None,
+            }))
+        })
+        .await
+        .expect_err("policy must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(exchanges, 0);
+}
+
+#[tokio::test]
+async fn grok_rejects_a_malformed_or_missing_answer() {
+    for result in [
+        "{",
+        r#"{"text":"  ","stopReason":"EndTurn"}"#,
+        r#"{"text":3}"#,
+    ] {
+        let error = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: result.into(),
+                session_log: None,
+            })
+        })
+        .await
+        .expect_err("final answer must be a nonempty string");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+fn grok_policy() -> ToolPolicy {
+    ToolPolicy {
+        cli: "gcode".into(),
+        tools: vec!["search".into(), "grep".into()],
+        allow_mutation: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_and_deadline_match_python() {
+    let start = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(10);
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], timeout, |candidate| {
+        attempted.push(candidate);
+        async move {
+            if candidate == 0 {
+                tokio::time::advance(Duration::from_secs(6)).await;
+                Err(AiError::CapabilityUnavailable {
+                    capability: "tool_chat".into(),
+                    message: "fixture adapter unavailable".into(),
+                })
+            } else {
+                std::future::pending::<Result<&str, AiError>>().await
+            }
+        }
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert_eq!(attempted, [0, 1]);
+    assert_eq!(start.elapsed(), timeout);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_fallback_reaches_the_first_available_candidate() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1, 2], IO_TIMEOUT, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(if candidate == 0 {
+            Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: "fixture adapter unavailable".into(),
+            })
+        } else {
+            Ok(candidate)
+        })
+    })
+    .await;
+    assert_eq!(result, Ok(1));
+    assert_eq!(attempted, [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_preserves_definitive_failures_without_fallback() {
+    let failures = [
+        AiError::NotConfigured {
+            capability: Some("tool_chat".into()),
+            message: "fixture configuration error".into(),
+        },
+        AiError::TransportFailure {
+            status: None,
+            body: None,
+            source: "fixture transport timeout".into(),
+            timeout: true,
+        },
+    ];
+    for failure in failures {
+        let mut attempted = Vec::new();
+        let result: Result<(), AiError> =
+            run_tool_chat_candidates([0, 1], IO_TIMEOUT, |candidate| {
+                attempted.push(candidate);
+                std::future::ready(Err(failure.clone()))
+            })
+            .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!(attempted, [0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_reports_all_unavailable_candidates() {
+    let result: Result<(), AiError> =
+        run_tool_chat_candidates(["first", "second"], IO_TIMEOUT, |label| {
+            std::future::ready(Err(AiError::CapabilityUnavailable {
+                capability: "tool_chat".into(),
+                message: label.into(),
+            }))
+        })
+        .await;
+    assert_eq!(
+        result,
+        Err(AiError::CapabilityUnavailable {
+            capability: "tool_chat".into(),
+            message: "All tool_chat candidates unavailable: first; second".into(),
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_chat_does_not_dispatch_after_deadline() {
+    let mut attempted = Vec::new();
+    let result = run_tool_chat_candidates([0, 1], Duration::ZERO, |candidate| {
+        attempted.push(candidate);
+        std::future::ready(Ok(candidate))
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(AiError::TransportFailure { timeout: true, .. })
+    ));
+    assert!(attempted.is_empty());
 }

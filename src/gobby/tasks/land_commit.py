@@ -57,7 +57,7 @@ from gobby.tasks.lifecycle_access import (
     task_scope_refusal,
 )
 from gobby.utils.daemon_git import GitFailed, GitOk, GitTimeout, daemon_git
-from gobby.utils.git import git_subprocess_env
+from gobby.utils.git import git_subprocess_env, run_thread_to_completion
 from gobby.utils.machine_id import require_machine_id
 from gobby.workflows.agent_models import AgentDefinitionBody
 from gobby.workflows.agent_resolver import session_agent_definition
@@ -518,7 +518,7 @@ async def _mark_task_worktree(
     worktrees = LocalWorktreeManager(db)
     row = worktrees.get_by_task(task.id)
     if row is None:
-        return result
+        return {**result, "worktree_merged": False}
     merged = row.status == WorktreeStatus.MERGED.value
     path = Path(row.worktree_path)
     if not merged and row.status in {WorktreeStatus.ACTIVE.value, WorktreeStatus.STALE.value}:
@@ -532,8 +532,11 @@ async def _mark_task_worktree(
                 # Read the branch from Git: the registry label can be stale.
                 branch = await _branch(path)
                 if branch is not None and branch != row.branch_name:
-                    worktrees.update(row.id, branch_name=branch)
-                merged = worktrees.mark_merged(row.id, cleanup_days=0) is not None
+                    await run_thread_to_completion(worktrees.update, row.id, branch_name=branch)
+                marked = await run_thread_to_completion(
+                    worktrees.mark_merged, row.id, cleanup_days=0
+                )
+                merged = marked is not None
         except LandingGitError:
             pass  # A tree Git cannot read stays unmarked for the sweeper to judge.
     return {**result, "worktree_id": row.id, "worktree_merged": merged}

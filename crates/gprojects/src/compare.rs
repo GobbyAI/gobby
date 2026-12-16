@@ -28,7 +28,24 @@ pub(crate) async fn check_proxied(
     if AttachmentRoute::of(&parts.method, path) == Some(AttachmentRoute::Delete) {
         return attachments::check_delete(services, path, status, response).await;
     }
+    if parts.method == Method::DELETE {
+        return projects::check_soft_delete_proxied(services, parts, status, response).await;
+    }
     if parts.method == Method::POST {
+        if path == attachments::PATH {
+            return attachments::check_upload(services, parts, status, response).await;
+        }
+        #[cfg(unix)]
+        if path == crate::checkout_write::PATH {
+            return crate::checkout_write::check_proxied(
+                services, parts, request, status, response,
+            )
+            .await;
+        }
+        if let Some(project) = projects::purge::project_in_path(path) {
+            return projects::purge::check_proxied(services, parts, project, status, response)
+                .await;
+        }
         return projects::check_checkout_proxied(services, parts, request, status, response).await;
     }
     if matches!(parts.method, Method::PUT | Method::PATCH) {

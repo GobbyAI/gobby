@@ -17,12 +17,12 @@ use gobby_daemon::hook_session_end::{
     OwnerScopedSessionEndStatus, OwnerSessionEndReleases, ReapedSessionEndSandbox,
     ScopedSessionEndStatus, SessionEndRelease, SessionEndReleases, SessionEndSandboxReaping,
     SessionEndSandboxRequest, SessionEndScope, SessionEndTermination,
-    terminate_admitted_session_end, terminate_session_end,
+    terminate_admitted_session_end, terminate_session_end, write_admitted_session_end_status,
 };
 use gobby_ingress::{
     pipeline::DispatchError,
     sessions::{
-        lookup::{BindingOrigin, BindingRow, bind_lookup_row},
+        lookup::{BindingOrigin, BindingRow, BoundSession, bind_lookup_row},
         managed::{
             AdmittedSessionEndRun, FinalizationFailure, ManagedIdentity, ManagedRunOwner,
             ManagedRunState, admit_session_end_run,
@@ -32,6 +32,7 @@ use gobby_ingress::{
 use gobby_sessions::{
     end_status::{EndDisposition, EndStatusOutcome},
     events::StatusEffects,
+    mutate::StatusSink,
 };
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Value, json};
@@ -185,19 +186,14 @@ impl SessionEndReleases for SessionEndEffects {
     }
 }
 
-async fn admit(supplied_run_id: Uuid) -> anyhow::Result<Option<AdmittedSessionEndRun>> {
+fn bind_session_end(supplied_run_id: Option<Uuid>) -> anyhow::Result<(HookEvent, BoundSession)> {
     let mut event = HookEvent {
         event_type: HookEventType::SessionEnd,
         session_id: "ended".into(),
         source: SessionSource::Codex,
         timestamp: OffsetDateTime::UNIX_EPOCH,
         machine_id: Some(MACHINE.into()),
-        data: [(
-            "terminal_context".into(),
-            json!({"gobby_agent_run_id": supplied_run_id}),
-        )]
-        .into_iter()
-        .collect(),
+        data: Default::default(),
         metadata: Default::default(),
         cwd: None,
         project_id: None,
@@ -206,6 +202,12 @@ async fn admit(supplied_run_id: Uuid) -> anyhow::Result<Option<AdmittedSessionEn
         workflow_id: None,
         lifecycle: Default::default(),
     };
+    if let Some(run_id) = supplied_run_id {
+        event.data.insert(
+            "terminal_context".into(),
+            json!({"gobby_agent_run_id": run_id}),
+        );
+    }
     let bound = bind_lookup_row(
         &mut event,
         EpochScope::Local,
@@ -219,6 +221,11 @@ async fn admit(supplied_run_id: Uuid) -> anyhow::Result<Option<AdmittedSessionEn
         BindingOrigin::Ordinary,
     )
     .context("fixture session must bind")?;
+    Ok((event, bound))
+}
+
+async fn admit(supplied_run_id: Uuid) -> anyhow::Result<Option<AdmittedSessionEndRun>> {
+    let (event, bound) = bind_session_end(Some(supplied_run_id))?;
     Ok(admit_session_end_run(
         &event,
         Some(ManagedIdentity {
@@ -488,6 +495,82 @@ fn dormant_session_end_status_preserves_the_scoped_owner_outcome() -> anyhow::Re
         .query_one("SELECT status FROM sessions WHERE id = $1", &[&ENDED])?
         .try_get(0)?;
     assert_eq!(status, "expired");
+    let effects = effects.lock().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].event, "session_expired");
+    assert_eq!(effects[0].session_id, ENDED);
+    assert_eq!(effects[0].project_id, scope.project_id);
+    drop(admin);
+    database.teardown()?;
+    Ok(())
+}
+
+#[test]
+fn dormant_admitted_session_end_commits_the_bound_status() -> anyhow::Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    seed_runs(database.url())?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    let scope = SessionEndScope {
+        machine_id: Uuid::parse_str(MACHINE)?,
+        project_id: admin
+            .query_one("SELECT project_id FROM sessions WHERE id = $1", &[&ENDED])?
+            .try_get(0)?,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-admitted-end-status-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(DEPLOYMENT, 1));
+    let effects = Arc::new(Mutex::new(Vec::<StatusEffects>::new()));
+    let observed = Arc::clone(&effects);
+    let sink: StatusSink = Arc::new(move |effect| observed.lock().unwrap().push(effect));
+    let (_, bound) = bind_session_end(None)?;
+    let end = |scope| {
+        runtime.block_on(write_admitted_session_end_status(
+            &pool,
+            Arc::clone(&sink),
+            &bound,
+            scope,
+            EndDisposition::Ordinary,
+        ))
+    };
+    let mut status = |id: Uuid| -> anyhow::Result<String> {
+        Ok(admin
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[&id])?
+            .try_get(0)?)
+    };
+    for foreign in [
+        SessionEndScope {
+            machine_id: Uuid::new_v4(),
+            ..scope
+        },
+        SessionEndScope {
+            project_id: Uuid::new_v4(),
+            ..scope
+        },
+    ] {
+        assert!(matches!(end(foreign)?, EndStatusOutcome::NotFoundInScope));
+    }
+    assert_eq!(status(ENDED)?, "active");
+    assert_eq!(status(PARENT)?, "active");
+    assert!(effects.lock().unwrap().is_empty());
+
+    let EndStatusOutcome::Applied(row) = end(scope)? else {
+        anyhow::bail!("an admitted ordinary SessionEnd must expire its bound active session");
+    };
+    assert_eq!(row.status.as_deref(), Some("expired"));
+    assert_eq!(status(ENDED)?, "expired");
+    assert_eq!(status(PARENT)?, "active");
+    assert!(matches!(end(scope)?, EndStatusOutcome::AlreadyTerminal));
     let effects = effects.lock().unwrap();
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].event, "session_expired");

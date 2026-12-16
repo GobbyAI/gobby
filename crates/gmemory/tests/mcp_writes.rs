@@ -5,7 +5,7 @@ use gobby_core::{
     mcp::{LauncherScope, ToolCaller, ToolContext},
     route_family::RouteFamily,
 };
-use gobby_memory::MemoryFamily;
+use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 
@@ -141,6 +141,19 @@ async fn memory_rows(db: &RunDatabase) -> Vec<Value> {
             .iter()
             .map(|row| serde_json::from_str(row.get::<_, &str>(0)).unwrap())
             .collect()
+    })
+    .await
+    .unwrap()
+}
+
+async fn projection_change_count(db: &RunDatabase) -> i64 {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .unwrap()
+            .query_one("SELECT count(*) FROM embedding_projection_changes", &[])
+            .unwrap()
+            .get(0)
     })
     .await
     .unwrap()
@@ -828,6 +841,245 @@ async fn write_tools_delete_lets_a_confined_gobby_caller_remove_globals_like_pyt
             .all(|row| row["id"] != FOREIGN_MEMORY),
         "the confined gobby caller deleted the global row"
     );
+}
+
+#[tokio::test]
+async fn restricted_memory_writes_keep_the_own_project_operations() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} {} INSERT INTO memories
+             (id,project_id,is_global,memory_type,content,source_type,tags,
+              rationale,created_at,updated_at,deleted_at,dream_action)
+             VALUES ('{MOVE_MEMORY}','{CREATE_PROJECT}',false,'fact','A dormant record.',
+                     'user','[]'::jsonb,'Fixture restore.','2026-01-01 00:00:00+00',
+                     '2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','delete');",
+            projects(&[CREATE_PROJECT]),
+            calling_session("claude")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let caller = session_caller(CREATE_PROJECT);
+    let policy = MemoryWritePolicy::Restrict;
+    let created = family
+        .write_tool_with_policy(
+            "create_memory",
+            &caller,
+            json!({
+                "content":"The orchard soil sample needs a second reading in the spring.",
+                "rationale":"Keep the scheduled sampling decision for future field work."
+            }),
+            policy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["success"], true, "{created}");
+    assert_eq!(created["memory"]["project_id"], CREATE_PROJECT);
+    assert_eq!(created["memory"]["created_by_agent"], "claude");
+    let id = created["memory"]["id"].as_str().unwrap();
+    let created_rows = memory_rows(&db).await;
+    let created_row = created_rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(created_row["source_session_id"], SESSION);
+    for (tool, arguments) in [
+        ("update_memory", json!({"memory_id":id,"tags":["orchard"]})),
+        ("promote_memory_to_global", json!({"memory_id":id})),
+        ("demote_memory_from_global", json!({"memory_id":id})),
+        (
+            "move_memory",
+            json!({"memory_id":id,"new_project_id":CREATE_PROJECT}),
+        ),
+        ("restore_memory", json!({"memory_id":MOVE_MEMORY})),
+        ("delete_memory", json!({"memory_id":id})),
+    ] {
+        let reply = family
+            .write_tool_with_policy(tool, &caller, arguments, policy)
+            .await
+            .unwrap();
+        assert_eq!(reply["success"], true, "{tool}: {reply}");
+    }
+    let rows = memory_rows(&db).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], MOVE_MEMORY);
+    assert!(rows[0]["deleted_at"].is_null());
+}
+
+#[tokio::test]
+async fn visible_global_writes_apply_to_eligible_operations_without_changing_owner() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} INSERT INTO memories (id, project_id, content, is_global)
+             VALUES ('{MOVE_MEMORY}', '{OWNER_PROJECT}', 'Second visible fixture', TRUE);",
+            foreign_memory()
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let caller = session_caller(CALLER_PROJECT);
+    let policy = MemoryWritePolicy::VisibleGlobal;
+    for (tool, args, is_global) in [
+        (
+            "update_memory",
+            json!({"memory_id":FOREIGN_MEMORY,"tags":["orchard"]}),
+            true,
+        ),
+        (
+            "promote_memory_to_global",
+            json!({"memory_id":FOREIGN_MEMORY}),
+            true,
+        ),
+        (
+            "demote_memory_from_global",
+            json!({"memory_id":FOREIGN_MEMORY}),
+            false,
+        ),
+    ] {
+        let reply = family
+            .write_tool_with_policy(tool, &caller, args, policy)
+            .await
+            .unwrap();
+        assert_eq!(reply["success"], true, "{tool}: {reply}");
+        assert_eq!(reply["memory"]["project_id"], OWNER_PROJECT, "{tool}");
+        assert_eq!(reply["memory"]["is_global"], is_global, "{tool}");
+    }
+    let deleted = family
+        .write_tool_with_policy(
+            "delete_memory",
+            &caller,
+            json!({"memory_id":MOVE_MEMORY}),
+            policy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, json!({"success":true}));
+    let rows = memory_rows(&db).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], FOREIGN_MEMORY);
+    assert_eq!(rows[0]["project_id"], OWNER_PROJECT);
+    assert_eq!(rows[0]["tags"], json!(["orchard"]));
+    assert_eq!(rows[0]["is_global"], false);
+}
+
+#[tokio::test]
+async fn visible_global_writes_refuse_private_rows_and_inapplicable_operations_without_effects() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} UPDATE memories SET is_global = FALSE WHERE id = '{FOREIGN_MEMORY}';",
+            foreign_memory()
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let caller = session_caller(CALLER_PROJECT);
+    let policy = MemoryWritePolicy::VisibleGlobal;
+    let rows = memory_rows(&db).await;
+    let changes = projection_change_count(&db).await;
+    for id in [FOREIGN_MEMORY, MOVE_MEMORY] {
+        for (tool, args) in [
+            ("update_memory", json!({"memory_id":id,"tags":["orchard"]})),
+            ("delete_memory", json!({"memory_id":id})),
+            ("promote_memory_to_global", json!({"memory_id":id})),
+            ("demote_memory_from_global", json!({"memory_id":id})),
+        ] {
+            let reply = family
+                .write_tool_with_policy(tool, &caller, args, policy)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                json!({"success":false,"error":format!("Memory {id} not found")}),
+                "{tool}"
+            );
+        }
+    }
+    for (tool, args) in [
+        (
+            "create_memory",
+            json!({"content":"Fixture memory", "rationale":"Fixture rationale"}),
+        ),
+        ("restore_memory", json!({"memory_id":FOREIGN_MEMORY})),
+        (
+            "move_memory",
+            json!({"memory_id":FOREIGN_MEMORY,"new_project_id":CALLER_PROJECT}),
+        ),
+    ] {
+        let reply = family
+            .write_tool_with_policy(tool, &caller, args, policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({"success":false,"error":"Memory write policy does not apply to this operation"}),
+            "{tool}"
+        );
+    }
+    assert_eq!(memory_rows(&db).await, rows);
+    assert_eq!(projection_change_count(&db).await, changes);
+}
+
+#[tokio::test]
+async fn restricted_memory_writes_refuse_foreign_rows_without_side_effects() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} INSERT INTO projects (id,name) VALUES ('{GOBBY_PROJECT}','gobby');",
+            foreign_memory()
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let caller = session_caller(GOBBY_PROJECT);
+    let rows = memory_rows(&db).await;
+    let changes = projection_change_count(&db).await;
+    let policy = MemoryWritePolicy::Restrict;
+    for id in [FOREIGN_MEMORY, MOVE_MEMORY] {
+        for (tool, arguments) in [
+            ("update_memory", json!({"memory_id":id,"tags":["orchard"]})),
+            ("promote_memory_to_global", json!({"memory_id":id})),
+            ("demote_memory_from_global", json!({"memory_id":id})),
+            (
+                "move_memory",
+                json!({"memory_id":id,"new_project_id":GOBBY_PROJECT}),
+            ),
+            ("restore_memory", json!({"memory_id":id})),
+            ("delete_memory", json!({"memory_id":id})),
+        ] {
+            let reply = family
+                .write_tool_with_policy(tool, &caller, arguments, policy)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                json!({"success":false,"error":format!("Memory {id} not found")}),
+                "{tool}"
+            );
+        }
+    }
+    let rejected_create = family
+        .write_tool_with_policy(
+            "create_memory",
+            &caller,
+            json!({
+                "content":"The orchard soil sample needs a second reading in the spring.",
+                "rationale":"Keep the scheduled sampling decision for future field work.",
+                "session_id":OTHER_SESSION
+            }),
+            policy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected_create,
+        json!({"success":false,"error":"session_id does not name the calling session"})
+    );
+    assert_eq!(memory_rows(&db).await, rows);
+    assert_eq!(projection_change_count(&db).await, changes);
 }
 
 /// An update that resolves a row but cannot reach it reports the resolved id, as
