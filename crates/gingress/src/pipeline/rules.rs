@@ -1,9 +1,14 @@
 //! Hook-facing bridge over the shared rule driver and its captured effects.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
-use gobby_workflows::event::{ContextPart, HookDecision, HookResponse};
+use gobby_core::{project::GLOBAL_PROJECT_ID, route_family::BoxFut};
+use gobby_workflows::{
+    engine::driver::{DriverError, PassProject},
+    event::{ContextPart, HookDecision, HookResponse},
+};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::{DispatchError, json_truthy};
 
@@ -26,6 +31,65 @@ pub trait DiscoveryResults {
         session_id: &str,
         names: &[String],
     ) -> Result<(), DispatchError>;
+}
+
+/// The admitted hook can read server inventory within its resolved project.
+pub trait HookDiscovery: DiscoveryResults + Send + Sync {
+    /// A bound owner returns `None` when the optional inventory read fails.
+    fn list_servers<'a>(&'a self, project: Uuid, name_filter: &'a str)
+    -> BoxFut<'a, Option<Value>>;
+}
+
+pub(super) async fn capture_first_turn_discovery(
+    response: &HookResponse,
+    project: PassProject,
+    discovery: Option<&dyn HookDiscovery>,
+    deadline: Instant,
+) -> Result<Vec<ContextPart>, DispatchError> {
+    let Some(Value::Array(calls)) = response.metadata.get("mcp_calls") else {
+        return Ok(Vec::new());
+    };
+    let Some(call) = calls.iter().find(|call| {
+        call["server"].as_str() == Some("_proxy")
+            && call["tool"].as_str() == Some("list_mcp_servers")
+            && call["inject_result"].as_bool() == Some(true)
+    }) else {
+        return Ok(Vec::new());
+    };
+    let Some(name_filter) = call["arguments"]["name_filter"]
+        .as_str()
+        .filter(|filter| !filter.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let project = match project {
+        PassProject::Project(project) => project,
+        PassProject::GlobalOnly => GLOBAL_PROJECT_ID
+            .parse()
+            .map_err(|_| DispatchError::SeamUnavailable)?,
+    };
+    let discovery = discovery.ok_or(DispatchError::SeamUnavailable)?;
+    let Some(result) = tokio::time::timeout_at(
+        deadline.into(),
+        discovery.list_servers(project, name_filter),
+    )
+    .await
+    .map_err(|_| DispatchError::Rule(DriverError::DeadlineExceeded))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut results = [CapturedResult {
+        server: "_proxy".into(),
+        tool: "list_mcp_servers".into(),
+        result,
+        success: true,
+        inject_result: true,
+        block_on_failure: false,
+        block_on_success: false,
+    }];
+    let mut context = Vec::new();
+    process_dispatch_results(None, &mut results, &mut context, discovery)?;
+    Ok(context)
 }
 
 pub fn process_dispatch_results(
