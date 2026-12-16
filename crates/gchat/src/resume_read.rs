@@ -10,8 +10,11 @@ use gobby_sessions::ports::{WebChatRead, WebChatResume};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::ws_heartbeat::ChatRuntime;
+
 /// The source receives only the candidate batch already selected by Sessions.
 pub type ChatResumeSource = dyn Fn(&[SessionRow]) -> ChatResumeObservations + Send + Sync;
+pub type CurrentChatPolicy = dyn Fn() -> Arc<str> + Send + Sync;
 
 #[derive(Debug, Default)]
 pub struct ChatResumeObservations {
@@ -36,6 +39,14 @@ pub struct ChatResumeReader {
 }
 
 impl ChatResumeReader {
+    pub fn with_runtime(
+        _runtime: Arc<ChatRuntime>,
+        _policy_hash: Arc<CurrentChatPolicy>,
+        _observe_acp: Arc<ChatResumeSource>,
+    ) -> Self {
+        Self::new(None)
+    }
+
     /// Without a runtime source, rows are inactive and resumable. Grok web-chat
     /// rows keep the Python fallback ACP block with empty directories and false capabilities.
     pub fn new(observe: Option<Arc<ChatResumeSource>>) -> Self {

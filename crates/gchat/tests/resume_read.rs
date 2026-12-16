@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::DateTime;
 use gobby_chat::resume_read::{AcpResumeObservation, ChatResumeObservations, ChatResumeReader};
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::WebChatRead;
 use serde_json::json;
@@ -224,4 +225,119 @@ fn row(id: u128, session_type: &str, source: &str, external_id: &str) -> Session
         status_line: None,
         project_name: None,
     }
+}
+
+#[tokio::test]
+async fn runtime_reader_reports_registered_chat_without_an_inflight_turn() {
+    let rows = [
+        row(1, "web_chat", "example", "one"),
+        row(2, "web_chat", "example", "two"),
+    ];
+    let runtime = Arc::new(ChatRuntime::default());
+    runtime.register_conversation(
+        "present".into(),
+        LiveConversation {
+            project_id: rows[0].project_id.to_string(),
+            session_id: rows[0].id.to_string(),
+            last_activity: DateTime::UNIX_EPOCH,
+        },
+    );
+    runtime.register_conversation(
+        "other-project".into(),
+        LiveConversation {
+            project_id: Uuid::from_u128(21).to_string(),
+            session_id: rows[1].id.to_string(),
+            last_activity: DateTime::UNIX_EPOCH,
+        },
+    );
+    let reader = ChatResumeReader::with_runtime(
+        runtime,
+        Arc::new(|| "current".into()),
+        Arc::new(|_| ChatResumeObservations::default()),
+    );
+    let result = reader
+        .resume_candidates(&rows)
+        .await
+        .expect("runtime chat candidates");
+    assert!(result[&rows[0].id].active);
+    assert!(!result[&rows[0].id].resumable);
+    assert!(result[&rows[1].id].resumable);
+}
+
+#[tokio::test]
+async fn runtime_reader_checks_nonempty_stored_web_chat_policy_hash() {
+    let mut rows = [
+        row(1, "web_chat", "example", "held"),
+        row(2, "web_chat", "example", "same"),
+        row(3, "terminal", "example", "terminal"),
+        row(4, "web_chat", "example", "absent"),
+        row(5, "web_chat", "example", "empty"),
+    ];
+    rows[0].sandbox_policy_hash = Some("old".into());
+    rows[1].sandbox_policy_hash = Some("current".into());
+    rows[2].sandbox_policy_hash = Some("old".into());
+    rows[4].sandbox_policy_hash = Some(String::new());
+    let reader = ChatResumeReader::with_runtime(
+        Arc::new(ChatRuntime::default()),
+        Arc::new(|| "current".into()),
+        Arc::new(|_| ChatResumeObservations::default()),
+    );
+    let result = reader
+        .resume_candidates(&rows)
+        .await
+        .expect("policy candidates");
+    assert!(!result[&rows[0].id].resumable);
+    assert!(!result[&rows[0].id].active);
+    for row in &rows[1..] {
+        assert!(result[&row.id].resumable, "{}", row.external_id);
+    }
+}
+
+#[tokio::test]
+async fn runtime_reader_uses_acp_owner_for_the_requested_provider_and_external_id() {
+    let rows = [
+        row(1, "web_chat", "one-provider", "shared"),
+        row(2, "web_chat", "other-provider", "shared"),
+        row(3, "web_chat", "one-provider", "uncached"),
+    ];
+    let held = rows[0].id;
+    let observe = move |requested: &[SessionRow]| {
+        assert_eq!(requested.len(), 3);
+        ChatResumeObservations {
+            active_sessions: [held].into(),
+            policy_mismatches: [held].into(),
+            acp_providers: Some(["one-provider".into(), "other-provider".into()].into()),
+            acp: [(
+                "one-provider".into(),
+                AcpResumeObservation {
+                    capabilities: [("resume".into(), true)].into(),
+                    additional_directories: [("shared".into(), json!(["/exact"]))].into(),
+                },
+            )]
+            .into(),
+        }
+    };
+    let reader = ChatResumeReader::with_runtime(
+        Arc::new(ChatRuntime::default()),
+        Arc::new(|| "current".into()),
+        Arc::new(observe),
+    );
+    let result = reader
+        .resume_candidates(&rows)
+        .await
+        .expect("ACP candidates");
+    assert_eq!(
+        json!(result[&held].acp)["additional_directories"],
+        json!(["/exact"])
+    );
+    assert_eq!(json!(result[&held].acp)["capabilities"]["resume"], true);
+    assert!(result[&held].resumable);
+    assert_eq!(
+        json!(result[&rows[1].id].acp)["capabilities"]["resume"],
+        false
+    );
+    assert_eq!(
+        json!(result[&rows[2].id].acp)["additional_directories"],
+        json!([])
+    );
 }
