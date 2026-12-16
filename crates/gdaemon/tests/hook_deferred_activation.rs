@@ -1,0 +1,619 @@
+//! Deferred session materialization: a help prompt defers a materialized session's startup,
+//! and its first activity hook runs that startup on the verified session row. Every case
+//! runs on a migrated run database on the isolated test hub.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::hook_deferred_activation::{
+    AgentInstructions, HubDeferredMaterialization, MaterializedActivation, StartupClaimCommit,
+    TranscriptRederive, UnboundStep,
+};
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::ordering::Webhooks;
+use gobby_ingress::seams::HandlerError;
+use gobby_ingress::sessions::activation::DeferredMaterialization;
+use gobby_sessions::model::SessionRow;
+use gobby_workflows::engine::driver::{
+    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
+};
+use gobby_workflows::engine::pass::Outcome;
+use gobby_workflows::event::{
+    ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource,
+};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+
+const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+const DEFERRED: &str = "_help_deferred_activation";
+
+/// Help routes every prompt that starts with `/gobby`.
+struct Help;
+
+impl HelpRouting for Help {
+    fn help_prefix(&self, prompt: &str) -> Option<String> {
+        prompt.starts_with("/gobby").then(|| "/gobby".to_owned())
+    }
+
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
+    }
+}
+
+/// What the start pass saw: its event and the scope it was run in.
+#[derive(Debug, Clone, PartialEq)]
+struct Pass {
+    event: HookEvent,
+    session_id: Option<Uuid>,
+    project: PassProject,
+    origin: EpochScope,
+}
+
+/// A rule driver that answers every pass with `response` and records it.
+struct Rules {
+    response: HookResponse,
+    seen: Mutex<Vec<Pass>>,
+}
+
+impl Rules {
+    fn answering(response: HookResponse) -> Arc<Self> {
+        Arc::new(Self {
+            response,
+            seen: Mutex::default(),
+        })
+    }
+
+    fn seen(&self) -> Vec<Pass> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl RuleDriver for Rules {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.seen.lock().unwrap().push(Pass {
+            event: input.event.clone(),
+            session_id: input.session_id,
+            project: input.project,
+            origin: input.checkout_origin,
+        });
+        input.admission.release();
+        Box::pin(async {
+            Ok(DriverOutcome {
+                response: self.response.clone(),
+                eager_changes: Map::new(),
+                staged_effects: Default::default(),
+                outcome: Outcome::MatchedAllow,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::default()
+    }
+}
+
+/// Every call the activation made to its webhooks and steps, in order.
+#[derive(Default)]
+struct Calls(Mutex<Vec<String>>);
+
+impl Calls {
+    fn push(&self, call: String) {
+        self.0.lock().unwrap().push(call);
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Webhooks that block with `block`, when given, and record each call.
+struct Hooks {
+    block: Option<HookResponse>,
+    calls: Arc<Calls>,
+}
+
+impl Webhooks for Hooks {
+    fn blocking<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        self.calls
+            .push(format!("webhooks.blocking {}", event.event_type.as_str()));
+        Box::pin(async { Ok(self.block.clone()) })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        self.calls.push(format!(
+            "webhooks.dispatch {} {}",
+            event.event_type.as_str(),
+            response.context.as_deref().unwrap_or_default()
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self, _timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Activation steps that record each call against the row they were given.
+struct Steps(Arc<Calls>);
+
+impl TranscriptRederive for Steps {
+    fn rederive<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, HandlerError>> {
+        self.0.push(format!("transcript {}", session.id));
+        Box::pin(async { Ok(Some("/fixture/transcript.jsonl".to_owned())) })
+    }
+}
+
+impl MaterializedActivation for Steps {
+    fn activate<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        session: &'a SessionRow,
+        transcript_path: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
+        self.0.push(format!(
+            "body {} {}",
+            session.id,
+            transcript_path.unwrap_or_default()
+        ));
+        Box::pin(async { Ok(vec![("activation".to_owned(), "body context".to_owned())]) })
+    }
+}
+
+impl AgentInstructions for Steps {
+    fn inject<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session: &'a SessionRow,
+        response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.0.push(format!(
+            "instructions {} {}",
+            event.event_type.as_str(),
+            session.id
+        ));
+        response.add_context([("agent".to_owned(), "agent context".to_owned())], false);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl StartupClaimCommit for Steps {
+    fn commit<'a>(
+        &'a self,
+        session: &'a SessionRow,
+        _metadata: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.0.push(format!("claim {}", session.id));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct World {
+    hub: Hub,
+    rules: Arc<Rules>,
+    calls: Arc<Calls>,
+    service: HubDeferredMaterialization,
+}
+
+/// A hub holding session `SESSION` on `machine`, its variables `variables`, and the service
+/// with recording steps over `rules` and webhooks that block with `block`.
+fn world(
+    machine: &str,
+    variables: Value,
+    rules: Arc<Rules>,
+    block: Option<HookResponse>,
+) -> Result<World> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, machine, "grok", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    let calls = Arc::new(Calls::default());
+    let steps = Arc::new(Steps(Arc::clone(&calls)));
+    let service = HubDeferredMaterialization {
+        pool: Arc::clone(&hub.pool),
+        status: Arc::new(|_| {}),
+        hub_machine: uuid(HUB)?,
+        rules: Arc::clone(&rules) as Arc<dyn RuleDriver>,
+        webhooks: Arc::new(Hooks {
+            block,
+            calls: Arc::clone(&calls),
+        }),
+        help: Arc::new(Help),
+        body: Arc::clone(&steps) as Arc<dyn MaterializedActivation>,
+        transcript: Arc::clone(&steps) as Arc<dyn TranscriptRederive>,
+        agent_instructions: Arc::clone(&steps) as Arc<dyn AgentInstructions>,
+        startup_claim: steps,
+    };
+    Ok(World {
+        hub,
+        rules,
+        calls,
+        service,
+    })
+}
+
+impl World {
+    fn variables(&self) -> Result<Value> {
+        let mut admin = connect_readwrite_without_grant(self.hub.database.url())?;
+        let row = admin.query_one(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        Ok(serde_json::from_str(&row.get::<_, String>(0))?)
+    }
+
+    /// The session's reference as Python's `Session.ref` spells it.
+    fn session_ref(&self) -> Result<String> {
+        let mut admin = connect_readwrite_without_grant(self.hub.database.url())?;
+        let row = admin.query_one(
+            "SELECT seq_num FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        Ok(match row.get::<_, Option<i32>>(0) {
+            Some(seq) => format!("hook-execution-hub#{seq}"),
+            None => SESSION.to_owned(),
+        })
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+/// A delivery of `event_type` for the bound session, whose own machine and project claim
+/// other values than its row.
+fn event(event_type: HookEventType, data: Value) -> HookEvent {
+    HookEvent {
+        event_type,
+        session_id: EXTERNAL.to_owned(),
+        source: SessionSource::Grok,
+        timestamp: time::OffsetDateTime::UNIX_EPOCH,
+        data: data.as_object().cloned().unwrap_or_default(),
+        machine_id: Some(HUB.to_owned()),
+        cwd: Some("/fixture/event-cwd".to_owned()),
+        user_id: None,
+        project_id: Some(Uuid::nil().to_string()),
+        task_id: None,
+        workflow_id: None,
+        metadata: Map::from_iter([("_platform_session_id".to_owned(), json!(SESSION))]),
+        lifecycle: Default::default(),
+    }
+}
+
+fn rule_context() -> HookResponse {
+    let mut response = HookResponse::default();
+    response.add_context([("rule".to_owned(), "rule context".to_owned())], false);
+    response
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+#[test]
+fn a_help_prompt_defers_startup_until_a_work_prompt() -> Result<()> {
+    let world = world(HUB, json!({}), Rules::answering(rule_context()), None)?;
+    let runtime = runtime()?;
+    let help = || event(HookEventType::BeforeAgent, json!({"prompt": "/gobby help"}));
+    let work = || {
+        event(
+            HookEventType::BeforeAgent,
+            json!({"prompt": "fix the build"}),
+        )
+    };
+
+    let deferred = runtime.block_on(world.service.activate(&mut help(), deadline()));
+    assert_eq!(deferred, Ok(None));
+    assert_eq!(world.variables()?[DEFERRED], json!(true));
+    assert_eq!(world.rules.seen(), Vec::new(), "help runs no startup");
+    assert_eq!(world.calls.all(), Vec::<String>::new());
+
+    let has =
+        |event: HookEvent| runtime.block_on(world.service.has_deferred_help_activation(&event));
+    assert!(!has(help()), "another help prompt leaves startup deferred");
+    assert!(has(work()), "a work prompt resumes the deferred startup");
+    let tool = event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    assert!(!has(tool), "only a prompt resumes it");
+    Ok(())
+}
+
+#[test]
+fn a_session_with_no_deferral_has_nothing_to_resume() -> Result<()> {
+    let world = world(
+        HUB,
+        json!({DEFERRED: false}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    assert!(!runtime.block_on(world.service.has_deferred_help_activation(&work)));
+    let mut unbound = work.clone();
+    unbound.metadata.clear();
+    assert!(!runtime.block_on(world.service.has_deferred_help_activation(&unbound)));
+    Ok(())
+}
+
+#[test]
+fn startup_runs_on_the_verified_row_and_stages_its_context() -> Result<()> {
+    let world = world(
+        NODE,
+        json!({
+            DEFERRED: true,
+            "grok_pending_briefing": [{"id": "c1", "text": "stale", "message_ids": []}],
+            "grok_pending_turn_context": [{"id": "c2", "text": 7}],
+        }),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let mut delivery = event(
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "Read",
+            "cwd": "/fixture/data-cwd",
+            "transcript_path": "/fixture/reported.jsonl",
+            "terminal_context": {"tty": "/dev/fixture"},
+        }),
+    );
+    delivery
+        .metadata
+        .insert("_session_start_context_mode".to_owned(), json!("full"));
+
+    let activated = runtime.block_on(world.service.activate(&mut delivery, deadline()));
+    assert_eq!(activated, Ok(None));
+
+    let session = uuid(SESSION)?;
+    let seen = world.rules.seen();
+    assert_eq!(seen.len(), 1, "one synthetic start pass");
+    let pass = &seen[0];
+    assert_eq!(pass.session_id, Some(session));
+    assert_eq!(pass.project, PassProject::Project(uuid(PROJECT)?));
+    assert_eq!(pass.origin, EpochScope::Remote(uuid(NODE)?));
+    let start = &pass.event;
+    assert_eq!(start.event_type, HookEventType::SessionStart);
+    assert_eq!(start.session_id, EXTERNAL);
+    assert_eq!(start.source, SessionSource::Grok);
+    assert_eq!(start.machine_id.as_deref(), Some(NODE), "the row's machine");
+    assert_eq!(
+        start.project_id.as_deref(),
+        Some(PROJECT),
+        "the row's project"
+    );
+    assert_eq!(start.cwd.as_deref(), Some("/fixture/data-cwd"));
+    assert_eq!(
+        Value::Object(start.data.clone()),
+        json!({
+            "source": "startup",
+            "cwd": "/fixture/data-cwd",
+            "transcript_path": "/fixture/reported.jsonl",
+            "terminal_context": {"tty": "/dev/fixture"},
+        })
+    );
+    assert_eq!(
+        Value::Object(start.metadata.clone()),
+        json!({"_platform_session_id": SESSION, "_synthetic_session_start": true})
+    );
+
+    assert_eq!(
+        world.calls.all(),
+        vec![
+            format!("transcript {session}"),
+            format!("body {session} /fixture/transcript.jsonl"),
+            "webhooks.blocking session_start".to_owned(),
+            format!("instructions before_tool {session}"),
+            "webhooks.dispatch session_start body context\n\nrule context\n\nagent context"
+                .to_owned(),
+            format!("claim {session}"),
+        ]
+    );
+    assert_eq!(
+        delivery.metadata.get("_startup_context"),
+        Some(&json!([
+            ["activation", "body context"],
+            ["rule", "rule context"],
+            ["agent", "agent context"],
+        ]))
+    );
+    let session_ref = world.session_ref()?;
+    let banner = if session_ref == SESSION {
+        format!("\nGobby Session ID: {SESSION}")
+    } else {
+        format!("\nGobby Session ID: {session_ref} ({SESSION})")
+    };
+    assert_eq!(
+        delivery.metadata.get("_startup_system_message"),
+        Some(&json!(banner))
+    );
+    assert_eq!(
+        delivery.metadata.get("_session_start_context_mode"),
+        None,
+        "the context mode is consumed"
+    );
+
+    let variables = world.variables()?;
+    assert_eq!(variables[DEFERRED], json!(false));
+    assert_eq!(
+        variables["grok_pending_briefing"],
+        json!([]),
+        "stale briefing dropped"
+    );
+    assert_eq!(
+        variables["grok_pending_turn_context"],
+        json!([{"id": "c2", "text": 7}]),
+        "a queue with no valid component is left as stored"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_prompt_activation_skips_agent_instructions_and_a_live_mode_commits_no_claim() -> Result<()> {
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert_eq!(activated, Ok(None));
+    let session = uuid(SESSION)?;
+    assert_eq!(world.rules.seen()[0].origin, EpochScope::Local);
+    assert_eq!(
+        world.calls.all(),
+        vec![
+            format!("transcript {session}"),
+            format!("body {session} /fixture/transcript.jsonl"),
+            "webhooks.blocking session_start".to_owned(),
+            "webhooks.dispatch session_start body context\n\nrule context".to_owned(),
+        ]
+    );
+    assert_eq!(world.variables()?[DEFERRED], json!(false));
+    Ok(())
+}
+
+#[test]
+fn a_blocking_start_rule_answers_the_delivery_and_keeps_startup_deferred() -> Result<()> {
+    let block = HookResponse {
+        decision: HookDecision::Block,
+        reason: Some("startup refused".to_owned()),
+        ..HookResponse::default()
+    };
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(block.clone()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert_eq!(activated, Ok(Some(block)));
+    let session = uuid(SESSION)?;
+    assert_eq!(
+        world.calls.all(),
+        vec![
+            format!("transcript {session}"),
+            format!("body {session} /fixture/transcript.jsonl"),
+        ],
+        "no webhook runs after a rule block"
+    );
+    assert_eq!(world.variables()?[DEFERRED], json!(true));
+    assert_eq!(work.metadata.get("_startup_context"), None);
+    Ok(())
+}
+
+#[test]
+fn a_blocking_webhook_answers_the_delivery() -> Result<()> {
+    let block = HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some("webhook refused".to_owned()),
+        ..HookResponse::default()
+    };
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        Some(block.clone()),
+    )?;
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert_eq!(activated, Ok(Some(block)));
+    assert_eq!(world.variables()?[DEFERRED], json!(true));
+    Ok(())
+}
+
+#[test]
+fn an_unbound_step_refuses_before_any_startup_effect() -> Result<()> {
+    let mut world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    world.service.transcript = Arc::new(UnboundStep);
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert_eq!(
+        activated,
+        Err(HandlerError::SeamUnavailable {
+            message: "deferred transcript re-derive".to_owned(),
+        })
+    );
+    assert_eq!(world.rules.seen(), Vec::new());
+    assert_eq!(world.calls.all(), Vec::<String>::new());
+    assert_eq!(world.variables()?[DEFERRED], json!(true));
+    Ok(())
+}
+
+#[test]
+fn a_session_row_the_hub_does_not_hold_is_refused() -> Result<()> {
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    work.metadata
+        .insert("_platform_session_id".to_owned(), json!(Uuid::new_v4()));
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert!(
+        matches!(activated, Err(HandlerError::Ingress { .. })),
+        "{activated:?}"
+    );
+    assert_eq!(world.rules.seen(), Vec::new());
+    assert_eq!(world.calls.all(), Vec::<String>::new());
+    Ok(())
+}
