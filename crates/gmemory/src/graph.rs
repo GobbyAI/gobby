@@ -1,3 +1,4 @@
+mod clustering;
 mod code_linker;
 pub(crate) mod crossrefs;
 mod densify;
