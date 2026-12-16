@@ -1,0 +1,27 @@
+{
+  "family": "tasks",
+  "backend": "proxy",
+  "http": [
+    "HTTP GET /api/tasks",
+    "HTTP GET /api/tasks/{task_id}",
+    "HTTP GET /api/tasks/{task_id}/comments",
+    "HTTP GET /api/tasks/{task_id}/dependencies"
+  ],
+  "mcp": [
+    "MCP gobby-hub:list_cross_project_tasks",
+    "MCP gobby-tasks-ops:find_file_overlaps",
+    "MCP gobby-tasks-ops:get_affected_files",
+    "MCP gobby-tasks-ops:get_artifacts",
+    "MCP gobby-tasks:check_dependency_cycles",
+    "MCP gobby-tasks:get_dependency_tree",
+    "MCP gobby-tasks:get_session_tasks",
+    "MCP gobby-tasks:get_task",
+    "MCP gobby-tasks:get_task_diff",
+    "MCP gobby-tasks:get_task_sessions",
+    "MCP gobby-tasks:list_blocked_tasks",
+    "MCP gobby-tasks:list_ready_tasks",
+    "MCP gobby-tasks:list_tasks",
+    "MCP gobby-tasks:search_tasks",
+    "MCP gobby-tasks:suggest_next_task"
+  ]
+}

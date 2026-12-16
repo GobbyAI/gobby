@@ -12,6 +12,66 @@ use super::{
     put_field, text_field, turn_generation, write_turn_lifecycle, write_turn_status,
 };
 
+/// Open a provider-error attention episode for the current terminal failure.
+/// Returns whether the episode or its provider error metadata changed.
+pub async fn block_provider_failure(
+    pool: &Pool,
+    session_id: Uuid,
+    generation: i64,
+    attempts: u64,
+) -> Result<bool, DomainError> {
+    let entry_id = format!("session:{session_id}");
+    pool.transaction(None, async |tx| -> Result<_, TurnWriteError> {
+        let row = tx
+            .query_opt(
+                "SELECT (payload -> 'turn_lifecycle')::text
+                 FROM attention_states WHERE entry_id = $1 FOR UPDATE",
+                &[&entry_id],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let stored: Option<String> = row.try_get(0).map_err(DomainError::internal)?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let Json::Object(lifecycle) = Json::parse(&stored).map_err(DomainError::internal)? else {
+            return Ok(false);
+        };
+        if text_field(&lifecycle, "turn_state") != Some("terminal")
+            || turn_generation(&lifecycle)? != generation
+        {
+            return Ok(false);
+        }
+        let Json::Object(failure) = provider_error(&lifecycle) else {
+            return Ok(false);
+        };
+        let (
+            Some(error_type),
+            Some(message),
+            Some(Json::Int(stored_attempts)),
+            Some(Json::Int(failure_generation)),
+        ) = (
+            text_field(&failure, "error_type"),
+            text_field(&failure, "message"),
+            field(&failure, "attempts"),
+            field(&failure, "generation"),
+        )
+        else {
+            return Ok(false);
+        };
+        if stored_attempts.parse::<u64>().ok() != Some(attempts)
+            || failure_generation.parse::<i64>().ok() != Some(generation)
+        {
+            return Ok(false);
+        }
+        write_failure_block(tx, &entry_id, generation, attempts, error_type, message).await
+    })
+    .await
+    .map_err(|error| error.0)
+}
+
 /// Failure details and the resume budget selected by the caller.
 #[derive(Clone, Copy, Debug)]
 pub struct ProviderFailure<'a> {
@@ -112,10 +172,10 @@ async fn write_failure_block(
     attempts: u64,
     error_type: &str,
     message: &str,
-) -> Result<(), TurnWriteError> {
+) -> Result<bool, TurnWriteError> {
     let fingerprint = format!("provider_error:{generation}:{attempts}");
     let attention_id = Uuid::new_v4().to_string();
-    tx.execute(
+    let updated = tx.execute(
         "WITH episode AS (
             SELECT entry_id, (state, reason, kind, fingerprint) IS DISTINCT FROM
                 ('blocked', 'provider_error', 'non_actionable', $2::text) AS is_new
@@ -126,10 +186,14 @@ async fn write_failure_block(
              attention_id = CASE WHEN episode.is_new THEN $3 ELSE attention.attention_id END,
              since = CASE WHEN episode.is_new THEN now() ELSE attention.since END,
              seen_at = CASE WHEN episode.is_new THEN NULL ELSE attention.seen_at END,
+             updated_at = now(),
              payload = jsonb_set(jsonb_set(attention.payload, '{error_type}', to_jsonb($4::text)),
                 '{message}', to_jsonb($5::text))
-         FROM episode WHERE attention.entry_id = episode.entry_id",
+         FROM episode WHERE attention.entry_id = episode.entry_id
+           AND (episode.is_new
+                OR attention.payload -> 'error_type' IS DISTINCT FROM to_jsonb($4::text)
+                OR attention.payload -> 'message' IS DISTINCT FROM to_jsonb($5::text))",
         &[&entry_id, &fingerprint, &attention_id, &error_type, &message],
     ).await?;
-    Ok(())
+    Ok(updated != 0)
 }

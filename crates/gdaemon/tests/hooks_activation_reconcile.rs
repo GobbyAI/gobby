@@ -38,6 +38,8 @@ const HUB: &str = "00000000-0000-4000-8000-00000000a101";
 const NODE: &str = "00000000-0000-4000-8000-00000000a102";
 const FOREIGN: &str = "00000000-0000-4000-8000-00000000a103";
 const PROJECT: &str = "00000000-0000-4000-8000-00000000a201";
+/// A project no seeded session belongs to.
+const OUTSIDE_PROJECT: &str = "00000000-0000-4000-8000-00000000a2ff";
 /// The session each row reconciles.
 const SESSION: &str = "00000000-0000-4000-8000-00000000a301";
 /// A second session, where a row compares two answers.
@@ -468,11 +470,22 @@ fn body(
     session: &str,
     scope: Option<EpochScope>,
 ) -> Result<ReconcileOutcome> {
+    body_in(reconcile, event_type, session, PROJECT, scope)
+}
+
+/// [`body`] for a hook admitted to `project`.
+fn body_in(
+    reconcile: &ActivationReconcile,
+    event_type: HookEventType,
+    session: &str,
+    project: &str,
+    scope: Option<EpochScope>,
+) -> Result<ReconcileOutcome> {
     runtime()
         .block_on(reconcile.reconcile_body(
             &event(event_type),
             uuid(session),
-            Some(uuid(PROJECT)),
+            Some(uuid(project)),
             scope,
         ))
         .map_err(|error| anyhow!("the reconcile body failed: {error:?}"))
@@ -487,12 +500,12 @@ fn lookup_line(machine: &str, session: &str, hint: Option<&str>) -> String {
     )
 }
 
-fn activate_line(session: &str) -> String {
+fn activate_line(machine: &str, session: &str) -> String {
     format!(
         "activate {} {:?} {} {:?}",
         uuid(session),
         Some(uuid(PROJECT)),
-        uuid(HUB),
+        uuid(machine),
         SessionSource::Claude
     )
 }
@@ -538,7 +551,7 @@ fn missing_markers_repair_to_the_default_agent_with_python_literals() -> Result<
     assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
     assert_eq!(
         recorder.log(),
-        [lookup_line(HUB, SESSION, None), activate_line(SESSION)]
+        [lookup_line(HUB, SESSION, None), activate_line(HUB, SESSION)]
     );
     Ok(())
 }
@@ -735,9 +748,9 @@ fn only_a_confirmed_absent_run_clears_a_stored_spawned_flag() -> Result<()> {
         recorder.log(),
         [
             lookup_line(HUB, SESSION, None),
-            activate_line(SESSION),
+            activate_line(HUB, SESSION),
             lookup_line(HUB, SECOND, None),
-            activate_line(SECOND),
+            activate_line(HUB, SECOND),
         ]
     );
     Ok(())
@@ -789,7 +802,7 @@ fn a_recovered_run_backfills_terminal_pickup_and_marks_the_session_spawned() -> 
                 Some("fixture-flow"),
                 Some("fixture prompt")
             ),
-            activate_line(SESSION),
+            activate_line(HUB, SESSION),
         ]
     );
     let stored = variables(&mut hub.client, SESSION)?;
@@ -862,29 +875,176 @@ fn the_admitted_machine_bounds_every_seam() -> Result<()> {
         SESSION,
         Some(EpochScope::Remote(uuid(FOREIGN))),
     )?;
+    // The session's own machine, admitted for a project the session is not in.
+    let outside = body_in(
+        &reconcile,
+        HookEventType::SessionStart,
+        SESSION,
+        OUTSIDE_PROJECT,
+        Some(EpochScope::Remote(uuid(NODE))),
+    )?;
     assert_eq!(local.reason, ReconcileReason::MachineMismatch);
     assert_eq!(foreign.reason, ReconcileReason::MachineMismatch);
+    assert_eq!(outside.reason, ReconcileReason::MachineMismatch);
     assert!(recorder.log().is_empty(), "{:?}", recorder.log());
     assert_eq!(variables(&mut hub.client, SESSION)?, Map::new());
 
-    // The admitted node: the lookup takes the node's machine, and the session-start
-    // activation, which admits only the hub's own sessions, is not called. Identity keys
-    // stay missing, so neither the default fallback nor the markers are written.
+    // The admitted node: the lookup and the activation both take the node's machine, and the
+    // settled answer repairs the session as on the hub.
     let remote = body(
         &reconcile,
         HookEventType::SessionStart,
         SESSION,
         Some(EpochScope::Remote(uuid(NODE))),
     )?;
-    assert_eq!(remote.reason, ReconcileReason::ActivationIncomplete);
-    assert_eq!(recorder.log(), [lookup_line(NODE, SESSION, None)]);
-    assert_eq!(variables(&mut hub.client, SESSION)?, baseline());
+    assert_eq!(remote.reason, ReconcileReason::Repaired);
+    let admitted = [
+        lookup_line(NODE, SESSION, None),
+        activate_line(NODE, SESSION),
+    ];
+    assert_eq!(recorder.log(), admitted);
+    assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
 
     // No hook scope: the stored row never supplies its own machine, so nothing is admitted.
     let unscoped = body(&reconcile, HookEventType::BeforeTool, SESSION, None)?;
     assert_eq!(unscoped, refusal(ReconcileReason::ScopeUnavailable));
-    assert_eq!(recorder.log(), [lookup_line(NODE, SESSION, None)]);
+    assert_eq!(recorder.log(), admitted);
+    assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
+    Ok(())
+}
+
+#[test]
+fn every_reconciled_event_attempts_activation_on_the_admitted_machine() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    seed_session(&mut hub.client, SESSION, HUB, "claude", "active", json!({}))?;
+    seed_session(&mut hub.client, SECOND, NODE, "claude", "active", json!({}))?;
+    let recorder = Arc::new(Recorder::new(&hub));
+    let reconcile = reconcile(&hub, &recorder)?;
+    let before_tool = body(
+        &reconcile,
+        HookEventType::BeforeTool,
+        SESSION,
+        Some(EpochScope::Local),
+    )?;
+    let before_agent = body(
+        &reconcile,
+        HookEventType::BeforeAgent,
+        SECOND,
+        Some(EpochScope::Remote(uuid(NODE))),
+    )?;
+
+    assert_eq!(before_tool.reason, ReconcileReason::Repaired);
+    assert_eq!(before_agent.reason, ReconcileReason::Repaired);
+    assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
+    assert_eq!(variables(&mut hub.client, SECOND)?, repaired_default());
+    let activated = [
+        lookup_line(HUB, SESSION, None),
+        activate_line(HUB, SESSION),
+        lookup_line(NODE, SECOND, None),
+        activate_line(NODE, SECOND),
+    ];
+    assert_eq!(recorder.log(), activated);
+
+    // A second delivery of the same admitted event finds the binding in place: it reads
+    // current, calls no seam and writes nothing.
+    let replayed = body(
+        &reconcile,
+        HookEventType::BeforeAgent,
+        SECOND,
+        Some(EpochScope::Remote(uuid(NODE))),
+    )?;
+    assert_eq!(
+        replayed,
+        ReconcileOutcome {
+            changed: false,
+            missing: Vec::new(),
+            reason: ReconcileReason::Current,
+        }
+    );
+    assert_eq!(recorder.log(), activated);
+    assert_eq!(variables(&mut hub.client, SECOND)?, repaired_default());
+    Ok(())
+}
+
+#[test]
+fn a_held_or_failed_activation_off_session_start_writes_only_the_baseline() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    seed_session(&mut hub.client, SESSION, HUB, "claude", "active", json!({}))?;
+    seed_session(&mut hub.client, SECOND, NODE, "claude", "active", json!({}))?;
+    let mut recorder = Recorder::new(&hub);
+    recorder.activations.insert(
+        uuid(SESSION),
+        Activation::Answer(SessionStartActivation::Held),
+    );
+    recorder.activations.insert(uuid(SECOND), Activation::Fail);
+    let recorder = Arc::new(recorder);
+    let reconcile = reconcile(&hub, &recorder)?;
+    let held = body(
+        &reconcile,
+        HookEventType::BeforeAgent,
+        SESSION,
+        Some(EpochScope::Local),
+    )?;
+    let failed = body(
+        &reconcile,
+        HookEventType::BeforeTool,
+        SECOND,
+        Some(EpochScope::Remote(uuid(NODE))),
+    )?;
+    // A later admitted event retries the activation the first one could not settle.
+    let retried = body(
+        &reconcile,
+        HookEventType::BeforeTool,
+        SESSION,
+        Some(EpochScope::Local),
+    )?;
+
+    assert_eq!(held.reason, ReconcileReason::ActivationIncomplete);
+    assert_eq!(failed.reason, ReconcileReason::ActivationIncomplete);
+    assert_eq!(retried.reason, ReconcileReason::ActivationIncomplete);
     assert_eq!(variables(&mut hub.client, SESSION)?, baseline());
+    assert_eq!(variables(&mut hub.client, SECOND)?, baseline());
+    assert_eq!(
+        recorder.log(),
+        [
+            lookup_line(HUB, SESSION, None),
+            activate_line(HUB, SESSION),
+            lookup_line(NODE, SECOND, None),
+            activate_line(NODE, SECOND),
+            lookup_line(HUB, SESSION, None),
+            activate_line(HUB, SESSION),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_event_the_reconcile_does_not_run_before_is_refused_before_any_seam_or_write() -> Result<()> {
+    let Some(mut hub) = hub()? else {
+        return Ok(());
+    };
+    seed_session(&mut hub.client, SESSION, HUB, "claude", "active", json!({}))?;
+    let recorder = Arc::new(Recorder::new(&hub));
+    let reconcile = reconcile(&hub, &recorder)?;
+    for event_type in [
+        HookEventType::AfterTool,
+        HookEventType::AfterAgent,
+        HookEventType::Stop,
+        HookEventType::SessionEnd,
+    ] {
+        let outcome = body(&reconcile, event_type, SESSION, Some(EpochScope::Local))?;
+        assert_eq!(
+            outcome,
+            refusal(ReconcileReason::EventNotReconciled),
+            "{event_type:?}"
+        );
+    }
+    assert!(recorder.log().is_empty(), "{:?}", recorder.log());
+    assert_eq!(variables(&mut hub.client, SESSION)?, Map::new());
     Ok(())
 }
 
@@ -963,9 +1123,9 @@ fn a_held_or_failed_activation_writes_no_identity_fallback_and_no_markers() -> R
         recorder.log(),
         [
             lookup_line(HUB, SESSION, None),
-            activate_line(SESSION),
+            activate_line(HUB, SESSION),
             lookup_line(HUB, SECOND, None),
-            activate_line(SECOND),
+            activate_line(HUB, SECOND),
         ]
     );
     Ok(())
@@ -1150,7 +1310,7 @@ fn the_composite_runs_the_transcript_activation_first_then_the_body_even_after_i
         [
             "first".to_owned(),
             lookup_line(HUB, SESSION, None),
-            activate_line(SESSION)
+            activate_line(HUB, SESSION)
         ]
     );
     assert_eq!(variables(&mut hub.client, SESSION)?, repaired_default());
