@@ -16,8 +16,46 @@ pub enum SpawnProviderError<'a> {
     ProviderUnresolved,
 }
 
+/// Choose a provider before checking the selected provider and model against inventory.
 pub fn resolve_spawn_provider(
-    _input: SpawnProviderInput<'_>,
+    input: SpawnProviderInput<'_>,
 ) -> Result<String, SpawnProviderError<'_>> {
-    Err(SpawnProviderError::ProviderUnresolved)
+    if let Some(provider) = concrete_provider(input.explicit_provider) {
+        return Ok(provider);
+    }
+    if let Some(model) = input.model.map(str::trim).filter(|model| {
+        !(model.is_empty()
+            || model.eq_ignore_ascii_case("inherit")
+            || model.starts_with('<') && model.ends_with('>'))
+    }) {
+        return Err(SpawnProviderError::ProviderRequiredForModel { model });
+    }
+    if let Some(provider) = concrete_provider(input.agent_provider) {
+        return Ok(provider);
+    }
+
+    // A concrete caller source takes precedence even when it cannot launch a CLI.
+    // The reporting parent is consulted only when the caller has no provider identity.
+    [input.caller_source, input.parent_source]
+        .into_iter()
+        .filter_map(concrete_provider)
+        .find(|source| source != "pipeline")
+        .filter(|source| {
+            matches!(
+                source.as_str(),
+                "agy" | "claude" | "codex" | "droid" | "grok"
+            )
+        })
+        .ok_or(SpawnProviderError::ProviderUnresolved)
+}
+
+fn concrete_provider(value: Option<&str>) -> Option<String> {
+    let provider = value?.trim().to_lowercase();
+    match provider.as_str() {
+        "" | "inherit" => None,
+        "anthropic" => Some("claude".into()),
+        "openai" => Some("codex".into()),
+        "xai" | "x.ai" => Some("grok".into()),
+        _ => Some(provider),
+    }
 }
