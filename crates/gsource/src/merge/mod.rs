@@ -16,6 +16,19 @@ pub use lifecycle::merge_status;
 #[cfg(test)]
 mod tests;
 
+/// Start a deterministic merge for an admitted worktree.
+pub async fn merge_start(
+    _pool: &Pool,
+    _root: &Path,
+    _project_id: uuid::Uuid,
+    _worktree_id: uuid::Uuid,
+    _source_branch: &str,
+    _target_branch: &str,
+    _strategy: &str,
+) -> Value {
+    json!({"success": false, "error": "Merge start unavailable"})
+}
+
 /// Refuse mutation until the Git operation is bound to the resolution.
 pub async fn merge_abort(_pool: &Pool, _root: &Path, _resolution_id: &str) -> Value {
     json!({"success": false, "error": "Merge abort unavailable"})

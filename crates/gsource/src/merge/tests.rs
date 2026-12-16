@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "tests/operations.rs"]
+mod operations;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn git(root: &Path, args: &[&str], expected: i32) -> Result<()> {
@@ -40,7 +43,7 @@ fn repository() -> Result<TempDir> {
     Ok(repo)
 }
 
-fn conflict_checkout() -> Result<TempDir> {
+fn divergent_checkout() -> Result<TempDir> {
     let repo = repository()?;
     let root = repo.path();
     let path = root.join("conflict.txt");
@@ -53,21 +56,41 @@ fn conflict_checkout() -> Result<TempDir> {
     git(root, &["switch", "main"], 0)?;
     fs::write(&path, "ours\n")?;
     git(root, &["commit", "-am", "main"], 0)?;
-    git(root, &["merge", "topic"], 1)?;
+    Ok(repo)
+}
+
+fn conflict_checkout() -> Result<TempDir> {
+    let repo = divergent_checkout()?;
+    git(repo.path(), &["merge", "topic"], 1)?;
     Ok(repo)
 }
 
 struct Fixture {
     pool: Pool,
-    _database: RunDatabase,
+    database: RunDatabase,
     repo: TempDir,
     id: Uuid,
+    project: Uuid,
+    worktree: Uuid,
 }
 
 impl Fixture {
+    async fn ddl(&self, sql: &'static str) -> Result<()> {
+        let url = self.database.url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
+            Ok(())
+        })
+        .await?
+    }
+
     async fn conflicting() -> Result<Self> {
-        tokio::task::spawn_blocking(|| {
-            let repo = conflict_checkout()?;
+        Self::open(conflict_checkout).await
+    }
+
+    async fn open(checkout: fn() -> Result<TempDir>) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let repo = checkout()?;
             let root = repo.path().canonicalize()?;
             let url = database_url_for_tests()?;
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -103,7 +126,7 @@ impl Fixture {
                 application_name: format!("gobby-gdaemon-merge-{}", id.simple()),
                 acquire_timeout: Duration::from_secs(5),
             })?;
-            Ok(Self { pool, _database: database, repo, id })
+            Ok(Self { pool, database, repo, id, project, worktree })
         }).await?
     }
 }
