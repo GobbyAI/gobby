@@ -17,6 +17,7 @@
 
 mod capture;
 mod definition;
+pub mod envelope;
 mod inflight;
 mod rules;
 
