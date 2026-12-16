@@ -1040,6 +1040,42 @@ async fn the_memory_write_policy_accepts_an_exact_visible_global_decision() {
 }
 
 #[tokio::test]
+async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
+    let inbound = admitted(&agent_bearer());
+    let scope = scope_for(&inbound, &failing_pool()).await;
+    let context =
+        CallContext::new(SESSION, Some(PROJECT.into())).with_authority(scope.authority().clone());
+    let call = CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(801))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    };
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: ToolScopeEvaluation::NotEvaluated,
+        classified_call: call.clone(),
+    };
+    assert_eq!(
+        policy.before(&context, &call).await,
+        Ok(PolicyOutcome::Allow)
+    );
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+
+    let result = bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await;
+    assert_eq!(
+        result.map(|bound| bound.is_some()),
+        Err(PolicyError::Refused),
+        "an allowed native Memory write still needs a scope evaluation"
+    );
+}
+
+#[tokio::test]
 async fn visible_global_decisions_do_not_authorize_inapplicable_operations() {
     for (server, tool) in [
         ("gobby-memory", "create_memory"),
