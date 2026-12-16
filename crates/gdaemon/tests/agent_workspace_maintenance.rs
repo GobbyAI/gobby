@@ -55,6 +55,33 @@ async fn workspace_backup_commits_eligible_files_and_isolates_a_failed_project()
     );
     assert_eq!(fs::read_to_string(external)?, "outside the workspace");
 
+    git(
+        &git_dir,
+        &[
+            "--work-tree",
+            anchor
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test workspace"))?,
+            "add",
+            "--force",
+            "--",
+            "seat/session-12/large.txt",
+        ],
+    )?;
+    fs::write(seat.join("notes.txt"), "updated eligible notes")?;
+    assert_eq!(
+        run_workspace_cron(root.path()).await?,
+        "agent workspaces: 1 committed, 1 failed"
+    );
+    assert_eq!(
+        git(&git_dir, &["show", "HEAD:seat/session-12/notes.txt"])?,
+        "updated eligible notes"
+    );
+    assert_eq!(
+        git(&git_dir, &["ls-files"])?,
+        "README.md\nseat/session-12/notes.txt\n"
+    );
+
     fs::write(seat.join("large.txt"), "now eligible")?;
     fs::remove_file(seat.join("notes.txt"))?;
     let summary = run_workspace_cron(root.path()).await?;
