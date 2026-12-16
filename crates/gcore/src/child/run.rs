@@ -32,6 +32,8 @@ pub struct ChildSpec<'a> {
     pub(super) program: OsString,
     pub(super) args: Vec<OsString>,
     pub(super) cwd: PathBuf,
+    #[cfg(unix)]
+    pub(super) cwd_handle: Option<Arc<std::fs::File>>,
     base: ProviderEnvironment,
     policy: EnvPolicy<'a>,
     pub(super) ladder: StopLadder,
@@ -48,6 +50,8 @@ impl<'a> ChildSpec<'a> {
             program: program.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            #[cfg(unix)]
+            cwd_handle: None,
             base: ProviderEnvironment::new(),
             policy: EnvPolicy::Clear {
                 allow: &[],
@@ -186,6 +190,15 @@ pub struct RunSpec<'a> {
     pub stdout: Capture,
     pub stderr: Capture,
     pub leader_exit: LeaderExit,
+}
+
+#[cfg(unix)]
+impl RunSpec<'_> {
+    /// Require an absolute program and start in the held directory after checking its path.
+    pub fn with_working_directory(mut self, directory: Arc<std::fs::File>) -> Self {
+        self.child.cwd_handle = Some(directory);
+        self
+    }
 }
 
 /// A cancellation shared between a run and the code that may stop it.

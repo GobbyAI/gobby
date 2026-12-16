@@ -1,3 +1,5 @@
+#[path = "chat.rs"]
+mod chat;
 #[path = "composition_guards.rs"]
 mod composition_guards;
 #[path = "composition_retirement.rs"]
