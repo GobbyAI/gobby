@@ -43,8 +43,8 @@ use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 
-pub use listing::compact_page;
 pub use closure::CloseCandidateServices;
+pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
@@ -323,8 +323,17 @@ pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) ->
     ops_write::fragments(pool, current_machine)
 }
 
+/// The dormant `reindex_tasks` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn reindex_candidate_fragments(_pool: Arc<Pool>) -> Vec<Fragment> {
+    Vec::new()
+}
+
 /// Dormant close and evidence writes for explicit candidate composition.
-pub fn close_candidate_fragments(pool: Arc<Pool>, services: CloseCandidateServices) -> Vec<Fragment> {
+pub fn close_candidate_fragments(
+    pool: Arc<Pool>,
+    services: CloseCandidateServices,
+) -> Vec<Fragment> {
     let services = Arc::new(services);
     vec![
         Fragment {
