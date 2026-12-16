@@ -3,10 +3,12 @@
 use std::fmt;
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_sessions::variables::StepInstanceMutation;
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+const DELETE_INSTANCES: &str = "DELETE FROM agent_step_instances WHERE session_id = $1";
 const INSTANCE_STATE: &str = "SELECT agent_name, current_step, snapshot_json::text \
     FROM agent_step_instances WHERE session_id = $1";
 const INSERT_INSTANCE: &str = "INSERT INTO agent_step_instances (\
@@ -119,14 +121,14 @@ pub async fn insert_step_instance(
     Ok(())
 }
 
-/// Deletes the session's step instance and reports how many rows went.
-///
-/// The caller holds the session's step instance lock
-/// (`gobby_sessions::variables::StepInstanceMutation`), as for [`insert_step_instance`].
+/// Deletes the session's step instance under the session's step instance lock, and
+/// reports how many rows went. A transaction that already holds the lock takes it again
+/// as a no-op.
 pub async fn delete_step_instances(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<u64, TransactionError> {
-    let _ = (txn, session_id);
-    Ok(0)
+    txn.acquire_lock(&StepInstanceMutation::new(session_id))
+        .await?;
+    txn.execute(DELETE_INSTANCES, &[&session_id]).await
 }

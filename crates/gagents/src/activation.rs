@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::definitions::{
     ActivationChange, ActivationPolicy, ActivationTransition, activation_transition,
 };
+use crate::step_instances::delete_step_instances;
 use crate::workspaces::definition_binding::{
     DefinitionBindingRequest, DefinitionWorkspaceBinding, WorkspaceUnavailable,
 };
@@ -152,11 +153,7 @@ pub async fn commit_activation<B: DefinitionWorkspaceBinding>(
                 }
             };
             if identity_change {
-                tx.execute(
-                    "DELETE FROM agent_step_instances WHERE session_id = $1",
-                    &[&session_id],
-                )
-                .await?;
+                delete_step_instances(tx, session_id).await?;
             }
             if let Some(workspace) = &commit.workspace {
                 let location = session.as_ref().and_then(|row| {
