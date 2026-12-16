@@ -92,8 +92,15 @@ pub enum ArtifactRequest<'a> {
 }
 
 /// Resolve the pinned HTTPS metadata URL without making a request.
-pub fn metadata_url(_request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
-    None
+///
+/// The URL components come from the artifact table. Unknown model names return `None`.
+pub fn metadata_url(request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
+    let artifact = lookup(request)?;
+    reqwest::Url::parse(&format!(
+        "https://huggingface.co/{}/resolve/{}/{}",
+        artifact.repository, artifact.revision, artifact.filename
+    ))
+    .ok()
 }
 
 /// Immutable upstream identity of a Whisper artifact.
