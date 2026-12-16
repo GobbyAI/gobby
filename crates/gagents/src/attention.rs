@@ -270,9 +270,17 @@ impl AttentionStore {
     pub fn with_frame_publisher(
         pool: Pool,
         clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
-        _publisher: Arc<dyn FramePublisher>,
+        publisher: Arc<dyn FramePublisher>,
     ) -> Self {
-        Self::new(pool, clock, |_| Box::pin(async {}))
+        Self::new(pool, clock, move |event| {
+            let publisher = Arc::clone(&publisher);
+            Box::pin(async move {
+                let frame = event.to_string();
+                if publisher.publish_frames(&event, vec![frame]).is_err() {
+                    tracing::warn!("attention frame publication refused");
+                }
+            })
+        })
     }
 
     /// `publish` receives complete agent-event frames in cursor order.
