@@ -61,7 +61,12 @@ pub(super) async fn run_database() -> Result<Option<RunDatabase>> {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         let run = start_run_database(&guard)?;
         let mut client = connect_readwrite_without_grant(run.url())?;
-        SchemaRunner::new(&mut client, "public")?.apply()?;
+        SchemaRunner::new(&mut client, "public")?
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
+            .apply()?;
         client.execute(
             "INSERT INTO users (id, email, name, password_hash) \
              VALUES ($1, 'handoff@example.test', 'Fixture', 'fixture')",

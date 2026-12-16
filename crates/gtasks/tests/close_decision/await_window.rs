@@ -112,7 +112,8 @@ impl<'a> Gated<'a> {
                     .client
                     .query_one(
                         "SELECT count(*) FROM pg_stat_activity
-                         WHERE application_name = $1 AND xact_start IS NOT NULL",
+                         WHERE datname = current_database()
+                           AND application_name = $1 AND xact_start IS NOT NULL",
                         &[&WRITE_APP],
                     )
                     .await

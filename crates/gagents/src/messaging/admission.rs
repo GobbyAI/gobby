@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use gobby_core::capabilities::holds_capability;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::attachments::AttachmentDraft;
-use super::mailbox::{Mailbox, Message, WakeOutcome};
+use super::mailbox::{BackFence, Mailbox, Message, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
 pub const RECIPIENT_REFUSED: &str = "message_recipient_not_allowed";
@@ -212,20 +212,38 @@ impl MessagingService {
         request: SendMessage,
         attachment: &AttachmentDraft<'_>,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, Some(attachment)).await
+        self.send_inner(request, Some(attachment), None).await
     }
 
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
     /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
     /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None).await
+        self.send_inner(request, None, None).await
+    }
+
+    /// Send a post-admission daemon BACK with a commit-time stop and HOLD fence.
+    pub async fn send_daemon_back(
+        &self,
+        request: SendMessage,
+        generation_started_at: DateTime<Utc>,
+        hold_content: &str,
+        is_stopping: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SendResult, DomainError> {
+        let fence = BackFence {
+            sender: system_session_id(self.machine_id),
+            generation_started_at,
+            hold_content,
+            is_stopping,
+        };
+        self.send_inner(request, None, Some(fence)).await
     }
 
     async fn send_inner(
         &self,
         request: SendMessage,
         attachment: Option<&AttachmentDraft<'_>>,
+        back_fence: Option<BackFence<'_>>,
     ) -> Result<SendResult, DomainError> {
         let SendMessage {
             caller,
@@ -364,13 +382,28 @@ impl MessagingService {
                 .await
                 .map_err(BootstrapError::into_domain)?;
         }
-        let wakes = match attachment {
-            Some(draft) => {
+        let wakes = match (back_fence, attachment) {
+            (Some(fence), _) => {
+                let Some(wakes) = self
+                    .mailbox
+                    .persist_and_dispatch_inner(&messages, None, Some(fence))
+                    .await?
+                else {
+                    return Ok(SendResult {
+                        target,
+                        target_id,
+                        selector_metadata: selector,
+                        ..SendResult::default()
+                    });
+                };
+                Ok(wakes)
+            }
+            (None, Some(draft)) => {
                 self.mailbox
                     .persist_and_dispatch_with_attachment(&messages, Some(draft))
                     .await
             }
-            None => self.mailbox.persist_and_dispatch(&messages).await,
+            (None, None) => self.mailbox.persist_and_dispatch(&messages).await,
         }?;
         Ok(SendResult {
             message_ids: messages.iter().map(|message| message.id).collect(),

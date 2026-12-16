@@ -1,11 +1,9 @@
 //! Run Git in an explicit checkout and capture its byte streams.
 
+use crate::child::{Capture, ChildSpec, EnvPolicy, LeaderExit, RunOutcome, RunSpec, run_blocking};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
-
-mod engine;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct GitOutput {
@@ -37,35 +35,53 @@ pub fn run_git(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
-    run_with_observer(root, args, stdin, timeout, |_| {})
-}
-
-fn run_with_observer(
-    root: &Path,
-    args: &[OsString],
-    stdin: Option<&[u8]>,
-    timeout: Duration,
-    on_spawn: impl FnOnce(u32),
-) -> Result<GitOutput, GitChildError> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    for (name, _) in std::env::vars_os() {
-        if is_git_variable(&name, cfg!(windows)) {
-            command.env_remove(name);
+    let cwd = std::env::current_dir().map_err(|_| GitChildError::SpawnFailed)?;
+    let environment = std::env::vars_os()
+        .filter(|(name, _)| !is_git_variable(name, cfg!(windows)))
+        .collect();
+    let child = ChildSpec::new("git", cwd)
+        .args(
+            [OsString::from("-C"), root.as_os_str().to_owned()]
+                .into_iter()
+                .chain(args.iter().cloned()),
+        )
+        .env(
+            environment,
+            EnvPolicy::Inherit {
+                remove: &[],
+                overlay: Default::default(),
+            },
+        );
+    let spec = RunSpec {
+        child,
+        stdin: stdin.map(<[u8]>::to_vec),
+        stdout: Capture::Uncapped,
+        stderr: Capture::Uncapped,
+        leader_exit: LeaderExit::AwaitEof,
+    };
+    let started = Instant::now();
+    let mut budget = timeout;
+    let deadline = loop {
+        if let Some(deadline) = started.checked_add(budget) {
+            break deadline;
         }
+        budget /= 2;
+    };
+    let (status, capture) = match run_blocking(spec, deadline) {
+        RunOutcome::Exited { code, capture, .. } => (GitExit::Code(code), capture),
+        RunOutcome::Signaled { capture, .. } => (GitExit::Signaled, capture),
+        RunOutcome::TimedOut { .. } => return Err(GitChildError::TimedOut),
+        _ => return Err(GitChildError::SpawnFailed),
+    };
+    if capture.io.is_some() {
+        return Err(GitChildError::SpawnFailed);
     }
 
-    engine::run(&mut command, stdin, timeout, on_spawn)
+    Ok(GitOutput {
+        status,
+        stdout: capture.stdout,
+        stderr: capture.stderr,
+    })
 }
 
 fn is_git_variable(name: &OsStr, ignore_ascii_case: bool) -> bool {
@@ -77,16 +93,6 @@ fn is_git_variable(name: &OsStr, ignore_ascii_case: bool) -> bool {
     } else {
         prefix == b"GIT_"
     }
-}
-
-#[cfg(all(test, unix))]
-fn run_git_observed(
-    root: &Path,
-    args: &[OsString],
-    timeout: Duration,
-    on_spawn: impl FnOnce(u32),
-) -> Result<GitOutput, GitChildError> {
-    run_with_observer(root, args, None, timeout, on_spawn)
 }
 
 #[cfg(test)]

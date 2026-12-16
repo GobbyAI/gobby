@@ -32,7 +32,7 @@ use http::{Case, MACHINE, Reply, family};
     reason = "the standalone corpus also exercises direct service entry points"
 )]
 #[path = "../../gcron/tests/support/http.rs"]
-mod http;
+pub(super) mod http;
 
 const USER: Uuid = uuid!("21000000-0000-4000-8000-000000000001");
 const SESSION: Uuid = uuid!("21000000-0000-4000-8000-000000000003");

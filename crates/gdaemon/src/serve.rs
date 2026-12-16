@@ -476,6 +476,7 @@ where
             std::env::home_dir().as_deref(),
         ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
+        extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {

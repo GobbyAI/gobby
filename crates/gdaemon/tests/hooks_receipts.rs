@@ -605,3 +605,88 @@ fn receipts_acknowledge_commits_effects_once() {
     let report = rows.report();
     assert!(report.is_empty(), "{report}");
 }
+
+#[test]
+fn dormant_receipt_ack_preserves_machine_generation_and_commit_outcomes() -> anyhow::Result<()> {
+    use gobby_core::write_fence::WriteFence;
+    use gobby_daemon::hook_receipt_ack::{HubReceiptAck, ReceiptAck, ReceiptAckOutcome};
+
+    let Some(mut hub) = hub() else {
+        return Ok(());
+    };
+    hub.client.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ('receipt-ack-fixture', 1, 'synthetic')",
+        &[],
+    )?;
+    let build_pool = |epoch| -> anyhow::Result<Pool> {
+        Ok(Pool::build(
+            hub._run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-receipt-ack-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new("receipt-ack-fixture", epoch)))
+    };
+    let lost_fence = build_pool(2)?;
+    let current_fence = build_pool(1)?;
+    let runtime = runtime();
+    let lost = HubReceiptAck::new(&lost_fence);
+    let ack = HubReceiptAck::new(&current_fence);
+    let node = uuid(NODE);
+    let receipt = uuid(RECEIPT_ACK);
+    let initial = hub.snapshot();
+
+    assert_eq!(
+        runtime.block_on(lost.acknowledge(node, receipt, 1, CURRENT)),
+        ReceiptAckOutcome::Failed,
+    );
+    assert_eq!(hub.snapshot(), initial);
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(uuid(HUB), receipt, 1, CURRENT)),
+        ReceiptAckOutcome::Refused,
+        "a completed machine mismatch must be a refusal",
+    );
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, uuid(RECEIPT_ABSENT), 1, CURRENT)),
+        ReceiptAckOutcome::Absent,
+    );
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, uuid(RECEIPT), 1, ENVELOPE)),
+        ReceiptAckOutcome::Stale,
+    );
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, receipt, 2, CURRENT)),
+        ReceiptAckOutcome::Unknown,
+    );
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, receipt, 1, ENVELOPE)),
+        ReceiptAckOutcome::Refused,
+    );
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, uuid(RECEIPT_CROSS), 1, ENVELOPE)),
+        ReceiptAckOutcome::Refused,
+    );
+    assert_eq!(hub.snapshot(), initial);
+
+    let committed = ReceiptAckOutcome::Committed {
+        carrying_envelope_ids: vec![ORIGINAL.to_owned(), CURRENT.to_owned()],
+    };
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, receipt, 1, CURRENT)),
+        committed
+    );
+    let mut after = initial;
+    after["receipts"][RECEIPT_ACK]["state"] = json!("acknowledged");
+    after["session"] = json!({"synthetic_set": ["a", "b"], "synthetic_flag": "set"});
+    after["delivered"] = json!(true);
+    assert_eq!(hub.snapshot(), after);
+    assert_eq!(
+        runtime.block_on(ack.acknowledge(node, receipt, 1, CURRENT)),
+        committed
+    );
+    assert_eq!(hub.snapshot(), after);
+    Ok(())
+}

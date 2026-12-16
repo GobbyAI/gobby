@@ -364,7 +364,7 @@ fn take_locked_tab(tabs: &mut BTreeMap<Uuid, Tab>, id: Uuid) -> Result<Tab, Erro
     tabs.remove(&id).ok_or_else(|| missing("Tab", id))
 }
 
-async fn lock_pane_tabs(
+pub(super) async fn lock_pane_tabs(
     tx: &Transaction<'_>,
     panes: &[Uuid],
     extra_tabs: &[Uuid],
@@ -685,25 +685,7 @@ pub(crate) async fn remove_pane(
 ) -> Result<LayoutChange, Error> {
     pool.transaction(None, async |tx| {
         let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[], expected).await?;
-        let row = tx
-            .query_opt(
-                "DELETE FROM workspace_panes AS p WHERE id = $1 RETURNING to_jsonb(p)::text",
-                &[&pane],
-            )
-            .await?;
-        let mut change = LayoutChange {
-            // Native guard: a pane checked under its tab's lock must still exist at deletion.
-            removed_panes: vec![decode(row.ok_or_else(|| missing("Pane", pane))?.get(0))?],
-            ..LayoutChange::default()
-        };
-        drop_from_layout(
-            tx,
-            take_locked_tab(&mut tabs, homes[0])?,
-            &[pane],
-            &mut change,
-        )
-        .await?;
-        Ok(change)
+        remove_locked_pane(tx, pane, take_locked_tab(&mut tabs, homes[0])?).await
     })
     .await
 }
@@ -921,4 +903,24 @@ async fn write_focus(
         "Focus hints name a tab or pane outside the workspace".into(),
     ))?;
     Ok((updated, Some(decode(row.get(0))?)))
+}
+
+/// Remove the pane and update the layout while its current tab is locked.
+pub(super) async fn remove_locked_pane(
+    tx: &Transaction<'_>,
+    pane: Uuid,
+    tab: Tab,
+) -> Result<LayoutChange, Error> {
+    let row = tx
+        .query_opt(
+            "DELETE FROM workspace_panes AS p WHERE id = $1 RETURNING to_jsonb(p)::text",
+            &[&pane],
+        )
+        .await?;
+    let mut change = LayoutChange {
+        removed_panes: vec![decode(row.ok_or_else(|| missing("Pane", pane))?.get(0))?],
+        ..LayoutChange::default()
+    };
+    drop_from_layout(tx, tab, &[pane], &mut change).await?;
+    Ok(change)
 }
