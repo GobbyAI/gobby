@@ -2864,6 +2864,90 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
 }
 
 #[tokio::test]
+async fn skills_retention_replaces_one_worker_slot_only_on_database_owner() {
+    use gobby_core::write_fence::WriteFence;
+
+    const STEP: &str = "skill-retention-purge";
+    const DATABASE_URL: &str = "postgresql://127.0.0.1:1/skills_retention_fixture";
+    let home = tempfile::tempdir().expect("an isolated retention bootstrap directory");
+    let fence = WriteFence::new("skills-retention-fixture", 1);
+    let pool = crate::native_pools::build_serve(DATABASE_URL)
+        .expect("construct a lazy fixture pool")
+        .with_fence(fence.clone());
+    let family = construct::family(home.path(), false, Some(Arc::new(pool)));
+
+    for (mode, bootstrap, native, expected_bindings) in [
+        (
+            "default hub",
+            "datastore_mode: local\nhub: true\n",
+            false,
+            0,
+        ),
+        ("selected node", NODE_BOOTSTRAP, true, 0),
+        (
+            "selected hub",
+            "datastore_mode: local\nhub: true\n",
+            true,
+            1,
+        ),
+        (
+            "selected standalone",
+            "datastore_mode: local\nhub: false\n",
+            true,
+            1,
+        ),
+    ] {
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("{bootstrap}database_url: {DATABASE_URL}\n"),
+        )
+        .expect("write the isolated retention bootstrap");
+        let families: BTreeSet<_> = native.then_some("skills").into_iter().collect();
+        let (registry, _) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            Some(&fence),
+            Some(&family),
+            false,
+            None,
+        );
+        let rows: Vec<_> = registry
+            .groups()
+            .into_iter()
+            .filter(|row| row.group == STEP)
+            .collect();
+        let [row] = rows.as_slice() else {
+            panic!(
+                "expected one Skills retention row in {mode}, got {}",
+                rows.len()
+            );
+        };
+        assert!(row.hub_only);
+        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(row.cadence.next, Duration::from_secs(86_400));
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .filter(|step| *step == STEP)
+                .count(),
+            expected_bindings,
+            "Skills retention owner in {mode}",
+        );
+        match row.segments.as_slice() {
+            [SegmentSpec::Python { steps }] if expected_bindings == 0 => {
+                assert_eq!(steps, &[STEP], "worker slot in {mode}");
+            }
+            [SegmentSpec::Native { step, .. }] if expected_bindings == 1 => {
+                assert_eq!(step, STEP, "native slot in {mode}");
+            }
+            segments => panic!("unexpected Skills retention slots in {mode}: {segments:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
     use gobby_core::bootstrap::RouteBackend;
     use gobby_core::write_fence::WriteFence;
