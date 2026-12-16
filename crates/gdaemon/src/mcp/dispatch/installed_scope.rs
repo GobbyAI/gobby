@@ -5,11 +5,18 @@ use gobby_templates::{
     AgentDefinitionIdentity, EffectiveAgentDefinition, read_effective_agent_definition,
 };
 use gobby_workflows::condition::rule_queries::RuleSelection;
-use gobby_workflows::engine::compiled::{CompiledRuleSource, HubRuleSource, RevisionVector};
+use gobby_workflows::definitions::{
+    DefinitionsUnavailable, RuleTriggerEvent, StoredRule, ToolScope,
+};
+use gobby_workflows::engine::compiled::{
+    CompiledRuleSource, CompiledRules, HubRuleSource, RevisionVector, rule_functions,
+};
+use gobby_workflows::engine::pass::{PassDriver, tool_scope::ScopeDecision};
+use gobby_workflows::templates::Templates;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::PolicyError;
+use super::{CanonicalCall, PolicyError};
 use crate::hook_definition_reads::{NameSource, installed_rule_selection, validate_installed_body};
 
 /// Session and project facts supplied by admission, with its verified spawned relation.
@@ -27,6 +34,23 @@ struct InstalledScopeSnapshot {
     revision: RevisionVector,
     selection: RuleSelection,
     audience: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct AdmittedScopeDecision {
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
+    decision: ScopeDecision,
+}
+
+async fn evaluate_installed_scope(
+    _driver: &PassDriver,
+    _source: &impl CompiledRuleSource,
+    _snapshot: InstalledScopeSnapshot,
+    _session: AdmittedScopeSession,
+    _call: CanonicalCall,
+) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
+    Ok(None)
 }
 
 /// Projects the effective installed row already resolved for the admitted session.
@@ -199,6 +223,78 @@ fn fixture(
         .clone(),
     };
     (session, definition, revision)
+}
+
+struct FixtureRuleSource {
+    project_id: Uuid,
+    revision: RevisionVector,
+    rule_id: Uuid,
+}
+
+impl CompiledRuleSource for FixtureRuleSource {
+    async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
+        Ok(self.revision)
+    }
+
+    async fn load(
+        &self,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<StoredRule>, DefinitionsUnavailable> {
+        assert_eq!(triggers, [RuleTriggerEvent::BeforeTool]);
+        assert_eq!(project_id, Some(self.project_id));
+        Ok(vec![StoredRule {
+            id: self.rule_id,
+            project_id,
+            name: "fixture-rule".into(),
+            priority: 10,
+            definition: Some(json!({
+                "event": "before_tool",
+                "audience": "fixture-audience",
+                "effects": [{
+                    "type": "set_tool_scope",
+                    "scope": "restrict",
+                    "mcp_tools": ["fixture-server:fixture-echo"],
+                    "when": "tool_input.get('intent') == 'fixture'"
+                }]
+            })),
+            tags: Vec::new(),
+            source: "project".into(),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("the admitted definition is available");
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let source = FixtureRuleSource {
+        project_id: session.project_id,
+        revision,
+        rule_id: Uuid::from_u128(5),
+    };
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    assert_eq!(
+        evaluate_installed_scope(&driver, &source, snapshot, session, call.clone()).await,
+        Ok(Some(AdmittedScopeDecision {
+            session,
+            call,
+            decision: ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: source.rule_id,
+                revision,
+            },
+        }))
+    );
 }
 
 #[test]
