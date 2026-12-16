@@ -10,8 +10,8 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::hook_deferred_activation::{
-    AgentInstructions, HubDeferredMaterialization, MaterializedActivation, StartupClaimCommit,
-    TranscriptRederive, UnboundStep,
+    AgentInstructions, HubDeferredMaterialization, MaterializedActivation, STARTUP_STAGED_EFFECTS,
+    StartupClaimCommit, TranscriptRederive, UnboundStep,
 };
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
@@ -23,6 +23,7 @@ use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
 };
 use gobby_workflows::engine::pass::Outcome;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{
     ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource,
 };
@@ -56,16 +57,22 @@ struct Pass {
     origin: EpochScope,
 }
 
-/// A rule driver that answers every pass with `response` and records it.
+/// A rule driver that answers every pass with `response`, stages `staged`, and records it.
 struct Rules {
     response: HookResponse,
+    staged: StagedEffects,
     seen: Mutex<Vec<Pass>>,
 }
 
 impl Rules {
     fn answering(response: HookResponse) -> Arc<Self> {
+        Self::staging(response, StagedEffects::default())
+    }
+
+    fn staging(response: HookResponse, staged: StagedEffects) -> Arc<Self> {
         Arc::new(Self {
             response,
+            staged,
             seen: Mutex::default(),
         })
     }
@@ -91,7 +98,7 @@ impl RuleDriver for Rules {
             Ok(DriverOutcome {
                 response: self.response.clone(),
                 eager_changes: Map::new(),
-                staged_effects: Default::default(),
+                staged_effects: self.staged.clone(),
                 outcome: Outcome::MatchedAllow,
                 audit_records: Vec::new(),
                 observed_claim_task_id: None,
@@ -462,6 +469,11 @@ fn startup_runs_on_the_verified_row_and_stages_its_context() -> Result<()> {
         None,
         "the context mode is consumed"
     );
+    assert_eq!(
+        delivery.metadata.get(STARTUP_STAGED_EFFECTS),
+        None,
+        "a pass that stages nothing carries nothing"
+    );
 
     let variables = world.variables()?;
     assert_eq!(variables[DEFERRED], json!(false));
@@ -615,5 +627,32 @@ fn a_session_row_the_hub_does_not_hold_is_refused() -> Result<()> {
     );
     assert_eq!(world.rules.seen(), Vec::new());
     assert_eq!(world.calls.all(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn the_start_pass_staged_effects_ride_the_delivery() -> Result<()> {
+    let staged = StagedEffects {
+        session_variables: Some(json!({"started": true})),
+        pending_message_ids: Some(json!(["m1"])),
+        ..StagedEffects::default()
+    };
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::staging(rule_context(), staged.clone()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    );
+    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    assert_eq!(activated, Ok(None));
+    assert_eq!(
+        work.metadata.get(STARTUP_STAGED_EFFECTS),
+        Some(&serde_json::to_value(&staged)?)
+    );
     Ok(())
 }
