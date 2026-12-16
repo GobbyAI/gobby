@@ -106,12 +106,8 @@ async fn submit_audio(
 
 #[tokio::test]
 async fn scoped_status_reports_full_audio_capabilities() {
-    let mut fixture = voice_http_fixture(
-        Some(bound_status()),
-        voice_config(4, ([127, 0, 0, 1], 9).into()),
-        |state| state,
-    )
-    .await;
+    let config = voice_config(4, ([127, 0, 0, 1], 9).into());
+    let mut fixture = voice_http_fixture(None, config, |state| state).await;
     let grant = status_grant(AiCapability::Daemon {});
     let reply = fixture
         .send(

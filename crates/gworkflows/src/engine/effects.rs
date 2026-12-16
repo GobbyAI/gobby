@@ -1,8 +1,10 @@
-//! Non-block effect application (`effects.py`). `mcp_call` and `proxy_hook` are deferred to
-//! the caller; `run_command` runs through the caller's command runner port.
+//! Non-block effect application (`effects.py`). An eligible `mcp_call` runs through the host's
+//! inline port when one is lent; other calls and `proxy_hook` are deferred to the caller, and
+//! `run_command` runs through the caller's command runner port.
 
 mod command;
 mod external;
+mod inline;
 
 use serde_json::{Map, Value as Json};
 
@@ -147,7 +149,13 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                 Ok(true)
             }
             EffectType::Observe => self.observe(rule, effect).await,
-            EffectType::McpCall => self.defer_mcp_call(effect).await,
+            EffectType::McpCall => {
+                let arguments = self.mcp_arguments(effect).await?;
+                if let Some(arguments) = self.inline_mcp_call(rule, effect, arguments).await {
+                    self.defer_mcp_call(effect, arguments);
+                }
+                Ok(true)
+            }
             EffectType::RunCommand => self.run_command(rule, effect).await,
             // Blocks become gates in the pass.
             EffectType::Block => Ok(false),

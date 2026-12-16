@@ -227,9 +227,16 @@ fn detect_bash_commit(
         GitOperation::Commit => committed,
         GitOperation::MergeAbort | GitOperation::Add(_) => false,
     };
-    if may_have_authored_merge
-        && let Some(head) = read_merge_head(&Path::new(cwd).join(call.target.unwrap_or(".")))
-    {
+    if !may_have_authored_merge {
+        return;
+    }
+    // `Path(cwd) / (target or ".")` (observer_commits.py:125, :142): pathlib drops the `.`, so a
+    // command without `-C` reads the event's cwd as spelled.
+    let repo = match call.target {
+        Some(target) => Path::new(cwd).join(target),
+        None => Path::new(cwd).to_path_buf(),
+    };
+    if let Some(head) = read_merge_head(&repo) {
         record_authored_merge(scratch, &head);
     }
 }

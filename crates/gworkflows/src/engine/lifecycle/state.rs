@@ -143,7 +143,8 @@ impl State {
         }
     }
 
-    fn scope(&self) -> Option<&Map<String, Value>> {
+    /// The block scope (`evaluation.block_state`): the agent context's slot, or the variables.
+    pub(super) fn scope(&self) -> Option<&Map<String, Value>> {
         if self.context.is_empty() {
             return Some(&self.vars);
         }
