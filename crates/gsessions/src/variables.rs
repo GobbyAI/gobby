@@ -127,6 +127,16 @@ pub(crate) async fn layered(
     session_id: Uuid,
 ) -> Result<Map<String, Value>, SessionVariableError> {
     let mut variables = load_defaults(txn, session_id).await?;
+    variables.extend(stored_variables(txn, session_id).await?);
+    Ok(variables)
+}
+
+/// The session's stored variables, empty when none are stored or the stored value is
+/// not an object.
+pub async fn stored_variables(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Map<String, Value>, SessionVariableError> {
     let row = txn
         .query_opt(
             "SELECT variables::text FROM session_variables
@@ -134,11 +144,10 @@ pub(crate) async fn layered(
             &[&session_id],
         )
         .await?;
-    if let Some(row) = row {
-        let stored: Map<String, Value> = serde_json::from_str(&row.get::<_, String>(0))?;
-        variables.extend(stored);
+    match row {
+        Some(row) => Ok(serde_json::from_str(&row.get::<_, String>(0))?),
+        None => Ok(Map::new()),
     }
-    Ok(variables)
 }
 
 /// Complete session variable map with defaults and stored overrides.

@@ -2,15 +2,17 @@
 
 use std::sync::Arc;
 
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::git_views::CheckoutRead;
+use gobby_core::session_variables::{SessionVariableError, load_defaults};
+use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, CommitWindow, detail_commit_count};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::owner::CommitCountRead;
 use gobby_sessions::ports::{
     MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead, VariableDefaultsRead,
 };
+use gobby_sessions::variables::stored_variables;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -86,9 +88,29 @@ pub struct PoolVariableDefaultsRead(pub Arc<Pool>);
 impl VariableDefaultsRead for PoolVariableDefaultsRead {
     fn defaults<'a>(
         &'a self,
-        _session: &'a SessionRow,
+        session: &'a SessionRow,
     ) -> BoxFut<'a, Result<Map<String, Value>, DomainError>> {
-        Box::pin(async { Ok(Map::new()) })
+        Box::pin(async move {
+            self.0
+                .transaction(None, async |tx| load_defaults(tx, session.id).await)
+                .await
+                .map_err(variables_error)
+        })
+    }
+}
+
+/// A variable read that could not answer. Python reads no variables on any error, and
+/// the detail read fails only on `Internal`, so neither class here is `Internal`.
+fn variables_error(error: SessionVariableError) -> DomainError {
+    match error {
+        SessionVariableError::Decode(_) => DomainError::new(
+            DomainErrorClass::Validation,
+            "a stored session variable payload is not JSON",
+        ),
+        _ => DomainError::new(
+            DomainErrorClass::Unavailable,
+            "session variables are unavailable",
+        ),
     }
 }
 
@@ -98,9 +120,14 @@ pub struct PoolSessionVariablesRead(pub Arc<Pool>);
 impl SessionVariablesRead for PoolSessionVariablesRead {
     fn stored_variables(
         &self,
-        _session_id: Uuid,
+        session_id: Uuid,
     ) -> BoxFut<'_, Result<Map<String, Value>, DomainError>> {
-        Box::pin(async { Ok(Map::new()) })
+        Box::pin(async move {
+            self.0
+                .transaction(None, async |tx| stored_variables(tx, session_id).await)
+                .await
+                .map_err(variables_error)
+        })
     }
 }
 
@@ -114,9 +141,21 @@ pub struct CheckoutCommitCountRead {
 impl CommitCountRead for CheckoutCommitCountRead {
     fn commit_count<'a>(
         &'a self,
-        _session: &'a SessionRow,
-        _scope: ProjectScope,
+        session: &'a SessionRow,
+        scope: ProjectScope,
     ) -> BoxFut<'a, Result<i64, DomainError>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(async move {
+            let checkout = CheckoutSession {
+                id: session.id,
+                project_id: session.project_id,
+                machine_id: session.machine_id,
+            };
+            let window = CommitWindow::new(session.created_at, session.updated_at);
+            let owner = &*self.checkouts;
+            Ok(
+                detail_commit_count(Some(checkout), self.serving_machine, scope, &window, owner)
+                    .await,
+            )
+        })
     }
 }
