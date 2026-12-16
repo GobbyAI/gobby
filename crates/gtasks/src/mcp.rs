@@ -273,6 +273,12 @@ pub fn observed_files_candidate_fragments(
     vec![observed_files::fragment(pool, git, current_machine)]
 }
 
+/// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation. It contributes no tool yet.
+pub fn annotation_candidate_fragments(_pool: Arc<Pool>, _current_machine: Uuid) -> Vec<Fragment> {
+    Vec::new()
+}
+
 /// Dormant task evidence reads for explicit composition.
 pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
     Fragment {
