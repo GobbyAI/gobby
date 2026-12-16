@@ -1,0 +1,18 @@
+{
+  "source": "memories",
+  "target": "memories__fixture_build",
+  "project": "4d01472c-6d5b-49ef-8cf1-48ece6c0db75",
+  "fenced_project": "4d01472c-6d5b-49ef-8cf1-48ece6c0db76",
+  "initial": "4d01472c-6d5b-49ef-8cf1-48ece6c0db77",
+  "new": "4d01472c-6d5b-49ef-8cf1-48ece6c0db78",
+  "target_dim": 3,
+  "vector": [1.0, 0.0, 0.0],
+  "replay_vector": [0.0, 1.0, 0.0],
+  "old_vector": [0.0, 1.0],
+  "payload": {
+    "project_id": "4d01472c-6d5b-49ef-8cf1-48ece6c0db75",
+    "memory_type": "fact",
+    "source_type": "manual",
+    "tags": ["switch"]
+  }
+}
