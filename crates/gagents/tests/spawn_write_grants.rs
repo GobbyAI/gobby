@@ -1,4 +1,4 @@
-use std::future::ready;
+use std::{cell::Cell, future::ready};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -146,14 +146,19 @@ async fn remote_grant_requires_root_assertion_and_defers_canonicalization() {
 #[tokio::test]
 async fn local_grant_requires_matching_session_and_managed_run_provenance() {
     let paths = ["/safe/work".into()];
-    let unbound = resolve_write_grant(request(&paths), None, identity).await;
+    let validator_calls = Cell::new(0);
+    let record_validation = |roots| {
+        validator_calls.set(validator_calls.get() + 1);
+        identity(roots)
+    };
+    let unbound = resolve_write_grant(request(&paths), None, record_validation).await;
     assert!(unbound.is_err());
     let other_machine = WriteGrantSession {
         machine_id: REMOTE,
         ..root_session()
     };
     assert!(
-        resolve_write_grant(request(&paths), Some(&other_machine), identity)
+        resolve_write_grant(request(&paths), Some(&other_machine), record_validation)
             .await
             .is_err()
     );
@@ -162,7 +167,7 @@ async fn local_grant_requires_matching_session_and_managed_run_provenance() {
         ..root_session()
     };
     assert!(
-        resolve_write_grant(request(&paths), Some(&missing_run), identity)
+        resolve_write_grant(request(&paths), Some(&missing_run), record_validation)
             .await
             .is_err()
     );
@@ -176,14 +181,47 @@ async fn local_grant_requires_matching_session_and_managed_run_provenance() {
         ..missing_run
     };
     assert!(
-        resolve_write_grant(request(&paths), Some(&mismatched_run), identity)
+        resolve_write_grant(request(&paths), Some(&mismatched_run), record_validation)
             .await
             .is_err()
     );
+    let remote_run = WriteGrantSession {
+        run: Some(WriteGrantRun {
+            id: RUN,
+            machine_id: REMOTE,
+            child_session_id: Some(SESSION),
+            resume_metadata: None,
+        }),
+        ..missing_run
+    };
+    assert!(
+        resolve_write_grant(request(&paths), Some(&remote_run), record_validation)
+            .await
+            .is_err()
+    );
+    let no_inherited_grant = WriteGrantSession {
+        run: Some(WriteGrantRun {
+            id: RUN,
+            machine_id: LOCAL,
+            child_session_id: Some(SESSION),
+            resume_metadata: None,
+        }),
+        ..remote_run
+    };
+    assert!(
+        resolve_write_grant(
+            request(&paths),
+            Some(&no_inherited_grant),
+            record_validation
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(
-        resolve_write_grant(request(&[]), None, identity).await,
+        resolve_write_grant(request(&[]), None, record_validation).await,
         Ok(None)
     );
+    assert_eq!(validator_calls.get(), 0);
 }
 
 #[tokio::test]
