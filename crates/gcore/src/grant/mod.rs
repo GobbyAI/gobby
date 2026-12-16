@@ -19,9 +19,9 @@ pub use bearer::presentation_bearer;
 pub use bundle::{
     AiCapability, BrokerOperation, EXPECTED_API_CONTRACT, FalkorCapability, GRANT_VERSION,
     GrantBundle, GrantCapabilities, GrantDeployment, GrantPrincipal, GrantSchemaIdentity,
-    PostgresCapability, PrincipalKind, QdrantCapability, canonical_payload_bytes,
-    expected_schema_identity, parse_grant_json, payload_checksum, validate_for_construction,
-    verify_payload_checksum,
+    PostgresCapability, PrincipalKind, QdrantCapability, TOOL_CHAT_GCODE_COMMANDS,
+    canonical_payload_bytes, expected_schema_identity, parse_grant_json, payload_checksum,
+    validate_for_construction, verify_payload_checksum,
 };
 #[cfg(feature = "ai")]
 pub(crate) use cache::lock_with_deadline;

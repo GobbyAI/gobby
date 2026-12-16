@@ -2849,6 +2849,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "rustix",
  "schemars",
  "scrypt",
  "serde",

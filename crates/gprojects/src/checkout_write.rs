@@ -25,6 +25,8 @@ use gobby_core::admission::{
     Admission, Caller, Refusal, json_decode_error, json_media_type, json_text, of,
 };
 #[cfg(unix)]
+use gobby_core::checkout_paths::{PathError, Target};
+#[cfg(unix)]
 use gobby_core::route_family::ProxiedCheck;
 use gobby_core::route_family::{PathMatch, RouteClaim};
 #[cfg(unix)]
@@ -39,8 +41,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::checkout_files::checkout_root;
-#[cfg(unix)]
-use crate::checkout_paths::{PathError, Target};
 use crate::services::ProjectServices;
 #[cfg(unix)]
 use crate::user_document::{Refused, blocking};
