@@ -29,7 +29,7 @@ const OWNER: Uuid = Uuid::from_u128(4);
 const FRESH: Uuid = Uuid::from_u128(10);
 /// This machine, row updated two hours before `now`.
 const QUIET: Uuid = Uuid::from_u128(11);
-/// Another machine, row updated one minute before `now`.
+/// Another machine, row updated one minute before `now`; its pulse is never read here.
 const REMOTE_SESSION: Uuid = Uuid::from_u128(12);
 
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -180,9 +180,9 @@ async fn a_pulse_past_the_timeout_leaves_a_stale_row_not_recent() -> TestResult 
 #[tokio::test]
 async fn another_machines_session_row_is_never_read() -> TestResult {
     let fixture = Fixture::open().await?;
-    let activity = fixture
-        .read(&ActivityPulse::default(), REMOTE_SESSION)
-        .await?;
+    let pulse = ActivityPulse::default();
+    pulse.record(&REMOTE_SESSION.to_string(), minutes_before_now(1));
+    let activity = fixture.read(&pulse, REMOTE_SESSION).await?;
     assert_eq!(activity, SessionActivity::default());
     Ok(())
 }
