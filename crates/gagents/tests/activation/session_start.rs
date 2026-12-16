@@ -45,9 +45,12 @@ async fn configure_default(pool: &Pool, name: &str) -> Result<()> {
 
 async fn seed_definition(pool: &Pool, name: &str) -> Result<Uuid> {
     let id = Uuid::new_v4();
-    let body = json!({"provider": "inherit", "surfaces": ["persona"], "prompts": {
-        "persona": "Fixture SessionStart persona."
-    }});
+    let body = json!({
+        "provider": "inherit",
+        "surfaces": ["persona"],
+        "prompts": {"persona": "Fixture SessionStart persona."},
+        "workflows": {"rule_selectors": {"include": ["tag:fixture-session-start"]}},
+    });
     pool.get()
         .await?
         .execute(
