@@ -339,51 +339,66 @@ async fn admitted_spawned_session_resolves_the_project_definition() -> anyhow::R
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
-    let client = pool.get().await?;
-    client
-        .batch_execute(&format!(
+    pool.transaction(None, async |tx| -> anyhow::Result<()> {
+        tx.execute(
             "INSERT INTO users (id, email, name, password_hash)
-                 VALUES ('{USER}', 'installed-scope@example.test', 'Fixture', 'fixture');
-             INSERT INTO machines (id, hostname, owner_user_id)
-                 VALUES ('{MACHINE}', 'installed-scope-fixture', '{USER}');
-             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project');
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-                 VALUES ('{PARENT}', 'fixture-parent', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active'),
-                        ('{CHILD}', 'fixture-child', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
-             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+             VALUES ($1, 'installed-scope@example.test', 'Fixture', 'fixture')",
+            &[&USER],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ($1, 'installed-scope-fixture', $2)",
+            &[&MACHINE, &USER],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'fixture-project')",
+            &[&PROJECT],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ($1, 'fixture-parent', $3, 'codex', $4, 1, 'active'),
+                    ($2, 'fixture-child', $3, 'codex', $4, 2, 'active')",
+            &[&PARENT, &CHILD, &MACHINE, &PROJECT],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
                                      provider, prompt, status, started_at, agent_name)
-                 VALUES ('{RUN}', '{MACHINE}', '{PARENT}', '{CHILD}', 'codex', 'Fixture prompt',
-                         'running', now(), '{DEFINITION_NAME}');
-             UPDATE sessions SET agent_run_id = '{RUN}', parent_session_id = '{PARENT}'
-                 WHERE id = '{CHILD}';"
-        ))
+             VALUES ($1, $2, $3, $4, 'codex', 'Fixture prompt', 'running', now(), $5)",
+            &[&RUN, &MACHINE, &PARENT, &CHILD, &DEFINITION_NAME],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE sessions SET agent_run_id = $1, parent_session_id = $2 WHERE id = $3",
+            &[&RUN, &PARENT, &CHILD],
+        )
         .await?;
 
-    for (id, project, audience) in [
-        (GLOBAL_DEFINITION, None, "fixture-global-audience"),
-        (
-            PROJECT_DEFINITION,
-            Some(PROJECT),
-            "fixture-project-audience",
-        ),
-    ] {
-        let body = json!({
-            "name": DEFINITION_NAME,
-            "prompts": {"agent": "Fixture prompt"},
-            "workflows": {
-                "rule_selectors": {},
-                "variables": {"_audience": audience}
-            }
-        });
-        client
-            .execute(
+        for (id, project, audience) in [
+            (GLOBAL_DEFINITION, None, "fixture-global-audience"),
+            (PROJECT_DEFINITION, Some(PROJECT), "fixture-project-audience"),
+        ] {
+            let body = json!({
+                "name": DEFINITION_NAME,
+                "prompts": {"agent": "Fixture prompt"},
+                "workflows": {
+                    "rule_selectors": {},
+                    "variables": {"_audience": audience}
+                }
+            });
+            tx.execute(
                 "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
                  VALUES ($1, $2, $3, $4, true, 'installed')",
                 &[&id, &project, &DEFINITION_NAME, &body],
             )
             .await?;
-    }
-    drop(client);
+        }
+        Ok(())
+    })
+    .await?;
 
     let session = AdmittedScopeSession {
         session_id: CHILD,

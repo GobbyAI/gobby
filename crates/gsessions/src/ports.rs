@@ -27,6 +27,13 @@ pub trait NativeTerminalRepair: Send + Sync {
 
 pub struct NativeTerminalRepairPort(pub std::sync::Arc<dyn NativeTerminalRepair>);
 
+/// Verify and repair a saved native seat without a caller-selected terminal.
+/// The terminal owner must recheck the stored session and prove a unique native
+/// foreground before making any binding change.
+pub trait AutomaticTerminalRepair: Send + Sync {
+    fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>>;
+}
+
 /// One summary generation request: the rendered prompt, Python's fixed system prompt, the
 /// caller label and the `session_summary` feature configuration, passed through unread.
 #[derive(Clone, Debug, PartialEq)]

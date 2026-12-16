@@ -4,6 +4,24 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use uuid::Uuid;
 
+/// Archive a project whose row the caller has locked, releasing its checkouts.
+pub(super) async fn archive_project(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<(), TransactionError> {
+    tx.execute(
+        "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        &[&id],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM project_checkouts WHERE project_id = $1",
+        &[&id],
+    )
+    .await?;
+    Ok(())
+}
+
 pub(super) enum CheckoutWrite {
     Inserted,
     Existing,

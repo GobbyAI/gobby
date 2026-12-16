@@ -196,6 +196,64 @@ fn an_admitted_stop_that_reaches_the_fence_too_late_is_not_dispatched() {
     assert_eq!(run["pending_terminal_action"], json!("complete"));
 }
 
+/// How long the fence holder below keeps the fence: past the ceiling, so a wait the stop
+/// left behind is still waiting when the test looks for it.
+const FENCE_HELD: Duration = Duration::from_secs(6);
+
+/// The advisory-lock requests in `url`'s database that are still waiting.
+fn advisory_waits(url: &str) -> i64 {
+    let mut client = connect_readwrite_without_grant(url).expect("observer connection");
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .expect("advisory waits")
+        .get(0)
+}
+
+#[test]
+fn an_admitted_stop_that_cannot_get_the_fence_leaves_no_wait_behind() {
+    let (fixture, candidate) = seeded_with("complete", TerminalAction::Complete);
+    let url = fixture.database.url().to_owned();
+    let lock = format!(
+        "SELECT pg_advisory_xact_lock({})",
+        WriteFence::new(DEPLOYMENT, 1).key()
+    );
+    let holder = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&holder);
+    let terminal = FakeTerminal::live().hooked("present", move || {
+        let mut slot = slot.lock().expect("holder slot");
+        if slot.is_none() {
+            *slot = Some(hold(url.clone(), lock.clone(), FENCE_HELD));
+        }
+    });
+    let started = Instant::now();
+    let outcome = retried(&fixture, &terminal, &candidate);
+    let elapsed = started.elapsed();
+    let left_waiting = advisory_waits(fixture.database.url());
+    holder
+        .lock()
+        .expect("holder slot")
+        .take()
+        .expect("the holder started at the presence check")
+        .join()
+        .expect("holder");
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Err(StopFailure::NotDispatched)),
+        "{outcome:?}"
+    );
+    assert!(
+        elapsed <= STOP_CEILING + Duration::from_millis(500),
+        "{elapsed:?}"
+    );
+    assert!(!terminal.effects().contains(&"stop"));
+    assert_eq!(left_waiting, 0, "the stop's fence wait outlived the call");
+}
+
 fn retried(
     fixture: &Fixture,
     terminal: &FakeTerminal,
