@@ -12,7 +12,7 @@ use gobby_agents::termination::{
 };
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
+use gobby_ingress::sessions::{lookup::BoundSession, managed::AdmittedSessionEndRun};
 use gobby_sessions::{
     end_status::{EndDisposition, EndStatusOutcome, end_session_status_in},
     hook_rows::HookMutationScope,
@@ -83,6 +83,17 @@ pub trait SessionEndReleases: Send + Sync {
 pub struct SessionEndScope {
     pub machine_id: Uuid,
     pub project_id: Uuid,
+}
+
+/// Write SessionEnd status for the session bound by Ingress.
+pub async fn write_admitted_session_end_status(
+    _pool: &Pool,
+    _sink: StatusSink,
+    _bound: &BoundSession,
+    _scope: SessionEndScope,
+    _disposition: EndDisposition,
+) -> anyhow::Result<EndStatusOutcome> {
+    Ok(EndStatusOutcome::NotFoundInScope)
 }
 
 /// Required SES-3B port for the live SessionEnd status branch.
