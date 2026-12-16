@@ -1,5 +1,7 @@
 //! Dormant Memory background fixture entry points.
 
+use std::time::Duration;
+
 use gobby_core::{
     family::{FamilyContext, LeaseState},
     recovery_step::RecoveryProgress,
@@ -23,4 +25,13 @@ pub async fn run_graph_queue_fixture(
         return Ok(0);
     }
     queue.run_once().await
+}
+
+/// Runs one reconcile fixture pass and returns its next delay if admitted.
+#[doc(hidden)]
+pub async fn run_reconcile_fixture(
+    _context: &FamilyContext,
+    _interval: Option<Duration>,
+) -> Option<Duration> {
+    None
 }
