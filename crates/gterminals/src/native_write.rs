@@ -73,20 +73,28 @@ impl NativeWrite {
     ) -> Result<Delivery, WriteFailure> {
         let mut slot = self.connection.lock().await;
         discard_stale(&mut slot, terminal.host_epoch.as_deref().into_iter());
-        let connection = self
-            .open(&mut slot)
-            .await
-            .map_err(|error| refused(stage, "host_unavailable", error))?;
-        if terminal.host_epoch.as_deref() != Some(connection.epoch.as_str()) {
-            return Err(refused(stage, "host_epoch_changed", "host epoch changed"));
-        }
-        let reply = connection.client.write(&request).await;
-        match reply {
-            Ok(_) => Ok(Delivery::Delivered),
-            Err(error) => match settle(&mut slot, stage, error) {
-                Ok(failure) => Err(failure),
-                Err(detail) => Ok(Delivery::Uncertain { detail }),
-            },
+        let mut retried = false;
+        loop {
+            let connection = self
+                .open(&mut slot)
+                .await
+                .map_err(|error| refused(stage, "host_unavailable", error))?;
+            if terminal.host_epoch.as_deref() != Some(connection.epoch.as_str()) {
+                return Err(refused(stage, "host_epoch_changed", "host epoch changed"));
+            }
+            match connection.client.write(&request).await {
+                Ok(_) => return Ok(Delivery::Delivered),
+                Err(ControlError::NotSent(_)) if !retried => {
+                    *slot = None;
+                    retried = true;
+                }
+                Err(error) => {
+                    return match settle(&mut slot, stage, error) {
+                        Ok(failure) => Err(failure),
+                        Err(detail) => Ok(Delivery::Uncertain { detail }),
+                    };
+                }
+            }
         }
     }
 }
