@@ -1,5 +1,7 @@
-use gobby_agents::turn::provider_failure::{
-    ProviderFailure, block_provider_failure, record_provider_failure,
+use gobby_agents::turn::{
+    TurnDisposition,
+    end_turn::end_turn,
+    provider_failure::{ProviderFailure, block_provider_failure, record_provider_failure},
 };
 use uuid::Uuid;
 
@@ -123,6 +125,30 @@ async fn explicit_provider_failure_block_refuses_absent_or_mismatched_failure() 
     );
     assert!(!block_provider_failure(&pool, session, next.generation, 1).await?);
     assert_eq!(attention_row(&fixture, session).await?, open_again);
+
+    let ended = end_turn(
+        &pool,
+        session,
+        TurnDisposition::EndedNonUser,
+        evidence("second", 21),
+        None,
+        status_sink(),
+    )
+    .await?;
+    assert!(ended.applied);
+    let ended_row = attention_row(&fixture, session).await?;
+    let lifecycle = &ended_row["payload"]["turn_lifecycle"];
+    assert_eq!(lifecycle["turn_state"], "terminal");
+    assert_eq!(lifecycle["generation"], next.generation);
+    assert_eq!(
+        lifecycle["provider_error"]["generation"],
+        failure.generation
+    );
+    assert!(
+        !block_provider_failure(&pool, session, next.generation, 1).await?,
+        "a newer terminal turn cannot block on a failure carried from an older generation"
+    );
+    assert_eq!(attention_row(&fixture, session).await?, ended_row);
     Ok(())
 }
 
