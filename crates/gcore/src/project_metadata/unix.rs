@@ -238,10 +238,10 @@ impl RecoveryJournal {
         if current != predecessor && current != Some(candidate) {
             return Err(MetadataRefusal::RecoveryInvalid);
         }
-        if let Some((marker, _)) = &marker {
-            if marker.metadata().map_err(recovery_io)?.nlink() != 1 {
-                sweep(dir.as_fd(), marker, || dir.sync_all())?;
-            }
+        if let Some((marker, _)) = &marker
+            && marker.metadata().map_err(recovery_io)?.nlink() != 1
+        {
+            sweep(dir.as_fd(), marker, || dir.sync_all())?;
         }
         let desired = if committed {
             Some(candidate)

@@ -1472,7 +1472,7 @@ impl PreparationOwner for GrokReplayPreparation<'_> {
     ) -> BoxFut<'a, Result<SelectedSession, DispatchError>> {
         match how {
             // The isolated fixture has no cached mapping, child, or prior session to recover.
-            Selection::ProjectCache
+            Selection::ProjectCache(_)
             | Selection::Mapping
             | Selection::NativeGrokChild
             | Selection::Recover

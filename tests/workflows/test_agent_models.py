@@ -133,6 +133,16 @@ def test_removed_isolation_key_rejected(checkout_mode: str, include_current_key:
         AgentDefinitionBody.model_validate(data)
 
 
+def test_removed_resumable_team_agents_key_is_dropped() -> None:
+    from gobby.workflows.agent_models import AgentDefinitionBody
+
+    data = _load(_STEPLESS_YAML)
+    data["resumable_team_agents"] = ["synthetic-seat"]
+    body = AgentDefinitionBody.model_validate(data)
+    assert "resumable_team_agents" not in body.model_dump()
+    assert "resumable_team_agents" not in AgentDefinitionBody.model_fields
+
+
 @pytest.mark.parametrize("checkout_mode", ["none", "worktree", "clone", "inherit"])
 def test_checkout_mode_preserved(checkout_mode: str) -> None:
     from gobby.workflows.agent_models import AgentDefinitionBody

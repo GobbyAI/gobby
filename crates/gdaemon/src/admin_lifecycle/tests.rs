@@ -50,29 +50,30 @@ pub(crate) fn admission(stage: AdmissionState) -> AdmissionHandle {
     handle
 }
 
-async fn assert_typed_503(state: FrontDoorState, path: &str) {
-    assert_request_typed_503(state, request(path).body(Body::empty()).unwrap()).await;
+/// The Rust claim's refusal of `path`: its status, Retry-After value and JSON body.
+async fn refusal(state: &FrontDoorState, path: &str) -> (StatusCode, String, Value) {
+    let response = AdminLifecycleFamily
+        .serve_claim(state, peer(), request(path).body(Body::empty()).unwrap())
+        .await
+        .expect_err("the Rust claim refuses");
+    let status = response.status();
+    let retry_after = response.headers()[RETRY_AFTER].to_str().unwrap().to_owned();
+    let body =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    (status, retry_after, body)
 }
 
-async fn assert_request_typed_503(state: FrontDoorState, request: axum::http::Request<Body>) {
-    let mut expected = json!({
+/// The typed 503 a Rust-mode claim answers while the worker is not serving: the backend is
+/// down at its target, with the admission report when admission is wired.
+fn typed_503(state: &FrontDoorState) -> (StatusCode, String, Value) {
+    let mut body = json!({
         "status": "unavailable",
         "backend": {"state": "down", "target": state.target.to_string()}
     });
     if let Some(admission) = &state.admission {
-        expected["backend"]["admission"] = admission.snapshot().report();
+        body["backend"]["admission"] = admission.snapshot().report();
     }
-    let target = request.uri().clone();
-    let response = AdminLifecycleFamily
-        .serve_claim(&state, peer(), request)
-        .await;
-    assert!(response.is_err(), "the Rust claim must refuse {target}");
-    let response = response.unwrap_err();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[RETRY_AFTER], "1");
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(body, expected);
+    (StatusCode::SERVICE_UNAVAILABLE, "1".to_owned(), body)
 }
 
 async fn stub_target() -> std::net::SocketAddr {
@@ -101,7 +102,8 @@ async fn worker_not_serving_answers_typed_503() {
             );
             let mut state = state(target, context);
             state.admission = Some(admission(stage));
-            assert_typed_503(state, path).await;
+            let expected = typed_503(&state);
+            assert_eq!(refusal(&state, path).await, expected, "{path}");
             assert!(script.managed_requests.lock().unwrap().is_empty());
         }
     }
@@ -180,9 +182,8 @@ async fn serve_signed_body(
     (answer.expect_err("the claim answers"), elapsed, script)
 }
 
-async fn assert_signed_rejected_at_the_deadline(body: Body) {
-    let (response, elapsed, script) = serve_signed_body(body, ManagedVerdict::Admitted).await;
-    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+/// Asserts the generic signed rejection: 401, the rejection body and no managed port call.
+async fn assert_signed_rejection(response: Response<Body>, script: &Script) {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
@@ -199,18 +200,25 @@ async fn assert_signed_rejected_at_the_deadline(body: Body) {
 async fn a_stalled_signed_body_is_refused_at_the_pre_proof_deadline() {
     let frames = stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"signed")) })
         .chain(stream::pending());
-    assert_signed_rejected_at_the_deadline(Body::from_stream(frames)).await;
+    let (response, elapsed, script) =
+        serve_signed_body(Body::from_stream(frames), ManagedVerdict::Admitted).await;
+    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+    assert_signed_rejection(response, &script).await;
 }
 
 /// Zero-length frames keep no read open past the deadline: it is one total bound, not a
 /// per-frame one.
 #[tokio::test(start_paused = true)]
 async fn a_signed_body_of_empty_frames_is_refused_at_the_pre_proof_deadline() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let frames = stream::unfold((), |()| async {
         tokio::time::sleep(Duration::from_millis(700)).await;
         Some((Ok::<_, Infallible>(Bytes::new()), ()))
     });
-    assert_signed_rejected_at_the_deadline(Body::from_stream(frames)).await;
+    let (response, elapsed, script) =
+        serve_signed_body(Body::from_stream(frames), ManagedVerdict::Admitted).await;
+    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+    assert_signed_rejection(response, &script).await;
 }
 
 /// A prompt signed body is still read whole and reaches the managed port.
@@ -233,8 +241,19 @@ async fn admission_absent_in_rust_mode_answers_typed_503() {
     let target = stub_target().await;
     let (stop, _requests) = StopControl::new();
     let script = Arc::new(Script::default());
-    let context = context(Path::new(""), RunnerMode::Rust, Some(ports(script, stop)));
-    assert_typed_503(state(target, context), RESTART_PATH).await;
+    let context = context(
+        Path::new(""),
+        RunnerMode::Rust,
+        Some(ports(script.clone(), stop)),
+    );
+    let (status, retry_after, body) = refusal(&state(target, context), RESTART_PATH).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry_after, "1");
+    assert_eq!(
+        body,
+        json!({"status": "unavailable", "backend": {"state": "down", "target": target.to_string()}})
+    );
+    assert!(script.managed_requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -242,8 +261,19 @@ async fn ports_extension_missing_in_rust_mode_answers_typed_503() {
     let target = stub_target().await;
     let context = context(Path::new(""), RunnerMode::Rust, None);
     let mut state = state(target, context);
-    state.admission = Some(admission(AdmissionState::Open));
-    assert_typed_503(state, RESTART_PATH).await;
+    let admission = admission(AdmissionState::Open);
+    let report = admission.snapshot().report();
+    state.admission = Some(admission);
+    let (status, retry_after, body) = refusal(&state, RESTART_PATH).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry_after, "1");
+    assert_eq!(
+        body,
+        json!({
+            "status": "unavailable",
+            "backend": {"state": "down", "target": target.to_string(), "admission": report}
+        })
+    );
 }
 
 /// Serves a complete signed restart whose proof is never checked and returns its status,

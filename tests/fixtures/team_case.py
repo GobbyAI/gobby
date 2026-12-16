@@ -53,14 +53,6 @@ def synthetic_manager_body() -> dict[str, Any]:
             "fixture-definition-82cde3b3",
             "fixture-definition-3588bb72",
         ],
-        "resumable_team_agents": [
-            "fixture-definition-c02389e4",
-            "fixture-worker",
-            "fixture-definition-e08ba693",
-            "fixture-definition-3d77e16a",
-            "fixture-definition-82cde3b3",
-            "fixture-definition-3588bb72",
-        ],
         "prompts": {"agent": "Run the fixture-definition-f0ad0fd9 seat."},
         "workflows": {
             "rule_selectors": {"include": []},

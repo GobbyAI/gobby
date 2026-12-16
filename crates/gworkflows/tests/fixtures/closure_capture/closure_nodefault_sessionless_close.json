@@ -33,7 +33,6 @@
     "reasoning_effort": null,
     "reasoning_required": null,
     "respect_task_protections": false,
-    "resumable_team_agents": [],
     "reviews": [],
     "send_message_targets": [
       "parent"
@@ -94,12 +93,12 @@
   "expected": {
     "allowed": true,
     "blockers": [],
-    "policy_revision": "e797e6824d1c55f84b5bc125552852d8991e6d866b5a6c56033646c0bc488180",
-    "snapshot_revision": "9dc4e6788fc6eb2ccbf07edf753c296388304aa016350fe76ff2a95da5dca1fd"
+    "policy_revision": "a884caf5f1595bb561b84459e15867b8e9bcb94cf2efc5e22e4f2f939c1bff2e",
+    "snapshot_revision": "3a985dca3ba74b427161a24e5ffcdfb54bedde4a057ed572a5f50839fe1022e4"
   },
   "rules": [
     {
-      "created_at": "2000-01-01T00:00:01.100822+00:00",
+      "created_at": "2000-01-01T00:00:01.757715+00:00",
       "definition_json": {
         "effects": [
           {
@@ -123,7 +122,7 @@
       "tags": [
         "synthetic"
       ],
-      "updated_at": "2000-01-01T00:00:01.100822+00:00"
+      "updated_at": "2000-01-01T00:00:01.757715+00:00"
     }
   ],
   "snapshot": {
@@ -131,7 +130,7 @@
     "caller": {
       "capabilities": [],
       "definition": "default",
-      "definition_hash": "c4863319df39ff2c8ad20591a413c9ee0c5772ba75054fc2425f9b96953e1f99",
+      "definition_hash": "82849544e2f6da4395f824d966b5d86815d9182ef8c789572d99342475b52e34",
       "machine_id": null,
       "project_id": null,
       "session_id": null

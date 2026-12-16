@@ -33,7 +33,7 @@ mod tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection<'a> {
     PlatformId(&'a str),
-    ProjectCache,
+    ProjectCache(Option<&'a CachedProjectSession>),
     Mapping,
     NativeGrokChild,
     NamedLiveGit,
@@ -48,6 +48,13 @@ pub enum Selection<'a> {
 pub struct SessionCandidate {
     pub row: BindingRow,
     pub expected_run_id: Option<String>,
+}
+
+/// A session row supplied by trusted project resolution for the same delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedProjectSession {
+    pub project_id: Uuid,
+    pub candidate: SessionCandidate,
 }
 
 /// Compact resolution can stop lookup without yielding a candidate.
@@ -186,11 +193,12 @@ impl CoordinatedPreparation<'_> {
         &self,
         event: &HookEvent,
         scope: EpochScope,
+        cached_session: Option<&CachedProjectSession>,
     ) -> Result<Option<Resolution>, DispatchError> {
         if event.session_id.is_empty() {
             return Ok(None);
         }
-        for selection in [Selection::ProjectCache, Selection::Mapping] {
+        for selection in [Selection::ProjectCache(cached_session), Selection::Mapping] {
             if let Some(resolved) = self.select_ordinary(event, scope, selection).await? {
                 return Ok(Some(resolved));
             }
@@ -375,6 +383,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        cached_session: Option<&'a CachedProjectSession>,
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
@@ -389,7 +398,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                     .await;
             }
-            let Some(resolved) = self.resolve_non_start(event, scope).await? else {
+            let Some(resolved) = self.resolve_non_start(event, scope, cached_session).await? else {
                 enrich_admitted_context(event, scope).await;
                 return Ok(None);
             };
