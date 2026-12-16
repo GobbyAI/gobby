@@ -30,6 +30,8 @@ use crate::graph::{DependencyDirection, enriched_dependency_tree};
 use crate::mcp::{sort, task_type_filter_values};
 use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
+#[path = "http_body.rs"]
+mod body;
 #[path = "http_claim.rs"]
 pub(crate) mod claim;
 #[path = "http_lifecycle.rs"]

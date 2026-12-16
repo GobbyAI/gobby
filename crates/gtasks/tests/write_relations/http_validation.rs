@@ -92,6 +92,23 @@ async fn send(
     uri: &str,
     body: Option<&Value>,
 ) -> Result<(StatusCode, Value)> {
+    match body {
+        Some(body) => {
+            let bytes = body.to_string().into_bytes();
+            raw(router, method, uri, Some("application/json"), bytes).await
+        }
+        None => raw(router, method, uri, None, Vec::new()).await,
+    }
+}
+
+/// One admitted API-key request of `bytes` as sent, with `content_type` if any.
+async fn raw(
+    router: &mut Router,
+    method: Method,
+    uri: &str,
+    content_type: Option<&str>,
+    bytes: Vec<u8>,
+) -> Result<(StatusCode, Value)> {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -100,13 +117,9 @@ async fn send(
             machine_id: "validation-machine".into(),
             key_id: "validation-key".into(),
         }));
-    let bytes = match body {
-        Some(body) => {
-            request = request.header("content-type", "application/json");
-            body.to_string().into_bytes()
-        }
-        None => Vec::new(),
-    };
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
     let request = request.body(Body::from(bytes))?;
     std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(router, cx)).await?;
     let response = router.call(request).await?;
@@ -203,6 +216,115 @@ fn source_derived_validation_refusals_answer_400() -> Result<()> {
             if (status, &answer) != (StatusCode::BAD_REQUEST, &body) {
                 failures.push(format!("{label} answered {status} {answer}"));
             }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    })
+}
+
+/// Source-derived from FastAPI's body read (`fastapi/routing.py` `get_request_handler`), as
+/// the lifecycle routes already read it (`http_lifecycle::bodies_are_read_as_fastapi_reads_them`):
+/// `json.loads`' error position and message, with a JSON Content-Type or none; the raw text
+/// when the media type is not JSON, which no model accepts; a JSON `null` as a missing body;
+/// and its 400 for bytes that are not UTF-8, UTF-16 or UTF-32 text. Each body route
+/// reads its body before its database, so no case needs a fixture row. Every case runs and each
+/// mismatch is reported.
+#[test]
+fn bodies_are_read_as_fastapi_reads_them() -> Result<()> {
+    with_relations(async |_client, pool, url| {
+        let mut router = validation_router(pool, url).await?;
+        let routes = [
+            (Method::POST, "/api/tasks".to_owned()),
+            (Method::PATCH, format!("/api/tasks/{ROOT}")),
+            (Method::POST, format!("/api/tasks/{ROOT}/dependencies")),
+            (Method::POST, format!("/api/tasks/{ROOT}/comments")),
+            (Method::POST, format!("/api/tasks/{ROOT}/claim")),
+        ];
+        let decode = |at: usize, error: &str| {
+            json!({"detail": [{
+                "type": "json_invalid", "loc": ["body", at], "msg": "JSON decode error",
+                "input": {}, "ctx": {"error": error},
+            }]})
+        };
+        let json = Some("application/json");
+        let cases: [(Option<&str>, &[u8], Value); 6] = [
+            (
+                json,
+                b"{bad",
+                decode(1, "Expecting property name enclosed in double quotes"),
+            ),
+            (json, br#"{"reason": "a"} x"#, decode(16, "Extra data")),
+            (
+                None,
+                b"{bad",
+                decode(1, "Expecting property name enclosed in double quotes"),
+            ),
+            (
+                Some("text/plain"),
+                b"{}",
+                json!({"detail": [{
+                    "type": "model_attributes_type", "loc": ["body"],
+                    "msg": "Input should be a valid dictionary or object to extract fields from",
+                    "input": "{}",
+                }]}),
+            ),
+            (
+                json,
+                b"null",
+                json!({"detail": [
+                    {"type": "missing", "loc": ["body"], "msg": "Field required", "input": null}
+                ]}),
+            ),
+            (
+                json,
+                b"{\"title\":\"\xff\"}",
+                json!({"detail": "There was an error parsing the body"}),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (method, uri) in &routes {
+            for (content_type, bytes, expected) in &cases {
+                let label = format!(
+                    "{method} {uri} {content_type:?} {}",
+                    String::from_utf8_lossy(bytes)
+                );
+                let (status, answer) = raw(
+                    &mut router,
+                    method.clone(),
+                    uri,
+                    *content_type,
+                    bytes.to_vec(),
+                )
+                .await?;
+                if (status, &answer) != (StatusCode::BAD_REQUEST, expected) {
+                    failures.push(format!("{label} answered {status} {answer}"));
+                }
+            }
+        }
+        // `TaskClaimRequest` (tasks_lifecycle_routes.py:24-28) reports every field error in
+        // declaration order: the missing `session_id`, then the unreadable `force`.
+        let uri = format!("/api/tasks/{ROOT}/claim");
+        let (status, answer) = raw(
+            &mut router,
+            Method::POST,
+            &uri,
+            json,
+            br#"{"force":"maybe"}"#.to_vec(),
+        )
+        .await?;
+        let expected = json!({"detail": [
+            {
+                "type": "missing", "loc": ["body", "session_id"], "msg": "Field required",
+                "input": {"force": "maybe"},
+            },
+            {
+                "type": "bool_parsing", "loc": ["body", "force"],
+                "msg": "Input should be a valid boolean, unable to interpret input",
+                "input": "maybe",
+            },
+        ]});
+        if (status, &answer) != (StatusCode::BAD_REQUEST, &expected) {
+            failures.push(format!("POST {uri} force only answered {status} {answer}"));
         }
         ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
