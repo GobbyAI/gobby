@@ -348,6 +348,8 @@ _ALLOWED_SYNC_GIT_BOUNDARIES = {
     # Reached only from the `gobby status` Click command
     # (test_bin_freshness_git_is_reached_only_from_cli_status below).
     ("src/gobby/install/bin_freshness_promotion.py", "last_source_commit_time"),
+    # Reached through run_restore from the rollback restore Click command.
+    ("src/gobby/install/bin_restore.py", "_git"),
     # Reached only with a workspace_root, which only install and cutover Click
     # commands pass; the daemon's bin freshness loop promotes release archives
     # with workspace_root=None (test_cli_only_git_boundaries_are_reached_only_from_cli).
@@ -388,6 +390,9 @@ _ALLOWED_SYNC_GIT_BOUNDARIES = {
         "src/gobby/storage/tasks/_transitions_facade.py",
         "TaskTransitionsMixin.close_task_with_commit",
     ),
+    # Task close offloads attribution with asyncio.to_thread. Claim release and
+    # handoff reach it through synchronous callbacks on InternalToolRegistry.call's worker.
+    ("src/gobby/tasks/attributed_roots.py", "_deletion_completed"),
     # Plan validation runs on MCP/coverage workers and the compile offload;
     # offline validation remains synchronous (test_expansion_service_compile).
     ("src/gobby/tasks/expansion/_validate.py", "_task_has_landed_commit"),
@@ -548,7 +553,13 @@ def test_cli_only_git_boundaries_are_reached_only_from_cli() -> None:
     assert _modules_referencing("agent_activation_refusal") - {"src/gobby/cli/rollback.py"} == {
         "src/gobby/cli/cutover.py",
         "src/gobby/cli/daemon_lifecycle.py",
+        "src/gobby/cli/daemon_preflight.py",
         "src/gobby/cli/daemon_start.py",
+    }
+    # Serviceless preflight is used by the hub-backup and pack/unpack Click commands.
+    assert _modules_referencing("serviceless_start_refusal") == {
+        "src/gobby/cli/hub_backup/cli.py",
+        "src/gobby/cli/pack.py",
     }
     assert _modules_referencing("check_binary_release") == {
         "src/gobby/install/bin_freshness_promotion.py"
