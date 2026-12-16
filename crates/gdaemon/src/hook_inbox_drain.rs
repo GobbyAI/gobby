@@ -32,8 +32,14 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use uuid::Uuid;
+
+/// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
+pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+/// Python's barrier poll between passes.
+pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
@@ -187,6 +193,22 @@ impl HubInboxDrain {
             }
         }
         self.classify(replayed, restart_horizon_ms).await
+    }
+
+    /// Python `drain_hook_inbox_barrier`: passes until no residue remains or the budget,
+    /// renewed by each hook any pass settles, runs out. Not yet implemented.
+    pub async fn barrier(
+        &self,
+        _restart_horizon_ms: i64,
+        _budget: Duration,
+        _poll: Duration,
+    ) -> Result<DrainFields, HookError> {
+        Err(ordinary("hub inbox barrier is not implemented"))
+    }
+
+    /// Python `stop_hook_inbox_replays`: stops this drain's passes. Not yet implemented.
+    pub async fn stop(&self, _timeout: Duration) -> Result<(), HookError> {
+        Err(ordinary("hub inbox drain stop is not implemented"))
     }
 
     async fn listing(&self) -> Result<Vec<PathBuf>, HookError> {

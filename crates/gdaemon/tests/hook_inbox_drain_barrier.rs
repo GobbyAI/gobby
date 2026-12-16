@@ -1,0 +1,589 @@
+//! The startup barrier over the hub's inbox drain: passes until no residue remains or the
+//! budget runs out (Python `drain_hook_inbox_barrier`, `src/gobby/hooks/inbox.py:845-966`).
+//!
+//! A hook settled by any pass renews the budget from the instant it settled. A timed-out
+//! barrier only observes: its pass keeps running and keeps the pass lock, and the barrier
+//! reports the residue's identities. `stop` ends the drain's passes. Dispatches here are gated
+//! by the rows, so a row that must time out holds its dispatch until it has.
+//!
+//! Native difference pinned here: identity headers match in any ASCII case, as the drain's
+//! own session selector does; Python reads two exact spellings.
+
+use super::*;
+use gobby_core::{
+    family::{FamilyContext, lifecycle::SpawnKind},
+    recovery_step::{NativeRecoveryStep, StepInput, StepOutput},
+};
+use gobby_daemon::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_POLL};
+use std::{sync::mpsc, time::Instant};
+use tokio::sync::Semaphore;
+
+/// Longest any row waits on a barrier before failing instead of hanging.
+const GUARD: Duration = Duration::from_secs(30);
+
+/// How the gated dispatcher answers one envelope; `Settled` when unscripted.
+enum Step {
+    Fail,
+    /// Settles once a permit is added.
+    Hold(Arc<Semaphore>),
+    /// Takes the processing claim, as the admitted dispatcher does, then holds.
+    HoldClaimed(Arc<Semaphore>),
+    Slow(Duration),
+    /// Blocks its thread, so no abort reaches it, until a message arrives; then settles.
+    Blocking(Mutex<mpsc::Receiver<()>>),
+    /// Takes the processing claim, replaces the file with these bytes, and is refused.
+    ReplaceRejected(Vec<u8>),
+}
+
+struct Gate {
+    inbox: PathBuf,
+    steps: HashMap<String, Step>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Gate {
+    fn new(inbox: &Inbox, steps: impl IntoIterator<Item = (String, Step)>) -> Arc<Self> {
+        Arc::new(Self {
+            inbox: inbox.path(),
+            steps: steps.into_iter().collect(),
+            calls: Mutex::default(),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ReplayDispatch for Gate {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        _envelope: &'a Value,
+        _binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        self.calls.lock().unwrap().push(envelope_id.to_owned());
+        Box::pin(async move {
+            let ledger = Ledger::new(self.inbox.clone());
+            match self.steps.get(envelope_id) {
+                None => DispatchOutcome::Settled,
+                Some(Step::Fail) => DispatchOutcome::Failed,
+                Some(Step::Hold(gate)) => {
+                    let _permit = gate.acquire().await;
+                    DispatchOutcome::Settled
+                }
+                Some(Step::HoldClaimed(gate)) => {
+                    ledger.claim(envelope_id).await.unwrap();
+                    let _permit = gate.acquire().await;
+                    DispatchOutcome::Settled
+                }
+                Some(Step::Slow(delay)) => {
+                    tokio::time::sleep(*delay).await;
+                    DispatchOutcome::Settled
+                }
+                Some(Step::Blocking(release)) => {
+                    let _ = release.lock().unwrap().recv();
+                    DispatchOutcome::Settled
+                }
+                Some(Step::ReplaceRejected(bytes)) => {
+                    ledger.claim(envelope_id).await.unwrap();
+                    let path = self.inbox.join(format!("{envelope_id}.json"));
+                    let staged = path.with_extension("replacement.tmp");
+                    fs::write(&staged, bytes).unwrap();
+                    fs::rename(staged, path).unwrap();
+                    DispatchOutcome::AuthRejected
+                }
+            }
+        })
+    }
+}
+
+fn drain(hub: &Hub, inbox: &Inbox, gate: &Arc<Gate>) -> Arc<HubInboxDrain> {
+    Arc::new(HubInboxDrain::new(
+        hub.pool.clone(),
+        uuid(HUB),
+        inbox.path(),
+        gate.clone(),
+        no_acks(),
+    ))
+}
+
+async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(GUARD, future)
+        .await
+        .expect("the barrier returns within the guard")
+}
+
+fn barrier(
+    runtime: &tokio::runtime::Runtime,
+    drain: &HubInboxDrain,
+    budget: Duration,
+) -> DrainFields {
+    runtime
+        .block_on(guarded(drain.barrier(HORIZON_MS, budget, BARRIER_POLL)))
+        .expect("the barrier returns its fields")
+}
+
+/// Fixes drain order, which is modification time and then name.
+fn in_order(paths: &[&Path]) {
+    for (offset, path) in paths.iter().enumerate() {
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + offset as u64);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+}
+
+/// Holds the inbox's drain lock as another owner would, until dropped.
+fn hold_drain_lock(inbox: &Inbox) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(inbox.path().join(".drain.lock"))
+        .unwrap();
+    // SAFETY: the descriptor is open; the lock lasts until the returned file is dropped.
+    let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0, "the test holds the drain lock");
+    lock
+}
+
+/// Waits until `done` holds, failing after the guard.
+fn eventually(runtime: &tokio::runtime::Runtime, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+    }
+}
+
+fn hook_with_context(session: &str, run: &str) -> Value {
+    let mut envelope = hook(session);
+    envelope["input_data"]["terminal_context"] =
+        json!({"gobby_session_id": session, "gobby_agent_run_id": run});
+    envelope
+}
+
+fn timed_out(
+    replayed: u64,
+    runs: &[&str],
+    sessions: &[&str],
+    (residue, live, receipts): (u64, u64, u64),
+) -> DrainFields {
+    DrainFields {
+        timed_out: true,
+        unresolved_run_ids: runs.iter().map(|id| (*id).to_owned()).collect(),
+        unresolved_session_ids: sessions.iter().map(|id| (*id).to_owned()).collect(),
+        ..fields(replayed, residue, live, receipts)
+    }
+}
+
+/// Residue replays within the budget; a live hook and an unsettled receipt stay behind and
+/// do not hold the barrier open.
+#[test]
+fn residue_replays_within_the_budget() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let ids = [residue_id("a"), residue_id("b"), residue_id("c")];
+    for id in &ids {
+        inbox.put(id, &hook(LOCAL));
+    }
+    let live = inbox.put(&live_id("live"), &hook(LOCAL_TWO));
+    inbox.put(&live_id("ack"), &receipt("n-1-original"));
+    let gate = Gate::new(&inbox, []);
+    let fields_after = barrier(
+        &runtime,
+        &drain(&hub, &inbox, &gate),
+        Duration::from_secs(10),
+    );
+    assert_eq!(fields_after, fields(3, 0, 1, 1));
+    assert!(ids.iter().all(|id| !inbox.file(id).exists()));
+    assert!(live.exists());
+}
+
+/// A dispatch held past the budget: the barrier reports the two settled and the held file's
+/// identities, and its pass still settles that file once released.
+#[test]
+fn stalled_dispatch_times_out_and_its_pass_finishes_later() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (a, b, c) = (residue_id("a"), residue_id("b"), residue_id("c"));
+    let paths = [
+        inbox.put(&a, &hook(LOCAL_TWO)),
+        inbox.put(&b, &hook(LOCAL_TWO)),
+        inbox.put(&c, &hook_with_context(LOCAL, "run-held")),
+    ];
+    in_order(&[&paths[0], &paths[1], &paths[2]]);
+    let release = Arc::new(Semaphore::new(0));
+    let gate = Gate::new(&inbox, [(c.clone(), Step::Hold(release.clone()))]);
+    let drain = drain(&hub, &inbox, &gate);
+    let fields_after = barrier(&runtime, &drain, Duration::from_millis(300));
+    assert_eq!(
+        fields_after,
+        timed_out(2, &["run-held"], &[LOCAL], (1, 0, 0))
+    );
+    assert!(
+        paths[2].exists(),
+        "the held file stays while its dispatch runs"
+    );
+    // A second barrier that expires waiting on the held pass reports the same residue, has
+    // replayed nothing, and leaves no pass queued behind the held one.
+    assert_eq!(
+        barrier(&runtime, &drain, Duration::from_millis(300)),
+        timed_out(0, &["run-held"], &[LOCAL], (1, 0, 0))
+    );
+    let late = residue_id("late");
+    inbox.put(&late, &hook(LOCAL_TWO));
+    release.add_permits(1);
+    eventually(&runtime, "the leftover pass settles the held file", || {
+        !paths[2].exists()
+    });
+    assert!(processed(&runtime, &inbox, &c));
+    // The pass lock is first come, first served: a pass queued behind the held one would
+    // settle the later file before this probe pass could.
+    let probe = runtime
+        .block_on(guarded(drain.drain_once(HORIZON_MS)))
+        .expect("the probe pass returns its fields");
+    assert_eq!(
+        probe,
+        fields(1, 0, 0, 0),
+        "no pass was queued behind the held one"
+    );
+    assert_eq!(gate.calls(), vec![a, b, c, late]);
+}
+
+/// Each hook settles inside the budget while all of them together take longer: the budget
+/// renews on each settlement, so the barrier finishes.
+#[test]
+fn each_settlement_renews_the_budget() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let ids: Vec<String> = (0..4).map(|n| residue_id(&format!("slow-{n}"))).collect();
+    for id in &ids {
+        inbox.put(id, &hook(LOCAL));
+    }
+    let gate = Gate::new(
+        &inbox,
+        ids.iter()
+            .map(|id| (id.clone(), Step::Slow(Duration::from_millis(900)))),
+    );
+    let fields_after = barrier(
+        &runtime,
+        &drain(&hub, &inbox, &gate),
+        Duration::from_secs(2),
+    );
+    assert_eq!(fields_after, fields(4, 0, 0, 0));
+}
+
+/// While another owner holds the drain lock nothing changes; the barrier times out after its
+/// budget and reports what remains.
+#[test]
+fn held_drain_lock_times_out_with_the_residue_identities() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put(&residue_id("held"), &hook(LOCAL));
+    let before = inode(&path);
+    let lock = hold_drain_lock(&inbox);
+    let gate = Gate::new(&inbox, []);
+    let budget = Duration::from_millis(300);
+    let started = Instant::now();
+    let fields_after = barrier(&runtime, &drain(&hub, &inbox, &gate), budget);
+    assert!(started.elapsed() >= budget, "the budget is spent first");
+    drop(lock);
+    assert_eq!(fields_after, timed_out(0, &[], &[LOCAL], (1, 0, 0)));
+    assert!(gate.calls().is_empty());
+    assert_eq!(inode(&path), before);
+    assert!(!processed(&runtime, &inbox, &residue_id("held")));
+}
+
+/// A retained hook makes no progress: the barrier passes again until its budget ends.
+#[test]
+fn retained_hook_is_retried_until_the_budget_ends() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("failing");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let gate = Gate::new(&inbox, [(id.clone(), Step::Fail)]);
+    let fields_after = barrier(
+        &runtime,
+        &drain(&hub, &inbox, &gate),
+        Duration::from_secs(1),
+    );
+    assert_eq!(fields_after, timed_out(0, &[], &[LOCAL], (1, 0, 0)));
+    assert!(gate.calls().len() >= 2, "each pass dispatches it again");
+    assert!(path.exists());
+}
+
+/// The timed-out identities: terminal-context ids and session or run headers in any case,
+/// unioned, sorted and deduplicated, from valid residue hooks only.
+#[test]
+fn unresolved_identities_come_from_valid_residue_only() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let mut mixed = hook(LOCAL);
+    mixed["headers"] = json!({"x-GOBBY-session-id": ENDED, "X-GOBBY-AGENT-RUN-ID": "run-mixed"});
+    mixed["input_data"]["terminal_context"] =
+        json!({"gobby_session_id": LOCAL_TWO, "gobby_agent_run_id": "run-context"});
+    inbox.put(&residue_id("mixed"), &mixed);
+    let mut empty = hook(LOCAL);
+    empty["headers"] = json!({"X-Gobby-Session-Id": "", "X-Gobby-Agent-Run-Id": 42});
+    empty["input_data"]["terminal_context"] =
+        json!({"gobby_session_id": 7, "gobby_agent_run_id": ""});
+    inbox.put(&residue_id("empty"), &empty);
+    inbox.put(
+        &residue_id("local"),
+        &hook_with_context(LOCAL, "run-context"),
+    );
+    let mut lower = hook(LOCAL);
+    lower["headers"] = json!({"x-gobby-session-id": LOCAL});
+    inbox.put(&residue_id("lower"), &lower);
+    // One header in two casings: the first non-empty one wins, as in the drain's selector.
+    let mut twice = hook(LOCAL);
+    twice["headers"] = json!({"X-Gobby-Session-Id": GROK, "x-gobby-session-id": GROK_EMPTY});
+    inbox.put(&residue_id("twice"), &twice);
+    let mut empty_first = hook(LOCAL);
+    empty_first["headers"] =
+        json!({"X-Gobby-Session-Id": "", "x-gobby-session-id": GROK_UNREADABLE});
+    inbox.put(&residue_id("empty-first"), &empty_first);
+    inbox.put(
+        &residue_id("invalid"),
+        &json!({"headers": {"X-Gobby-Session-Id": UNKNOWN}}),
+    );
+    fs::write(inbox.file(&residue_id("unparsed")), b"{").unwrap();
+    inbox.put(&live_id("live"), &hook_with_context(AWAY, "run-live"));
+    let mut ack = receipt("n-1-original");
+    ack["headers"] = json!({"X-Gobby-Session-Id": AWAY});
+    inbox.put(&live_id("ack"), &ack);
+    let lock = hold_drain_lock(&inbox);
+    let gate = Gate::new(&inbox, []);
+    let fields_after = barrier(
+        &runtime,
+        &drain(&hub, &inbox, &gate),
+        Duration::from_millis(100),
+    );
+    drop(lock);
+    assert_eq!(
+        fields_after,
+        timed_out(
+            0,
+            &["run-context", "run-mixed"],
+            &[LOCAL, LOCAL_TWO, ENDED, GROK, GROK_UNREADABLE],
+            (8, 1, 1),
+        )
+    );
+}
+
+/// A second barrier waiting on the first one's leftover pass: that pass's settlements renew
+/// the second barrier's budget but are not its own replays.
+#[test]
+fn another_passes_settlements_renew_the_budget_but_are_not_replayed() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (c, d, e) = (residue_id("c"), residue_id("d"), residue_id("e"));
+    let paths = [
+        inbox.put(&c, &hook(LOCAL)),
+        inbox.put(&d, &hook(LOCAL)),
+        inbox.put(&e, &hook(LOCAL)),
+    ];
+    in_order(&[&paths[0], &paths[1], &paths[2]]);
+    // `c` is still in flight when the first barrier times out and settles about a second
+    // after it; each settlement is inside the second budget, the whole pass is not.
+    let slow = Duration::from_millis(1_500);
+    let gate = Gate::new(
+        &inbox,
+        [
+            (c.clone(), Step::Slow(Duration::from_secs(1))),
+            (d.clone(), Step::Slow(slow)),
+            (e.clone(), Step::Slow(slow)),
+        ],
+    );
+    let drain = drain(&hub, &inbox, &gate);
+    let first = barrier(&runtime, &drain, Duration::from_millis(300));
+    assert!(first.timed_out);
+    let second = runtime.spawn({
+        let drain = drain.clone();
+        async move {
+            guarded(drain.barrier(HORIZON_MS, Duration::from_secs(3), BARRIER_POLL)).await
+        }
+    });
+    let second = runtime
+        .block_on(second)
+        .expect("the second barrier's task")
+        .expect("the second barrier returns its fields");
+    assert_eq!(second, fields(0, 0, 0, 0));
+    assert_eq!(gate.calls(), vec![c, d, e]);
+}
+
+/// stop() after a timed-out barrier ends its leftover pass; a barrier already waiting for the
+/// pass lock and any later barrier dispatch nothing, and the claimed file stays unprocessed.
+#[test]
+fn stop_ends_the_leftover_pass_and_admits_no_more() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (a, b) = (residue_id("a"), residue_id("b"));
+    let paths = [inbox.put(&a, &hook(LOCAL)), inbox.put(&b, &hook(LOCAL))];
+    in_order(&[&paths[0], &paths[1]]);
+    let never = Arc::new(Semaphore::new(0));
+    let gate = Gate::new(&inbox, [(a.clone(), Step::HoldClaimed(never))]);
+    let drain = drain(&hub, &inbox, &gate);
+    assert!(barrier(&runtime, &drain, Duration::from_millis(300)).timed_out);
+    let waiting = runtime.spawn({
+        let drain = drain.clone();
+        async move {
+            guarded(drain.barrier(HORIZON_MS, Duration::from_secs(5), BARRIER_POLL)).await
+        }
+    });
+    // test-quality: allow SLEEP_IN_TEST -- gives the waiting barrier time to reach the pass lock before stop; either order must refuse, so the wait only biases toward the waiting case
+    std::thread::sleep(Duration::from_millis(100));
+    runtime
+        .block_on(guarded(drain.stop(Duration::from_secs(2))))
+        .expect("the owned pass stops within the timeout");
+    assert!(
+        runtime
+            .block_on(waiting)
+            .expect("the waiting barrier's task")
+            .is_err(),
+        "a barrier waiting on the pass lock spawns nothing once stopping"
+    );
+    assert!(
+        runtime
+            .block_on(guarded(drain.barrier(
+                HORIZON_MS,
+                Duration::from_secs(1),
+                BARRIER_POLL
+            )))
+            .is_err(),
+        "a stopped drain admits no pass"
+    );
+    let _ = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    assert_eq!(
+        gate.calls(),
+        vec![a.clone()],
+        "nothing dispatches after stop"
+    );
+    assert!(paths[0].exists() && paths[1].exists());
+    assert!(!processed(&runtime, &inbox, &a));
+    assert!(
+        marker(&runtime, &inbox, &a).is_some(),
+        "the claimed file stays recoverable by its claim"
+    );
+    assert!(!processed(&runtime, &inbox, &b));
+}
+
+/// A pass that does not yield to the abort within the stop timeout is reported, never
+/// claimed stopped, and dispatches nothing more once it does return.
+#[test]
+fn stop_reports_a_pass_it_could_not_end() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (a, b) = (residue_id("a"), residue_id("b"));
+    let paths = [inbox.put(&a, &hook(LOCAL)), inbox.put(&b, &hook(LOCAL))];
+    in_order(&[&paths[0], &paths[1]]);
+    let (release, blocked) = mpsc::channel();
+    let gate = Gate::new(&inbox, [(a.clone(), Step::Blocking(Mutex::new(blocked)))]);
+    let drain = drain(&hub, &inbox, &gate);
+    assert!(barrier(&runtime, &drain, Duration::from_millis(300)).timed_out);
+    let stopped = runtime.block_on(guarded(drain.stop(Duration::from_millis(200))));
+    release.send(()).unwrap();
+    assert!(
+        stopped.is_err(),
+        "stop does not claim a pass it could not end"
+    );
+    runtime
+        .block_on(guarded(drain.stop(Duration::from_secs(10))))
+        .expect("a later stop proves the released pass ended");
+    assert_eq!(gate.calls(), vec![a], "nothing dispatches after stop");
+    assert!(paths[1].exists());
+    assert!(!processed(&runtime, &inbox, &b));
+}
+
+/// The recovery step runs the barrier with the stated budget and poll.
+#[test]
+fn recovery_step_runs_the_barrier() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    assert_eq!(BARRIER_BUDGET, Duration::from_secs(5));
+    assert_eq!(BARRIER_POLL, Duration::from_millis(50));
+    let inbox = Inbox::new();
+    inbox.put(&residue_id("held"), &hook(LOCAL));
+    let lock = hold_drain_lock(&inbox);
+    let gate = Gate::new(&inbox, []);
+    let drain = drain(&hub, &inbox, &gate);
+    let context = FamilyContext::unconfigured();
+    let input = StepInput {
+        spawn: SpawnKind::FirstStart,
+        restart_horizon_ms: HORIZON_MS,
+        drain: None,
+        outcome: None,
+        barrier: None,
+        barrier_complete: None,
+    };
+    let started = Instant::now();
+    let output = runtime
+        .block_on(guarded(drain.run(&context, input)))
+        .expect("the step returns");
+    assert!(started.elapsed() >= BARRIER_BUDGET);
+    drop(lock);
+    assert_eq!(
+        output,
+        StepOutput::Drain(timed_out(0, &[], &[LOCAL], (1, 0, 0)))
+    );
+}
+
+/// A refusal whose quarantine did nothing, because the dispatcher replaced the file and holds
+/// its claim, is not progress: Python counts a refusal only once its file is quarantined.
+#[test]
+fn refusal_whose_file_was_replaced_counts_nothing() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("auth-replaced");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let before = inode(&path);
+    let replacement = serde_json::to_vec(&hook(LOCAL_TWO)).unwrap();
+    let gate = Gate::new(
+        &inbox,
+        [(id.clone(), Step::ReplaceRejected(replacement.clone()))],
+    );
+    let pass = runtime
+        .block_on(drain(&hub, &inbox, &gate).drain_once(HORIZON_MS))
+        .expect("the pass returns its fields");
+    assert_eq!(pass, fields(0, 1, 0, 0));
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        replacement,
+        "the replacement stays"
+    );
+    assert_ne!(inode(&path), before);
+    assert!(
+        marker(&runtime, &inbox, &id).is_some(),
+        "the dispatcher's processing claim is kept"
+    );
+    assert!(inbox.quarantined().is_empty());
+
+    // Fed only by such refusals, the barrier's budget never renews.
+    let inbox = Inbox::new();
+    inbox.put(&id, &hook(LOCAL));
+    let gate = Gate::new(&inbox, [(id.clone(), Step::ReplaceRejected(replacement))]);
+    let fields_after = barrier(
+        &runtime,
+        &drain(&hub, &inbox, &gate),
+        Duration::from_millis(300),
+    );
+    assert_eq!(fields_after, timed_out(0, &[], &[LOCAL_TWO], (1, 0, 0)));
+    assert_eq!(gate.calls(), vec![id]);
+}
