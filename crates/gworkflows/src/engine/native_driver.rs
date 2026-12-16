@@ -49,6 +49,7 @@ mod project;
 mod project_path;
 mod release_bounds;
 mod root_cache;
+mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 

@@ -6,6 +6,7 @@ use std::time::Instant;
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::FactReads;
@@ -54,6 +55,14 @@ pub struct DeliveryOwnership<'a> {
     /// The admitted checkout: the row's root, or its registered overlay spelling. It is kept
     /// apart from the event's `metadata.project_path`.
     pub project_path: String,
+}
+
+/// Stop analysis reads and execution metadata from the admitted delivery owner.
+pub struct StopAnalysisHost<'a> {
+    pub reads: &'a dyn FactReads,
+    pub project_path: Option<&'a str>,
+    pub execution_home: Option<&'a str>,
+    pub boot_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

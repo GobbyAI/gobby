@@ -20,6 +20,8 @@ mod release_bounds;
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
+#[path = "driver_hub/stop_analysis.rs"]
+mod stop_analysis;
 mod support;
 
 use std::sync::{Arc, Mutex};

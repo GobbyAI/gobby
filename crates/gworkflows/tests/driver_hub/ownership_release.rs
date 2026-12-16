@@ -43,6 +43,12 @@ struct World {
     owner: String,
 }
 
+pub(super) fn fixture_fact_reads() -> impl FactReads {
+    World {
+        owner: Uuid::from_u128(0x0c0_0104).to_string(),
+    }
+}
+
 fn git_reply(code: i32, stdout: &str) -> Result<GitOutput, GitChildError> {
     Ok(GitOutput {
         status: GitExit::Code(code),
