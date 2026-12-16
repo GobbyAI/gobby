@@ -3,6 +3,7 @@
 pub mod artifact;
 pub mod artifact_client;
 pub mod artifact_resolver;
+pub mod lazy_whisper;
 
 #[cfg(test)]
 #[path = "stt/decoder_tests.rs"]
