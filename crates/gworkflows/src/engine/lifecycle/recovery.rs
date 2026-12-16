@@ -2,9 +2,15 @@
 //! event_utils.py:157-190, block_batching.py:96-129, blocked_tool_recovery.py:208-234 and
 //! evaluation.py:270-291.
 
+use std::future::{Future, ready};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, hook_event_tool_outcome};
 use serde_json::{Map, Value, json};
 
+use crate::condition::value::{Value as ConditionValue, truthy as holds};
+use crate::condition::{Args, Condition, FunctionSet, HelperError, HelperFuture, Scope};
 use crate::event::SessionSource;
 
 use super::state::{State, count, truthy};
@@ -51,9 +57,12 @@ pub(super) fn charge_retry(state: &mut State, data: &Map<String, Value>, source:
         state.scope_set(BLOCK_COUNT, json!(0));
         return;
     }
-    // Owed: `is_blocked_tool_recovery_remediation` (blocked_tool_recovery.py:217-234, called at
-    // core.py:436) resets the count and clears recovery when a stored condition holds. Stored
-    // conditions are not evaluated natively, so none holds.
+    // core.py:436-438: a repeat that remediates the last block starts from 0.
+    if remediates(state, data) {
+        state.scope_set(BLOCK_COUNT, json!(0));
+        clear_recovery(state, true);
+        return;
+    }
     // register_blocked_attempt (block_batching.py:105-123).
     if truthy(state.scope_get(BATCH_COUNTED)) {
         return;
@@ -62,6 +71,74 @@ pub(super) fn charge_retry(state: &mut State, data: &Map<String, Value>, source:
     state.scope_set(BLOCK_COUNT, json!(charged));
     if delivers_batch_boundary(source) {
         state.scope_set(BATCH_COUNTED, json!(true));
+    }
+}
+
+/// `is_blocked_tool_recovery_remediation` (blocked_tool_recovery.py:217-234): whether a stored
+/// recovery condition holds over exactly the tool data as `event` and the block scope as
+/// `variables`. No function is admitted, so a call anywhere refuses the whole condition, where
+/// Python refuses only a call it reaches: `True or f()` holds there and never here (ruling,
+/// #26431). Non-strings are skipped; an entry that fails is logged and skipped. The block-side
+/// producer of the conditions (evaluation.py:386-391) is still owed.
+fn remediates(state: &State, data: &Map<String, Value>) -> bool {
+    let Some(Value::Array(conditions)) = state.scope_get(RECOVERY_CONDITIONS) else {
+        return false;
+    };
+    let mut sources = conditions.iter().filter_map(Value::as_str).peekable();
+    if sources.peek().is_none() {
+        return false;
+    }
+    let roots = (
+        ConditionValue::from_json(&Value::Object(data.clone())),
+        ConditionValue::from_json(&Value::Object(state.scope().cloned().unwrap_or_default())),
+    );
+    let (Ok(event), Ok(variables)) = roots else {
+        tracing::warn!("blocked-tool recovery conditions skipped: unconvertible evaluation roots");
+        return false;
+    };
+    let mut scope = RemediationScope { event, variables };
+    sources.any(|source| {
+        let evaluated = Condition::prepare(source, &FunctionSet::exact(|_| false))
+            .ok()
+            .and_then(|condition| {
+                // No function can be called, so evaluation never waits.
+                let mut evaluation = pin!(condition.evaluate(&mut scope));
+                match evaluation
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    Poll::Ready(Ok(value)) => Some(holds(&value)),
+                    Poll::Ready(Err(_)) | Poll::Pending => None,
+                }
+            });
+        evaluated.unwrap_or_else(|| {
+            tracing::warn!("invalid blocked-tool recovery condition");
+            false
+        })
+    })
+}
+
+/// The two roots a recovery condition reads, and no functions.
+struct RemediationScope {
+    event: ConditionValue,
+    variables: ConditionValue,
+}
+
+impl Scope for RemediationScope {
+    fn variable(&self, name: &str) -> Option<ConditionValue> {
+        match name {
+            "event" => Some(self.event.clone()),
+            "variables" => Some(self.variables.clone()),
+            _ => None,
+        }
+    }
+
+    fn has_function(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn call<'a>(&'a mut self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+        Box::pin(ready(Err(HelperError::Exception)))
     }
 }
 
