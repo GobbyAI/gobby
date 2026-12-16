@@ -173,9 +173,7 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
 }
 
-/// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:
-/// nothing mounts the routes yet. One value serves every request, so the overrides
-/// reader keeps its last good read across them.
+/// Compose the dormant Sessions read owners with the shared web-chat runtime.
 pub fn read_services_with_chat(
     pool: &Arc<Pool>,
     machine: Uuid,
@@ -194,6 +192,9 @@ pub fn read_services_with_chat(
     )
 }
 
+/// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:
+/// nothing mounts the routes yet. One value serves every request, so the overrides
+/// reader keeps its last good read across them.
 pub fn read_services(
     pool: &Arc<Pool>,
     machine: Uuid,

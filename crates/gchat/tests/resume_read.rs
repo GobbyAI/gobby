@@ -277,9 +277,20 @@ async fn runtime_reader_checks_nonempty_stored_web_chat_policy_hash() {
     rows[1].sandbox_policy_hash = Some("current".into());
     rows[2].sandbox_policy_hash = Some("old".into());
     rows[4].sandbox_policy_hash = Some(String::new());
+    let policy_generation = Arc::new(AtomicUsize::new(0));
+    let read_policy = {
+        let policy_generation = Arc::clone(&policy_generation);
+        move || {
+            if policy_generation.load(Ordering::Relaxed) == 0 {
+                "current".into()
+            } else {
+                "old".into()
+            }
+        }
+    };
     let reader = ChatResumeReader::with_runtime(
         Arc::new(ChatRuntime::default()),
-        Arc::new(|| "current".into()),
+        Arc::new(read_policy),
         Arc::new(|_| ChatResumeObservations::default()),
     );
     let result = reader
@@ -291,6 +302,13 @@ async fn runtime_reader_checks_nonempty_stored_web_chat_policy_hash() {
     for row in &rows[1..] {
         assert!(result[&row.id].resumable, "{}", row.external_id);
     }
+    policy_generation.store(1, Ordering::Relaxed);
+    let reloaded = reader
+        .resume_candidates(&rows)
+        .await
+        .expect("reloaded policy candidates");
+    assert!(reloaded[&rows[0].id].resumable);
+    assert!(!reloaded[&rows[1].id].resumable);
 }
 
 #[tokio::test]
