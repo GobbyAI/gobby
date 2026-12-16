@@ -12,6 +12,7 @@
 //! Every seam is constructor-injected; none has a production default.
 
 mod current_step;
+mod dirty_facts;
 mod recovery;
 mod response;
 mod review_facts;
@@ -371,6 +372,8 @@ impl NativeLifecycle {
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
+        let anchored = dirty_facts::anchored(&context, pass);
+        dirty_facts::write(&context, anchored, &data, &state.vars, target, &mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
         let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
             (Some(host), Some(session_id)) => Some(
@@ -404,6 +407,7 @@ impl NativeLifecycle {
                 triggers: &rule_events,
                 facts: &facts,
                 target,
+                anchored,
             };
             match rewrite
                 .run(
