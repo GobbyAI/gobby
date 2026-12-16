@@ -91,6 +91,11 @@ pub enum ArtifactRequest<'a> {
     Vad,
 }
 
+/// Resolve the pinned HTTPS metadata URL without making a request.
+pub fn metadata_url(_request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
+    None
+}
+
 /// Immutable upstream identity of a Whisper artifact.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PinnedArtifact {
