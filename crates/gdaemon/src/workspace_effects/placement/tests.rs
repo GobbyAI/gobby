@@ -37,6 +37,7 @@ fn lifecycle<'a>(
         owner,
         machine_id: MACHINE,
         project_id: PROJECT,
+        spawn_budget: Duration::from_secs(30),
     }
 }
 
@@ -113,6 +114,13 @@ async fn lifecycle_adopts_same_scope_live_unheld_terminal_without_owned_claims()
     );
     assert_eq!(read_attempt(&reader).await?, terminal);
     assert_claim_state(&owner, false)?;
+    assert!(
+        !lifecycle
+            .adopt(Uuid::from_u128(33), terminal.id, async |_| {
+                anyhow::bail!("an already bound terminal must not reserve another pane")
+            })
+            .await?
+    );
     Ok(())
 }
 
@@ -199,6 +207,48 @@ async fn lifecycle_rolls_back_proven_exit_and_retains_cancelled_dispatch_claims(
     );
     assert_eq!(pane_binding(&reader).await?, None);
     assert_claim_state(&owner, false)?;
+
+    let unknown_fixture = Fixture::new().await?;
+    let unknown_owner = ready_owner()?;
+    let placement = lifecycle(&unknown_fixture, &locks, &unknown_owner);
+    let result = placement
+        .spawn(ATTEMPT, &pending(), insert_pane, async |_| Err(Uncertain))
+        .await?;
+    assert!(matches!(result, SpawnPlacement::Retained));
+    assert_eq!(
+        pane_binding(&unknown_fixture.pool).await?,
+        Some((None, true))
+    );
+    assert_eq!(
+        read_attempt(&unknown_fixture.pool).await?.state,
+        State::Pending
+    );
+    assert!(unknown_owner.holds_all(&claims(ATTEMPT))?);
+
+    let timed_out_fixture = Fixture::new().await?;
+    let timed_out_owner = ready_owner()?;
+    let placement = PlacementLifecycle {
+        spawn_budget: Duration::from_millis(10),
+        ..lifecycle(&timed_out_fixture, &locks, &timed_out_owner)
+    };
+    let dispatch_started = Cell::new(false);
+    let result = placement
+        .spawn(ATTEMPT, &pending(), insert_pane, async |_| {
+            dispatch_started.set(true);
+            std::future::pending().await
+        })
+        .await?;
+    assert!(dispatch_started.get());
+    assert!(matches!(result, SpawnPlacement::Retained));
+    assert_eq!(
+        pane_binding(&timed_out_fixture.pool).await?,
+        Some((None, true))
+    );
+    assert_eq!(
+        read_attempt(&timed_out_fixture.pool).await?.state,
+        State::Pending
+    );
+    assert!(timed_out_owner.holds_all(&claims(ATTEMPT))?);
 
     let cancelled_fixture = Fixture::new().await?;
     let placement = lifecycle(&cancelled_fixture, &locks, &owner);

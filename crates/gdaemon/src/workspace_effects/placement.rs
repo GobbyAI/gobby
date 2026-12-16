@@ -3,10 +3,11 @@
 use std::future::Future;
 use std::time::Duration;
 
+use anyhow::Context;
 use gobby_agents::spawn_occupancy::{SpawnClaim, SpawnOccupancy, SpawnResource};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_terminals::leases::Registry;
-use gobby_terminals::repository::{self, State, Terminal};
+use gobby_terminals::repository::{self, Backend, State, Terminal};
 use gobby_terminals::{Uncertain, workspace_placement as storage};
 use uuid::Uuid;
 
@@ -38,7 +39,7 @@ async fn reserve(
     attempt: PlacementAttempt,
     terminal: &Terminal,
     reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Terminal> {
     let _settlement = locks.lock(attempt.terminal_id).await;
     let [pane, terminal_claim] = claims(attempt);
     owner.mark(pane)?;
@@ -50,7 +51,9 @@ async fn reserve(
         .transaction(None, async |tx| {
             reserve_pane(tx).await?;
             storage::insert_pending(tx, attempt, terminal).await?;
-            Ok::<_, anyhow::Error>(())
+            repository::get(tx, attempt.terminal_id)
+                .await?
+                .context("committed placement requires a pending terminal")
         })
         .await;
     if let Err(error) = &result
@@ -227,22 +230,17 @@ async fn rollback_owned(
     Ok(None)
 }
 
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "RED lifecycle context awaits implementation")
-)]
+/// Machine and project scope come from the admitted workspace operation.
 struct PlacementLifecycle<'a> {
     pool: &'a Pool,
     locks: &'a Registry,
     owner: &'a SpawnOccupancy,
     machine_id: Uuid,
     project_id: Uuid,
+    // The admitted caller supplies its host dispatch budget.
+    spawn_budget: Duration,
 }
 
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "RED lifecycle outcomes await implementation")
-)]
 enum SpawnPlacement {
     Bound,
     RolledBack(storage::PlacementRemoval),
@@ -251,23 +249,114 @@ enum SpawnPlacement {
 }
 
 impl PlacementLifecycle<'_> {
+    fn contains(&self, terminal: &Terminal) -> bool {
+        terminal.machine_id == self.machine_id && terminal.project_id == self.project_id
+    }
+
     async fn adopt(
         &self,
-        _pane_id: Uuid,
-        _terminal_id: Uuid,
-        _reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+        pane_id: Uuid,
+        terminal_id: Uuid,
+        reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        Ok(false)
+        let _settlement = self.locks.lock(terminal_id).await;
+        self.pool
+            .transaction(None, async |tx| {
+                let Some(terminal) = repository::get_for_update(tx, terminal_id).await? else {
+                    return Ok(false);
+                };
+                if terminal.state != State::Live
+                    || !self.contains(&terminal)
+                    || !self
+                        .owner
+                        .terminal_spawns_in_doubt(&[terminal_id])?
+                        .is_empty()
+                {
+                    return Ok(false);
+                }
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM workspace_panes WHERE terminal_id=$1",
+                        &[&terminal_id],
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                reserve_pane(tx).await?;
+                let updated = tx.execute(
+                "UPDATE workspace_panes p SET terminal_id=$1, owns_terminal=false, updated_at=now()
+                 FROM workspace_tabs t JOIN workspaces w ON w.id=t.workspace_id
+                 WHERE p.id=$2 AND p.tab_id=t.id AND p.terminal_id IS NULL
+                   AND w.machine_id=$3 AND t.project_id=$4",
+                &[&terminal_id, &pane_id, &self.machine_id, &self.project_id],
+            ).await?;
+                anyhow::ensure!(
+                    updated == 1,
+                    "adoption requires an unbound pane in the admitted scope"
+                );
+                Ok(true)
+            })
+            .await
     }
 
     async fn spawn(
         &self,
-        _attempt: PlacementAttempt,
-        _terminal: &Terminal,
-        _reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
-        _dispatch: impl AsyncFnOnce(&Terminal) -> Result<Terminal, Uncertain>,
+        attempt: PlacementAttempt,
+        terminal: &Terminal,
+        reserve_pane: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+        dispatch: impl AsyncFnOnce(&Terminal) -> Result<Terminal, Uncertain>,
     ) -> anyhow::Result<SpawnPlacement> {
-        Ok(SpawnPlacement::Retained)
+        if !self.contains(terminal)
+            || terminal.backend != Backend::Native
+            || terminal.state != State::Pending
+            || terminal.id != attempt.terminal_id
+        {
+            return Ok(SpawnPlacement::Refused);
+        }
+        let pending = reserve(
+            self.pool,
+            self.locks,
+            self.owner,
+            attempt,
+            terminal,
+            reserve_pane,
+        )
+        .await?;
+        // Dispatch follows the reservation commit. Cancellation or a lost reply
+        // leaves the attempt and both claims for durable reconciliation.
+        let Ok(Ok(outcome)) = tokio::time::timeout(self.spawn_budget, dispatch(&pending)).await
+        else {
+            return Ok(SpawnPlacement::Retained);
+        };
+        if !self.contains(&outcome)
+            || outcome.id != pending.id
+            || outcome.backend != pending.backend
+            || outcome.ownership != pending.ownership
+            || outcome.spawn_key != pending.spawn_key
+            || outcome.attempt_generation != pending.attempt_generation
+            || outcome.attempt_started_at != pending.attempt_started_at
+        {
+            return Ok(SpawnPlacement::Retained);
+        }
+        match outcome.state {
+            State::Live => {
+                let bound =
+                    bind_owned(self.pool, self.locks, self.owner, attempt, &outcome).await?;
+                Ok(if bound {
+                    SpawnPlacement::Bound
+                } else {
+                    SpawnPlacement::Retained
+                })
+            }
+            State::Exited => Ok(rollback_owned(
+                self.pool, self.locks, self.owner, attempt, &outcome,
+            )
+            .await?
+            .map_or(SpawnPlacement::Retained, SpawnPlacement::RolledBack)),
+            State::Pending | State::Orphaned => Ok(SpawnPlacement::Retained),
+        }
     }
 }
 
