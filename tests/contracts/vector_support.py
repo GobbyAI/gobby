@@ -237,7 +237,6 @@ _DEFAULT_CONTAINERS = (
     ("gobby.agents.spawn_executor", "_TIMEOUT_CLEANUP_TASKS"),
     ("gobby.agents.spawn_executor", "_REAP_TASKS"),
     ("gobby.agents.spawn_executor_support", "_CODEX_PROMPT_DELIVERY_TASKS"),
-    ("gobby.agents.team_teardown", "_last_refusals"),
     ("gobby.sessions.compact_continuation", "_HANDOFF_COMPACT_CONTINUATION_TASKS"),
     ("gobby.sessions.compact_continuation", "_COMPACT_BOUNDARY_WAITERS"),
     ("gobby.sessions.handoff_shutdown", "_closed_machines"),

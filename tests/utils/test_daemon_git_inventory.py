@@ -398,7 +398,7 @@ _ALLOWED_SYNC_GIT_BOUNDARIES = {
     # so git init never runs on the loop (workspace migration's preservation test
     # verifies that repair runs on a worker).
     ("src/gobby/agents/workspace_backups.py", "_init_git_dir"),
-    # _checkout_root is reached through assigned_run_checkout and _team_checkout from
+    # _checkout_root is reached through assigned_run_checkout from
     # spawn_workspace_write_paths, which grant_seat_workspace_paths calls through
     # asyncio.to_thread in the spawn and resume executors and through run_db in the
     # websocket launch, and from assigned_task_worktree, which only the workflow condition
@@ -415,8 +415,7 @@ _ALLOWED_SYNC_FACADE_CALLERS = {
     # Only release_task_claim and hand_off_task_claim call it. Both are sync tools, so
     # InternalToolRegistry.call runs them through asyncio.to_thread
     # (tests/mcp_proxy/tools/tasks/test_coordinator_claim_release.py
-    # test_release_dirty_check_runs_off_the_event_loop and tests/agents/test_team_review_loop.py
-    # test_hand_off_dirty_check_runs_off_the_event_loop).
+    # test_release_dirty_check_runs_off_the_event_loop).
     (
         "src/gobby/mcp_proxy/tools/tasks/_claim_release.py",
         "_uncommitted_refusal",

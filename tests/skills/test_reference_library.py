@@ -22,7 +22,7 @@ from gobby.sessions.handoff import (
 )
 from gobby.sessions.handoff_records import build_handoff_payload
 from gobby.skills.capability_catalog import load_capability_catalog
-from gobby.skills.sync import sync_bundled_skills
+from gobby.skills.sync import get_bundled_skills_path, sync_bundled_skills
 from gobby.storage.config_mutations import ConfigConflictError, ConfigMutationResult
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
@@ -595,22 +595,21 @@ def test_reference_contract_5_2_3() -> None:
     assert migrated == 19
 
 
-async def test_pipelines_runbooks_topic_is_registered(temp_db: HubDatabase) -> None:
-    pipelines = next(
-        capability
-        for capability in load_capability_catalog().capabilities
-        if capability.name == "pipelines"
-    )
-    topics = {topic.name: topic.path for topic in pipelines.topics}
-    assert topics.get("runbooks") == "references/pipelines/runbooks.md"
-
+async def test_every_catalog_reference_is_served_whole(temp_db: HubDatabase) -> None:
+    roots = sorted(path.parent for path in get_bundled_skills_path().glob("*/catalog.json"))
+    assert roots, "no bundled skill carries a capability catalog"
     assert sync_bundled_skills(temp_db)["success"] is True
     tool = create_skills_registry(temp_db).get_tool("get_skill_file")
     assert tool is not None
-    response = await tool(name="gobby", path="references/pipelines/runbooks.md")
-    content = response["file"]["content"]
-    while response["page"]["next_cursor"] is not None:
-        response = await tool(cursor=response["page"]["next_cursor"])
-        content += response["file"]["content"]
-    for operation in ("check_runbook_seats", "kill_agent", "runs show"):
-        assert operation in content
+    for root in roots:
+        catalog = load_capability_catalog(root)
+        paths = [capability.overview for capability in catalog.capabilities] + [
+            topic.path for capability in catalog.capabilities for topic in capability.topics
+        ]
+        for path in paths:
+            response = await tool(name=root.name, path=path)
+            content = response["file"]["content"]
+            while response["page"]["next_cursor"] is not None:
+                response = await tool(cursor=response["page"]["next_cursor"])
+                content += response["file"]["content"]
+            assert content == (root / path).read_text(encoding="utf-8"), path

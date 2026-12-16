@@ -1,4 +1,4 @@
-"""Pipeline seat spawns reconcile by step invocation id (deploy-runbook 7.2).
+"""Pipeline seat spawns reconcile by step invocation id.
 
 A pipeline MCP step calls spawn_agent with its pipeline child as the ambient session
 and the step's ``invocation_id`` as ``reserved_run_id``. A step re-run after a restart
@@ -10,8 +10,6 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from gobby.agents.team_admission_records import SeatTarget, TeamAdmissionRefused
-from gobby.agents.team_lifecycle import check_team_spawn
 from gobby.mcp_proxy.tools.workflows._pipeline_execution import _definition_snapshot
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.protocol import HubDatabase
@@ -123,32 +121,22 @@ def pipeline_invocation_reply(
     parent_session_id: str | None,
     project_id: str | None,
     reserved_run_id: str | None,
-    target: SeatTarget,
 ) -> dict[str, Any] | None:
-    """Authorize and reconcile a reserved invocation, then keep a team seat in its team.
+    """Authorize and reconcile a reserved invocation.
 
-    Every pipeline spawn gets the team check, reserved or not. None lets the ordinary
-    spawn path launch the run at ``target``.
+    None lets the ordinary spawn path launch the run.
     """
+    if reserved_run_id is None:
+        return None
     if db is None:
-        if reserved_run_id is None:
-            return None
         return _refusal("invocation_unauthorized", "reserved_run_id needs the hub database")
-    if reserved_run_id is not None:
-        refusal = authorize_pipeline_invocation(
-            db,
-            caller,
-            parent_session_id=parent_session_id,
-            project_id=project_id,
-            reserved_run_id=reserved_run_id,
-        )
-        if refusal is not None:
-            return refusal
-        adopted = reconcile_pipeline_invocation(db, session_manager, caller, reserved_run_id)
-        if adopted is not None:
-            return adopted
-    try:
-        check_team_spawn(db, caller, target)
-    except TeamAdmissionRefused as exc:
-        return _refusal(exc.code, str(exc))
-    return None
+    refusal = authorize_pipeline_invocation(
+        db,
+        caller,
+        parent_session_id=parent_session_id,
+        project_id=project_id,
+        reserved_run_id=reserved_run_id,
+    )
+    if refusal is not None:
+        return refusal
+    return reconcile_pipeline_invocation(db, session_manager, caller, reserved_run_id)

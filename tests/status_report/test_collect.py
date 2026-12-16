@@ -181,14 +181,11 @@ def test_retained_tree_reports_closed_task_attestation(
     assert not any(row.seq == task.seq_num for row in data.in_flight)
 
 
-def test_landing_target_uses_admitted_parent_instead_of_creation_base(
+def test_landing_target_is_the_integration_branch_instead_of_creation_base(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from gobby.agents.team_admission_records import TeamBinding
-
     project_id = str(sample_project["id"])
     task = LocalTaskManager(temp_db).create_task(project_id, "Synthetic delivery")
     tree = LocalWorktreeManager(temp_db).create(
@@ -198,34 +195,10 @@ def test_landing_target_uses_admitted_parent_instead_of_creation_base(
         task_id=str(task.id),
         base_branch="old-creation-base",
     )
-    epic = TeamBinding(
-        team_id="fixture-parent",
-        task_id="fixture-root",
-        project_id=project_id,
-        branch="epic/current",
-        base_branch=BRANCH,
-        worktree_id=None,
-        worktree_path=str(tmp_path / "parent"),
-        mode="epic",
-    )
-    child = TeamBinding(
-        team_id="fixture-child",
-        task_id=str(task.id),
-        project_id=project_id,
-        branch="candidate",
-        base_branch="old-creation-base",
-        worktree_id=tree.id,
-        worktree_path=tree.worktree_path,
-        parent_team_id=epic.team_id,
-    )
-    monkeypatch.setattr("gobby.agents.team_lifecycle.task_team", lambda db, task_id: child)
-    monkeypatch.setattr(
-        "gobby.agents.team_admission_records.team_binding", lambda db, team_id: epic
-    )
 
     data = _collect(temp_db, project_id, tmp_path, worktrees=(tree,))
 
-    assert data.worktrees[0].landing_target == "epic/current"
+    assert data.worktrees[0].landing_target == BRANCH
 
 
 def _iso(value: datetime) -> str:
