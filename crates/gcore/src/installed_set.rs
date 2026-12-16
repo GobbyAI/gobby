@@ -6,7 +6,7 @@
 //! Probes are blocking child processes; an async caller runs [`collect`] on a blocking thread.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -240,16 +240,22 @@ fn probe_member_within(binary: &Path, member: &str, timeout: Duration) -> Result
     let deadline = Instant::now() + timeout;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let Some(status) = wait_until(&mut child, deadline) else {
-        return Err(timed_out());
+    let status = match wait_until(&mut child, deadline) {
+        Ok(status) => status,
+        Err(None) => return Err(timed_out()),
+        Err(Some(error)) => {
+            return Err(format!(
+                "{member} schema identity probe wait failed: {error}"
+            ));
+        }
     };
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let (Ok(stdout), Ok(stderr)) = (
         stdout.recv_timeout(remaining()),
         stderr.recv_timeout(remaining()),
     ) else {
-        // A descendant still holds the pipes open past the bound.
-        return Err(timed_out());
+        // The member exited, but a descendant still holds its output open past the bound.
+        return Err(format!("{} waiting for its output to close", timed_out()));
     };
     let stdout = String::from_utf8_lossy(&stdout);
     let stderr = String::from_utf8_lossy(&stderr);
@@ -268,18 +274,23 @@ fn probe_member_within(binary: &Path, member: &str, timeout: Duration) -> Result
     validate_identity(&parsed).map_err(invalid)
 }
 
-/// Polls `child` until it exits or `deadline` passes; at the deadline it is killed and reaped.
-fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+/// Polls `child` until it exits or `deadline` passes. At the deadline, or when the wait
+/// itself fails, it is killed and reaped; `Err(None)` is the deadline, `Err(Some(_))` the
+/// failed wait.
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Option<io::Error>> {
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        let failed = match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
             }
-        }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failed);
     }
 }
 
