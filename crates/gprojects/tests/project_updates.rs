@@ -290,6 +290,58 @@ async fn soft_delete_matches_python() {
 }
 
 #[tokio::test]
+async fn compare_verifies_soft_delete_without_replaying() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let path = format!("/api/projects/{PROJECT}");
+    let marker = fs::read(project.marker()).unwrap();
+    assert_eq!(project.checkout_count().await, 1);
+    let recovery = project.root.join(".gobby/.project-update-recovery");
+    fs::create_dir(&recovery).unwrap();
+    let pending = recovery.join("pending.json");
+    let evidence = br#"{"fixture":"pending recovery"}"#;
+    fs::write(&pending, evidence).unwrap();
+
+    let (status, answer) = project.send(Method::DELETE, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({"status": "deleted", "id": PROJECT}));
+    let snapshot = project.snapshot().await;
+    assert!(snapshot.0["deleted_at"].is_string());
+    assert_eq!(snapshot.1, marker);
+    assert_eq!(project.checkout_count().await, 0);
+
+    let (parts, _) = request(Method::DELETE, &path, Body::empty(), Caller::BreakGlass).into_parts();
+    let routes: &dyn RouteFamily<()> = &project.routes;
+    let answer = serde_json::to_vec(&answer).unwrap();
+    let check = routes.check_proxied(&parts, b"", status, &answer).await;
+    assert!(
+        matches!(check, ProxiedCheck::Verified),
+        "DELETE {path}: {check:?}"
+    );
+
+    let wrong = serde_json::to_vec(&json!({"status": "active", "id": PROJECT})).unwrap();
+    let check = routes.check_proxied(&parts, b"", status, &wrong).await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "DELETE {path}: {check:?}"
+    );
+    let check = routes
+        .check_proxied(
+            &parts,
+            b"",
+            StatusCode::NOT_FOUND,
+            br#"{"detail":"Project not found"}"#,
+        )
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "DELETE {path}: {check:?}"
+    );
+    assert_eq!(project.snapshot().await, snapshot);
+    assert_eq!(project.checkout_count().await, 0);
+    assert_eq!(fs::read(pending).unwrap(), evidence);
+}
+
+#[tokio::test]
 async fn d64_invalid_metadata_never_changes_state() {
     let Some(project) = Updates::new().await else {
         return;
