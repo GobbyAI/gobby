@@ -171,6 +171,45 @@ async def test_overlapping_admissions_refused(world: TeamWorld) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stored_team_rows_do_not_fence_descendant_claims(world: TeamWorld) -> None:
+    """Any same-project session claims an open descendant, whatever team rows sit above it."""
+    tasks = LocalTaskManager(world.case.db)
+    tools = create_task_registry(tasks)
+    epic = new_task(world, TITLE, epic=True)
+    phase = new_task(world, "Phase one", parent=epic, epic=True)
+    leaf, deep = new_task(world, LEAF_TITLE, parent=epic), new_task(world, "Deep", parent=phase)
+    await world.admit(world.child(epic), epic)
+    claimants = {
+        leaf.id: world.case.session("fixture-worker", parent=world.case.creator),
+        deep.id: world.case.session("fixture-worker", parent=world.case.creator),
+    }
+
+    for target in (leaf, deep):
+        with session_context_for_test(claimants[target.id]):
+            reply = cast(dict[str, Any], await tools.call("claim_task", {"task_id": target.id}))
+        assert reply.get("success") is True, reply
+        assert tasks.get_task(target.id).claimed_by_session_id == claimants[target.id]
+
+
+@pytest.mark.asyncio
+async def test_stored_team_rows_do_not_fence_an_epic_root_claim(world: TeamWorld) -> None:
+    """A session claims an epic with open leaves; the claim path reads no team record."""
+    tasks = LocalTaskManager(world.case.db)
+    tools = create_task_registry(tasks)
+    epic = new_task(world, TITLE, epic=True)
+    leaf = new_task(world, LEAF_TITLE, parent=epic)
+    runbook = world.child(epic)
+    await world.admit(runbook, epic)
+    claimant = world.case.session("fixture-worker", parent=runbook.id)
+
+    with session_context_for_test(claimant):
+        reply = cast(dict[str, Any], await tools.call("claim_task", {"task_id": epic.id}))
+    assert reply.get("success") is True, reply
+    assert tasks.get_task(epic.id).claimed_by_session_id == claimant
+    assert tasks.get_task(leaf.id).closed_at is None
+
+
+@pytest.mark.asyncio
 async def test_descendant_claims_scoped_to_team(world: TeamWorld) -> None:
     db = world.case.db
     tasks = LocalTaskManager(db)

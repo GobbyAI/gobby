@@ -112,6 +112,22 @@ def _call(team: LabelTeam, name: str, **kwargs: Any) -> dict[str, Any]:
     return result
 
 
+@pytest.mark.parametrize("tool", ["add_label", "update_task"])
+def test_stored_label_capability_does_not_open_another_sessions_claim(
+    temp_db: HubDatabase, sample_project: dict[str, Any], tool: str
+) -> None:
+    """A label write on another session's claim takes the generic claim authority only."""
+    team = _team(temp_db, str(sample_project["id"]))
+    arguments: dict[str, Any] = (
+        {"label": "fixture-added"} if tool == "add_label" else {"labels": ["fixture-added"]}
+    )
+    result = _call(team, tool, **arguments)
+    assert result.get("error_code") == "TASK_CLAIM_CONFLICT", result
+    current = team.tasks.get_task(team.task.id)
+    assert current.labels == ["fixture-existing"]
+    assert current.claimed_by_session_id == team.task.claimed_by_session_id
+
+
 def test_grant_allows_labelling_a_sibling_claim(
     temp_db: HubDatabase, sample_project: dict[str, Any]
 ) -> None:
