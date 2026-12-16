@@ -228,7 +228,10 @@ else:
         let port = endpoint
             .strip_prefix("http://127.0.0.1:")
             .and_then(|port| port.parse::<u16>().ok());
-        if !port.is_some_and(|port| ![0, 6333, 6334, 26333, 60891, 60892].contains(&port)) {
+        if !port.is_some_and(|port| {
+            ![0, 6333, 6334, 26333].contains(&port)
+                && !gobby_test_support::ports::HUB_PORTS.contains(&port)
+        }) {
             drop(child.stdin.take());
             let status = child.wait().expect("reap failed fixture");
             panic!("disposable Qdrant fixture did not supply an isolated endpoint: {status}");
