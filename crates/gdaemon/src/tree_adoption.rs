@@ -1,115 +1,14 @@
-//! Lane-local worktree adoption inspection seam and shared Git hygiene.
+//! Shared Git hygiene: which checkout paths are generated client files.
 
 use gobby_core::deployment::resolve_user_path;
-use gobby_core::git_child::{GitChildError, GitExit, GitOutput, run_git};
 use serde_json::Value;
-use std::{ffi::OsString, fs, io, path::Path, time::Duration};
-
-// Matches daemon_git.run's default timeout (src/gobby/utils/daemon_git.py).
-const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+use std::{fs, io, path::Path};
 
 #[cfg(test)]
 #[path = "tree_adoption/tests.rs"]
 mod tests;
 
-/// Recorded facts the adoption policy consumes before inspecting the checkout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdoptionTree {
-    pub id: String,
-    pub project_id: String,
-    pub task_id: Option<String>,
-    pub branch_name: String,
-    pub base_branch: Option<String>,
-    pub worktree_path: String,
-    pub status_live: bool,
-}
-
-/// Return a refusal reason, or None for a checkout eligible for adoption.
-pub async fn adoption_refusal(
-    tree: &AdoptionTree,
-    base_branch: &str,
-    leaf_branch: &str,
-    main_path: &str,
-) -> Option<String> {
-    if tree.branch_name != leaf_branch {
-        return Some(format!("it is on {}, not {leaf_branch}", tree.branch_name));
-    }
-    if tree.base_branch.as_deref() != Some(base_branch) {
-        let actual = tree.base_branch.as_deref().unwrap_or("None");
-        return Some(format!("it is based on {actual}, not {base_branch}"));
-    }
-    let checkout = tree.worktree_path.clone();
-    let main = main_path.to_owned();
-    let task = tokio::task::spawn_blocking(move || {
-        status_refusal(
-            Path::new(&checkout),
-            Path::new(&main),
-            STATUS_TIMEOUT,
-            run_git,
-        )
-    });
-    match task.await {
-        Ok(refusal) => refusal,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_) => Some("its status could not be read".into()),
-    }
-}
-
-fn status_refusal(
-    worktree: &Path,
-    main: &Path,
-    timeout: Duration,
-    run: impl FnOnce(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>,
-) -> Option<String> {
-    let args = [OsString::from("status"), OsString::from("--porcelain")];
-    let Ok(GitOutput {
-        status: GitExit::Code(0),
-        stdout,
-        ..
-    }) = run(worktree, &args, None, timeout)
-    else {
-        return Some("its status could not be read".into());
-    };
-    let status = String::from_utf8_lossy(&stdout);
-    if blocking_status_lines(&status, worktree, Some(main)).is_empty() {
-        None
-    } else {
-        Some("it has uncommitted changes".into())
-    }
-}
-
-/// Python's blocking_status_lines over the plain porcelain v1 output used by adoption.
-pub(crate) fn blocking_status_lines(
-    status: &str,
-    worktree: &Path,
-    main: Option<&Path>,
-) -> Vec<String> {
-    status
-        .lines()
-        .filter(|line| {
-            !generated_status_path(
-                line.starts_with("?? "),
-                porcelain_path(line),
-                worktree,
-                main,
-            )
-        })
-        .map(str::to_owned)
-        .collect()
-}
-
-fn porcelain_path(line: &str) -> &str {
-    let path = if line.len() > 3 {
-        line.get(3..).unwrap_or(line).trim()
-    } else {
-        line.trim()
-    };
-    path.rsplit_once(" -> ")
-        .map_or(path, |(_, target)| target)
-        .trim_matches('"')
-}
-
-/// A single relative path rule for both the plain adoption reader and delete's
+/// Whether a relative status path is a generated client file, for delete's
 /// already-decoded NUL-delimited untracked entries.
 pub(crate) fn generated_status_path(
     untracked: bool,

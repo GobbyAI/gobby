@@ -9,24 +9,16 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from gobby.agents.cargo_target import cleanup_checkout_cargo_target_dir
-from gobby.agents.team_teardown import (
-    SEAT_NOT_ENDED,
-    TeamRunTerminator,
-    TeamSeatNotEndedError,
-)
 from gobby.clones.git import CloneGitManager, GitOperationResult
 from gobby.hub.remote_workspaces import expire_remote_workspaces
-from gobby.mcp_proxy.tools import agent_cancellation
 from gobby.runner_maintenance.isolation_reconciliation import reconcile_isolation_registry
 from gobby.runner_maintenance_helpers import _run_db
-from gobby.storage.agents import AgentRun, LocalAgentRunManager, task_closed_terminal_reason
 from gobby.storage.clones import LocalCloneManager
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.project_checkouts import require_root
-from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager
 from gobby.storage.worktrees import LocalWorktreeManager, Worktree
 from gobby.utils.git import run_thread_to_completion
@@ -43,9 +35,6 @@ from gobby.worktrees.executor import (
 )
 from gobby.worktrees.git import WorktreeGitManager
 from gobby.worktrees.recovery import recover_deleting_worktrees
-
-if TYPE_CHECKING:
-    from gobby.runner import GobbyRunner
 
 logger = logging.getLogger("gobby.runner_maintenance")
 _ISOLATION_CLEANUP_SCAN_LIMIT = 1000
@@ -144,36 +133,6 @@ async def cleanup_expired_isolation_loop(
             break
         except Exception as e:
             logger.error("Error in expired isolation cleanup loop: %s", e)
-
-
-def team_run_terminator(runner: GobbyRunner) -> TeamRunTerminator:
-    """End a team seat's run through the daemon termination lifecycle, closing its tab."""
-
-    async def terminate(run: AgentRun, closed_reason: str | None) -> bool:
-        db = runner.database
-        result = await agent_cancellation.terminate_agent_run(
-            run=run,
-            runner=runner.agent_runner,
-            agent_run_manager=LocalAgentRunManager(db),
-            db=db,
-            lifecycle_monitor=runner.agent_lifecycle_monitor,
-            completion_registry=runner.completion_registry,
-            task_manager=runner.task_manager,
-            session_manager=SessionManager(db),
-            effective_status="success" if closed_reason == "done" else "cancelled",
-            terminal_reason=task_closed_terminal_reason(closed_reason),
-            debug=False,
-        )
-        if result.get("success"):
-            return True
-        if result.get("error_code") == agent_cancellation.TERMINATE_DAEMON_SHUTDOWN:
-            return False  # admission is closed for shutdown; the next pass retries
-        raise TeamSeatNotEndedError(
-            str(result.get("error_code") or SEAT_NOT_ENDED),
-            str(result.get("error") or f"run {run.id} could not be ended"),
-        )
-
-    return terminate
 
 
 def deleting_worktree_recovery(

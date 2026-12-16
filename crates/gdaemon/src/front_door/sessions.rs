@@ -12,7 +12,7 @@ use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
-use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::ReadServices;
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
@@ -20,12 +20,15 @@ use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
-use gobby_tasks::session_refs::closed_task_count;
+use gobby_tasks::session_refs::{
+    ClaimedIsolation, IsolationKind, claimed_isolations, closed_task_count, latest_landed_tip,
+};
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
@@ -206,19 +209,55 @@ pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
     HubSessions::new(Arc::clone(pool))
 }
 
-/// Interim checkout reads over the serve pool. Only the primary checkout is bound, the
-/// one the commits tool reads; the dormant changes routes wait for the isolated one.
+/// Checkout reads over the serve pool.
 struct PoolCheckoutRead {
     pool: Arc<Pool>,
 }
 
 impl CheckoutRead for PoolCheckoutRead {
+    /// Scope is not applied: the changes resolver refuses an out-of-scope candidate
+    /// before it stats anything. A base-branch or tip failure keeps the workspace with
+    /// that field empty, as `_isolation_base_branch` and `_landed_base_tip` do.
     fn isolated_workspace(
         &self,
-        _session: CheckoutSession,
+        session: CheckoutSession,
         _scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
-        unbound()
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(DomainError::internal)?;
+            let claimed = claimed_isolations(&**client, session.id)
+                .await
+                .map_err(DomainError::internal)?;
+            let mut workspaces = Vec::with_capacity(claimed.len());
+            for isolation in claimed {
+                let base_branch = isolation_base_branch(&**client, &isolation)
+                    .await
+                    .ok()
+                    .flatten();
+                // Python's `if not base_branch` skips the tip for an empty branch too.
+                let base_tip = match base_branch.as_deref() {
+                    Some(branch) if !branch.is_empty() => {
+                        latest_landed_tip(&**client, isolation.project_id, branch)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                workspaces.push(Workspace {
+                    directory: PathBuf::from(isolation.path),
+                    project_id: isolation.project_id,
+                    base_ref: isolation.base_commit_sha.unwrap_or_else(|| "HEAD".into()),
+                    mode: match isolation.kind {
+                        IsolationKind::Worktree => CheckoutMode::Worktree,
+                        IsolationKind::Clone => CheckoutMode::Clone,
+                    },
+                    base_branch,
+                    base_tip,
+                });
+            }
+            Ok(workspaces)
+        })
     }
 
     fn primary_checkout(
@@ -247,6 +286,25 @@ impl CheckoutRead for PoolCheckoutRead {
     }
 }
 
+/// The base branch of the worktree or clone row the isolation names.
+async fn isolation_base_branch(
+    client: &impl GenericClient,
+    isolation: &ClaimedIsolation,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let Some(id) = isolation.workspace_id else {
+        return Ok(None);
+    };
+    let sql = match isolation.kind {
+        IsolationKind::Worktree => "SELECT base_branch FROM worktrees WHERE id = $1",
+        IsolationKind::Clone => "SELECT base_branch FROM clones WHERE id = $1",
+    };
+    let row = client.query_opt(sql, &[&id]).await?;
+    Ok(row
+        .map(|row| row.try_get::<_, Option<String>>(0))
+        .transpose()?
+        .flatten())
+}
+
 /// One row per (session, role), as Python's `fetch_task_refs_by_session`. A null
 /// `$2` reads every project; tasks without a sequence number are skipped.
 const TASK_REFS: &str = "
@@ -267,15 +325,6 @@ const TASK_REFS: &str = "
 /// Interim Sessions task reads over the serve pool, until Tasks publishes its own.
 struct PoolTaskRead {
     pool: Arc<Pool>,
-}
-
-fn unbound<'a, T: Send + 'a>() -> BoxFut<'a, Result<T, DomainError>> {
-    Box::pin(async {
-        Err(DomainError::new(
-            DomainErrorClass::Unavailable,
-            "this session owner read is not bound yet",
-        ))
-    })
 }
 
 impl TaskRead for PoolTaskRead {

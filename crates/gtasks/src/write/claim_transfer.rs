@@ -10,8 +10,7 @@
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
 //! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body without the ordinary team-lineage gate. Before that
-//! body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
+//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
 //! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read is
 //! rechecked under the transfer lock. A recipient whose pending edits could not be observed
 //! keeps them, and the shared body refuses it as an ordinary claim would.
@@ -29,9 +28,9 @@
 //! exposed. Recipient status is not checked (Python parity), so a recipient that expires
 //! concurrently can still receive the claim.
 //!
-//! Activation prerequisite: the run teardown's claim check reads claims and later ends runs
-//! (`team_teardown.py:174-194`), a check-to-effect race this module does not close. The
-//! route stays dormant until the live teardown/claim policy resolves the overlap.
+//! Activation prerequisite: the Python team teardown read claims and later ended runs, a
+//! check-to-effect race this module does not close. That teardown is removed (#26032); the
+//! route stays dormant until its activation is reviewed against the remaining claim policy.
 
 mod edit_adoption;
 

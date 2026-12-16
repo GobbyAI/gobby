@@ -40,6 +40,7 @@ break-glass = ["dep:rand", "dep:base64"]
 # The hook replay journal and its per-machine STOP epochs.
 hook-ledger = ["dep:time", "dep:tokio"]
 webhook-transport = ["dep:flate2", "dep:httpdate", "dep:reqwest", "dep:tokio", "tokio/net"]
+tar-reader = ["dep:flate2"]
 # The call_tool wrapper input canonicalization that gmcp and gworkflows share.
 mcp-canonical = ["dep:unicode_names2"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]

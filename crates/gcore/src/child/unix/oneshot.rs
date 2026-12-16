@@ -5,9 +5,12 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 #[cfg(not(target_os = "macos"))]
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::ExitStatus;
 #[cfg(not(target_os = "macos"))]
 use std::process::{Command, Stdio};
@@ -24,6 +27,7 @@ use crate::child::owned::StdioSpec;
 #[cfg(not(target_os = "macos"))]
 use crate::child::owned::stdio;
 use crate::child::run::{ChildError, ChildSpec, RunSpec, StopLadder};
+use crate::held_directory;
 
 #[cfg(test)]
 mod tests;
@@ -95,7 +99,15 @@ impl OneShot {
         if child.program.is_empty() {
             return Err(ChildError::InvalidSpec);
         }
-        if !std::fs::metadata(&child.cwd).is_ok_and(|metadata| metadata.is_dir()) {
+        let directory = child.cwd_handle.as_deref();
+        if directory.is_some() && !Path::new(&child.program).is_absolute() {
+            return Err(ChildError::InvalidSpec);
+        }
+        let cwd_available = match directory {
+            Some(directory) => held_directory::still_names(&child.cwd, directory),
+            None => std::fs::metadata(&child.cwd).is_ok_and(|metadata| metadata.is_dir()),
+        };
+        if !cwd_available {
             return Err(ChildError::CwdNotFound);
         }
         let spools = if return_at_exit {
@@ -107,9 +119,14 @@ impl OneShot {
         #[cfg(not(target_os = "macos"))]
         let launched = {
             let mut command = Command::new(&child.program);
+            if let Some(directory) = directory {
+                let handle = directory.try_clone().map_err(|_| ChildError::CwdNotFound)?;
+                held_directory::start_in(&mut command, handle.into());
+            } else {
+                command.current_dir(&child.cwd);
+            }
             command
                 .args(&child.args)
-                .current_dir(&child.cwd)
                 .env_clear()
                 .envs(child.environment())
                 .process_group(0)
@@ -168,7 +185,7 @@ impl OneShot {
                 keep: None,
                 file_size_default: true,
             }
-            .spawn()
+            .spawn_with_directory(directory.map(AsFd::as_fd))
         };
         let mut launched = launched.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => ChildError::ExecutableNotFound,

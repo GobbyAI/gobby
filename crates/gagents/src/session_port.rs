@@ -83,32 +83,6 @@ pub async fn run_rows(
         .collect::<Result<Vec<_>, RowError>>()?)
 }
 
-/// Move the agent-owned run links in the caller's clear transaction. The sessions
-/// and terminals owners move their own links before the caller commits.
-/// The two updates follow `.gobby/plans/apply-agent-definition.md:1389-1397`.
-pub async fn move_run_lineage(
-    tx: &Transaction<'_>,
-    session_ids: &[Uuid],
-    successor_id: Uuid,
-) -> Result<Vec<Uuid>, TransactionError> {
-    let parents = tx.query(
-        "UPDATE agent_runs SET parent_session_id = $2 WHERE parent_session_id = ANY($1) RETURNING id",
-        &[&session_ids, &successor_id],
-    ).await?;
-    let children = tx.query(
-        "UPDATE agent_runs SET child_session_id = $2 WHERE child_session_id = ANY($1) AND status IN ('pending', 'running') RETURNING id",
-        &[&session_ids, &successor_id],
-    ).await?;
-    let mut moved = parents
-        .iter()
-        .chain(&children)
-        .map(|row| row.try_get::<_, Uuid>(0).map_err(RowError::from))
-        .collect::<Result<Vec<_>, _>>()?;
-    moved.sort_unstable();
-    moved.dedup();
-    Ok(moved)
-}
-
 /// Return the deepest resolved worktree containing the workspace on the caller's
 /// validated local machine. Like Python's list_worktrees, this includes every
 /// status, newest first; the first row for a resolved root wins.

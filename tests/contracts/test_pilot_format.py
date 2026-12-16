@@ -20,7 +20,6 @@ from typing import Any
 import httpx
 import pytest
 
-from gobby.agents.team_admission_records import team_binding
 from gobby.storage.agents import ACTIVE_AGENT_RUN_STATUSES
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.mcp import LocalMCPManager
@@ -284,7 +283,7 @@ def test_seed_kinds_apply_with_fixed_ids(tmp_path: Path) -> None:
     assert recorder_v3_seeds.case_project_id(name) == str(uuid.uuid5(PILOT_NS, name)), (
         "the case project id is not fixed by the case name"
     )
-    assert recorder_v3_seeds.SEED_KINDS >= {"project", "principal", "git", "team"}
+    assert recorder_v3_seeds.SEED_KINDS >= {"project", "principal", "git"}
     case = {"name": name, "seed": SEEDS}
     with _migrated(tmp_path) as (database, token):
         first = recorder_v3_seeds.apply_case_seeds(
@@ -383,58 +382,6 @@ def test_startup_agents_and_pipelines_apply_and_inventory_lists_three_kinds(
         "agents": ["default", "synthetic-probe-seat"],
         "pipelines": ["synthetic-probe-flow"],
     }, f"the inventory after a three-kind startup is {inventory}"
-
-
-TEAM_FLOW = {
-    "name": "synthetic-team-flow",
-    "definition": {**FLOW_BODY, "name": "synthetic-team-flow"},
-}
-TEAM_SEED = {
-    "team": {
-        "pipeline": "synthetic-team-flow",
-        "seats": {"build": {"label": "builder", "agent": "synthetic-probe-seat"}},
-        "holder": "build",
-    }
-}
-
-
-def test_team_seed_records_a_treeless_single_task_binding(tmp_path: Path) -> None:
-    from gobby.agents.team_admission_records import admission_step, recorded_team
-    from gobby.storage.pipelines import LocalPipelineExecutionManager
-
-    case = {"name": "pilot_probe_team", "seed": [{"project": {}}, TEAM_SEED]}
-    with _migrated(tmp_path) as (database, token):
-        recorder_v3_startup.apply_pilot_startup(
-            {"definitions": {"pipelines": [TEAM_FLOW]}},
-            database=database,
-            home=tmp_path / "home",
-            project_root=tmp_path / "project",
-            machine_id=str(uuid.uuid4()),
-        )
-        seeded = recorder_v3_seeds.apply_case_seeds(
-            case, database=database, run_root=tmp_path / "run", run_token=token
-        )
-        with database.transaction() as connection:
-            rows = connection.execute(
-                "SELECT id FROM pipeline_executions WHERE pipeline_name = %s",
-                (TEAM_FLOW["name"],),
-            ).fetchall()
-        assert len(rows) == 1
-        execution_id = str(rows[0]["id"])
-        binding = team_binding(database, execution_id)
-        executions = LocalPipelineExecutionManager(database, None)
-        team_record = recorded_team(admission_step(executions, execution_id)) or {}
-    assert set(seeded.principals) == {"builder"}, "the team seed does not seat its one seat"
-    assert binding is not None, "the team seed leaves no readable admission binding"
-    recorded = {
-        "branch": binding.branch,
-        "base_branch": binding.base_branch,
-        "mode": binding.mode,
-        "worktree_id": binding.worktree_id,
-    }
-    expected = {"branch": "main", "base_branch": "main", "mode": "single", "worktree_id": None}
-    assert recorded == expected, f"the team seed's binding records {recorded}"
-    assert team_record.get("checkout_mode") == "none"
 
 
 def test_family_startup_sends_landed_and_pilot_keys_to_their_appliers(tmp_path: Path) -> None:

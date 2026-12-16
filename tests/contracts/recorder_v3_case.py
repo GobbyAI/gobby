@@ -1,6 +1,6 @@
 """A pilot case's preparation: its per-case seeds, its materialized request and its recipes.
 
-A pilot case is one that seeds a project, a principal, a git history or a team, declares a
+A pilot case is one that seeds a project, a principal or a git history, declares a
 credential the landed recorder never sent, or holds a send-time placeholder. Its per-case
 seeds run first, then its sql and http steps in order; every placeholder of its request, its
 invocation and its http seed steps resolves against what the seeds produced; and its

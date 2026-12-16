@@ -603,13 +603,6 @@ fn hook_rule_task_queries_refuse_ambiguous_and_out_of_scope_refs() {
             unconfined.task("#99").await,
         ];
         assert_eq!(records, [Ok(None), Ok(None), Ok(None), Ok(None), Ok(None)]);
-
-        let grants = [
-            confined.label_update_allowed(SESSION, HOME_TASK).await,
-            confined.label_update_allowed(AWAY_SESSION, AWAY_TASK).await,
-            confined.label_update_allowed(SESSION, AWAY_TASK).await,
-        ];
-        assert_eq!(grants, [Ok(false), Ok(false), Ok(false)]);
     });
 }
 
