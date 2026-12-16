@@ -20,6 +20,7 @@ use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
+use gobby_tasks::session_refs::closed_task_count;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -264,7 +265,6 @@ const TASK_REFS: &str = "
     GROUP BY session_id, role";
 
 /// Interim Sessions task reads over the serve pool, until Tasks publishes its own.
-/// Only task refs are bound; every other read answers unavailable.
 struct PoolTaskRead {
     pool: Arc<Pool>,
 }
@@ -331,12 +331,19 @@ impl TaskRead for PoolTaskRead {
         })
     }
 
+    /// The scope is not applied: Python counts the session's closed links from any
+    /// project, and the caller has already admitted the session under its scope.
     fn closed_task_count(
         &self,
-        _session_id: Uuid,
+        session_id: Uuid,
         _scope: ProjectScope,
     ) -> BoxFut<'_, Result<i64, DomainError>> {
-        unbound()
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(DomainError::internal)?;
+            closed_task_count(&**client, session_id)
+                .await
+                .map_err(DomainError::internal)
+        })
     }
 }
 
