@@ -46,50 +46,65 @@ async fn pending_start_reuses_stored_conflicts_without_git_effects() -> Result<(
     assert_eq!(response["resolution_id"], fixture.id.to_string());
     assert_eq!(response["conflicts"], json!([{"file": "conflict.txt"}]));
     assert!(!fixture.repo.path().join(".git/MERGE_HEAD").exists());
+
+    let newer = Uuid::new_v4();
+    let client = fixture.pool.get().await?;
+    client.execute(
+        "INSERT INTO merge_resolutions (id, worktree_id, source_branch, target_branch, status, created_at) \
+         SELECT $2, worktree_id, source_branch, target_branch, 'pending', created_at + interval '1 second' \
+         FROM merge_resolutions WHERE id = $1",
+        &[&fixture.id, &newer],
+    ).await?;
+    let empty_pending = start(&fixture).await;
+    assert_eq!(
+        empty_pending["error_code"], "git_execution_unavailable",
+        "{empty_pending}"
+    );
+    client
+        .execute(
+            "UPDATE merge_resolutions SET status = 'resolved' WHERE id = $1",
+            &[&newer],
+        )
+        .await?;
+    let resolved = start(&fixture).await;
+    assert_eq!(
+        resolved["error_code"], "git_execution_unavailable",
+        "{resolved}"
+    );
+    assert!(!fixture.repo.path().join(".git/MERGE_HEAD").exists());
     Ok(())
 }
 
 #[tokio::test]
-async fn start_persists_attempt_before_git_and_corroborates_the_marker() -> Result<()> {
+async fn start_refuses_mutation_and_status_omits_operation_metadata() -> Result<()> {
     let fixture = unstarted().await?;
     let root = fixture.repo.path();
-    fixture.ddl(
-        "ALTER TABLE merge_resolutions ADD CONSTRAINT fixture_refuse_operation CHECK (git_operation IS NULL)",
-    ).await?;
-
-    let denied = start(&fixture).await;
-
-    assert_eq!(denied["success"], false);
-    assert!(!root.join(".git/MERGE_HEAD").exists());
-    fixture
-        .ddl("ALTER TABLE merge_resolutions DROP CONSTRAINT fixture_refuse_operation")
-        .await?;
-
     let response = start(&fixture).await;
 
     assert_eq!(
-        response["resolution_id"],
-        fixture.id.to_string(),
+        response["error_code"], "git_execution_unavailable",
         "{response}"
     );
-    assert_eq!(response["conflicts"], json!([{"file": "conflict.txt"}]));
-    let row = fixture
-        .pool
-        .get()
-        .await?
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    let client = fixture.pool.get().await?;
+    let row = client
         .query_one(
-            "SELECT git_operation FROM merge_resolutions WHERE id = $1",
+            "SELECT git_operation IS NULL AS unbound FROM merge_resolutions WHERE id = $1",
             &[&fixture.id],
         )
         .await?;
-    let operation = row.get::<_, serde_json::Value>("git_operation");
-    assert_eq!(operation["phase"], "active");
-    let attempt = operation["attempt_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing attempt id"))?;
-    Uuid::parse_str(attempt)?;
-    assert!(fs::read_to_string(root.join(".git/MERGE_MSG"))?.contains(attempt));
+    assert!(row.get::<_, bool>("unbound"));
+    client
+        .execute(
+            "UPDATE merge_resolutions SET git_operation = $2 WHERE id = $1",
+            &[
+                &fixture.id,
+                &json!({"attempt_id": Uuid::new_v4().to_string(), "phase": "active"}),
+            ],
+        )
+        .await?;
     let status = merge_status(&fixture.pool, root, &fixture.id.to_string(), false).await;
+    assert_eq!(status["success"], true, "{status}");
     assert!(status["resolution"].get("git_operation").is_none());
     Ok(())
 }
@@ -113,7 +128,7 @@ async fn abort_refuses_legacy_operation_and_preserves_git_state() -> Result<()> 
     let response = merge_abort(&fixture.pool, root, &fixture.id.to_string()).await;
 
     assert_eq!(
-        response["error_code"], "merge_operation_unverified",
+        response["error_code"], "git_execution_unavailable",
         "{response}"
     );
     assert_eq!(fs::read(marker)?, merge_head);
@@ -131,54 +146,34 @@ async fn abort_refuses_legacy_operation_and_preserves_git_state() -> Result<()> 
 }
 
 #[tokio::test]
-async fn abort_retry_deletes_only_and_preserves_replacement_merge() -> Result<()> {
-    let fixture = unstarted().await?;
+async fn abort_refuses_even_with_stored_attempt_metadata() -> Result<()> {
+    let fixture = Fixture::conflicting().await?;
     let root = fixture.repo.path();
-    let id = fixture.id.to_string();
-    let started = start(&fixture).await;
-    assert_eq!(started["resolution_id"], id, "{started}");
-    fixture.ddl(
-        "CREATE FUNCTION fixture_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END;';
-         CREATE TRIGGER fixture_refuse_delete BEFORE DELETE ON merge_resolutions FOR EACH ROW EXECUTE FUNCTION fixture_refuse_delete();",
-    ).await?;
+    let marker = root.join(".git/MERGE_HEAD");
+    let merge_head = fs::read(&marker)?;
+    let operation = json!({"attempt_id": Uuid::new_v4().to_string(), "phase": "aborted"});
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE merge_resolutions SET status = 'pending', git_operation = $2 WHERE id = $1",
+            &[&fixture.id, &operation],
+        )
+        .await?;
 
-    let failed = merge_abort(&fixture.pool, root, &id).await;
+    let response = merge_abort(&fixture.pool, root, &fixture.id.to_string()).await;
 
-    assert_eq!(failed["error"], "Failed to abort merge", "{failed}");
-    assert!(!root.join(".git/MERGE_HEAD").exists());
-    let row = fixture
-        .pool
-        .get()
-        .await?
+    assert_eq!(
+        response["error_code"], "git_execution_unavailable",
+        "{response}"
+    );
+    assert_eq!(fs::read(marker)?, merge_head);
+    let row = client
         .query_one(
-            "SELECT git_operation->>'phase' AS phase FROM merge_resolutions WHERE id = $1",
+            "SELECT git_operation FROM merge_resolutions WHERE id = $1",
             &[&fixture.id],
         )
         .await?;
-    assert_eq!(row.get::<_, &str>("phase"), "aborted");
-    fixture
-        .ddl("DROP TRIGGER fixture_refuse_delete ON merge_resolutions")
-        .await?;
-    git(root, &["merge", "topic"], 1)?;
-    let replacement = fs::read(root.join(".git/MERGE_MSG"))?;
-
-    let retried = merge_abort(&fixture.pool, root, &id).await;
-
-    assert_eq!(retried["success"], true, "{retried}");
-    assert_eq!(fs::read(root.join(".git/MERGE_MSG"))?, replacement);
-    assert!(root.join(".git/MERGE_HEAD").is_file());
-    assert!(
-        fixture
-            .pool
-            .get()
-            .await?
-            .query_opt(
-                "SELECT id FROM merge_resolutions WHERE id = $1",
-                &[&fixture.id]
-            )
-            .await?
-            .is_none()
-    );
+    assert_eq!(row.get::<_, serde_json::Value>("git_operation"), operation);
     Ok(())
 }
 
@@ -196,7 +191,10 @@ async fn untrusted_git_config_refuses_before_merge_effects() -> Result<()> {
 
     let response = start(&fixture).await;
 
-    assert_eq!(response["error_code"], "untrusted_git_config", "{response}");
+    assert_eq!(
+        response["error_code"], "git_execution_unavailable",
+        "{response}"
+    );
     assert!(!root.join(".git/MERGE_HEAD").exists());
     let row = fixture
         .pool

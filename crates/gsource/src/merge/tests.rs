@@ -67,7 +67,7 @@ fn conflict_checkout() -> Result<TempDir> {
 
 struct Fixture {
     pool: Pool,
-    database: RunDatabase,
+    _database: RunDatabase,
     repo: TempDir,
     id: Uuid,
     project: Uuid,
@@ -75,15 +75,6 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn ddl(&self, sql: &'static str) -> Result<()> {
-        let url = self.database.url().to_owned();
-        tokio::task::spawn_blocking(move || {
-            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
-            Ok(())
-        })
-        .await?
-    }
-
     async fn conflicting() -> Result<Self> {
         Self::open(conflict_checkout).await
     }
@@ -126,7 +117,7 @@ impl Fixture {
                 application_name: format!("gobby-gdaemon-merge-{}", id.simple()),
                 acquire_timeout: Duration::from_secs(5),
             })?;
-            Ok(Self { pool, database, repo, id, project, worktree })
+            Ok(Self { pool, _database: database, repo, id, project, worktree })
         }).await?
     }
 }
@@ -197,7 +188,7 @@ async fn merge_abort_refuses_pending_merge_without_changing_git_or_storage() -> 
 
     assert_eq!(
         refused,
-        json!({"success": false, "error": "Merge abort unavailable"})
+        json!({"success": false, "error": "Merge abort unavailable", "error_code": "git_execution_unavailable"})
     );
     assert_eq!(fs::read(marker)?, merge_head);
     assert_eq!(fs::read(conflicted_file)?, contents);

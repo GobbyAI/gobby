@@ -37,7 +37,7 @@ async fn lock_resolution(
 ) -> Result<LockedResolution, LifecycleError> {
     let row = tx
         .query_opt(
-            "SELECT to_jsonb(r) AS resolution, w.worktree_path\n\
+            "SELECT to_jsonb(r) - 'git_operation' AS resolution, w.worktree_path\n\
              FROM merge_resolutions r JOIN worktrees w ON w.id = r.worktree_id\n\
              WHERE r.id = $1 FOR UPDATE OF r",
             &[&id],
@@ -249,7 +249,7 @@ pub async fn merge_status(pool: &Pool, root: &Path, id: &str, include_content: b
         }
         if pending > 0 && row["status"] == "resolved" {
             let updated = tx.query_one(
-                "UPDATE merge_resolutions r SET status = 'pending', updated_at = now() WHERE id = $1 RETURNING to_jsonb(r) AS resolution",
+                "UPDATE merge_resolutions r SET status = 'pending', updated_at = now() WHERE id = $1 RETURNING to_jsonb(r) - 'git_operation' AS resolution",
                 &[&id],
             ).await?;
             row = updated.try_get("resolution").map_err(|_| LifecycleError::Store)?;
