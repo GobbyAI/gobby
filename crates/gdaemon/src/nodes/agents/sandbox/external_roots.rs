@@ -3,7 +3,11 @@
 //! refused before it is accepted when one does not.
 
 use super::paths;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Refuses a root this node cannot grant. The `Err` text is the message the hub reports.
 pub fn validate_external_write_roots(
@@ -15,7 +19,26 @@ pub fn validate_external_write_roots(
 ) -> Result<(), String> {
     roots
         .iter()
-        .try_for_each(|root| validate_root(root, gobby, home, env, operator_bootstrap))
+        .try_for_each(|root| validate_root(root, gobby, home, env, operator_bootstrap).map(drop))
+}
+
+/// Returns the same canonical paths checked by the node's accept-time validator.
+pub(crate) fn canonical_external_write_roots(
+    roots: &[String],
+    gobby: &Path,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    operator_bootstrap: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    roots
+        .iter()
+        .map(|root| {
+            validate_root(root, gobby, home, env, operator_bootstrap)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| format!("External write root is not valid UTF-8: {root}"))
+        })
+        .collect()
 }
 
 fn validate_root(
@@ -24,7 +47,7 @@ fn validate_root(
     home: &Path,
     env: &BTreeMap<String, String>,
     operator_bootstrap: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if !Path::new(root).is_absolute() {
         return Err(format!("External write root must be absolute: {root}"));
     }
@@ -51,7 +74,8 @@ fn validate_root(
         &[],
         operator_bootstrap,
     )
-    .map_err(|error| format!("External write root overlaps a protected root: {root} ({error})"))
+    .map_err(|error| format!("External write root overlaps a protected root: {root} ({error})"))?;
+    Ok(canonical)
 }
 
 #[cfg(test)]

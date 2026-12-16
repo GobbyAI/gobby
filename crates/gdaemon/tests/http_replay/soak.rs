@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::Request;
+use gobby_comms::family::COMMS;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
@@ -36,10 +37,11 @@ use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
 
-/// The front-door families whose corpus cases this fixture serves without a database: cron
-/// (`cron_list_missing_auth` refuses before any read) and health.
+/// The front-door families whose corpus cases this fixture serves without a database:
+/// communications and cron (`comms_messages_missing_auth` and `cron_list_missing_auth` refuse
+/// before any read) and health.
 pub(super) const SOAK_FIXTURE_FAMILIES: &[&dyn RouteFamily<FrontDoorState>] =
-    &[&CRON, &HealthFamily];
+    &[&COMMS, &CRON, &HealthFamily];
 
 /// The sidecar the run writes into its home: one JSON line per iteration.
 pub const SIDECAR_FILE: &str = "soak.jsonl";
@@ -481,10 +483,14 @@ fn json_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Each scored case once per iteration, as Match: the two health cases and
-/// `cron_list_missing_auth`.
+/// Each scored case once per iteration, as Match: the two health cases,
+/// `comms_messages_missing_auth` and `cron_list_missing_auth`.
 fn scored_counts(iterations: u64) -> Counts {
     Counts::from([
+        (
+            "communications".to_owned(),
+            BTreeMap::from([(Outcome::Match, iterations)]),
+        ),
         (
             "cron".to_owned(),
             BTreeMap::from([(Outcome::Match, iterations)]),
@@ -544,7 +550,12 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["cron_list_missing_auth", "health_backend_down", "health_ok"]
+        [
+            "comms_messages_missing_auth",
+            "cron_list_missing_auth",
+            "health_backend_down",
+            "health_ok"
+        ]
     );
     assert_eq!(scored.len() + excluded.len(), cases.len());
     assert_eq!(expected_counts(&scored, 5), scored_counts(5));
@@ -567,14 +578,18 @@ fn excluded_cases_are_listed_with_their_reason() {
     assert_eq!(
         excluded.len(),
         28,
-        "31 v2 cases minus the two health cases and cron_list_missing_auth"
+        "32 v2 cases minus the two health cases, comms_messages_missing_auth and \
+         cron_list_missing_auth"
     );
     let expected: BTreeMap<_, _> = cases
         .iter()
         .filter(|case| {
             !matches!(
                 case.name.as_str(),
-                "cron_list_missing_auth" | "health_backend_down" | "health_ok"
+                "comms_messages_missing_auth"
+                    | "cron_list_missing_auth"
+                    | "health_backend_down"
+                    | "health_ok"
             )
         })
         .map(|case| {
@@ -728,11 +743,11 @@ async fn a_run_scores_every_scored_case_as_match() {
     .await
     .expect("run");
     let records = read_records(&run.home);
-    assert_eq!(records.len(), 6, "three scored cases, two iterations");
+    assert_eq!(records.len(), 8, "four scored cases, two iterations");
     assert!(
         records
             .iter()
-            .all(|record| record.family == "health" || record.family == "cron")
+            .all(|record| matches!(record.family.as_str(), "communications" | "cron" | "health"))
     );
     assert!(
         records
@@ -806,7 +821,7 @@ async fn runs_until_budget() {
     );
     assert!(run.elapsed_seconds < budget + 60.0, "stops at the deadline");
     assert_eq!(run.hours, 0.001);
-    assert_eq!(read_records(&run.home).len() as u64, 3 * run.iterations);
+    assert_eq!(read_records(&run.home).len() as u64, 4 * run.iterations);
 }
 
 /// Whether `127.0.0.1:port` binds without `SO_REUSEADDR`. A socket in TIME_WAIT on the port

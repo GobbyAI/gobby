@@ -446,7 +446,7 @@ pub(crate) async fn queue_order(
     .await
 }
 
-async fn hierarchy_page(
+pub(crate) async fn hierarchy_page(
     client: &impl GenericClient,
     prefix: &str,
     matching: &str,

@@ -231,7 +231,12 @@ pub(crate) fn open_graph(
         connect_timeout,
         GRAPH_SOCKET_TIMEOUT,
     )
-    .map_err(|error| graph_error(&error))
+    .map_err(|error| {
+        graph_error(
+            &error,
+            error.chain().any(|cause| cause.is::<std::io::Error>()),
+        )
+    })
 }
 
 pub(crate) fn run_cypher(
@@ -250,14 +255,23 @@ pub(crate) fn run_cypher(
         Some(budget) => client.query_with_socket_budget(cypher, Some(params), budget),
         None => client.query(cypher, Some(params)),
     };
-    rows.map_err(|error| graph_error(&error)).map(|rows| {
+    rows.map_err(|error| {
+        graph_error(
+            &error,
+            error.chain().any(|cause| cause.is::<std::io::Error>()),
+        )
+    })
+    .map(|rows| {
         rows.into_iter()
             .map(|row| Value::Object(row.into_iter().collect()))
             .collect()
     })
 }
 
-fn graph_error(error: &impl std::fmt::Display) -> GraphQueryError {
+/// Classify a graph client failure. `transport` says whether an I/O error caused it: the
+/// Redis client exposes one only when the connection itself failed, never for an error
+/// reply from the store.
+fn graph_error(error: &impl std::fmt::Display, transport: bool) -> GraphQueryError {
     let message = error.to_string().to_ascii_lowercase();
     if message.contains("timed out")
         || message.contains("timeout")
@@ -266,6 +280,9 @@ fn graph_error(error: &impl std::fmt::Display) -> GraphQueryError {
     {
         log::debug!("Memory graph query timed out");
         GraphQueryError::Timeout
+    } else if !transport {
+        log::debug!("Memory graph query unavailable");
+        GraphQueryError::Rejected
     } else {
         log::debug!("Memory graph query unavailable");
         GraphQueryError::Unavailable

@@ -81,10 +81,9 @@ async fn remote_fetch_execution_matches_the_python_rule_table() {
     assert!(
         mismatches.is_empty(),
         "{} oracle mismatches (row, source, Python answer, assigned marker), first ten: {:?}; \
-         host admits {HELPER}: {}; evaluator binding refusal: {:?}",
+         host admits {HELPER}: {}",
         mismatches.len(),
         &mismatches[..mismatches.len().min(10)],
         host.has_function(HELPER),
-        gobby_workflows::condition::helpers::unbound(HELPER)
     );
 }

@@ -288,7 +288,6 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 - `project`: the case's project. A case seeds its project once. A `project` step with `as` seeds a second project under that alias.
 - `principal`: a principal under a label, of kind `session`, `agent_run`, `tool` or `maintenance`. Its `project` key names the alias of the project it belongs to.
 - `git`: a named history from the startup's `git_histories`, built in the case checkout, with the linked worktrees and dirty files that the step names (`tests/contracts/recorder_v3_git.py`).
-- `team`: an admitted claim-flow team on a fresh task, with one principal per seat under its label (`tests/contracts/recorder_v3_team.py`).
 - `files`: a step with `root` and `entries`. The root is `files_home` (the files directory of the run home) or `checkout` (the seeded checkout). Each entry has a `path`, a `mode` and one payload of `text`, `base64` or `symlink`. Every entry is checked before the first is written, so a refused step writes nothing (`apply_files_seed` in `tests/contracts/recorder_v3_files_seed.py`).
 - `file`: one file in the case checkout, with a `path`, an aware ISO 8601 `mtime` and exactly one of `text` or `content_base64` (`apply_file_seed` in the seeds module).
 - `symlink`: one symlink in the case checkout, with a `path`, a `target` that resolves inside the checkout and an `mtime`.
@@ -875,6 +874,19 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   captures only the activities POST, so the OAuth token request and the key-set fetch are not
   recorded evidence. The Rust self-replay sends no seed, so it reads the
   credential name only, as a known credential kind.
+- The `comms_ext_messages_*` cases record the stored message row and its list read for the
+  native port. Three row captures watch all 13 `comms_messages` columns: a Slack send
+  (`row_outbound_sent`), a signed Slack inbound in a thread (`row_inbound_threaded`, with
+  identity, session, thread id and event metadata) and a Telegram send that fails before any
+  provider request (`row_failed`, with its error). The list cases seed rows through the same
+  sends: a failed Telegram send stores a row with no platform message id, so any number of them
+  stay clear of the platform-id index, and a seed declares its 502 in `expected_status`. They
+  record each filter (`channel_id`, `session_id` on a fixed-session principal, `direction`),
+  `limit` with `offset`, a filter with a page, `created_at` descending order, the default limit
+  of 50 over 55 rows, the four query refusals (422) and Python's answer to a `channel_id` that is
+  not a UUID. The channel's rate limiter (burst 5, 30 a minute) spaces the seeded sends, so the
+  default-limit case takes about two minutes. `family_policy/comms_ext.json` lists
+  `GET /api/comms/messages` in its `comms_reads` block.
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 
