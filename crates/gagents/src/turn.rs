@@ -209,6 +209,25 @@ pub async fn begin_turn(
 
 struct BeginTurnError(DomainError);
 
+/// Record an exact interaction that protects the current turn.
+pub async fn enter_wait(
+    _pool: &Pool,
+    session_id: Uuid,
+    _kind: WaitKind,
+    _token: &str,
+    _evidence: TurnEvidence,
+    _status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    Ok(TurnTransition {
+        applied: false,
+        session_id,
+        generation: 0,
+        status: None,
+        reason: None,
+        queued_prompt_adopted: false,
+    })
+}
+
 impl From<DomainError> for BeginTurnError {
     fn from(error: DomainError) -> Self {
         Self(error)

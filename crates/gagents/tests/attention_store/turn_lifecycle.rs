@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::TimeDelta;
-use gobby_agents::turn::{Cursor, TransitionReason, TurnEvidence, begin_turn};
+use gobby_agents::turn::{
+    Cursor, TransitionReason, TurnEvidence, WaitKind, begin_turn, enter_wait,
+};
 use gobby_core::json::Json;
 use gobby_sessions::mutate::StatusSink;
 use serde_json::{Value, json};
@@ -72,6 +74,222 @@ fn evidence(key: &str, seconds: u64) -> TurnEvidence {
 
 fn status_sink() -> StatusSink {
     Arc::new(|_| {})
+}
+
+#[tokio::test]
+async fn enter_wait_persists_overlapping_waits_without_replacing_the_generation() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+
+    for (kind, token, expected_status, wire_kind) in [
+        (WaitKind::Handoff, "first", "awaiting_handoff", "handoff"),
+        (
+            WaitKind::Approval,
+            "second",
+            "awaiting_approval",
+            "approval",
+        ),
+        (WaitKind::Input, "third", "awaiting_input", "input"),
+        (WaitKind::Approval, "fourth", "awaiting_input", "approval"),
+    ] {
+        let result = enter_wait(
+            &pool,
+            session,
+            kind,
+            token,
+            evidence("turn", 20),
+            status_sink(),
+        )
+        .await?;
+        assert!(result.applied, "a new token must protect the current turn");
+        assert_eq!(result.generation, 1);
+        assert_eq!(result.status.as_deref(), Some(expected_status));
+        let (status, payload) = stored_turn(&fixture, session).await?;
+        assert_eq!(status, expected_status);
+        let payload = payload.expect("persisted turn lifecycle");
+        let lifecycle = &payload["turn_lifecycle"];
+        assert_eq!(lifecycle["prior_status"], "active");
+        assert_eq!(lifecycle["started_at"], wall_time(10).to_rfc3339());
+        assert_eq!(
+            lifecycle["outstanding_wait_tokens"]
+                .as_array()
+                .unwrap()
+                .last(),
+            Some(&json!({
+                "token": token, "kind": wire_kind, "state": "open",
+                "request_id": "synthetic-request",
+            }))
+        );
+    }
+
+    let (_, payload) = stored_turn(&fixture, session).await?;
+    let payload = payload.expect("persisted turn lifecycle");
+    assert_eq!(
+        payload["turn_lifecycle"]["outstanding_wait_tokens"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        payload["turn_lifecycle"]["request_ids"],
+        json!(["synthetic-request", "first", "second", "third", "fourth"])
+    );
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn enter_wait_deduplicates_an_existing_token_and_a_seen_request_id() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    let active = stored_turn(&fixture, session).await?;
+    let seen = enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "synthetic-request",
+        evidence("turn", 20),
+        status_sink(),
+    )
+    .await?;
+    assert_eq!(seen.reason, Some(TransitionReason::Duplicate));
+    assert!(!seen.applied);
+    assert_eq!(stored_turn(&fixture, session).await?, active);
+
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Approval,
+        "wait",
+        evidence("turn", 21),
+        status_sink(),
+    )
+    .await?;
+    let awaiting = stored_turn(&fixture, session).await?;
+    let repeat = enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "wait",
+        evidence("turn", 22),
+        status_sink(),
+    )
+    .await?;
+    assert_eq!(repeat.reason, Some(TransitionReason::Duplicate));
+    assert!(!repeat.applied);
+    assert_eq!(repeat.status.as_deref(), Some("awaiting_approval"));
+    assert_eq!(stored_turn(&fixture, session).await?, awaiting);
+    Ok(())
+}
+
+#[tokio::test]
+async fn enter_wait_rejects_stale_generation_and_provider_evidence() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("current", 10), status_sink()).await?;
+    let before = stored_turn(&fixture, session).await?;
+    let mut old_generation = evidence("current", 20);
+    old_generation.generation = Some(0);
+    for (event, reason) in [
+        (old_generation, TransitionReason::StaleGeneration),
+        (
+            evidence("previous", 21),
+            TransitionReason::StaleProviderTurn,
+        ),
+    ] {
+        let result = enter_wait(
+            &pool,
+            session,
+            WaitKind::Input,
+            "wait",
+            event,
+            status_sink(),
+        )
+        .await?;
+        assert_eq!(result.reason, Some(reason));
+        assert!(!result.applied);
+        assert_eq!(result.generation, 1);
+        assert_eq!(result.status.as_deref(), Some("active"));
+        assert_eq!(stored_turn(&fixture, session).await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn enter_wait_refuses_terminal_and_missing_sessions_without_a_write() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let terminal = seed_session(&fixture, "expired").await?;
+    let missing = Uuid::new_v4();
+    for (session, reason, expected_status) in [
+        (terminal, TransitionReason::SessionTerminal, Some("expired")),
+        (missing, TransitionReason::SessionNotFound, None),
+    ] {
+        let result = enter_wait(
+            &pool,
+            session,
+            WaitKind::Input,
+            "late",
+            evidence("turn", 20),
+            status_sink(),
+        )
+        .await?;
+        assert_eq!(result.reason, Some(reason));
+        assert!(!result.applied);
+        assert_eq!(result.status.as_deref(), expected_status);
+        let entry = format!("session:{session}");
+        assert!(
+            fixture
+                .client
+                .query_opt(
+                    "SELECT 1 FROM attention_states WHERE entry_id = $1",
+                    &[&entry],
+                )
+                .await?
+                .is_none()
+        );
+    }
+    assert_eq!(
+        stored_turn(&fixture, terminal).await?,
+        ("expired".into(), None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn enter_wait_rolls_back_the_wait_when_the_status_write_fails() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    let before = stored_turn(&fixture, session).await?;
+    fixture.client.batch_execute(
+        "ALTER TABLE sessions ADD CONSTRAINT turn_test_no_input CHECK (status <> 'awaiting_input')",
+    ).await?;
+    let result = enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "wait",
+        evidence("turn", 20),
+        status_sink(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "the failed session update must reach the caller"
+    );
+    assert_eq!(stored_turn(&fixture, session).await?, before);
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
