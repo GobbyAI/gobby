@@ -268,10 +268,12 @@ impl Record {
         if hash.len() != 2 * digest.len()
             || !hash
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .zip(digest)
                 .all(|(hex, byte)| {
-                    hex == [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]]
+                    *hex == [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]]
                 })
         {
             return Err(RecoveryRequired);
