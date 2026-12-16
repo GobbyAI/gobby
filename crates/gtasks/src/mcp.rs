@@ -10,6 +10,7 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod claim_transfer;
+mod closure;
 mod delete;
 mod descriptors;
 mod evidence;
@@ -43,6 +44,7 @@ use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 
 pub use listing::compact_page;
+pub use closure::CloseCandidateServices;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
@@ -319,6 +321,27 @@ pub fn observed_files_candidate_fragments(
 /// registry until activation.
 pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
     ops_write::fragments(pool, current_machine)
+}
+
+/// Dormant close and evidence writes for explicit candidate composition.
+pub fn close_candidate_fragments(pool: Arc<Pool>, services: CloseCandidateServices) -> Vec<Fragment> {
+    let services = Arc::new(services);
+    vec![
+        Fragment {
+            slot: Slot::TasksLifecycle,
+            family: Box::new(closure::Lifecycle {
+                pool: Arc::clone(&pool),
+                services: Arc::clone(&services),
+            }),
+        },
+        Fragment {
+            slot: Slot::TasksAttestations,
+            family: Box::new(closure::Attestations {
+                pool,
+                policy: Arc::clone(&services.admission),
+            }),
+        },
+    ]
 }
 
 /// Dormant task evidence reads for explicit composition.
