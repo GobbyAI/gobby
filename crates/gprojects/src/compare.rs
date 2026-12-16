@@ -31,5 +31,8 @@ pub(crate) async fn check_proxied(
     if parts.method == Method::POST {
         return projects::check_checkout_proxied(services, parts, request, status, response).await;
     }
+    if matches!(parts.method, Method::PUT | Method::PATCH) {
+        return projects::check_update_proxied(services, parts, request, status, response).await;
+    }
     ProxiedCheck::Skipped
 }

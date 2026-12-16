@@ -6,20 +6,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Response, StatusCode};
 use gobby_core::admission::py_strip;
+use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use serde_json::{Value, json};
+use gobby_core::route_family::ProxiedCheck;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 #[cfg(unix)]
 use super::checkouts::CheckoutMutationError;
 #[cfg(unix)]
 use super::metadata_lock::{LockedMetadata, unavailable};
+use super::{MUTATION_BODY_LIMIT, Route, one, read, require_owned};
 use crate::attachments::database;
 #[cfg(unix)]
 use crate::checkout_files::CHECKOUT_FREE;
-use crate::checkout_write::{read_bounded_object, validation};
+use crate::checkout_write::{parse_object, read_bounded_object, validation};
+use crate::services::ProjectServices;
 use crate::user_document::Refused;
 
 type ResponseError = Box<Response<Body>>;
@@ -57,7 +62,10 @@ impl Changes {
         body: Body,
         limit: usize,
     ) -> Result<Self, ResponseError> {
-        let mut fields = read_bounded_object(headers, body, limit).await?;
+        Self::from_fields(read_bounded_object(headers, body, limit).await?)
+    }
+
+    fn from_fields(mut fields: Map<String, Value>) -> Result<Self, ResponseError> {
         let name = match fields.remove("name") {
             None => None,
             Some(Value::Null) => Some(None),
@@ -88,6 +96,104 @@ impl Changes {
     const fn updates_metadata(&self) -> bool {
         self.approval_rules.is_some() || self.validation_detection.is_some()
     }
+}
+
+pub(crate) async fn check_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    let Some(Route::Project(project)) = Route::of(parts.uri.path()) else {
+        return Skipped;
+    };
+    if !status.is_success() || request.len() > MUTATION_BODY_LIMIT {
+        return Skipped;
+    }
+    let Some(project) = project else {
+        return Mismatch("project ID in path".into());
+    };
+    let Some(pool) = services.serve_pool() else {
+        return Skipped;
+    };
+    if require_owned(pool, parts, None, services.hub_machine_id())
+        .await
+        .is_err()
+    {
+        return Skipped;
+    }
+    if status != StatusCode::OK {
+        return Mismatch("project update response status".into());
+    }
+    let Ok(changes) = parse_object(&parts.headers, request).and_then(Changes::from_fields) else {
+        return Mismatch("project update request fields".into());
+    };
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("project update response body".into());
+    };
+    let response_id = answer["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if response_id != Some(project) {
+        return Mismatch("/id".into());
+    }
+    let row = match one(services, pool, parts, Some(project)).await {
+        Ok(row) => row,
+        Err(refusal) if refusal.status() == StatusCode::NOT_FOUND => {
+            return Mismatch("project row missing".into());
+        }
+        Err(_) => return Skipped,
+    };
+    if answer["name"].as_str() != Some(row.name.as_str())
+        || changes
+            .name
+            .as_ref()
+            .is_some_and(|name| name.as_deref() != Some(row.name.as_str()))
+    {
+        return Mismatch("/name".into());
+    }
+    if !changes.updates_metadata() {
+        return Verified;
+    }
+    let Some(checkout) = row.checkout else {
+        return Skipped;
+    };
+    // Observe the bound checkout without creating a metadata sidecar or running recovery.
+    let Ok(Some(policy)) =
+        tokio::task::spawn_blocking(move || read_checkout_policy(&checkout.root_path)).await
+    else {
+        return Skipped;
+    };
+    if let Some(rules) = changes.approval_rules
+        && (read::approval_rules(&policy) != rules || answer["approval_rules"] != json!(rules))
+    {
+        return Mismatch("/approval_rules".into());
+    }
+    if let Some(detection) = changes.validation_detection
+        && (policy.get("validation_detection") != Some(&detection)
+            || answer["validation_detection"] != detection)
+    {
+        return Mismatch("/validation_detection".into());
+    }
+    Verified
+}
+
+fn read_checkout_policy(root: &str) -> Option<Map<String, Value>> {
+    let home = ReadOnlyFilesHome::hold_readable(std::path::Path::new(root)).ok()?;
+    let path = RelPath::new(".gobby/project.json").ok()?;
+    let file = home.open_read(&path).ok()?;
+    let len = file.len();
+    if len > MUTATION_BODY_LIMIT as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if home.read_range(&file, 0..len, &mut bytes).ok()? != len {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn field_error(field: &str, kind: &str, input: Value) -> ResponseError {
