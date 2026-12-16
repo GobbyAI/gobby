@@ -825,14 +825,15 @@ fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<
             reason: &gate.reason,
         })
         .collect();
-    if let Some(reason) = reason
-        && let Some((name, _)) = reason
-            .strip_prefix(GATE_HEADER)
-            .and_then(|text| text.strip_prefix('['))
-            .and_then(|text| text.split_once(']'))
-        && !name.is_empty()
-        && !gates.iter().any(|gate| gate.rule_name == name)
-    {
+    let reason = reason.unwrap_or_default();
+    let name = reason
+        .strip_prefix(GATE_HEADER)
+        .and_then(|text| text.strip_prefix('['))
+        .and_then(|text| text.split_once(']'))
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("rule-engine-block");
+    if !gates.iter().any(|gate| gate.rule_name == name) {
         rows.push(BlockAuditRow {
             rule_name: name,
             condition: None,
