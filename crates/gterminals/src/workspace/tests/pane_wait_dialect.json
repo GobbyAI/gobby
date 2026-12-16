@@ -1,0 +1,16 @@
+[
+  {"name":"default-multiline","pattern":"^ready$","text":"waiting\nready\nagain","python_match":true},
+  {"name":"case-sensitive","pattern":"ready","text":"READY","python_match":false},
+  {"name":"case-insensitive","pattern":"(?i)ready","text":"READY","python_match":true},
+  {"name":"scoped-multiline-off","pattern":"(?-m:^ready$)","text":"waiting\nready\nagain","python_match":false},
+  {"name":"ordinary-dot","pattern":"ready.done","text":"ready\ndone","python_match":false},
+  {"name":"dot-all","pattern":"(?s:ready.done)","text":"ready\ndone","python_match":true},
+  {"name":"unicode-script","pattern":"^\\p{Greek}+$","text":"waiting\nΩμέγα","python_match":true},
+  {"name":"unicode-decimal","pattern":"^\\d+$","text":"१२३","python_match":true},
+  {"name":"absolute-start","pattern":"\\Aready","text":"waiting\nready","python_match":false},
+  {"name":"final-newline","pattern":"ready$","text":"ready\n","python_match":true},
+  {"name":"scoped-final-newline","pattern":"(?-m:^ready$)","text":"ready\n","python_match":true},
+  {"name":"lookahead","pattern":"ready(?= now)","text":"ready now","python_match":true,"native_refusal":"lookaround"},
+  {"name":"lookbehind","pattern":"(?<=status: )ready","text":"status: ready","python_match":true,"native_refusal":"lookaround"},
+  {"name":"backreference","pattern":"(ready) \\1","text":"ready ready","python_match":true,"native_refusal":"backreference"}
+]
