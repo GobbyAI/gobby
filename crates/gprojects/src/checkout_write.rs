@@ -125,7 +125,7 @@ fn body_read_error() -> WriteRefusal {
     ))
 }
 
-fn parse_object(
+pub(crate) fn parse_object(
     headers: &HeaderMap,
     bytes: &[u8],
 ) -> Result<serde_json::Map<String, Value>, WriteRefusal> {
