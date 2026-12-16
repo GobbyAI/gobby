@@ -219,7 +219,7 @@ checks. The current bundled catalogue is:
 | `dev-team-lead` | Leads a task or epic; checks security, lands, validates the integrated SHA, closes and cleans up |
 | `plan-team-lead` | Leads one plan team: relays the plan writer, plan adversary and plan advocate that the plan-team runbook launches for one task, and delivers the reviewed plan and open objections to its report target. Writes no plan text; blocks `kill_agent` and `stop_agent` |
 | `developer` | Owns tests-first implementation for one DevTeam task and sends its CANDIDATE to the Dev Team Lead and Code Reviewer |
-| `code-reviewer` | Independently reviews and validates the exact candidate; claim_flow hands approved work to the lead |
+| `code-reviewer` | Independently reviews and validates the exact candidate and reports the verdict to the lead |
 | `security-auditor` | Reviews candidate security, audits trust boundaries, and drafts security_paths for operator approval via Assistant and Orchestrator application |
 | `design-reviewer` | Reviews UI candidates against the design contract and accessibility, and gives LAND or BOUNCE |
 | `release-manager` | Rebuilds and promotes the Rust binaries whose crates changed, and runs daemon restarts and cutovers only when the Orchestrator directs them; it reports to Triage |

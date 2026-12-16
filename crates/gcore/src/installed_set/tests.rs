@@ -259,6 +259,21 @@ mod unix {
     }
 
     #[test]
+    fn installed_set_probe_times_out_when_a_descendant_holds_the_output() {
+        let dir = bin_dir();
+        let path = dir.path().join("gcode");
+        fs::write(&path, "#!/bin/sh\nsleep 7 &\nexit 0\n").expect("write member");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let outcome = probe_member_within(&path, "gcode", Duration::from_secs(5));
+        assert_eq!(
+            outcome,
+            Err("gcode schema identity probe timed out after 5 seconds \
+                 waiting for its output to close"
+                .to_owned())
+        );
+    }
+
+    #[test]
     fn installed_set_probe_reports_launch_failures_and_unknown_members() {
         let dir = bin_dir();
         let path = dir.path().join("gcode");

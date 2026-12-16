@@ -161,7 +161,8 @@ impl Fixture {
     }
 
     async fn get(&self, query: Option<&str>) -> TestResult<(StatusCode, Value)> {
-        read(list_runs(&self.pool, query).await).await
+        let home = tempfile::tempdir()?;
+        read(list_runs(&self.pool, home.path(), query).await).await
     }
 
     /// The listed runs of a 200 answer, in order.

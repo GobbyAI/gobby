@@ -885,10 +885,6 @@ impl TaskQueries for &SelectionFenceHost {
             }
         })
     }
-
-    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
-        Box::pin(async { Err(HelperError::Seam) })
-    }
 }
 
 impl HelperHost for SelectionFenceHost {

@@ -20,7 +20,10 @@ use gobby_workflows::engine::{
     OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
-use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
+use gobby_workflows::evidence::{
+    EvidenceReadUnavailable, ReverseRequest, SuffixRequest, TranscriptEvidenceReads,
+    TranscriptHandle, TranscriptScope,
+};
 use gobby_workflows::seams::{
     CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
     PathFact, PathKind,
@@ -41,6 +44,70 @@ const ROOT: &str = "/main";
 /// One checkout at ROOT where a.rs is tracked, clean and held by `owner`.
 struct World {
     owner: String,
+    confirmation: Option<bool>,
+    refuse_stop_metadata: bool,
+    waits: WaitFixture,
+}
+
+pub(super) struct WaitFixture {
+    pub session: Option<Uuid>,
+    pub coordination_count: Option<u64>,
+    pub agent_wait: bool,
+    pub task_wait: bool,
+    pub expected_task: Option<&'static str>,
+    pub forbid_reads: bool,
+}
+
+impl Default for WaitFixture {
+    fn default() -> Self {
+        Self {
+            session: None,
+            coordination_count: Some(0),
+            agent_wait: false,
+            task_wait: false,
+            expected_task: None,
+            forbid_reads: false,
+        }
+    }
+}
+
+pub(super) fn fixture_fact_reads(
+    confirmation: Option<bool>,
+    refuse_stop_metadata: bool,
+) -> impl FactReads {
+    World {
+        owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation,
+        refuse_stop_metadata,
+        waits: WaitFixture::default(),
+    }
+}
+
+pub(super) fn fixture_wait_reads(waits: WaitFixture) -> impl FactReads {
+    World {
+        owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
+        waits,
+    }
+}
+
+struct UnreadTranscript;
+
+impl TranscriptEvidenceReads for UnreadTranscript {
+    fn open_reverse(
+        &mut self,
+        _: &ReverseRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        panic!("metadata refusal must precede transcript reads");
+    }
+
+    fn open_suffix(
+        &mut self,
+        _: &SuffixRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        panic!("metadata refusal must precede transcript reads");
+    }
 }
 
 fn git_reply(code: i32, stdout: &str) -> Result<GitOutput, GitChildError> {
@@ -111,19 +178,42 @@ impl FactReads for World {
         Box::pin(async { Read::Missing })
     }
 
-    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
-        Box::pin(async { Read::Available(0) })
+    fn active_coordination_wait_count<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async move {
+            assert!(
+                !self.waits.forbid_reads,
+                "unexpected coordination wait read"
+            );
+            if let Some(expected) = self.waits.session {
+                assert_eq!(session_id, expected.to_string());
+            }
+            self.waits
+                .coordination_count
+                .map_or(Read::Unavailable, Read::Available)
+        })
     }
 
-    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Available(false) })
+    fn has_active_agent_wait<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected agent wait read");
+            if let Some(expected) = self.waits.session {
+                assert_eq!(session_id, expected.to_string());
+            }
+            Read::Available(self.waits.agent_wait)
+        })
     }
 
     fn all_tasks_have_durable_stop_wait<'a>(
         &'a self,
-        _task_ids: &'a [&'a str],
+        task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Available(false) })
+        Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected task wait read");
+            if let Some(expected) = self.waits.expected_task {
+                assert_eq!(task_ids, &[expected]);
+            }
+            Read::Available(self.waits.task_wait)
+        })
     }
 
     /// The tool cwd is a directory; every operation marker is missing.
@@ -242,25 +332,68 @@ impl FactReads for World {
         &'a self,
         _session_id: &'a str,
     ) -> BoxFut<'a, Read<StopSessionRow>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Available(StopSessionRow {
+                    project_id: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                })
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Available(ValidationDetectionConfig {
+                    enabled: true,
+                    builtin_matchers_enabled: true,
+                    disabled_builtin_matcher_ids: Vec::new(),
+                    recognized_wrappers: Vec::new(),
+                    wrapper_rules: Vec::new(),
+                    custom_matchers: Vec::new(),
+                })
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_project_metadata<'a>(
         &'a self,
         _project_path: &'a str,
     ) -> BoxFut<'a, Read<Map<String, Value>>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async {
+            if self.refuse_stop_metadata {
+                Read::Unavailable
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn found_work_transcript<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async move {
+            if self.refuse_stop_metadata {
+                let transcript: Box<dyn TranscriptEvidenceReads + Send> =
+                    Box::new(UnreadTranscript);
+                Read::Available((
+                    TranscriptScope {
+                        session: session_id.to_owned(),
+                        transcript: "/fixture/transcript.jsonl".into(),
+                        provider: "claude".into(),
+                    },
+                    transcript,
+                ))
+            } else {
+                Read::Missing
+            }
+        })
     }
 
     fn confirm_found_work_shirk<'a>(
@@ -268,7 +401,7 @@ impl FactReads for World {
         _message: &'a str,
         _user_prompt: &'a str,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Missing })
+        Box::pin(async { self.confirmation.map_or(Read::Missing, Read::Available) })
     }
 
     fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
@@ -300,6 +433,9 @@ fn owner_after_delivery(caller: u128, owner: u128, supplied: bool) -> Option<Val
     );
     let world = World {
         owner: owner.to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
+        waits: WaitFixture::default(),
     };
     let stored = fixture_runtime().block_on(async {
         let client = pool.get().await.expect("fixture client");
@@ -487,6 +623,9 @@ async fn node_delivery(
     .with_node_checkout(move || Box::new(node.clone()));
     let world = World {
         owner: Uuid::from_u128(0x0c0_0104).to_string(),
+        confirmation: None,
+        refuse_stop_metadata: false,
+        waits: WaitFixture::default(),
     };
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut admission = Admission(0);

@@ -327,6 +327,14 @@ impl ToolDefinition {
         self
     }
 
+    /// Publish an explicit root title on an object input schema.
+    pub fn input_schema_title(mut self, title: &'static str) -> Self {
+        if let Some(schema) = self.input_schema.as_object_mut() {
+            schema.insert("title".into(), Value::from(title));
+        }
+        self
+    }
+
     pub fn output_schema<Out: JsonSchema>(mut self) -> Self {
         let (schema, has_context) =
             normalized_schema::<Out>(SchemaSettings::draft07().for_serialize());

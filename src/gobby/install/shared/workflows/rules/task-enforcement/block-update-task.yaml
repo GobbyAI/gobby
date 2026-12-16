@@ -1,4 +1,4 @@
-version: "2.1.1"
+version: "3.0.0"
 tags: [task-enforcement, enforcement, tasks, gobby, runbook]
 
 # Task edits are granted by agent definition: a definition that may edit tasks
@@ -9,7 +9,6 @@ rules:
     event: before_tool
     enabled: true
     priority: 30
-    when: "not task_label_update_allowed(event.metadata.get('_platform_session_id'), tool_input)"
     effects:
       - type: block
         mcp_tools: ["gobby-tasks:update_task"]
