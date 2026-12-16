@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::DispatchError;
+use crate::sessions::preparation::CachedProjectSession;
 
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 
@@ -71,6 +72,7 @@ pub enum ProjectSource {
 pub struct ProjectResolution {
     pub project: PassProject,
     pub source: ProjectSource,
+    pub cached_session: Option<CachedProjectSession>,
 }
 
 pub fn resolve_project<'a>(
@@ -267,7 +269,11 @@ fn apply(
             PassProject::GlobalOnly
         }
     };
-    Ok(ProjectResolution { project, source })
+    Ok(ProjectResolution {
+        project,
+        source,
+        cached_session: None,
+    })
 }
 
 pub(super) fn pin_project(event: &mut HookEvent, project: Uuid) -> PassProject {

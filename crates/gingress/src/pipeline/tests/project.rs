@@ -191,6 +191,7 @@ fn found(project: &str, source: ProjectSource) -> ProjectResolution {
     ProjectResolution {
         project: PassProject::Project(project.parse().unwrap()),
         source,
+        cached_session: None,
     }
 }
 
@@ -260,7 +261,8 @@ fn project_remote_root_skips_without_local_fallback() {
         )),
         Ok(ProjectResolution {
             project: PassProject::GlobalOnly,
-            source: ProjectSource::Skipped
+            source: ProjectSource::Skipped,
+            cached_session: None,
         })
     );
     reads.finished();
@@ -336,7 +338,8 @@ fn project_local_explicit_precedence_and_global_only_use_real_scope() {
         ready(resolve_project(&mut absent, EpochScope::Local, HUB, &reads)),
         Ok(ProjectResolution {
             project: PassProject::GlobalOnly,
-            source: ProjectSource::Cwd
+            source: ProjectSource::Cwd,
+            cached_session: None,
         })
     );
     reads.finished();

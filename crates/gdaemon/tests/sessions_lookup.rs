@@ -1401,7 +1401,6 @@ fn hook_preparation_existing_platform_id_reads_only_an_admitted_row() {
 #[test]
 fn hook_preparation_existing_exact_lookup_respects_project_source_and_retirement() {
     use gobby_daemon::hook_preparation_reads::read_preparation_selection;
-    use gobby_ingress::pipeline::DispatchError;
     use gobby_ingress::sessions::preparation::{SelectedSession, Selection};
     use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
     use gobby_workflows::{engine::driver::PassProject, event::SessionSource};
@@ -1433,10 +1432,6 @@ fn hook_preparation_existing_exact_lookup_respects_project_source_and_retirement
                 read_preparation_selection(&rows, machine, project, &event, Selection::Exact).await,
                 Ok(SelectedSession::Miss)
             );
-            assert_eq!(
-                read_preparation_selection(&rows, machine, project, &event, Selection::Recover).await,
-                Err(DispatchError::SeamUnavailable)
-            );
         },
     );
 }
@@ -1460,3 +1455,6 @@ fn preparation_event(external_id: &str) -> gobby_workflows::event::HookEvent {
         lifecycle: Default::default(),
     }
 }
+
+#[path = "sessions_lookup/preparation_selectors.rs"]
+mod preparation_selectors;
