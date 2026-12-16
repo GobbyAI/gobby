@@ -2,7 +2,8 @@ use std::future::{Future, poll_fn};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
@@ -74,7 +75,7 @@ async fn spawn_cold_limit_follows_config_published_after_service_creation() {
     let service = TextGenerationService::new(state);
 
     publish.send_replace(Some(snapshot(1, 1)));
-    let first = service.acquire_spawn_cold().await.expect("first cold slot");
+    let first = service.acquire_spawn_cold().await;
     let mut second = pin!(service.acquire_spawn_cold());
     assert!(
         poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
@@ -86,6 +87,59 @@ async fn spawn_cold_limit_follows_config_published_after_service_creation() {
     drop(first);
     let _second = tokio::time::timeout(Duration::from_secs(1), second)
         .await
-        .expect("released slot wakes the waiting admission")
-        .expect("second cold slot");
+        .expect("released slot wakes the waiting admission");
+}
+
+#[derive(Default)]
+struct AdmissionWake(AtomicBool);
+
+impl Wake for AdmissionWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn spawn_cold_limit_updates_admission_while_slots_are_held() {
+    let (publish, config) = watch::channel(Some(snapshot(1, 1)));
+    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let service = TextGenerationService::new(state);
+    let first = service.acquire_spawn_cold().await;
+
+    let mut second = pin!(service.acquire_spawn_cold());
+    let wake = Arc::new(AdmissionWake::default());
+    let waker = Waker::from(wake.clone());
+    assert!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    publish.send_replace(Some(snapshot(2, 2)));
+    assert!(
+        wake.0.load(Ordering::Relaxed),
+        "raising the limit must wake a waiting admission"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("the raised limit admits a second call");
+
+    publish.send_replace(Some(snapshot(3, 1)));
+    let mut third = pin!(service.acquire_spawn_cold());
+    assert!(
+        poll_fn(|cx| Poll::Ready(third.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(first);
+    assert!(
+        poll_fn(|cx| Poll::Ready(third.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "the remaining cold call still holds the only slot under the reduced limit"
+    );
+    drop(second);
+    let _third = tokio::time::timeout(Duration::from_secs(1), third)
+        .await
+        .expect("the lower limit admits a new call once both old slots are released");
 }
