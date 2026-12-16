@@ -48,6 +48,75 @@ const LIST: &str = "SELECT to_jsonb(s)::text FROM (
 ) AS s ORDER BY s.name LIMIT $5::bigint OFFSET $6::bigint";
 
 impl Registry {
+    pub(crate) async fn http_get(&self, id: Uuid) -> Result<Option<Value>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                let row = tx
+                    .query_opt(
+                        "SELECT to_jsonb(s)::text FROM skills s WHERE id = $1 AND deleted_at IS NULL",
+                        &[&id],
+                    )
+                    .await?;
+                row.map(|row| wire(row.get(0))).transpose()
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn http_files(
+        &self,
+        id: Uuid,
+        path_prefix: Option<&str>,
+    ) -> Result<Option<Value>, DomainError> {
+        let pattern = path_prefix.map(|prefix| format!("{}%", like_escape(prefix)));
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                let row = tx
+                    .query_opt(
+                        "SELECT json_build_object('files', COALESCE((
+                            SELECT json_agg(json_build_object(
+                                'path', sf.path, 'file_type', sf.file_type,
+                                'size_bytes', sf.size_bytes, 'content_hash', sf.content_hash
+                            ) ORDER BY sf.path)
+                            FROM skill_files sf
+                            WHERE sf.skill_id = s.id AND sf.deleted_at IS NULL
+                              AND sf.file_type <> 'license' AND octet_length(sf.path) <= 1024
+                              AND ($2::text IS NULL OR sf.path LIKE $2)
+                        ), '[]'::json))::text
+                        FROM skills s WHERE s.id = $1 AND s.deleted_at IS NULL",
+                        &[&id, &pattern],
+                    )
+                    .await?;
+                row.map(|row| wire(row.get(0))).transpose()
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn http_read_file(
+        &self,
+        id: Uuid,
+        path: &str,
+    ) -> Result<Option<Value>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                let row = tx
+                    .query_opt(
+                        "SELECT json_build_object(
+                            'path', path, 'file_type', file_type, 'size_bytes', size_bytes,
+                            'content_hash', content_hash, 'content', content
+                        )::text
+                        FROM skill_files
+                        WHERE skill_id = $1 AND path = $2 AND deleted_at IS NULL",
+                        &[&id, &path],
+                    )
+                    .await?;
+                row.map(|row| wire(row.get(0))).transpose()
+            })
+            .await
+            .map_err(Into::into)
+    }
+
     pub(crate) async fn http_list(&self, list: ListSkills<'_>) -> Result<Vec<Value>, DomainError> {
         let limit = (list.limit >= 0).then_some(list.limit);
         let offset = if limit.is_none() {

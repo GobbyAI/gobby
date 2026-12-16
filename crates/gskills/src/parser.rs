@@ -3,6 +3,8 @@
 mod metadata;
 mod yaml;
 
+pub(crate) use yaml::export_frontmatter;
+
 use std::fmt;
 
 use serde_json::{Map, Value};
