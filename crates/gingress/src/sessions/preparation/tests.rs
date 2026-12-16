@@ -79,7 +79,7 @@ impl PreparationOwner for Script {
                 self.record(Call::IncorrectPlatformId(id.into()));
                 return Box::pin(async { Err(DispatchError::SeamUnavailable) });
             }
-            ProjectCache => ProjectCache,
+            ProjectCache(_) => ProjectCache(None),
             Mapping => Mapping,
             NativeGrokChild => NativeGrokChild,
             NamedLiveGit => NamedLiveGit,
@@ -257,7 +257,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, found(HUB, true)],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(NativeGrokChild),
                 effect(EnrichTaskContext),
@@ -273,7 +273,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, found(HUB, true)],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 effect(EnrichTaskContext),
                 Call::Alive(SESSION.into()),
@@ -289,7 +289,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             event: event(Stop, Codex),
             scope: local,
             reads: vec![found(HUB, true)],
-            calls: vec![selected(ProjectCache), effect(EnrichTaskContext)],
+            calls: vec![selected(ProjectCache(None)), effect(EnrichTaskContext)],
             alive: false,
             early: allow(),
             after: None,
@@ -301,7 +301,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, Miss, found(HUB, true), found(HUB, true)],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(Mapping),
                 selected(Exact),
@@ -327,7 +327,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: remote,
             reads: vec![found(OTHER, false), found(OTHER, false)],
             calls: vec![
-                Call::Select(ProjectCache, remote),
+                Call::Select(ProjectCache(None), remote),
                 remote_effect(BackfillTerminal),
                 remote_effect(ReviveExpired),
                 remote_effect(EnrichTaskContext),
@@ -354,7 +354,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![found(HUB, false), found(HUB, false)],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 effect(BackfillTerminal),
                 effect(ReviveExpired),
                 effect(RepairCodexSeat),
@@ -401,7 +401,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
                 SelectedSession::CompactRefusal(compact_refusal),
             ],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(Mapping),
                 selected(Exact),
@@ -420,7 +420,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, Miss],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(NamedLiveGit),
                 Call::Effect(MachineIngress, None, local),
@@ -436,7 +436,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, Miss, Miss, Miss, Miss],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(Mapping),
                 selected(Exact),
@@ -455,7 +455,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, Miss, Miss, Miss, Miss, Miss],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(Mapping),
                 selected(Exact),
@@ -475,7 +475,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
             scope: local,
             reads: vec![Miss, Miss, Miss, Miss, Miss, Miss, found(HUB, false)],
             calls: vec![
-                selected(ProjectCache),
+                selected(ProjectCache(None)),
                 selected(Mapping),
                 selected(Mapping),
                 selected(Exact),
@@ -535,7 +535,7 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
                 managed: &script,
                 refs: Some(&script),
             };
-            let prepared = ready(preparation.prepare(&mut event, scope, Instant::now()));
+            let prepared = ready(preparation.prepare(&mut event, scope, None, Instant::now()));
             let post = if matches!(prepared, Ok(None)) {
                 Some(ready(preparation.post_activation(&mut event, scope)))
             } else {
