@@ -6,13 +6,14 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use gobby_terminals::SpawnOwners;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
-use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH};
+use crate::lifecycle::worker_handshake::WorkerSession;
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig};
+use crate::lifecycle::worker_ops::{OpError, StopFlag, WorkerOpClient, WorkerOps};
 
 const PANE: &str = "a3110000-0000-4000-8000-0000000000b1";
 const OTHER_PANE: &str = "a3110000-0000-4000-8000-0000000000b2";
@@ -41,6 +42,23 @@ async fn probe(ops: &WorkerOps<FakeWorker>, set: Set, ids: &[Uuid]) -> Option<Ve
 
 fn uuid(id: &str) -> Uuid {
     id.parse().unwrap()
+}
+
+/// Use the exchange's production read-only registration for workspace probes.
+fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
+    let worker = FakeWorker::answering(answers);
+    let (retire, retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(1).expect("the generation is nonzero");
+    let (driver, client) = ExchangeDriver::spawn(worker.clone(), session, retire.clone());
+    let stop = StopFlag::new();
+    let ops = WorkerOpClient::new(client, driver.generation(), stop.clone(), retire);
+    Rig {
+        worker,
+        driver,
+        ops,
+        stop,
+        retires,
+    }
 }
 
 fn attached(rig: &Rig) -> WorkerOps<FakeWorker> {
@@ -125,6 +143,34 @@ async fn owner_probe_fails_closed_on_every_op_error() {
         "Channel"
     );
     assert!(closed.worker.ops().is_empty(), "Channel writes no frame");
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_probe_timeout_keeps_worker_attached() {
+    for (set, name) in [
+        (Set::Panes, "workspace_spawns_in_flight"),
+        (Set::Terminals, "terminal_spawns_in_doubt"),
+    ] {
+        let mut rig = rig([Answer::Held(json!([])), Answer::Reply(json!("ready"))]);
+        let started = Instant::now();
+        assert_eq!(probe(&attached(&rig), set, &[uuid(PANE)]).await, None);
+        assert_eq!(started.elapsed(), PER_CALL, "{name} caller deadline");
+        assert_eq!(rig.worker.ops(), vec![name], "{name} wrote a frame");
+        assert_eq!(
+            rig.retires.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "{name} timeout must retain the worker generation"
+        );
+
+        rig.worker.release();
+        assert_eq!(
+            rig.ops
+                .invoke("probe.next", json!({}), Instant::now() + FAR)
+                .await,
+            Ok(json!("ready")),
+            "{name} leaves the same worker available"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
