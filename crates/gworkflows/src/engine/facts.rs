@@ -311,7 +311,7 @@ pub(super) async fn ownership_facts(
 
 #[cfg(test)]
 mod checkout_landing_tests;
-mod commit_review;
+pub(super) mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
