@@ -15,7 +15,7 @@ use crate::{
     graph::{
         code_linker::{find_links, write_links},
         densify::{Cooccurrence, memory_pairs},
-        extraction::{Extractor, GraphPrompts, Relation},
+        extraction::{ExtractionError, Extractor, GraphPrompts, Relation},
         prompts::PromptError,
         writer::{self, GraphScope, GraphUpdate, Vectors},
     },
@@ -182,7 +182,7 @@ impl Maintenance {
             Ok(result) => json!({"success": true, "result": result}),
             Err(error) => {
                 log::warn!("Knowledge graph densification failed: {error}");
-                json!({"success": false, "error": "Knowledge graph densification failed"})
+                json!({"success": false, "error": "Knowledge graph densify failed"})
             }
         }
     }
@@ -370,7 +370,9 @@ impl Maintenance {
                         return Err(error);
                     }
                     log::warn!("Failed to persist graph retry state: {error}");
-                    outcome.errors.push("Failed to persist graph retry state".to_owned());
+                    outcome.errors.push(
+                        "Failed to persist graph retry state: database operation failed".to_owned(),
+                    );
                     return Ok(outcome);
                 }
                 tx.commit().await?;
@@ -395,7 +397,12 @@ impl Maintenance {
     ) -> Outcome {
         let generation = match serving_generation(&self.store) {
             Ok(generation) => generation,
-            Err(error) => return Outcome::failure(Status::Retryable, error.to_string()),
+            Err(_) => {
+                return Outcome::failure(
+                    Status::Retryable,
+                    "Memory embedding serving generation unavailable",
+                );
+            }
         };
         if let Some(generation) = &generation {
             for entity in &update.entities {
@@ -467,6 +474,22 @@ impl Maintenance {
     }
 }
 
+/// The public text of an extraction failure: typed prompt validation and the fixed caller
+/// texts as they are, and the stage's fixed reason for anything that may carry detail.
+fn extraction_reason(error: &ExtractionError, stage: &str) -> String {
+    match error {
+        ExtractionError::Prompt(
+            PromptError::Syntax { .. } | PromptError::Missing(_) | PromptError::Undefined(_),
+        )
+        | ExtractionError::Unavailable
+        | ExtractionError::Rejected
+        | ExtractionError::Type { .. } => error.to_string(),
+        ExtractionError::Prompt(PromptError::Store(_))
+        | ExtractionError::Generation
+        | ExtractionError::Exhausted(_) => stage.to_owned(),
+    }
+}
+
 enum Prepared {
     Outcome(Outcome),
     Update(Box<GraphUpdate>, Vec<String>),
@@ -482,7 +505,10 @@ impl GraphRun {
                 } else {
                     Status::Deterministic
                 };
-                return Prepared::Outcome(Outcome::failure(status, error.to_string()));
+                return Prepared::Outcome(Outcome::failure(
+                    status,
+                    extraction_reason(&error, "Graph extraction failed"),
+                ));
             }
         };
         let scope = GraphScope::new(memory.owner, memory.global);
@@ -497,7 +523,10 @@ impl GraphRun {
         let relations = match self.generation.relations(&memory.content, &raw).await {
             Ok(relations) => writer::normalize_relations(scope, &entities, relations),
             Err(error) => {
-                errors.push(format!("relationship_extraction:{error}"));
+                errors.push(format!(
+                    "relationship_extraction:{}",
+                    extraction_reason(&error, "Relationship extraction failed")
+                ));
                 Vec::new()
             }
         };

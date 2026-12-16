@@ -101,32 +101,86 @@ pub(crate) async fn reconcile(
     }
 }
 
+/// How a vector write ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectorWrite {
+    Written,
+    /// The vector store refused a write.
+    StoreFailed,
+    /// No write was made or finished: no store or serving model, a failed embedding, a lost
+    /// lease, an expired deadline, or a refused admission.
+    Stopped,
+}
+
+/// Why a vector repair did not finish.
+#[derive(Debug)]
+pub(crate) enum VectorRepairError {
+    /// Locking or reading the memory record failed.
+    Load(StoreError),
+    /// The vector store refused the upsert.
+    Upsert,
+    /// The vector was not written for any other reason.
+    Backfill,
+    /// Recording the outcome failed.
+    Store(StoreError),
+}
+
 /// Repair a live vector using the same admitted writes and snapshot checks as mutations.
 pub(crate) async fn reconcile_vector(store: &MemoryStore, record: &Value) -> Result<bool> {
+    match repair_vector(store, record).await {
+        Ok(converged) => Ok(converged),
+        Err(VectorRepairError::Load(error) | VectorRepairError::Store(error)) => Err(error),
+        Err(VectorRepairError::Upsert | VectorRepairError::Backfill) => Ok(false),
+    }
+}
+
+/// [`reconcile_vector`], with each unfinished repair's cause.
+pub(crate) async fn repair_vector(
+    store: &MemoryStore,
+    record: &Value,
+) -> std::result::Result<bool, VectorRepairError> {
     let Some(snapshot) = Snapshot::of(record) else {
         return Ok(false);
     };
     let projector = Projector::new(store);
-    let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
-    begin(&session, SQL_BUDGET).await?;
-    let current = is_current(&session, &snapshot).await?;
-    commit(&session).await?;
+    let load = async {
+        let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
+        begin(&session, SQL_BUDGET).await?;
+        let current = is_current(&session, &snapshot).await?;
+        commit(&session).await?;
+        Ok((session, current))
+    };
+    let (session, current) = load.await.map_err(VectorRepairError::Load)?;
     if !current {
         return Ok(false);
     }
     let deadline = Instant::now() + IO_BUDGET;
-    let (indexed, _) = projector.index(&snapshot, false, deadline).await;
-    if !indexed || Instant::now() >= deadline {
-        return Ok(false);
+    match projector.index(&snapshot, false, deadline).await {
+        (VectorWrite::StoreFailed, _) => return Err(VectorRepairError::Upsert),
+        (VectorWrite::Stopped, _) => return Err(VectorRepairError::Backfill),
+        (VectorWrite::Written, _) if Instant::now() >= deadline => {
+            return Err(VectorRepairError::Backfill);
+        }
+        (VectorWrite::Written, _) => {}
     }
-    begin(&session, SQL_BUDGET).await?;
+    record_repair(&projector, &session, &snapshot)
+        .await
+        .map_err(VectorRepairError::Store)
+}
+
+async fn record_repair(
+    projector: &Projector,
+    session: &DedicatedSession,
+    snapshot: &Snapshot,
+) -> Result<bool> {
+    begin(session, SQL_BUDGET).await?;
     // A retiring generation must not clear a repair intent owned by its successor.
     let indexed = matches!(&projector.serving, Serving::Current(generation)
         if generation.lease.assert_serving().is_ok());
     let converged = projector
-        .record_outcome(&session, &snapshot, true, indexed, None)
+        .record_outcome(session, snapshot, true, indexed, None)
         .await?;
-    commit(&session).await?;
+    commit(session).await?;
     Ok(converged)
 }
 
@@ -290,7 +344,8 @@ impl Projector {
         }
 
         let deadline = Instant::now() + IO_BUDGET;
-        let (indexed, embedding) = self.index(snapshot, payload_only, deadline).await;
+        let (written, embedding) = self.index(snapshot, payload_only, deadline).await;
+        let indexed = written == VectorWrite::Written;
         let mut links = None;
         if !payload_only {
             if let Some(previous) = previous {
@@ -311,23 +366,23 @@ impl Projector {
         Ok(converged)
     }
 
-    /// Write the vector, or only its payload, to every collection. Returns whether all of them
-    /// took it, and the embedding if one was computed.
+    /// Write the vector, or only its payload, to every collection. Returns how the write
+    /// ended, and the embedding if one was computed.
     async fn index(
         &self,
         snapshot: &Snapshot,
         payload_only: bool,
         deadline: Instant,
-    ) -> (bool, Option<Vec<f32>>) {
+    ) -> (VectorWrite, Option<Vec<f32>>) {
         let (Some(qdrant), Serving::Current(serving)) = (&self.qdrant, &self.serving) else {
-            return (false, None);
+            return (VectorWrite::Stopped, None);
         };
         // Read before admission: the fence takes its own connection.
         let targets = match self.targets().await {
             Ok(targets) => targets,
             Err(error) => {
                 log::warn!("Memory vector targets unavailable: {error}");
-                return (false, None);
+                return (VectorWrite::Stopped, None);
             }
         };
         let write = async {
@@ -345,7 +400,7 @@ impl Projector {
             }
             let Some(embedding) = embed_document(serving, snapshot.text(), deadline).await else {
                 log::warn!("Embedding failed for memory {id}");
-                return (false, None);
+                return (VectorWrite::Stopped, None);
             };
             let vector = embedding.clone();
             let written = self
@@ -368,7 +423,7 @@ impl Projector {
                     "Memory vector write not admitted for {}: {error}",
                     snapshot.id
                 );
-                (false, None)
+                (VectorWrite::Stopped, None)
             })
     }
 
@@ -521,32 +576,34 @@ impl Projector {
         targets: Vec<String>,
         deadline: Instant,
         write: impl Fn(&str) -> std::result::Result<(), E> + Send + 'static,
-    ) -> bool {
+    ) -> VectorWrite {
         let lease = match &self.serving {
             Serving::Absent => None,
-            Serving::Lost => return false,
+            Serving::Lost => return VectorWrite::Stopped,
             Serving::Current(serving) => Some(Arc::clone(&serving.lease)),
         };
         tokio::task::spawn_blocking(move || {
-            targets.iter().all(|collection| {
+            for collection in &targets {
                 if lease
                     .as_ref()
                     .is_some_and(|lease| lease.assert_serving().is_err())
                 {
                     log::warn!("Memory vector write stopped: the serving lease was lost");
-                    return false;
+                    return VectorWrite::Stopped;
                 }
                 if Instant::now() >= deadline {
                     log::warn!("Memory vector write stopped: the deadline expired");
-                    return false;
+                    return VectorWrite::Stopped;
                 }
-                write(collection)
-                    .inspect_err(|error| log::warn!("Memory vector write failed: {error}"))
-                    .is_ok()
-            })
+                if let Err(error) = write(collection) {
+                    log::warn!("Memory vector write failed: {error}");
+                    return VectorWrite::StoreFailed;
+                }
+            }
+            VectorWrite::Written
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(VectorWrite::Stopped)
     }
 
     /// Hold the memory's advisory lock until the session drops, with no open transaction.
