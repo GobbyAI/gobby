@@ -35,6 +35,9 @@ mod node_admission;
 #[path = "project_checkouts.rs"]
 mod project_checkouts;
 #[cfg(unix)]
+#[path = "project_model_policy.rs"]
+mod project_model_policy;
+#[cfg(unix)]
 #[path = "project_purge.rs"]
 mod project_purge;
 #[cfg(unix)]
