@@ -1,6 +1,7 @@
 //! Host-side reads for dormant native observers.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,16 +10,23 @@ use std::sync::Arc;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_sessions::execution_chain::native_exec_failures::NativeFailureReceipts;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_sessions::transcripts::raw_read::{
     TranscriptReference, TranscriptReferenceError, TranscriptRoots,
+};
+use gobby_workflows::engine::observers::task_bindings::{
+    pending_native_failure_candidates, retire_native_failures,
 };
 use gobby_workflows::engine::observers::{
     ClaimRepair, ContextConfig, HubObserverReads, ObserverRead, ObserverReads,
     SessionRow as ObserverSession, TaskLink, TaskRow, VariableMutator,
     normalize_task_checkout_root, tdd_skill_from_config,
 };
+use gobby_workflows::event::HookEvent;
 use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
@@ -41,6 +49,20 @@ impl ObserverTranscripts<'_> {
         path: &str,
         tail: Option<u64>,
     ) -> ObserverRead<String> {
+        self.read_primary(row, session_id, path, tail.is_some(), move |file| {
+            transcript_lines(file, tail)
+        })
+        .await
+    }
+
+    async fn read_primary<T: Send + 'static>(
+        &self,
+        row: &SessionRow,
+        session_id: Uuid,
+        path: &str,
+        expand_tilde: bool,
+        read: impl FnOnce(File) -> io::Result<T> + Send + 'static,
+    ) -> ObserverRead<T> {
         if row.id != session_id
             || self.local_machine.is_nil()
             || row.machine_id != self.local_machine
@@ -54,7 +76,7 @@ impl ObserverTranscripts<'_> {
         else {
             return ObserverRead::Missing;
         };
-        let (requested, stored) = if tail.is_some() {
+        let (requested, stored) = if expand_tilde {
             (
                 expand_home(path, self.user_home),
                 expand_home(stored, self.user_home),
@@ -90,7 +112,7 @@ impl ObserverTranscripts<'_> {
             };
             let file = TranscriptReference::from_session_row(&row, local_machine, &roots)?
                 .open_primary()?;
-            transcript_lines(file, tail).map_err(TranscriptReferenceError::Unreadable)
+            read(file).map_err(TranscriptReferenceError::Unreadable)
         })
         .await;
         match result {
@@ -194,6 +216,7 @@ pub fn context_config(active_values: &Map<String, Value>) -> Option<ContextConfi
 }
 
 /// Host inputs supplied by the daemon when building its dormant rule pass.
+#[derive(Clone)]
 pub struct ObserverHost {
     pub user_home: PathBuf,
     pub archive_dir: PathBuf,
@@ -206,6 +229,7 @@ pub(crate) struct ComposedObserverReads {
     hub: HubObserverReads,
     local_machine: Uuid,
     host: ObserverHost,
+    retirement_transcript: Option<SessionRow>,
 }
 
 impl ComposedObserverReads {
@@ -215,6 +239,70 @@ impl ComposedObserverReads {
             pool,
             local_machine,
             host,
+            retirement_transcript: None,
+        }
+    }
+
+    fn transcript_reader<'a>(&'a self, roots: &'a [PathBuf]) -> ObserverTranscripts<'a> {
+        ObserverTranscripts {
+            local_machine: self.local_machine,
+            roots: TranscriptRoots {
+                transcript_roots: roots,
+                archive_dir: &self.host.archive_dir,
+            },
+            user_home: &self.host.user_home,
+            permits: &self.host.transcript_permits,
+        }
+    }
+
+    pub(crate) async fn reconcile_native_bindings(&self, session_id: Uuid, event: &HookEvent) {
+        self.reconcile_native_bindings_with(session_id, event, |mut file, candidates| {
+            Ok(NativeFailureReceipts::default().failed_native_outer_calls(&mut file, candidates))
+        })
+        .await;
+    }
+
+    pub(crate) async fn reconcile_native_bindings_with(
+        &self,
+        session_id: Uuid,
+        event: &HookEvent,
+        scan: impl FnOnce(File, &BTreeSet<String>) -> io::Result<BTreeSet<String>> + Send + 'static,
+    ) {
+        let Some(path) = event.data.get("transcript_path").and_then(Value::as_str) else {
+            return;
+        };
+        let ObserverRead::Available(candidates) =
+            pending_native_failure_candidates(self, session_id, event).await
+        else {
+            return;
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let ObserverRead::Available(row) = self.hub.session_row(session_id).await else {
+            return;
+        };
+        if row.source != event.source.as_str() {
+            return;
+        }
+        let epoch = self.host.config.borrow().clone();
+        let roots = TranscriptFolders::new(&self.host.user_home, Some(&epoch)).roots();
+        let failures = self
+            .transcript_reader(&roots)
+            .read_primary(&row, session_id, path, false, move |file| {
+                scan(file, &candidates)
+            })
+            .await;
+        if let ObserverRead::Available(failures) = failures {
+            let guarded = Self {
+                retirement_transcript: Some(row),
+                ..Self::new(
+                    Arc::clone(&self.pool),
+                    self.local_machine,
+                    self.host.clone(),
+                )
+            };
+            let _ = retire_native_failures(&guarded, session_id, event, &failures).await;
         }
     }
 }
@@ -250,17 +338,9 @@ impl ObserverReads for ComposedObserverReads {
             };
             let epoch = self.host.config.borrow().clone();
             let roots = TranscriptFolders::new(&self.host.user_home, Some(&epoch)).roots();
-            ObserverTranscripts {
-                local_machine: self.local_machine,
-                roots: TranscriptRoots {
-                    transcript_roots: &roots,
-                    archive_dir: &self.host.archive_dir,
-                },
-                user_home: &self.host.user_home,
-                permits: &self.host.transcript_permits,
-            }
-            .read(&row, session_id, path, tail)
-            .await
+            self.transcript_reader(&roots)
+                .read(&row, session_id, path, tail)
+                .await
         })
     }
 
@@ -278,7 +358,49 @@ impl ObserverReads for ComposedObserverReads {
         keys: &'a [&'a str],
         mutator: VariableMutator<'a>,
     ) -> BoxFut<'a, ObserverRead<()>> {
-        Box::pin(self.hub.mutate_variables(session_id, keys, mutator))
+        let Some(proof) = &self.retirement_transcript else {
+            return Box::pin(self.hub.mutate_variables(session_id, keys, mutator));
+        };
+        Box::pin(async move {
+            // Status writers also take the variable advisory lock before the session row.
+            let lock = SessionVariableMutation { session_id };
+            let result = self
+                .pool
+                .transaction(Some(&lock), async move |tx| {
+                    let rows = session_rows(
+                        tx,
+                        SessionSelector::SessionIds(&[session_id]),
+                        RowLock::ForUpdate,
+                    )
+                    .await?;
+                    let same_transcript = rows.first().is_some_and(|current| {
+                        current.id == proof.id
+                            && current.machine_id == proof.machine_id
+                            && current.project_id == proof.project_id
+                            && current.source == proof.source
+                            && current.external_id == proof.external_id
+                            && current.transcript_path == proof.transcript_path
+                    });
+                    if !same_transcript {
+                        return Ok(ObserverRead::Unavailable);
+                    }
+                    mutate_in(tx, session_id, keys, false, |variables| {
+                        ((), mutator(variables))
+                    })
+                    .await?;
+                    Ok(ObserverRead::Available(()))
+                })
+                .await;
+            match result {
+                Ok(outcome) => outcome,
+                Err(SessionVariableError::Transaction(TransactionError::Server(error)))
+                    if error.code().is_some_and(|code| code.code() == "57014") =>
+                {
+                    ObserverRead::Deadline
+                }
+                Err(_) => ObserverRead::Unavailable,
+            }
+        })
     }
 
     fn variable_subset<'a>(

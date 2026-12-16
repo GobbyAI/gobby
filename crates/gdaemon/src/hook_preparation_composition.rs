@@ -21,6 +21,7 @@ use gobby_workflows::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::observer_host::ComposedObserverReads;
 use crate::hook_preparation::HookPreparationOwner;
 
 /// Combines the scoped Sessions owner with the caller's remaining preparation effects.
@@ -31,6 +32,7 @@ pub struct ComposedPreparationOwner<'a> {
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
     activity_pulse: Option<&'a ActivityPulse>,
     machine_ingress: bool,
+    native_binding_reads: Option<&'a ComposedObserverReads>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -42,6 +44,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             automatic_terminal_repair: None,
             activity_pulse: None,
             machine_ingress: false,
+            native_binding_reads: None,
         }
     }
 
@@ -69,10 +72,8 @@ impl<'a> ComposedPreparationOwner<'a> {
     }
 
     #[cfg(test)]
-    fn with_native_binding_reconciliation(
-        self,
-        _reads: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
-    ) -> Self {
+    fn with_native_binding_reconciliation(mut self, reads: &'a ComposedObserverReads) -> Self {
+        self.native_binding_reads = Some(reads);
         self
     }
 
@@ -136,6 +137,20 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         {
             return Box::pin(self.sessions.record_activity_pulse(scope, session, pulse));
         }
+        if let (
+            PreparationEffect::ReconcileNativeBindings,
+            EpochScope::Local,
+            Some(reads),
+            Some(session),
+        ) = (effect, scope, self.native_binding_reads, session)
+        {
+            return Box::pin(async move {
+                if let Ok(id) = Uuid::parse_str(&session.row().id) {
+                    reads.reconcile_native_bindings(id, event).await;
+                }
+                Ok(None)
+            });
+        }
         match effect {
             PreparationEffect::MachineIngress if self.machine_ingress => {
                 Box::pin(self.sessions.record_machine_ingress(event, scope))
@@ -198,6 +213,9 @@ mod activity_machine_tests;
 
 #[cfg(test)]
 mod native_bindings_tests;
+
+#[cfg(test)]
+mod native_bindings_rebind_tests;
 
 #[cfg(test)]
 mod tests {
