@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::family::FramePublisher;
 use gobby_core::gobby_home;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::Pool;
@@ -233,7 +234,11 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     )]
 }
 
-pub(super) fn claim_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<ToolDefinition> {
+pub(super) fn claim_candidate(
+    pool: &Arc<Pool>,
+    current_machine: Uuid,
+    _publisher: Option<Arc<dyn FramePublisher>>,
+) -> Vec<ToolDefinition> {
     vec![
         tool::<ClaimTask, _, _>(
             pool,
