@@ -126,10 +126,18 @@ pub(crate) fn memory_write_policy(
     match scope {
         ToolScopeEvaluation::NoMatch => Ok(MemoryWritePolicy::Compiled),
         ToolScopeEvaluation::Decision(ToolScope::Restrict) => Ok(MemoryWritePolicy::Restrict),
-        ToolScopeEvaluation::NotEvaluated | ToolScopeEvaluation::Decision(_) => {
-            Err(PolicyError::Refused)
+        ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal) => {
+            visible_global_memory_policy(call).ok_or(PolicyError::Refused)
         }
+        ToolScopeEvaluation::NotEvaluated => Err(PolicyError::Refused),
     }
+}
+
+fn visible_global_memory_policy(call: &CanonicalCall) -> Option<MemoryWritePolicy> {
+    if call.server != "gobby-memory" {
+        return None;
+    }
+    MemoryWritePolicy::visible_global_for(&call.tool)
 }
 
 /// Execute a native Memory write using the classification of this exact live call.
@@ -248,7 +256,9 @@ pub(super) async fn bind_native_dispatch(
         if matches!(
             tool_scope,
             ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-        ) {
+        ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+            && visible_global_memory_policy(call).is_some())
+        {
             bound.authority = DispatchAuthority::new(Lease(
                 Arc::downgrade(&bound.receipt),
                 Some((call.clone(), tool_scope)),
