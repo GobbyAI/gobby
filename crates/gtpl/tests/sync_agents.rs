@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_templates::sync::agents::{AgentFile, sync_bundled_agents};
+use gobby_templates::sync::agents::{
+    AgentFile, AgentSyncReport, sync_bundled_agents, sync_bundled_agents_with_extractor,
+};
 use gobby_templates::sync::startup::{StartupFiles, sync_startup_content};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -408,10 +411,43 @@ step_workflow:
     )
 }
 
-fn assert_sync_name_guard(update: bool) {
+#[test]
+fn agent_sync_passes_parent_and_child_text_to_the_injected_extractor() {
+    static SEEN_SOURCES: AtomicU8 = AtomicU8::new(0);
+    const PARENT: u8 = 1;
+    const CHILD: u8 = 2;
     let Some(db) = isolated_database() else {
         return;
     };
+    let fixture = Fixture::new(&db);
+    let source = synthetic_step_agent("synth-extractor");
+    let files = [AgentFile {
+        relative_path: Path::new("workflows/agents/synth-extractor.yaml"),
+        contents: Ok(&source),
+    }];
+    let report = fixture.runtime.block_on(sync_bundled_agents_with_extractor(
+        &fixture.pool,
+        &files,
+        |text| {
+            match text {
+                "synthetic prompt" => SEEN_SOURCES.fetch_or(PARENT, Ordering::Relaxed),
+                "variables.get('ready')" => SEEN_SOURCES.fetch_or(CHILD, Ordering::Relaxed),
+                _ => return Vec::new(),
+            };
+            Vec::new()
+        },
+    ));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.synced, 1);
+    assert_eq!(
+        SEEN_SOURCES.load(Ordering::Relaxed),
+        PARENT | CHILD,
+        "publication should supply both parent and child text to the injected extractor"
+    );
+}
+
+fn assert_sync_name_guard(update: bool) -> Option<AgentSyncReport> {
+    let db = isolated_database()?;
     let mut fixture = Fixture::new(&db);
     let name = "synthetic-tpl-ag-sync-name-guard";
     let path = format!("workflows/agents/{name}.yaml");
@@ -497,22 +533,22 @@ fn assert_sync_name_guard(update: bool) {
         fixture.runtime.block_on(sync)
     };
     assert!(report.errors.is_empty(), "sync: {:?}", report.errors);
-    if update {
-        assert_eq!(report.updated, 1);
-    } else {
-        assert_eq!(report.synced, 1);
-    }
     assert_eq!(fixture.revisions(), [before[0] + 1, before[1]]);
+    Some(report)
 }
 
 #[test]
 fn agent_sync_insert_waits_for_the_python_name_guard() {
-    assert_sync_name_guard(false);
+    if let Some(report) = assert_sync_name_guard(false) {
+        assert_eq!(report.synced, 1);
+    }
 }
 
 #[test]
 fn agent_sync_update_waits_for_the_python_name_guard() {
-    assert_sync_name_guard(true);
+    if let Some(report) = assert_sync_name_guard(true) {
+        assert_eq!(report.updated, 1);
+    }
 }
 
 #[test]

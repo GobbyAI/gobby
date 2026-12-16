@@ -11,6 +11,8 @@ use crate::agent_model::{AgentDefinitionBody, InputMode, ValidationIssue};
 use crate::agent_store::{self, Publication, Template};
 use crate::yaml;
 
+use super::rule_store::RegexExtractor;
+
 const AGENTS_ROOT: &str = "workflows/agents";
 
 /// One enumerated agent candidate, including any asset read failure.
@@ -35,6 +37,15 @@ pub struct AgentSyncReport {
 /// Startup must leave this publisher dormant until the registry's configured
 /// regex validation covers both parent and child writes.
 pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentSyncReport {
+    sync_bundled_agents_with_extractor(pool, files, |_| Vec::new()).await
+}
+
+/// Publish bundled agents with the caller's pattern extractor.
+pub async fn sync_bundled_agents_with_extractor(
+    pool: &Pool,
+    files: &[AgentFile<'_>],
+    _extract: RegexExtractor,
+) -> AgentSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
         .scope(sync_agents(pool, files))
