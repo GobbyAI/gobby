@@ -3205,8 +3205,15 @@ dependencies = [
 name = "gobby-source"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
  "gobby-core",
+ "gobby-test-support",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
