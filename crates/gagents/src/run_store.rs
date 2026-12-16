@@ -1,8 +1,8 @@
 //! The run candidate read a list joins inside the caller's snapshot.
 //!
-//! The hub implementation is [`crate::runs::store::HubRuns`]. Production callers will
-//! bind it when the run list route moves to Rust. The list read applies session predicates
-//! after reading the sessions through gsessions.
+//! The hub implementation is [`crate::runs::store::HubRuns`], which the run list route
+//! binds. The candidate query applies the parent-project predicate itself, before its
+//! batch limit; the list read then reads child session statuses through gsessions.
 
 use std::{num::NonZeroUsize, time::SystemTime};
 
@@ -20,11 +20,13 @@ pub struct RunCursor {
     pub id: Uuid,
 }
 
-/// The batch a list read asks for before any session predicate applies.
+/// The batch a list read asks for, with its filters applied before the batch limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunCandidates {
     /// Only runs in this status, or every status when `None`.
     pub status: Option<RunStatus>,
+    /// Only runs whose parent session is in this project, or every project when `None`.
+    pub project: Option<Uuid>,
     pub after: Option<RunCursor>,
     pub batch: NonZeroUsize,
 }
@@ -38,8 +40,8 @@ pub trait RunCandidateRead: Send + Sync {
     /// exact microsecond precision. Rounding can skip or repeat a run. Python orders by
     /// `created_at DESC` alone, so the descending ID tie-break is new.
     ///
-    /// Only a batch shorter than `batch` signals the end of the candidates.
-    /// A full batch can leave few or no runs after the project filter.
+    /// The status and project filters apply before the limit, so every returned run
+    /// matches them. Only a batch shorter than `batch` signals the end of the candidates.
     fn run_candidates<'a>(
         &'a self,
         tx: &'a Transaction<'_>,
