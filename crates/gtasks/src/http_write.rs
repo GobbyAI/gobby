@@ -25,7 +25,7 @@ use super::{
     Failure, Handles, Reads, admitted_task, answer, confined, connect, id, internal, project,
     reply, zulu_comment,
 };
-use crate::detail::{resolve_mcp_task_reference, scoped_reference};
+use crate::detail::scoped_reference;
 use crate::model::isoformat;
 use crate::query::hydrate;
 use crate::write::WriteError;
@@ -364,8 +364,9 @@ pub(super) async fn delete_comment(
     answer(write.await)
 }
 
-/// `resolve_task(ref, project_id=task.project_id)`: a numbered reference names a
-/// task of the dependent's project.
+/// `resolve_task(ref, project_id=task.project_id)`: storage `get_task` in the dependent's
+/// project (`storage/tasks/_read.py:19-46`). A reference holding a `#`, or a number, resolves
+/// there; a UUID must name a task of that project; any other text names no task.
 async fn resolve_in(
     client: &Client,
     reference: &str,
@@ -375,12 +376,26 @@ async fn resolve_in(
     if reference.is_empty() {
         return Ok(Err("task_id must be non-empty".to_owned()));
     }
-    let resolved = if reference.starts_with('#') || py_isdigit(reference) {
-        scoped_reference(client, reference, project.as_str().unwrap_or_default()).await
-    } else {
-        resolve_mcp_task_reference(client, reference, None).await
+    let project = project.as_str().unwrap_or_default();
+    if reference.contains('#') || py_isdigit(reference) {
+        return scoped_reference(client, reference, project)
+            .await
+            .map_err(internal);
+    }
+    let Ok(id) = Uuid::parse_str(reference) else {
+        return Ok(Err(format!("Task {reference} not found")));
     };
-    resolved.map_err(internal)
+    let found = client
+        .query_opt(
+            "SELECT id::text FROM tasks WHERE id = $1 AND project_id = $2::text::uuid",
+            &[&id, &project],
+        )
+        .await
+        .map_err(internal)?;
+    match found {
+        Some(row) => Ok(Ok(row.try_get(0).map_err(internal)?)),
+        None => Ok(Err(format!("Task {reference} not found in project"))),
+    }
 }
 
 /// A JSON request body read as FastAPI binds a pydantic model, collecting every
