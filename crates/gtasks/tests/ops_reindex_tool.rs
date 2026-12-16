@@ -9,8 +9,7 @@
 //! `tasks_mcp_schema_reindex_tasks` and `tasks_mcp_list_tools_gobby_tasks_ops` cases; the
 //! answers from the recorded REST cases (all projects, the caller's project, an unknown
 //! project). The rest pins Python's resolution beyond the recordings: the count ignores the
-//! filter and no caller is refused. One declared difference: a failing count is raised, where
-//! Python answers 0.
+//! filter, no caller is refused, and a failing count answers 0 (`search/keyword.py:190-205`).
 mod support;
 
 use std::sync::Arc;
@@ -361,4 +360,28 @@ fn reindex_refuses_a_deleted_or_unknown_project() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Python's `get_stats` answers 0 for a count that fails, the unreachable database included,
+/// while a named project, which Python resolves in the database first, raises.
+#[test]
+fn reindex_answers_zero_when_the_count_fails() -> Result<()> {
+    let registry = candidate(&pool("postgresql://test@127.0.0.1:1/test")?)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    for args in [json!({}), json!({"all_projects": true})] {
+        assert_eq!(
+            runtime.block_on(call(&registry, project_context(), args.clone()))?,
+            answer(0),
+            "{args}"
+        );
+    }
+    let named = runtime.block_on(call(
+        &registry,
+        project_context(),
+        json!({"project": "seed-primary"}),
+    ));
+    assert!(named.is_err(), "a named project raises: {named:?}");
+    Ok(())
 }
