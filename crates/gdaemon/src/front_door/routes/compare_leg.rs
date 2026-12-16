@@ -13,6 +13,7 @@ use axum::http::response::Parts as ResponseParts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::FutureExt;
+use gobby_agents::attention_family;
 use gobby_core::admission::{Admission, Refusal, SignedOperation};
 use gobby_core::route_family::ProxiedCheck;
 use http_body_util::BodyExt;
@@ -74,11 +75,23 @@ pub(super) async fn compare(
                 proxied_leg(state, proxied_request)
             )
         };
-        let (pair, (proxied_parts, proxied_body)) =
-            match compare::paired(probe, legs, difference).await {
-                Ok(paired) => paired,
-                Err(error) => return unanswered(entry, state, &parts, error).await,
-            };
+        let compare_attention_roster = parts.method == Method::GET
+            && entry.family.name() == attention_family::FAMILY_NAME
+            && parts.uri.path() == attention_family::ROSTER_PATH;
+        let paired = compare::paired(probe, legs, |native, native_body, proxied, proxied_body| {
+            difference(
+                native,
+                native_body,
+                proxied,
+                proxied_body,
+                compare_attention_roster,
+            )
+        })
+        .await;
+        let (pair, (proxied_parts, proxied_body)) = match paired {
+            Ok(paired) => paired,
+            Err(error) => return unanswered(entry, state, &parts, error).await,
+        };
         let proxied_status = Some(proxied_parts.status);
         record(
             entry,
@@ -229,6 +242,7 @@ fn difference(
     native_body: &[u8],
     proxied: &ResponseParts,
     proxied_body: &[u8],
+    compare_attention_roster: bool,
 ) -> Option<String> {
     if native.status != proxied.status {
         return Some("status".to_owned());
@@ -244,12 +258,16 @@ fn difference(
         }
     }
     if is_json(&proxied.headers)
-        && let (Ok(native), Ok(proxied)) = (
+        && let (Ok(mut native_json), Ok(mut proxied_json)) = (
             serde_json::from_slice::<Value>(native_body),
             serde_json::from_slice::<Value>(proxied_body),
         )
     {
-        return first_difference(&native, &proxied, String::new());
+        if compare_attention_roster && proxied.status.is_success() {
+            attention_family::normalize_roster_comparison(&mut native_json);
+            attention_family::normalize_roster_comparison(&mut proxied_json);
+        }
+        return first_difference(&native_json, &proxied_json, String::new());
     }
     (native_body != proxied_body).then(|| "bytes".to_owned())
 }

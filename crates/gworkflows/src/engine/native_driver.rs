@@ -156,6 +156,20 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// The fact reads and admitted project path for the after-tool ledger reconcile, lent only
+    /// when the driver loaded the session's variables (hooks.py:721). None skips it.
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        None
+    }
+
+    /// Reread the session's stored variables after a clean-ledger release.
+    fn reload_variables(
+        &mut self,
+        _session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
+    }
+
     /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
@@ -508,6 +522,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
+            variables_loaded: loaded,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -659,6 +674,8 @@ struct Runner<'d, S, T> {
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
+    /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
+    variables_loaded: bool,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -668,6 +685,20 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
 
     fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
         self.ownership.as_ref().map(ownership::LentOwnership::reads)
+    }
+
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        match self.fact_reads() {
+            Some((reads, Some(path))) if self.variables_loaded => Some((reads, path)),
+            _ => None,
+        }
+    }
+
+    fn reload_variables(
+        &mut self,
+        session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        self.driver.store.load(session_id)
     }
 
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
