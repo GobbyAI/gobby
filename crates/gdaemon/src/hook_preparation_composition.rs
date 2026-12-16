@@ -60,6 +60,11 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
+    #[cfg(test)]
+    fn with_machine_ingress(self) -> Self {
+        self
+    }
+
     /// Supply the owner of automatic native terminal repair.
     pub fn with_automatic_terminal_repair(
         mut self,
