@@ -12,6 +12,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode, header};
 use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project_metadata;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
@@ -29,7 +30,7 @@ struct Updates {
     root: PathBuf,
     _checkout: tempfile::TempDir,
     _home: Fixture,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Updates {
@@ -71,7 +72,7 @@ impl Updates {
             root,
             _checkout: checkout,
             _home: home,
-            _database: database,
+            database,
         })
     }
 
@@ -339,6 +340,57 @@ async fn compare_verifies_soft_delete_without_replaying() {
     assert_eq!(project.snapshot().await, snapshot);
     assert_eq!(project.checkout_count().await, 0);
     assert_eq!(fs::read(pending).unwrap(), evidence);
+}
+
+#[tokio::test]
+async fn compare_distinguishes_missing_tombstone_from_unavailable_state() {
+    let project = Updates::new().await.expect("isolated test hub required");
+    let missing = uuid::Uuid::new_v4().to_string();
+    let path = format!("/api/projects/{missing}");
+    let answer = serde_json::to_vec(&json!({"status": "deleted", "id": missing})).unwrap();
+    let routes: &dyn RouteFamily<()> = &project.routes;
+    let (admitted, _) =
+        request(Method::DELETE, &path, Body::empty(), Caller::BreakGlass).into_parts();
+    let check = routes
+        .check_proxied(&admitted, b"", StatusCode::OK, &answer)
+        .await;
+    assert_eq!(
+        check,
+        ProxiedCheck::Mismatch("project tombstone missing".into())
+    );
+
+    let (confined, _) =
+        request(Method::DELETE, &path, Body::empty(), confined_caller()).into_parts();
+    let check = routes
+        .check_proxied(&confined, b"", StatusCode::OK, &answer)
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "confined DELETE {path}: {check:?}"
+    );
+
+    // Make the read fail in this fixture's private database, then restore the
+    // table before asserting the verifier's outcome.
+    let execute_fixture_ddl = |statement: &'static str| {
+        let url = project.database.url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut owner = connect_readwrite_without_grant(&url).unwrap();
+            owner.batch_execute(statement).unwrap();
+        })
+    };
+    execute_fixture_ddl("ALTER TABLE public.project_checkouts RENAME TO unavailable_checkouts")
+        .await
+        .unwrap();
+    let check = routes
+        .check_proxied(&admitted, b"", StatusCode::OK, &answer)
+        .await;
+    execute_fixture_ddl("ALTER TABLE public.unavailable_checkouts RENAME TO project_checkouts")
+        .await
+        .unwrap();
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "unavailable archive read: {check:?}"
+    );
 }
 
 #[tokio::test]
