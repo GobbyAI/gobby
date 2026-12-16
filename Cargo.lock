@@ -3074,9 +3074,12 @@ dependencies = [
  "md-5",
  "rustix",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
