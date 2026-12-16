@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use futures_util::TryStreamExt;
 use futures_util::stream::BoxStream;
 
 pub use crate::engine::SpeechChunk;
@@ -23,30 +24,52 @@ pub enum VoiceError {
     Speech(EngineError),
 }
 
-/// PCM for one synthesis request, in playback order.
+impl From<SttError> for VoiceError {
+    fn from(error: SttError) -> Self {
+        match error {
+            SttError::Unavailable => Self::Unavailable,
+            error => Self::Transcription(error),
+        }
+    }
+}
+
+impl From<EngineError> for VoiceError {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::Unavailable => Self::Unavailable,
+            error => Self::Speech(error),
+        }
+    }
+}
+
+/// PCM for one synthesis request, in playback order. Dropping it cancels that request.
 pub type VoiceSpeechStream = BoxStream<'static, Result<SpeechChunk, VoiceError>>;
 
 /// Typed access to the engines supplied by a Voice consumer.
 pub struct VoiceService {
-    _private: (),
+    stt: Option<Arc<dyn SttEngine>>,
+    speech: Option<Arc<dyn SpeechEngine>>,
 }
 
 impl VoiceService {
-    /// Create a service with independent optional transcription and speech engines.
-    pub fn new(_stt: Option<Arc<dyn SttEngine>>, _speech: Option<Arc<dyn SpeechEngine>>) -> Self {
-        Self { _private: () }
+    /// Create a service with independent optional engines. Construction is inert.
+    pub fn new(stt: Option<Arc<dyn SttEngine>>, speech: Option<Arc<dyn SpeechEngine>>) -> Self {
+        Self { stt, speech }
     }
 
     /// Transcribe or translate encoded audio using the caller's request options.
     pub async fn transcribe(
         &self,
-        _request: TranscribeRequest<'_>,
+        request: TranscribeRequest<'_>,
     ) -> Result<Transcription, VoiceError> {
-        Err(VoiceError::Unavailable)
+        let engine = self.stt.as_ref().ok_or(VoiceError::Unavailable)?;
+        engine.transcribe(request).await.map_err(VoiceError::from)
     }
 
     /// Start one synthesis request and return its PCM stream.
-    pub async fn synthesize_stream(&self, _text: &str) -> Result<VoiceSpeechStream, VoiceError> {
-        Err(VoiceError::Unavailable)
+    pub async fn synthesize_stream(&self, text: &str) -> Result<VoiceSpeechStream, VoiceError> {
+        let engine = self.speech.as_ref().ok_or(VoiceError::Unavailable)?;
+        let stream = engine.synthesize(text).await?;
+        Ok(Box::pin(stream.map_err(VoiceError::from)))
     }
 }
