@@ -1,14 +1,15 @@
 //! Terminal rows bound to CLI sessions, ported from Python's `storage/terminals.py`
 //! (`get_live_for_session` and `bind_session`).
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::RepositoryError;
 
 /// The session that holds a terminal another session asks to bind.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Holder {
     pub session_id: Uuid,
     pub status: Option<String>,
@@ -18,19 +19,45 @@ pub struct Holder {
 
 /// The newest pending or live terminal bound to `session_id`.
 pub async fn live_for_session(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<Option<Uuid>, RepositoryError> {
-    Ok(None)
+    tx.query_opt(
+        "SELECT to_jsonb(id)::text FROM terminals
+         WHERE session_id = $1::text::uuid AND state IN ('pending', 'live')
+         ORDER BY updated_at DESC
+         LIMIT 1",
+        &[&session_id.to_string()],
+    )
+    .await?
+    .map(|row| {
+        let encoded: String = row.try_get(0).map_err(TransactionError::from)?;
+        Ok(serde_json::from_str(&encoded)?)
+    })
+    .transpose()
 }
 
 /// The session other than `session_id` that `terminal_id` is bound to, if any.
 pub async fn bound_holder(
-    _tx: &Transaction<'_>,
-    _terminal_id: Uuid,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+    session_id: Uuid,
 ) -> Result<Option<Holder>, RepositoryError> {
-    Ok(None)
+    tx.query_opt(
+        "SELECT json_build_object(
+                    'session_id', s.id,
+                    'status', s.status,
+                    'terminal_context', s.terminal_context)::text
+         FROM terminals t JOIN sessions s ON s.id = t.session_id
+         WHERE t.id = $1::text::uuid AND t.session_id <> $2::text::uuid",
+        &[&terminal_id.to_string(), &session_id.to_string()],
+    )
+    .await?
+    .map(|row| {
+        let encoded: String = row.try_get(0).map_err(TransactionError::from)?;
+        Ok(serde_json::from_str(&encoded)?)
+    })
+    .transpose()
 }
 
 /// Bind `session_id` to the terminal it started in. Returns whether the row was bound.
@@ -41,11 +68,45 @@ pub async fn bound_holder(
 /// settled gobby rows are detached in the same transaction. The pane label of a rebound
 /// terminal is not cleared here.
 pub async fn bind_session(
-    _tx: &Transaction<'_>,
-    _terminal_id: Uuid,
-    _session_id: Uuid,
-    _project_id: Uuid,
-    _previous: Option<Uuid>,
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+    session_id: Uuid,
+    project_id: Uuid,
+    previous: Option<Uuid>,
 ) -> Result<bool, RepositoryError> {
-    Ok(false)
+    let terminal = terminal_id.to_string();
+    let session = session_id.to_string();
+    let bound = tx
+        .query_opt(
+            "WITH prior AS (SELECT id FROM terminals WHERE id = $1::text::uuid FOR UPDATE)
+             UPDATE terminals t
+             SET session_id = s.id, last_bound_session_id = s.id, updated_at = now()
+             FROM sessions s, prior
+             WHERE t.id = prior.id AND s.id = $2::text::uuid
+               AND t.agent_run_id IS NULL
+               AND t.project_id = $3::text::uuid
+               AND t.state IN ('pending', 'live')
+               AND s.session_type = 'terminal'
+               AND (t.session_id IS NOT DISTINCT FROM $4::text::uuid OR t.session_id = s.id)
+             RETURNING t.id",
+            &[
+                &terminal,
+                &session,
+                &project_id.to_string(),
+                &previous.map(|id| id.to_string()),
+            ],
+        )
+        .await?;
+    if bound.is_none() {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE terminals SET session_id = NULL, updated_at = now()
+         WHERE session_id = $1::text::uuid AND id <> $2::text::uuid
+           AND ownership = 'gobby' AND agent_run_id IS NULL
+           AND state NOT IN ('pending', 'live')",
+        &[&session, &terminal],
+    )
+    .await?;
+    Ok(true)
 }

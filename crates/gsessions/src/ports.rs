@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::handoff_stage::{HandoffStageHost, HandoffTerminal, WebChatHandoff};
-use crate::model::{SessionRow, TaskRefs};
+use crate::model::{SessionRow, TaskRefs, terminal_context};
+use crate::register::recorded_process_runs;
 use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;
@@ -177,8 +178,11 @@ pub fn terminate_untracked(context: &Map<String, Value>) -> bool {
 
 /// Whether the CLI process a stored `sessions.terminal_context` records still runs, as
 /// Python's `recorded_process_is_alive`. A context without a pid or start time is not.
-pub fn recorded_cli_runs(_stored: Option<&Value>) -> bool {
-    false
+pub fn recorded_cli_runs(stored: Option<&Value>) -> bool {
+    matches!(
+        terminal_context(stored),
+        Some(Value::Object(context)) if recorded_process_runs(&context) == Some(true)
+    )
 }
 
 /// The handoff host until the terminal and web chat owners publish theirs. It reaches no

@@ -1,74 +1,106 @@
-//! The Sessions family's terminal ports over the terminal rows and the worker's terminal
-//! host: expiry's tracked kill and a CLI session's terminal binding.
+//! The Sessions family's terminal ports over the terminal rows: expiry's tracked lookup
+//! and a CLI session's terminal binding.
 //!
 //! Dormant: nothing in production builds this yet, and the Sessions family keeps its
-//! unbound ports until activation.
+//! unbound ports until activation. Tracked termination stays unavailable until bind and
+//! expiry share one exclusion boundary across the kill.
 
 use std::sync::Arc;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::ports::TerminalBinding;
+use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::repository::{RepositoryError, session_binding};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::lifecycle::worker_channel::WorkerLink;
-use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOps;
-use crate::state_services::terminal_effects::TerminalToolEffects;
+const UNAVAILABLE: &str = "Terminal runtime not available";
 
-/// The terminal ports Sessions needs, over the daemon's pool and the worker's ops.
-pub struct SessionTerminals<C = WorkerLink> {
-    #[expect(dead_code, reason = "red stub")]
+/// The terminal ports Sessions needs, over the daemon's pool.
+pub struct SessionTerminals {
     pool: Arc<Pool>,
-    #[expect(dead_code, reason = "red stub")]
-    effects: Option<TerminalToolEffects<C>>,
 }
 
-impl<C> SessionTerminals<C> {
-    /// Without `ops`, a tracked terminal cannot be terminated and expiry is told so.
-    pub fn new(pool: Arc<Pool>, ops: Option<WorkerOps<C>>) -> Self {
-        Self {
-            pool,
-            effects: ops.map(TerminalToolEffects),
-        }
+impl SessionTerminals {
+    pub fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
     }
 }
 
-impl<C: WorkerChannel + Send + Sync + 'static> ExpiryTerminal for SessionTerminals<C> {
-    fn find_tracked(&self, _session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn terminate_tracked(&self, _terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
-        Box::pin(async {
-            Err(DomainError::new(
-                DomainErrorClass::Unavailable,
-                "Terminal runtime not available",
-            ))
+impl ExpiryTerminal for SessionTerminals {
+    fn find_tracked(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| -> Result<_, RepositoryError> {
+                    session_binding::live_for_session(tx, session_id).await
+                })
+                .await
+                .map_err(DomainError::internal)
         })
+    }
+
+    /// The worker's kill takes only the terminal, and a bind can commit between expiry's
+    /// lookup and the kill, so no tracked terminal is terminated from here yet.
+    fn terminate_tracked(&self, _terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+        Box::pin(async { Err(DomainError::new(DomainErrorClass::Unavailable, UNAVAILABLE)) })
     }
 
     fn verify_and_terminate_untracked<'a>(
         &'a self,
-        _context: &'a Map<String, Value>,
+        context: &'a Map<String, Value>,
     ) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+        let killed = terminate_untracked(context);
+        Box::pin(async move { killed })
     }
 
     /// Python's activity trackers live in its own process; the daemon keeps none.
     fn clear_trackers(&self, _session_id: Uuid) {}
 }
 
-impl<C: WorkerChannel + Send + Sync + 'static> TerminalBinding for SessionTerminals<C> {
+impl TerminalBinding for SessionTerminals {
+    /// A pane whose holder still owns a terminal and whose recorded CLI still runs is never
+    /// taken, so a nested CLI cannot take its parent's pane. The holder is read before the
+    /// binding's transaction, as Python does; the binding's guard refuses a row whose
+    /// holder changed since. A storage failure leaves the terminal as it was.
     fn bind_session<'a>(
         &'a self,
-        _terminal_id: &'a str,
-        _session_id: Uuid,
-        _project_id: Uuid,
+        terminal_id: &'a str,
+        session_id: Uuid,
+        project_id: Uuid,
     ) -> BoxFut<'a, ()> {
-        Box::pin(async {})
+        Box::pin(async move {
+            let Ok(terminal) = terminal_id.parse::<Uuid>() else {
+                return;
+            };
+            let Ok(holder) = self
+                .pool
+                .transaction(None, async |tx| -> Result<_, RepositoryError> {
+                    session_binding::bound_holder(tx, terminal, session_id).await
+                })
+                .await
+            else {
+                return;
+            };
+            if holder.as_ref().is_some_and(|holder| {
+                holder
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status))
+                    && recorded_cli_runs(holder.terminal_context.as_ref())
+            }) {
+                return;
+            }
+            let previous = holder.map(|holder| holder.session_id);
+            let _refused_or_failed = self
+                .pool
+                .transaction(None, async |tx| -> Result<_, RepositoryError> {
+                    session_binding::bind_session(tx, terminal, session_id, project_id, previous)
+                        .await
+                })
+                .await;
+        })
     }
 }

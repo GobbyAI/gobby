@@ -1,27 +1,21 @@
-//! The Sessions family's terminal ports over terminal rows and the worker's terminal host:
-//! `get_live_for_session`, the expiry route's tracked kill, and `bind_session`
+//! The Sessions family's terminal ports over terminal rows: `get_live_for_session`, the
+//! expiry route's tracked kill (unavailable until it shares bind's exclusion), and
+//! `bind_session`
 //! (`storage/terminals.py:405-529`, `servers/routes/sessions/lifecycle.py:368-398`).
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::process_birth_identity;
-use gobby_daemon::lifecycle::worker_exchange::{ExchangeDriver, StopFlag};
-use gobby_daemon::lifecycle::worker_handshake::{
-    ChannelError, WORKER_PROTOCOL_VERSION, WorkerChannel, WorkerSession,
-};
-use gobby_daemon::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 use gobby_daemon::session_terminals::SessionTerminals;
 use gobby_sessions::ports::TerminalBinding;
 use gobby_sessions::terminal_kill::ExpiryTerminal;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use super::fixture_database::migrated_database;
@@ -47,7 +41,6 @@ const FINISHED: Uuid = Uuid::from_u128(0x37793000_0000_4000_8000_000000000005);
 const HELD_LIVE: Uuid = Uuid::from_u128(0x37793000_0000_4000_8000_000000000006);
 const HELD_DEAD: Uuid = Uuid::from_u128(0x37793000_0000_4000_8000_000000000007);
 const HELD_EXPIRED: Uuid = Uuid::from_u128(0x37793000_0000_4000_8000_000000000008);
-const SENTINEL: &str = "private-worker-text-3779";
 
 /// A migrated database on the isolated hub, with one user, machine and two projects.
 fn database() -> anyhow::Result<(RunDatabase, postgres::Client)> {
@@ -167,7 +160,7 @@ fn session_terminals_find_the_newest_live_terminal() -> anyhow::Result<()> {
         ),
     ))?;
     let pool = pool(&database)?;
-    let terminals: SessionTerminals = SessionTerminals::new(Arc::clone(&pool), None);
+    let terminals = SessionTerminals::new(Arc::clone(&pool));
     let runtime = runtime()?;
     let found = runtime
         .block_on(terminals.find_tracked(SESSION))
@@ -189,107 +182,22 @@ fn session_terminals_find_the_newest_live_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A scripted worker: records each op and its params, and answers from a queue.
-#[derive(Clone)]
-struct ScriptedWorker {
-    frames: Arc<Mutex<Vec<(String, Value)>>>,
-    answers: Arc<Mutex<VecDeque<Value>>>,
-}
-
-impl WorkerChannel for ScriptedWorker {
-    async fn exchange(&mut self, request: &[u8], _limit: usize) -> Result<Vec<u8>, ChannelError> {
-        let request: Value = serde_json::from_slice(request).map_err(|_| ChannelError)?;
-        let op = request["body"]["op"].as_str().unwrap_or("").to_owned();
-        self.frames
-            .lock()
-            .expect("the frame log")
-            .push((op, request["body"]["params"].clone()));
-        let result = self
-            .answers
-            .lock()
-            .expect("the script")
-            .pop_front()
-            .ok_or(ChannelError)?;
-        Ok(json!({
-            "protocol_version": WORKER_PROTOCOL_VERSION,
-            "generation": request["generation"],
-            "operation_id": request["operation_id"],
-            "result": result,
-        })
-        .to_string()
-        .into_bytes())
-    }
-}
-
-/// A tracked terminal is terminated through the worker's `terminate_terminal` op. With
-/// no worker, or one not serving, expiry is told the runtime is unavailable; a worker's
-/// error text never reaches the caller. An untracked process whose recorded identity no
-/// longer matches is never signalled.
+/// A tracked terminal is never terminated from these ports yet: bind and expiry do not
+/// share an exclusion boundary across the kill, so expiry is told the runtime is
+/// unavailable. The ports hold no worker handle, so no worker request can follow. An
+/// untracked process whose recorded identity no longer matches is never signalled.
 #[test]
-fn session_terminals_terminate_through_the_worker() -> anyhow::Result<()> {
+fn session_terminals_leave_tracked_terminals_unavailable() -> anyhow::Result<()> {
     let (database, client) = database()?;
     let pool = pool(&database)?;
     let runtime = runtime()?;
     runtime.block_on(async {
-        let unbound: SessionTerminals<ScriptedWorker> =
-            SessionTerminals::new(Arc::clone(&pool), None);
-        let error = unbound
+        let terminals = SessionTerminals::new(Arc::clone(&pool));
+        let error = terminals
             .terminate_tracked(LIVE)
             .await
-            .expect_err("no worker ops are bound");
+            .expect_err("tracked termination is unavailable");
         assert_eq!(error.class(), DomainErrorClass::Unavailable);
-
-        let idle: SessionTerminals<ScriptedWorker> = SessionTerminals::new(
-            Arc::clone(&pool),
-            Some(WorkerOps::new(watch::channel(None).1)),
-        );
-        let error = idle
-            .terminate_tracked(LIVE)
-            .await
-            .expect_err("no worker generation is attached");
-        assert_eq!(error.class(), DomainErrorClass::Unavailable);
-
-        let worker = ScriptedWorker {
-            frames: Arc::default(),
-            answers: Arc::new(Mutex::new(VecDeque::from([
-                json!({"killed": true, "error": null}),
-                json!({"killed": false, "error": SENTINEL}),
-            ]))),
-        };
-        let (retire, _retired) = mpsc::unbounded_channel();
-        let session = WorkerSession::new(1).expect("a nonzero generation");
-        let (driver, client) = ExchangeDriver::spawn(worker.clone(), session, retire.clone());
-        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
-        let attached = SessionTerminals::new(
-            Arc::clone(&pool),
-            Some(WorkerOps::new(watch::channel(Some(ops)).1)),
-        );
-        let killed = attached
-            .terminate_tracked(LIVE)
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(killed, "the worker reported the kill");
-        let error = attached
-            .terminate_tracked(EXITED)
-            .await
-            .expect_err("the worker reported an error");
-        assert!(
-            !format!("{error:?}").contains(SENTINEL),
-            "the worker's text stays private"
-        );
-        assert_eq!(
-            *worker.frames.lock().expect("the frame log"),
-            vec![
-                (
-                    "terminate_terminal".to_owned(),
-                    json!({"terminal_id": LIVE})
-                ),
-                (
-                    "terminate_terminal".to_owned(),
-                    json!({"terminal_id": EXITED})
-                ),
-            ],
-        );
 
         let identity =
             process_birth_identity(std::process::id()).expect("this test process is visible");
@@ -301,15 +209,14 @@ fn session_terminals_terminate_through_the_worker() -> anyhow::Result<()> {
         );
         changed.insert("parent_name".into(), json!(identity.name));
         assert!(
-            !attached.verify_and_terminate_untracked(&changed).await,
+            !terminals.verify_and_terminate_untracked(&changed).await,
             "a reused pid is never signalled"
         );
         assert!(
-            !attached.verify_and_terminate_untracked(&Map::new()).await,
+            !terminals.verify_and_terminate_untracked(&Map::new()).await,
             "no recorded process, nothing to signal"
         );
-        drop(attached);
-        drop(driver);
+        drop(terminals);
         anyhow::Ok(())
     })?;
 
@@ -357,7 +264,7 @@ fn session_terminals_bind_a_terminal_session() -> anyhow::Result<()> {
         terminal_sql(HELD_EXPIRED, HOME, "pending", Some(EXPIRED_HOLDER), at),
     ))?;
     let pool = pool(&database)?;
-    let terminals: SessionTerminals = SessionTerminals::new(Arc::clone(&pool), None);
+    let terminals = SessionTerminals::new(Arc::clone(&pool));
     let runtime = runtime()?;
     let bind = |terminal: &str, session: Uuid| {
         runtime.block_on(terminals.bind_session(terminal, session, HOME));
