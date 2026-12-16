@@ -1,8 +1,5 @@
-#[path = "../src/spawn_resume_metadata.rs"]
-pub mod spawn_resume_metadata;
-
+use gobby_agents::spawn_resume_metadata::{ResumeLaunchFacts, build_resume_metadata};
 use serde_json::{Map, Value, json};
-use spawn_resume_metadata::{ResumeLaunchFacts, build_resume_metadata};
 
 fn launch_facts<'a>(
     sandbox_config: &'a Map<String, Value>,
