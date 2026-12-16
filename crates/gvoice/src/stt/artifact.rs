@@ -1,9 +1,14 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
+use gobby_core::files_home::FilesHomeError;
+use gobby_core::files_home::held_folder::HeldFolder;
+use reqwest::StatusCode;
+use reqwest::header::{AsHeaderName, HeaderMap, LOCATION};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -36,6 +41,41 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
     Ok(file)
 }
 
+/// Open a regular artifact entry below a held, trusted cache directory.
+///
+/// Supply a cache directory whose ownership and permissions are already trusted.
+/// The name must be a single entry. Links and non-regular entries are refused.
+pub fn open_cache_artifact(cache: &HeldFolder, filename: &str) -> io::Result<File> {
+    cache
+        .open(OsStr::new(filename))
+        .map_err(|error| match error {
+            FilesHomeError::Io(error) => error,
+            FilesHomeError::InvalidPath
+            | FilesHomeError::Symlink
+            | FilesHomeError::NotRegular
+            | FilesHomeError::HardLinked => io::Error::new(io::ErrorKind::InvalidInput, error),
+            FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
+            error => io::Error::other(error),
+        })
+}
+
+/// Open and verify a pinned artifact through the supplied cache opener.
+///
+/// The opener receives only the pinned filename and must confine the open to the
+/// trusted cache, for example with [`open_cache_artifact`]. Unknown model names
+/// return `Ok(None)` without calling it.
+/// Open and verification errors propagate. A verified file is returned rewound.
+pub fn resolve_installed_artifact(
+    request: ArtifactRequest<'_>,
+    open: impl FnOnce(&str) -> io::Result<File>,
+) -> io::Result<Option<File>> {
+    let Some(artifact) = lookup(request) else {
+        return Ok(None);
+    };
+    let file = open(artifact.filename)?;
+    verify_installed_artifact(file, artifact.sha256).map(Some)
+}
+
 /// Verify and atomically publish bytes in a trusted destination directory.
 pub fn publish_artifact(
     mut reader: impl Read,
@@ -66,6 +106,25 @@ pub fn publish_artifact(
     Ok(())
 }
 
+/// Verify and publish a complete artifact byte response.
+///
+/// Pass the response from the admitted byte locator with redirects disabled.
+/// Only HTTP 200 proceeds to the body and trusted cache destination.
+pub fn publish_byte_response(
+    status: StatusCode,
+    body: impl Read,
+    destination: &Path,
+    expected_sha256: &str,
+) -> io::Result<()> {
+    if status != StatusCode::OK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Whisper byte response must be HTTP 200",
+        ));
+    }
+    publish_artifact(body, destination, expected_sha256)
+}
+
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
 pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
     let (scheme, remainder) = locator.split_once("://")?;
@@ -89,6 +148,49 @@ pub enum ArtifactRequest<'a> {
     Model(&'a str),
     /// Resolve the fixed voice activity detection model.
     Vad,
+}
+
+/// Resolve the pinned HTTPS metadata URL without making a request.
+///
+/// The URL components come from the artifact table. Unknown model names return `None`.
+pub fn metadata_url(request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
+    let artifact = lookup(request)?;
+    reqwest::Url::parse(&format!(
+        "https://huggingface.co/{}/resolve/{}/{}",
+        artifact.repository, artifact.revision, artifact.filename
+    ))
+    .ok()
+}
+
+/// Validate a pinned metadata redirect before admitting its byte locator.
+///
+/// Pass the response from the pinned HTTPS metadata URL with redirects disabled.
+/// Keep the returned locator's signed query out of logs.
+pub fn admit_metadata_redirect(
+    request: ArtifactRequest<'_>,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<reqwest::Url> {
+    if status != StatusCode::FOUND {
+        return None;
+    }
+
+    let artifact = lookup(request)?;
+    let revision = single_header(headers, "x-repo-commit")?;
+    let digest = single_header(headers, "x-linked-etag")?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    if revision != artifact.revision || digest != artifact.sha256 {
+        return None;
+    }
+
+    admit_byte_locator(single_header(headers, LOCATION)?)
+}
+
+fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Immutable upstream identity of a Whisper artifact.

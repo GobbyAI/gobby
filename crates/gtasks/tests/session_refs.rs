@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use gobby_tasks::session_refs::{
     FoundWorkTaskLink, SessionTaskSummary, TaskRefsByRole, UnclaimedFoundWorkCandidate,
-    claimed_tasks, fetch_task_refs_by_session, found_work_task_links, session_task_summaries,
-    unclaimed_found_work_candidates,
+    claimed_tasks, closed_task_count, fetch_task_refs_by_session, found_work_task_links,
+    session_task_summaries, unclaimed_found_work_candidates,
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -77,6 +77,36 @@ fn task_reference_roles_match_session_manager() -> Result<()> {
             ])
         );
         assert!(fetch_task_refs_by_session(&client, &[]).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn closed_task_count_counts_closed_links_like_session_stats() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        // _get_session_stats counts session_tasks rows with action 'closed' and no
+        // project filter; tasks.closed_in_session_id is not read (CHILD has one, no link).
+        assert_eq!(closed_task_count(&client, HOME).await?, 1);
+        client
+            .execute(
+                "INSERT INTO session_tasks (session_id, task_id, action, created_at)
+                 VALUES ($1, $2::text::uuid, 'closed', '2026-01-05 00:00:00+00')",
+                &[&HOME, &FOREIGN],
+            )
+            .await?;
+        assert_eq!(
+            closed_task_count(&client, HOME).await?,
+            2,
+            "another project's task"
+        );
+        assert_eq!(
+            closed_task_count(&client, AWAY).await?,
+            0,
+            "only a claimed link"
+        );
+        assert_eq!(closed_task_count(&client, EMPTY).await?, 0);
+        assert_eq!(closed_task_count(&client, ABSENT).await?, 0);
         Ok(())
     })
 }

@@ -1552,6 +1552,31 @@ async fn unfilled_and_reserved_slots_are_skipped_and_published() {
 }
 
 #[tokio::test]
+async fn empty_memory_projection_repair_preserves_worker_startup() {
+    let fx = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
+    let result = fx.run(&mut channel, first_round(), &row).await;
+
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+    assert_eq!(row.count("ready"), 1, "startup readiness is unchanged");
+    let reached = fx.progress.current();
+    assert!(reached.complete);
+    assert_eq!(reached.last, Some(RecoverySlot::RecoveryReady));
+    assert!(
+        !reached
+            .succeeded
+            .contains(&RecoverySlot::MemoryProjectionRepair)
+    );
+    assert_eq!(
+        channel.seen.last().and_then(|reached| reached.last),
+        Some(RecoverySlot::MemoryProjectionRepair),
+        "the empty repair slot must advance directly to the existing readiness call"
+    );
+}
+
+#[tokio::test]
 async fn a_pre_spawn_registration_is_not_run_in_the_worker_order() {
     let fx = Fixture::new(
         RECOVERY_ORDER,

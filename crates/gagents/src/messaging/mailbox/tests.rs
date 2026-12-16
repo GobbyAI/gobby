@@ -7,9 +7,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    Mailbox, Message, delete_delivered_before_in, expire_zombies_in, get_in, has_pending_in,
-    insert_in, latest_from_sender_in, pending_count_in, pending_in, pending_wakes_in,
-    wake_recipients_in,
+    BackFence, Mailbox, Message, delete_delivered_before_in, expire_zombies_in, get_in,
+    has_pending_in, insert_in, latest_from_sender_in, pending_count_in, pending_in,
+    pending_wakes_in, wake_recipients_in,
 };
 use crate::messaging::mailbox_support::{Fixture, RecordingWake};
 
@@ -992,5 +992,121 @@ async fn history_rejects_out_of_range_page() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_back_rolls_back_if_hold_commits_while_it_waits() -> Result<()> {
+    assert_daemon_back_is_fenced(true).await
+}
+
+#[tokio::test]
+async fn daemon_back_rolls_back_if_stop_begins_while_it_waits() -> Result<()> {
+    assert_daemon_back_is_fenced(false).await
+}
+
+async fn assert_daemon_back_is_fenced(hold_wins: bool) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let fixture = Fixture::open().await?;
+    let back = Message {
+        message_type: "daemon_notice".into(),
+        content: "synthetic back".into(),
+        ..fixture.message().await?
+    };
+    let hold = Message {
+        id: Uuid::new_v4(),
+        content: "synthetic hold".into(),
+        metadata: None,
+        sent_at: back.sent_at + TimeDelta::seconds(1),
+        ..back.clone()
+    };
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![back.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let stopping = AtomicBool::new(false);
+    let is_stopping = || stopping.load(Ordering::SeqCst);
+    let fence = |generation_started_at| BackFence {
+        sender: back.from_session,
+        generation_started_at,
+        hold_content: &hold.content,
+        is_stopping: &is_stopping,
+    };
+
+    fixture.client.batch_execute("BEGIN").await?;
+    if hold_wins {
+        // HOLD's immediate foreign key takes key-share on the system sender.
+        fixture
+            .client
+            .execute(
+                "INSERT INTO inter_session_messages
+             (id, from_session, to_session, content, priority, sent_at, message_type)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &hold.id,
+                    &hold.from_session,
+                    &hold.to_session,
+                    &hold.content,
+                    &hold.priority,
+                    &hold.sent_at,
+                    &hold.message_type,
+                ],
+            )
+            .await?;
+    } else {
+        fixture
+            .client
+            .query_one(
+                "SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE",
+                &[&back.from_session],
+            )
+            .await?;
+    }
+    let send = mailbox.persist_and_dispatch_inner(
+        std::slice::from_ref(&back),
+        None,
+        Some(fence(back.sent_at)),
+    );
+    tokio::pin!(send);
+    let waiting_on_sender = async {
+        loop {
+            let waiting: bool = fixture
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            if waiting {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut send => panic!("BACK returned before waiting on the sender: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), waiting_on_sender) => result??,
+    }
+    stopping.store(!hold_wins, Ordering::SeqCst);
+    fixture.client.batch_execute("COMMIT").await?;
+
+    assert!(send.await?.is_none());
+    assert_eq!(mailbox.get(back.id).await?, None);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    if hold_wins {
+        assert_eq!(mailbox.get(hold.id).await?, Some(hold.clone()));
+        let wakes = mailbox
+            .persist_and_dispatch_inner(
+                std::slice::from_ref(&back),
+                None,
+                Some(fence(hold.sent_at + TimeDelta::seconds(1))),
+            )
+            .await?
+            .expect("a previous generation's HOLD permits BACK");
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(*wake.seen.lock().unwrap(), [back.id]);
+    }
     Ok(())
 }

@@ -664,6 +664,10 @@ fn search_run_database(
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect run database");
     gobby_core::schema::SchemaRunner::new(&mut client, "public")
         .expect("schema runner")
+        .with_catalog_lock_wait(
+            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
         .apply()
         .expect("apply schema");
     for (home, active_values) in [

@@ -283,6 +283,15 @@ fn select_checkout(
     Ok((requested, directory, false))
 }
 
+pub(super) async fn selected_root(requested: String) -> Result<PathBuf, CheckoutMutationError> {
+    filesystem(move || {
+        let (requested, directory) = resolve_root(&requested)?;
+        let (root, _, _) = select_checkout(requested, directory)?;
+        Ok(root)
+    })
+    .await
+}
+
 struct MarkerBinding {
     root: PathBuf,
     directory: File,

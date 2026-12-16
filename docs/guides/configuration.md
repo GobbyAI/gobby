@@ -68,6 +68,7 @@ postgres_pool:
   acquire_timeout_seconds: 5.0
   open_timeout_seconds: 30.0
   max_lifetime_seconds: 300.0
+lease_heartbeat_timeout_seconds: 30
 daemon_port: 60887
 bind_host: "127.0.0.1"
 websocket_port: 60888
@@ -96,6 +97,12 @@ machine to hub. `hub: true` with `datastore_mode: remote` is rejected.
 must be positive. These bootstrap values are resolved before `config_store` is
 available and are not overridden by config-store rows or `PGPOOL_*` environment
 variables.
+
+`lease_heartbeat_timeout_seconds` sets the native daemon's maximum wait for a
+supervised lease heartbeat reply. It defaults to 30 seconds and accepts a whole
+number from 1 to 4294967295. The daemon reads the setting at startup. Connection
+errors still cause immediate lease loss. Stop and restart waits retain their
+existing limits.
 
 Root bootstrap stores the local PostgreSQL DSN directly in `database_url`.
 `bootstrap.yaml` is written with mode `0600`; keep that permission so the DSN
