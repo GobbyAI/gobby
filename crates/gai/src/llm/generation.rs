@@ -399,6 +399,10 @@ impl TextGenerationService {
             .clone()
             .filter(|model| !model.is_empty())
             .or_else(|| binding.models.first().cloned());
+        let chat_endpoint = is_chat_endpoint(binding);
+        if chat_endpoint {
+            endpoint::check_authority(&self.state, config, binding)?;
+        }
         let key = format!("{}:{}", binding.provider, model.as_deref().unwrap_or(""));
         if let Some(wait) = self.breaker().retry_after(&key, Instant::now()) {
             return Err(GenerationError::Failed(format!(
@@ -426,7 +430,9 @@ impl TextGenerationService {
             Err(error) => {
                 // Python reads `exc.retry_after` (_text_generation_service.py:112-122). The
                 // endpoint transports raise OpenAI-SDK and httpx errors, which carry none.
-                self.breaker().record_failure(&key, None, Instant::now());
+                if !chat_endpoint || !matches!(error.error, GenerationError::Unavailable(_)) {
+                    self.breaker().record_failure(&key, None, Instant::now());
+                }
                 return Err(error);
             }
         };
@@ -555,6 +561,11 @@ enum Adapter<'a> {
     ChatEndpoint(&'a AiConfigSnapshot),
 }
 
+fn is_chat_endpoint(binding: &CapabilityBinding) -> bool {
+    binding.provider.starts_with("endpoint:")
+        && binding.metadata.get("wire_api").and_then(Value::as_str) != Some("responses")
+}
+
 /// `_adapter_for_provider` (_text_generation_service.py:802-821), before the candidate is
 /// admitted: a provider with no adapter fails as Python fails one with no registered factory,
 /// a Responses-wire endpoint resolves its key and overrides as Python's factory does, and the
@@ -564,13 +575,13 @@ async fn native_adapter<'a>(
     config: &'a AiConfigSnapshot,
     binding: &CapabilityBinding,
 ) -> Result<Adapter<'a>, GenerationError> {
-    if binding.provider.starts_with("endpoint:") {
-        if binding.metadata.get("wire_api").and_then(Value::as_str) == Some("responses") {
-            return codex::endpoint(state, config, binding)
-                .await
-                .map(Adapter::CodexEndpoint);
-        }
+    if is_chat_endpoint(binding) {
         return Ok(Adapter::ChatEndpoint(config));
+    }
+    if binding.provider.starts_with("endpoint:") {
+        return codex::endpoint(state, config, binding)
+            .await
+            .map(Adapter::CodexEndpoint);
     }
     if adapters::supports(&binding.provider) {
         return Ok(Adapter::Cli);
