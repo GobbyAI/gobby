@@ -316,6 +316,52 @@ fn a_redelivered_envelope_keeps_its_receipt_and_reads_its_budget() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn a_live_receipt_generation_tracks_the_rendered_step_notices() -> Result<()> {
+    let store = fixture("")?;
+    let envelope = "live-00000000-0000-4000-8000-0000000000aa";
+    let staged = |id| {
+        let mut staged = StagedEffects {
+            session_id: Some(json!(SESSION)),
+            session_variables: Some(json!({"fixture": true})),
+            step_transition_notice_ids: vec![id],
+            ..Default::default()
+        };
+        staged.retain_rendered_step_notices(&[id]);
+        staged
+    };
+    let first_id = uuid::Uuid::from_u128(40);
+    let later_id = uuid::Uuid::from_u128(41);
+    let first = store.prepare(envelope, SESSION, None, &staged(first_id), false);
+    let same = store.prepare(envelope, SESSION, None, &staged(first_id), false);
+    let changed = store.prepare(envelope, SESSION, None, &staged(later_id), false);
+    assert_eq!(
+        store.receipts()?[0].staged_payload["step_transition_notice_ids"],
+        json!([later_id])
+    );
+    let omitted = store.prepare(envelope, SESSION, None, &StagedEffects::default(), false);
+
+    let receipt = receipt_id(&first)?;
+    for (outcome, generation) in [(&first, 1), (&same, 1), (&changed, 2), (&omitted, 3)] {
+        assert_eq!(receipt_id(outcome)?, receipt);
+        assert_eq!(
+            shape(outcome)?,
+            Some((envelope.to_owned(), generation, None))
+        );
+    }
+    let rows = store.receipts()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].delivery_generation, 3);
+    assert_eq!(
+        rows[0].staged_payload,
+        json!({
+            "session_id": SESSION,
+            "session_variables": {"fixture": true},
+        })
+    );
+    Ok(())
+}
+
 /// hook_receipts.py:334-349: the budget is keyed by (session, execution number).
 #[test]
 fn the_force_continue_budget_counts_per_session_and_execution() -> Result<()> {

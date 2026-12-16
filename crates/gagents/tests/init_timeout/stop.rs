@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_agents::capture::{
-    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, StopOutcome,
-    TerminalIncarnation,
+    CapturedOutput, EndedRun, HOST_DEADLINE, Held, RunTerminal, StopEffect, StopFailure,
+    StopOutcome, TerminalIncarnation,
 };
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
@@ -31,6 +31,12 @@ struct Pane<'a> {
     calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
     /// The SQLSTATE of each rival write refused because the row was held.
     refused: Mutex<Vec<String>>,
+    /// Whether the rival write is left waiting on a held row when the host call returns.
+    queues: bool,
+    /// The rival write left waiting, which counts the rows it changed once it lands.
+    queued: Mutex<Option<tokio::task::JoinHandle<u64>>>,
+    /// Whether the queued rival write was seen blocked before the host call returned.
+    waited: AtomicBool,
 }
 
 impl<'a> Pane<'a> {
@@ -43,6 +49,9 @@ impl<'a> Pane<'a> {
             attempt: None,
             calls: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            queues: false,
+            queued: Mutex::new(None),
+            waited: AtomicBool::new(false),
         }
     }
 
@@ -81,12 +90,47 @@ impl<'a> Pane<'a> {
         }
     }
 
+    /// Like [`Pane::meanwhile`], but the rival write is left waiting on the held row, and
+    /// [`Pane::landed`] awaits it.
+    fn queuing(effect: &'static str, pool: &'a Pool, statement: String) -> Self {
+        Self {
+            queues: true,
+            ..Self::meanwhile(effect, pool, statement)
+        }
+    }
+
+    /// The rows the queued rival write changed once it landed.
+    async fn landed(&self) -> u64 {
+        let queued = self.queued.lock().expect("queued rival").take();
+        queued
+            .expect("the rival write was queued")
+            .await
+            .expect("queued rival task")
+    }
+
     async fn begin(&self, effect: &'static str) {
         self.effects.lock().expect("effect recorder").push(effect);
         let Some((during, pool, statement)) = &self.meanwhile else {
             return;
         };
-        if *during == effect {
+        if *during == effect && self.queues {
+            let rival = pool.get().await.expect("rival connection");
+            let pid: i32 = rival
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .expect("rival backend")
+                .get(0);
+            let statement = statement.clone();
+            let queued = tokio::spawn(async move {
+                rival
+                    .execute(statement.as_str(), &[])
+                    .await
+                    .expect("queued rival write")
+            });
+            *self.queued.lock().expect("queued rival") = Some(queued);
+            let waited = is_blocked(pool, pid).await;
+            self.waited.store(waited, Ordering::SeqCst);
+        } else if *during == effect {
             let rival = pool.get().await.expect("rival connection");
             if let Err(error) = rival.batch_execute(statement).await {
                 let code = error.code().map(|code| code.code().to_owned());
@@ -574,6 +618,71 @@ fn a_run_restarted_while_its_terminal_is_captured_is_not_stopped() {
 
         assert!(matches!(outcome, Ok(None)), "{outcome:?}");
         assert_eq!(pane.effects(), ["capture"]);
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(child_status(pool, run_id(1)).await, "active");
+    });
+}
+
+/// Whether backend `pid` is seen blocked by another backend's lock. It reads the lock table,
+/// which the pool's runtime role sees in full, where `pg_stat_activity` hides the wait of a
+/// backend another login owns. The bound is the host's own deadline, since this runs inside
+/// a host call whose answer is awaited no longer than that and a grace.
+async fn is_blocked(pool: &Pool, pid: i32) -> bool {
+    let observer = pool.get().await.expect("observer connection");
+    let until = tokio::time::Instant::now() + HOST_DEADLINE;
+    while tokio::time::Instant::now() < until {
+        let blocked: bool = observer
+            .query_one("SELECT cardinality(pg_blocking_pids($1)) > 0", &[&pid])
+            .await
+            .expect("blocking backends")
+            .get(0);
+        if blocked {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// Born passing: a restart that waits on the stop's run-row hold lands once the stop
+/// releases, before the ending, so the ending finds the run restarted, leaves it running and
+/// releases the intent.
+#[test]
+fn a_run_restarted_while_its_stop_holds_the_row_keeps_running() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::queuing(
+            "stop",
+            pool,
+            format!(
+                "UPDATE agent_runs SET started_at = started_at + interval '1 second'
+                 WHERE id = '{}'",
+                run_id(1)
+            ),
+        );
+
+        let outcome = stop(pool, &pane, &run).await;
+        let landed = pane.landed().await;
+
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(EndedRun {
+                    status: RunStatus::Running,
+                    ended_here: false,
+                    effect: StopEffect::Killed,
+                }))
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            pane.waited.load(Ordering::SeqCst),
+            "the restart was not seen waiting on the stop's row lock"
+        );
+        assert_eq!(landed, 1);
+        assert_eq!(pane.effects(), ["capture", "stop"]);
         assert_eq!(intent(pool, run_id(1)).await, (None, false));
         assert_eq!(status(pool, run_id(1)).await, "running");
         assert_eq!(child_status(pool, run_id(1)).await, "active");

@@ -367,10 +367,13 @@ impl HookExecution {
             decision = merge_start(start, decision);
         }
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let (mut response, context_shown) = adapter.render_decision(decision).await?;
-        if !context_shown {
+        let rendered = adapter.render_decision(decision).await?;
+        let mut response = rendered.response;
+        if !rendered.context_shown {
             // A receipt must not mark what the CLI never saw as delivered.
             staged_effects = StagedEffects::default();
+        } else {
+            staged_effects.retain_rendered_step_notices(&rendered.step_notice_ids);
         }
         // hooks.py:282-284: only a forced continuation spends its execution's budget.
         let execution_num = forces_continue(&response)

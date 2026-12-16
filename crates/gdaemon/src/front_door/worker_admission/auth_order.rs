@@ -232,6 +232,7 @@ async fn door(open: bool) -> (Worker, FrontDoor, Arc<CountingResolver>) {
     if open {
         worker.seal(true);
         assert!(worker.writer.slot_ok(1, RecoverySlot::DeadHandoffResume));
+        assert!(worker.writer.worker_serving(1));
     }
     let table = RouteTable::new(&[], &Default::default(), &worker.state);
     let door = FrontDoor::new(worker.state.clone(), table);
