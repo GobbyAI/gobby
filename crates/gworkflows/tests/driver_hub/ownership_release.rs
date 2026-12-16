@@ -54,6 +54,8 @@ pub(super) struct WaitFixture {
     pub coordination_count: Option<u64>,
     pub agent_wait: bool,
     pub task_wait: bool,
+    pub expected_task: Option<&'static str>,
+    pub forbid_reads: bool,
 }
 
 impl Default for WaitFixture {
@@ -63,6 +65,8 @@ impl Default for WaitFixture {
             coordination_count: Some(0),
             agent_wait: false,
             task_wait: false,
+            expected_task: None,
+            forbid_reads: false,
         }
     }
 }
@@ -176,6 +180,10 @@ impl FactReads for World {
 
     fn active_coordination_wait_count<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<u64>> {
         Box::pin(async move {
+            assert!(
+                !self.waits.forbid_reads,
+                "unexpected coordination wait read"
+            );
             if let Some(expected) = self.waits.session {
                 assert_eq!(session_id, expected.to_string());
             }
@@ -187,6 +195,7 @@ impl FactReads for World {
 
     fn has_active_agent_wait<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
         Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected agent wait read");
             if let Some(expected) = self.waits.session {
                 assert_eq!(session_id, expected.to_string());
             }
@@ -196,9 +205,15 @@ impl FactReads for World {
 
     fn all_tasks_have_durable_stop_wait<'a>(
         &'a self,
-        _task_ids: &'a [&'a str],
+        task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Available(self.waits.task_wait) })
+        Box::pin(async move {
+            assert!(!self.waits.forbid_reads, "unexpected task wait read");
+            if let Some(expected) = self.waits.expected_task {
+                assert_eq!(task_ids, &[expected]);
+            }
+            Read::Available(self.waits.task_wait)
+        })
     }
 
     /// The tool cwd is a directory; every operation marker is missing.
