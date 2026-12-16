@@ -1,8 +1,12 @@
 //! Dormant persistence and execution for memory dream runs.
 
+mod apply;
 mod decisions;
 mod options;
+mod plan;
 mod store;
 
+pub use apply::{AppliedAction, DreamApplyError};
 pub use decisions::{DecisionDraft, DecisionStatus};
+pub use plan::{DreamAction, PlannedAction};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};
