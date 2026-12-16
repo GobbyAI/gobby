@@ -688,6 +688,9 @@ async fn bind_fixture_effect(
     Ok(bind_native_dispatch(&parts, &context, call, Some(policy)).await)
 }
 
+#[cfg(test)]
+mod session_start_tests;
+
 #[tokio::test]
 async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Result<()> {
     use std::time::Duration;
@@ -713,6 +716,7 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
     const PROJECT_RULE: Uuid = Uuid::from_u128(813);
     const DEFINITION_NAME: &str = "fixture-run-definition";
     const RULE_NAME: &str = "fixture-hub-scope-rule";
+    let source = session_start_tests::SOURCE.as_str();
 
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -759,21 +763,22 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
         .await?;
         tx.execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-             VALUES ($1, 'fixture-parent', $3, 'codex', $4, 1, 'active'),
-                    ($2, 'fixture-child', $3, 'codex', $4, 2, 'active'),
-                    ($5, 'fixture-unbound', $3, 'codex', $4, 3, 'active'),
-                    ($6, 'fixture-stale', $3, 'codex', $4, 4, 'active'),
-                    ($7, 'fixture-shadowed', $3, 'codex', $4, 5, 'active')",
+             VALUES ($1, 'fixture-parent', $3, $8, $4, 1, 'active'),
+                    ($2, 'fixture-child', $3, $8, $4, 2, 'active'),
+                    ($5, 'fixture-unbound', $3, $8, $4, 3, 'active'),
+                    ($6, 'fixture-stale', $3, $8, $4, 4, 'active'),
+                    ($7, 'fixture-shadowed', $3, $8, $4, 5, 'active')",
             &[
                 &PARENT, &CHILD, &MACHINE, &PROJECT, &UNBOUND, &STALE_BINDING, &SHADOWED_BINDING,
+                &source,
             ],
         )
         .await?;
         tx.execute(
             "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
                                      provider, prompt, status, started_at, agent_name)
-             VALUES ($1, $2, $3, $4, 'codex', 'Fixture prompt', 'running', now(), $5)",
-            &[&RUN, &MACHINE, &PARENT, &CHILD, &DEFINITION_NAME],
+             VALUES ($1, $2, $3, $4, $6, 'Fixture prompt', 'running', now(), $5)",
+            &[&RUN, &MACHINE, &PARENT, &CHILD, &DEFINITION_NAME, &source],
         )
         .await?;
         tx.execute(
@@ -809,9 +814,9 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
         tx.execute(
             "INSERT INTO session_agent_definition_bindings
                  (session_id, session_project_id, definition_id)
-             VALUES ($1, $3, $4), ($2, $3, $4), ($5, $6, $7), ($8, $3, $7)",
+             VALUES ($1, $2, $3), ($4, $5, $6), ($7, $2, $6)",
             &[
-                &CHILD, &PARENT, &PROJECT, &PROJECT_DEFINITION, &STALE_BINDING, &OTHER_PROJECT,
+                &PARENT, &PROJECT, &PROJECT_DEFINITION, &STALE_BINDING, &OTHER_PROJECT,
                 &GLOBAL_DEFINITION, &SHADOWED_BINDING,
             ],
         )
@@ -835,6 +840,15 @@ async fn admitted_sessions_resolve_the_bound_project_definition() -> anyhow::Res
         .await?;
         Ok(())
     })
+    .await?;
+
+    session_start_tests::activate_spawned_session(
+        &pool,
+        CHILD,
+        PROJECT,
+        MACHINE,
+        PROJECT_DEFINITION,
+    )
     .await?;
 
     for (session_id, is_spawned_agent) in [(CHILD, true), (PARENT, false)] {

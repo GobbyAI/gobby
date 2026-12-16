@@ -6,6 +6,7 @@ pub mod admin_lifecycle;
 pub mod agent_effects;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
+pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_fact_reads;
 pub mod hook_handoff_delivery;
+pub mod hook_inbox_drain;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;
 pub mod hook_preparation_reads;

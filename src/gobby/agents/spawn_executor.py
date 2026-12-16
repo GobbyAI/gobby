@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from gobby.agents.spawn_executor_codex import _spawn_codex_terminal
 from gobby.agents.spawn_executor_providers import (
@@ -521,9 +521,23 @@ async def reap_stale_pending_terminals(
     return reaped
 
 
+def _is_native_workspace_attempt(row: Terminal) -> bool:
+    """Recognize the durable placement key written by the native workspace launcher."""
+    key = row.spawn_key
+    if row.backend != "native" or key is None or not key.startswith("workspace:"):
+        return False
+    try:
+        _, pane_id, attempt_id = key.split(":")
+        return key == f"workspace:{UUID(pane_id)}:{UUID(attempt_id)}"
+    except ValueError:
+        return False
+
+
 async def _reap_stale_row(
     manager: TerminalManager, runtime_registry: TerminalRuntimeRegistry, listed: Terminal
 ) -> bool:
+    if _is_native_workspace_attempt(listed):
+        return False
     # Naming the listed attempt resumes a claim an earlier reap of it suspended.
     if not in_doubt_spawns.claim(
         listed.id, attempt=(listed.attempt_generation, listed.attempt_started_at)
@@ -548,13 +562,17 @@ async def _reap_claimed_row(
     retained = replace(listed, process=dict(listed.process) if listed.process is not None else None)
     try:
         row = manager.get(listed.id)
-        same_pending = (
-            row is not None
-            and row.state == "pending"
-            and (row.attempt_generation, row.attempt_started_at) == pair
-        )
-        if same_pending and row is not None:
-            retained = replace(row, process=dict(row.process) if row.process is not None else None)
+        same_pending = False
+        if row is not None and (row.attempt_generation, row.attempt_started_at) == pair:
+            if _is_native_workspace_attempt(row):
+                # Preserve the durable owner in any snapshot kept for deferred steps.
+                retained = row
+                return False
+            if row.state == "pending":
+                same_pending = True
+                retained = replace(
+                    row, process=dict(row.process) if row.process is not None else None
+                )
         try:
             runtime = runtime_registry.resolve(retained.backend)
             if same_pending:

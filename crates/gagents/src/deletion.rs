@@ -109,13 +109,15 @@ async fn restore_prior_status(
     table: &str,
     id: Uuid,
     prior: &str,
+    reservation: &str,
 ) -> Result<(), DomainError> {
     let conn = pool.get().await.map_err(DomainError::internal)?;
     conn.execute(
         &format!(
-            "UPDATE {table} SET status=$2, updated_at=now() WHERE id=$1 AND status='deleting'"
+            "UPDATE {table} SET status=$2, updated_at=now() \
+             WHERE id=$1 AND status='deleting' AND xmin::text=$3"
         ),
-        &[&id, &prior],
+        &[&id, &prior, &reservation],
     )
     .await
     .map_err(DomainError::internal)?;
@@ -190,12 +192,14 @@ pub(crate) async fn delete(
     let Some(source) = source else {
         return Ok(Outcome::Refused(refusal("checkout_unresolved")));
     };
-    tx.execute(
-        &format!("UPDATE {table} SET status='deleting', updated_at=now() WHERE id=$1"),
-        &[&id],
-    )
-    .await
-    .map_err(DomainError::internal)?;
+    let reservation: String = tx
+        .query_one(
+            &format!("UPDATE {table} SET status='deleting', updated_at=now() WHERE id=$1 RETURNING xmin::text"),
+            &[&id],
+        )
+        .await
+        .map_err(DomainError::internal)?
+        .get(0);
     tx.commit().await.map_err(DomainError::internal)?;
     drop(conn);
     let result = if remote {
@@ -277,7 +281,7 @@ pub(crate) async fn delete(
                 error, error_code, ..
             } if matches!(kind, Kind::Clone) && error_code != "cargo_target_cleanup_failed" => {
                 if !recovery {
-                    let _ = restore_prior_status(&pool, table, id, &prior).await;
+                    let _ = restore_prior_status(&pool, table, id, &prior, &reservation).await;
                 }
                 return Ok(Outcome::Refused(
                     json!({"success":false,"error":format!("Failed to delete clone files: {error}")}),
@@ -302,12 +306,27 @@ pub(crate) async fn delete(
     };
     if let Some(outcome) = result {
         if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            restore_prior_status(&pool, table, id, &prior).await?;
+            restore_prior_status(&pool, table, id, &prior, &reservation).await?;
         }
         return Ok(outcome);
     }
     let mut conn = pool.get().await.map_err(DomainError::internal)?;
     let tx = conn.transaction().await.map_err(DomainError::internal)?;
+    // Another writer can replace the deleting reservation while removal runs.
+    let reserved_row = tx
+        .query_opt(
+            &format!("SELECT 1 FROM {table} WHERE id=$1 AND status='deleting' AND xmin::text=$2 FOR UPDATE"),
+            &[&id, &reservation],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    if reserved_row.is_none() {
+        return Ok(Outcome::Incomplete(json!({
+            "success": false,
+            "error_code": "worktree_removal_incomplete",
+            "error": "Checkout removal could not be finalized because its reservation changed",
+        })));
+    }
     let artifact_id = format!("{}_id", kind.name());
     let artifacts = tx.execute(&format!("UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL WHERE {artifact_id}=$1"), &[&id]).await.map_err(DomainError::internal)?;
     tx.execute("UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1 WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3", &[&row_project, &machine, &path]).await.map_err(DomainError::internal)?;

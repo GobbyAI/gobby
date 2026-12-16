@@ -1,8 +1,7 @@
 //! The observability route family for gdaemon.
 //!
-//! It claims Python's four admin reads (config, stats, token timeseries and usage) and
-//! answers them natively while its backend is Native; every other observability path
-//! stays with Python. Its default backend is Proxy.
+//! It serves the admin projections, metrics reads and retained traces when its backend
+//! is Native. Its default backend is Proxy.
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;

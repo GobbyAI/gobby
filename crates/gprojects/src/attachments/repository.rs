@@ -169,6 +169,44 @@ pub async fn published_record(pool: &Pool, id: Uuid) -> Result<Option<String>, T
     .await
 }
 
+pub(super) struct UploadProof {
+    pub record: String,
+    pub project_id: Uuid,
+    pub locator: String,
+    pub legacy_locator: String,
+}
+
+pub(super) async fn published_upload(
+    pool: &Pool,
+    id: Uuid,
+    machine_id: Uuid,
+) -> Result<Option<UploadProof>, TransactionError> {
+    let statement = format!(
+        "SELECT {}, project_id, filename, local_path FROM chat_attachments \
+         WHERE id = $1 AND machine_id = $2 AND published IS TRUE \
+         AND claim_token IS NULL AND claimed_at IS NULL",
+        record()
+    );
+    pool.transaction(None, async |transaction| {
+        let Some(row) = transaction
+            .query_opt(&statement, &[&id, &machine_id])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let project_id = row.try_get(1)?;
+        let filename: String = row.try_get(2)?;
+        let directory = directory(project_id, id);
+        Ok(Some(UploadProof {
+            record: row.try_get(0)?,
+            project_id,
+            locator: row.try_get(3)?,
+            legacy_locator: format!("{directory}/{}", safe_name(&filename)),
+        }))
+    })
+    .await
+}
+
 /// Deletes the row of an upload whose bytes were not stored.
 pub async fn delete(pool: &Pool, new: &NewAttachment) -> Result<(), TransactionError> {
     pool.transaction(Some(&ChatAttachmentMutation), async |transaction| {

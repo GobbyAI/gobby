@@ -20,9 +20,9 @@ anyhow = "1"
 base64 = "0.22.1"
 bincode = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-fancy-regex = "=0.11.0"
 futures-util = "0.3"
 regex = "1"
+regex-syntax = "0.8"
 schemars = "1.2"
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,7 +35,7 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 uuid = { version = "1", features = ["v4", "serde"] }
 gobby-core = { path = "../gcore", features = ["postgres-pool", "route-family"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

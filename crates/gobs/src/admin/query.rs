@@ -119,10 +119,15 @@ pub(crate) struct Filter {
 impl Filter {
     /// Appends ` AND <clause>`, where `{}` in `clause` stands for the new parameter.
     pub(crate) fn and<T: ToSql + Sync + Send + 'static>(&mut self, clause: &str, value: T) {
-        self.params.push(Box::new(value));
-        let placeholder = format!("${}", self.params.len());
+        let placeholder = self.bind(value);
         self.sql.push_str(" AND ");
         self.sql.push_str(&clause.replace("{}", &placeholder));
+    }
+
+    /// Adds a parameter and returns its placeholder, for SQL the caller writes itself.
+    pub(crate) fn bind<T: ToSql + Sync + Send + 'static>(&mut self, value: T) -> String {
+        self.params.push(Box::new(value));
+        format!("${}", self.params.len())
     }
 
     /// `column` no older than `amount` of `unit` (`hour` or `day`) before now.

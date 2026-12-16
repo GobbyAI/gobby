@@ -116,7 +116,7 @@ impl Checkouts {
         json_response(response).await
     }
 
-    async fn persisted_checkout(&self) -> (String, String) {
+    async fn persisted_checkout(&self, project: &str) -> (String, String) {
         let row = self
             .pool
             .get()
@@ -125,7 +125,7 @@ impl Checkouts {
             .query_one(
                 "SELECT root_path, updated_at::text FROM project_checkouts
                  WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
-                &[&MACHINE, &PROJECT],
+                &[&MACHINE, &project],
             )
             .await
             .unwrap();
@@ -160,7 +160,10 @@ async fn rest_init_matches_python() {
     let marker: Value =
         serde_json::from_slice(&fs::read(root.join(".gobby/project.json")).unwrap()).unwrap();
     assert_eq!(marker["id"], PROJECT);
-    assert_eq!(fixture.persisted_checkout().await.0, root.to_str().unwrap());
+    assert_eq!(
+        fixture.persisted_checkout(PROJECT).await.0,
+        root.to_str().unwrap()
+    );
     let events = fixture.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "project_event");
@@ -209,9 +212,9 @@ async fn register_is_idempotent() {
         fixture.post(&path, body.clone()).await,
         (StatusCode::CREATED, response.clone())
     );
-    let original = fixture.persisted_checkout().await;
+    let original = fixture.persisted_checkout(PROJECT).await;
     assert_eq!(fixture.post(&path, body).await, (StatusCode::OK, response));
-    assert_eq!(fixture.persisted_checkout().await, original);
+    assert_eq!(fixture.persisted_checkout(PROJECT).await, original);
     let events = fixture.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"], "checkout_registered");
@@ -249,7 +252,7 @@ async fn rebind_preserves_guards_and_resets_index() {
 
     let path = format!("/api/projects/{PROJECT}/checkouts");
     let body = json!({"root_path": new});
-    let original = fixture.persisted_checkout().await;
+    let original = fixture.persisted_checkout(PROJECT).await;
     assert_eq!(
         fixture
             .post(&format!("{path}/{FOREIGN}/rebind"), body.clone())
@@ -262,7 +265,7 @@ async fn rebind_preserves_guards_and_resets_index() {
             }})
         )
     );
-    assert_eq!(fixture.persisted_checkout().await, original);
+    assert_eq!(fixture.persisted_checkout(PROJECT).await, original);
     assert!(fixture.events().is_empty());
 
     assert_eq!(
@@ -271,7 +274,10 @@ async fn rebind_preserves_guards_and_resets_index() {
             .await,
         (StatusCode::OK, json!({"checkout": checkout(&new)}))
     );
-    assert_eq!(fixture.persisted_checkout().await.0, new.to_str().unwrap());
+    assert_eq!(
+        fixture.persisted_checkout(PROJECT).await.0,
+        new.to_str().unwrap()
+    );
     let indexed = fixture
         .pool
         .get()
@@ -319,7 +325,7 @@ async fn compare_verifies_checkout_mutations_without_replaying() {
         assert_eq!(status, expected_status, "POST {path}: {response}");
         assert_eq!(response["checkout"], checkout(root));
 
-        let persisted = fixture.persisted_checkout().await;
+        let persisted = fixture.persisted_checkout(PROJECT).await;
         drop(fixture.events());
         let marker = root.join(".gobby/project.json");
         let marker_before = fs::read(&marker).unwrap();
@@ -349,13 +355,71 @@ async fn compare_verifies_checkout_mutations_without_replaying() {
             matches!(result, ProxiedCheck::Mismatch(_)),
             "POST {path}: {result:?}"
         );
-        assert_eq!(fixture.persisted_checkout().await, persisted);
+        assert_eq!(fixture.persisted_checkout(PROJECT).await, persisted);
         assert!(
             fixture.events().is_empty(),
             "Compare published an event for POST {path}"
         );
         assert_eq!(fs::read(marker).unwrap(), marker_before);
     }
+}
+
+#[tokio::test]
+async fn compare_detects_replaced_init_marker_id_without_replaying() {
+    let fixture = Checkouts::new().await.expect("isolated test hub required");
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fresh");
+    fs::create_dir(&root).unwrap();
+    let body = json!({"path": root});
+    let (status, answer) = fixture.post(INIT, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "fresh init: {answer}");
+    let project = answer["id"].as_str().unwrap();
+    assert_eq!(answer["checkout"], checkout(&root));
+    let checkout_before = fixture.persisted_checkout(project).await;
+    assert_eq!(checkout_before.0, root.to_str().unwrap());
+    assert_eq!(fixture.events().len(), 1);
+
+    let path = root.join(".gobby/project.json");
+    let original = fs::read(&path).unwrap();
+    let mut marker: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(marker["id"], project);
+
+    let mut request = request(Method::POST, INIT, Body::empty(), Caller::BreakGlass);
+    request.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let (parts, _) = request.into_parts();
+    let request_bytes = serde_json::to_vec(&body).unwrap();
+    let response_bytes = serde_json::to_vec(&answer).unwrap();
+    let routes: &dyn RouteFamily<()> = &fixture.family;
+    let result = routes
+        .check_proxied(&parts, &request_bytes, status, &response_bytes)
+        .await;
+    assert!(
+        matches!(result, ProxiedCheck::Verified),
+        "fresh init: {result:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    assert_ne!(project, FOREIGN);
+    marker["id"] = json!(FOREIGN);
+    let replaced = serde_json::to_vec(&marker).unwrap();
+    fs::write(&path, &replaced).unwrap();
+    let result = routes
+        .check_proxied(&parts, &request_bytes, status, &response_bytes)
+        .await;
+    assert_eq!(fixture.persisted_checkout(project).await, checkout_before);
+    assert_eq!(fs::read(&path).unwrap(), replaced);
+    assert!(fixture.events().is_empty(), "Compare replayed init");
+    assert!(
+        matches!(result, ProxiedCheck::Mismatch(_)),
+        "changed init marker ID: {result:?}"
+    );
 }
 
 #[tokio::test]

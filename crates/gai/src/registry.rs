@@ -144,6 +144,11 @@ impl CapabilityRegistry {
         CapabilityRegistry { bindings }
     }
 
+    pub(crate) fn with_audio_bindings(mut self, bindings: Vec<CapabilityBinding>) -> Self {
+        self.bindings.extend(bindings);
+        self
+    }
+
     pub fn status(&self, capability: Capability) -> CapabilityStatus {
         CapabilityStatus {
             capability,
@@ -194,7 +199,7 @@ impl CapabilityRegistry {
     }
 }
 
-fn binding(
+pub(crate) fn binding(
     capability: Capability,
     provider: &str,
     adapter_style: AdapterStyle,
