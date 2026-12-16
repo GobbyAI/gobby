@@ -37,13 +37,15 @@ mod write;
 
 type Reads = Option<Arc<Pool>>;
 
-/// What the start hook took from the context: the serve pool, and the frame publisher
-/// the task and comment writes broadcast through.
+/// What the start hook took from the context: the serve pool, the frame publisher
+/// the task and comment writes broadcast through, and the closure evaluator a delete's
+/// vacated parent goes through.
 #[derive(Clone)]
 pub(crate) struct Handles {
     pub(crate) pool: Reads,
     pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
     pub(crate) assignment: Option<Arc<crate::AssignmentNotifierPort>>,
+    pub(crate) closure: Option<Arc<dyn crate::closure::ClosureEvaluator>>,
 }
 
 impl FromRef<Handles> for Reads {

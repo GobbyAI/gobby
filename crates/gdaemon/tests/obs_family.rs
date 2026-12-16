@@ -15,6 +15,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::telemetry::Telemetry;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -44,12 +45,47 @@ const TOKEN: &str = "obs-admin-session-fixture";
 const NOW: f64 = 1_700_000_000.0;
 const PEER: &str = "127.0.0.1:4000";
 
-/// The admin reads OBS claims natively; every other OBS path stays with Python.
+/// The first four admin reads OBS claims natively.
 const CLAIMED_GETS: &[&str] = &[
     "/api/admin/config",
     "/api/admin/stats",
     "/api/admin/tokens/timeseries",
     "/api/admin/usage",
+];
+
+/// The trace a confined caller owns, at the path the owed detail gap case requests.
+const OWN_TRACE: &str = "0b5e0000000000000000000000000d01";
+
+/// The metric and retained trace reads OBS claims natively.
+const CLAIMED_READS: &[&str] = &[
+    "/api/metrics/current",
+    "/api/metrics/snapshots",
+    "/api/traces",
+    "/api/traces/0b5e0000000000000000000000000d01",
+];
+
+/// Recorded metric and trace cases that need no rows, or no spans.
+const EMPTY_WORLD_CASES: &[&str] = &[
+    "obs_metrics_current_none",
+    "obs_metrics_current_operator",
+    "obs_metrics_snapshots_hours_zero",
+    "obs_metrics_snapshots_limit_over",
+    "obs_metrics_snapshots_none",
+    "obs_traces_empty",
+    "obs_traces_limit_zero",
+    "obs_traces_none",
+    "obs_trace_missing",
+    "obs_trace_none",
+];
+
+/// Recorded metric and trace cases over the shared snapshot and span seeds.
+const SEEDED_WORLD_CASES: &[&str] = &[
+    "obs_metrics_snapshots_oldest",
+    "obs_traces_list",
+    "obs_traces_list_project",
+    "obs_traces_by_session",
+    "obs_traces_list_error_status",
+    "obs_trace_detail",
 ];
 
 /// Recorded v3 cases that share one database: their seeds use distinct projects.
@@ -91,7 +127,7 @@ async fn answer(door: &FrontDoor, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
 }
 
 #[tokio::test]
-async fn obs_claims_only_the_four_admin_reads_with_project_scope() {
+async fn obs_claims_only_the_eight_reads_with_project_scope() {
     let obs = FAMILIES
         .iter()
         .find(|family| family.name() == "obs")
@@ -99,12 +135,21 @@ async fn obs_claims_only_the_four_admin_reads_with_project_scope() {
     let scope = obs
         .browser_scope()
         .expect("OBS serves its claimed reads to confined browsers");
-    for path in OBS_PATHS.iter().chain(&["/api/admin/tokens/timeseries"]) {
+    let trace_detail = format!("/api/traces/{OWN_TRACE}");
+    for path in OBS_PATHS
+        .iter()
+        .copied()
+        .chain(["/api/admin/tokens/timeseries", trace_detail.as_str()])
+    {
         let claimed = obs
             .route_claims()
             .iter()
             .any(|claim| claim.matches(&Method::GET, path, false));
-        assert_eq!(claimed, CLAIMED_GETS.contains(path), "GET {path} claim");
+        assert_eq!(
+            claimed,
+            CLAIMED_GETS.contains(&path) || CLAIMED_READS.contains(&path),
+            "GET {path} claim"
+        );
         if claimed {
             assert_eq!(
                 scope.object_scope(&Method::GET, path),
@@ -194,11 +239,10 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
             ),
         ] {
             let door = FrontDoor::new(state.clone(), RouteTable::new(FAMILIES, &routes, &state));
-            // The claimed admin reads leave the Compare leg until ruling S5.
-            for path in OBS_PATHS
-                .iter()
-                .filter(|path| !(claims_active && CLAIMED_GETS.contains(*path)))
-            {
+            // The claimed reads leave the Compare leg until ruling S5.
+            for path in OBS_PATHS.iter().filter(|path| {
+                !(claims_active && (CLAIMED_GETS.contains(*path) || CLAIMED_READS.contains(*path)))
+            }) {
                 let uri = format!("{path}?limit=1&tag=%20");
                 let expected = answer(&baseline, &uri).await;
                 assert_eq!(expected.0, expected_status, "baseline GET {uri}");
@@ -561,5 +605,365 @@ async fn project_keyed_surfaces_filter_before_projection() -> Result<()> {
             "GET {path}: a foreign selector is refused"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metric_trace_projections_match_python() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    // These run before any snapshot or span exists.
+    for name in EMPTY_WORLD_CASES {
+        assert_case(&door, &Case::load((*name).to_owned())?).await?;
+    }
+    let mut cases = Vec::new();
+    for name in SEEDED_WORLD_CASES {
+        cases.push(Case::load((*name).to_owned())?);
+    }
+    for case in &cases {
+        seed_case(&db, case).await?;
+    }
+    for case in &cases {
+        assert_case(&door, case).await?;
+    }
+    Ok(())
+}
+
+const SPAN_SESSION: &str = "0b5e0000-0000-4000-8000-0000000021a5";
+const FOREIGN_ROOT_TRACE: &str = "0b5e0000000000000000000000002102";
+const ORPHAN_TRACE: &str = "0b5e0000000000000000000000002103";
+const FOREIGN_SESSION_TRACE: &str = "0b5e0000000000000000000000002105";
+const SPAN_EPOCH_NS: i64 = 1_763_629_200_000_000_000;
+
+/// Own, foreign and global spans for the confined trace reads:
+/// - the own trace has an own root and a foreign child with the same start time and session;
+/// - the foreign-root trace has a foreign root whose own child starts earlier;
+/// - the orphan trace has no root span (each span names a parent) and no attributes;
+/// - the foreign-session trace is a foreign root in the own trace's session.
+async fn seed_confined_spans(db: &TestDb) -> Result<()> {
+    let own = json!({"project_id": db.project.to_string(), "session_id": SPAN_SESSION});
+    let foreign = json!({"project_id": db.other_project.to_string(), "session_id": SPAN_SESSION});
+    let own_only = json!({"project_id": db.project.to_string()});
+    let foreign_only = json!({"project_id": db.other_project.to_string()});
+    let spans = [
+        (
+            "0b5e0000000021a1",
+            OWN_TRACE,
+            None,
+            "synthetic.own.root",
+            0,
+            Some(&own),
+        ),
+        (
+            "0b5e0000000021a2",
+            OWN_TRACE,
+            Some("0b5e0000000021a1"),
+            "synthetic.foreign.child",
+            0,
+            Some(&foreign),
+        ),
+        (
+            "0b5e0000000021b1",
+            FOREIGN_ROOT_TRACE,
+            None,
+            "synthetic.foreign.root",
+            1_000,
+            Some(&foreign_only),
+        ),
+        (
+            "0b5e0000000021b2",
+            FOREIGN_ROOT_TRACE,
+            Some("0b5e0000000021b1"),
+            "synthetic.own.child",
+            900,
+            Some(&own_only),
+        ),
+        (
+            "0b5e0000000021c1",
+            ORPHAN_TRACE,
+            Some("0b5e0000000021cf"),
+            "synthetic.orphan.first",
+            2_000,
+            None,
+        ),
+        (
+            "0b5e0000000021c2",
+            ORPHAN_TRACE,
+            Some("0b5e0000000021c1"),
+            "synthetic.orphan.second",
+            2_100,
+            None,
+        ),
+        (
+            "0b5e0000000021e1",
+            FOREIGN_SESSION_TRACE,
+            None,
+            "synthetic.foreign.session",
+            3_000,
+            Some(&foreign),
+        ),
+    ];
+    for (span_id, trace_id, parent, name, offset, attributes) in spans {
+        let start = SPAN_EPOCH_NS + offset * 1_000_000;
+        let attributes = attributes.map(Value::to_string);
+        db.client
+            .execute(
+                "INSERT INTO spans (span_id, trace_id, parent_span_id, name, kind, start_time_ns, \
+                 end_time_ns, status, attributes_json, events_json) \
+                 VALUES ($1, $2, $3, $4, 'INTERNAL', $5, $6, 'OK', ($7::text)::jsonb, '[]')",
+                &[
+                    &span_id,
+                    &trace_id,
+                    &parent,
+                    &name,
+                    &start,
+                    &(start + 15_000),
+                    &attributes,
+                ],
+            )
+            .await?;
+    }
+    db.client
+        .execute(
+            "INSERT INTO metric_snapshots (metrics_json) VALUES \
+             ('{\"counters\": {}, \"gauges\": {}, \"histograms\": {}, \"uptime_seconds\": 1.0}')",
+            &[],
+        )
+        .await?;
+    Ok(())
+}
+
+fn trace_ids(body: &Value) -> Vec<&str> {
+    body["traces"]
+        .as_array()
+        .map(|traces| {
+            traces
+                .iter()
+                .filter_map(|trace| trace["trace_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn span_ids(body: &Value) -> Vec<&str> {
+    body["spans"]
+        .as_array()
+        .map(|spans| {
+            spans
+                .iter()
+                .filter_map(|span| span["span_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn metric_trace_reads_serve_confined_callers() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    seed_confined_spans(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    let confined = door.confined_cookie(db.project);
+    let operator = format!("gobby_session={TOKEN}");
+    let confined = Some(confined.as_str());
+    let operator = Some(operator.as_str());
+
+    // Snapshots and current carry no project: a confined caller reads what the operator reads.
+    let snapshots = "/api/metrics/snapshots?hours=24";
+    let own = door.get(snapshots, confined).await?;
+    assert_eq!(
+        own.status,
+        StatusCode::OK,
+        "obs_gap_snapshots: confined status"
+    );
+    let own = own.json()?;
+    assert_eq!(
+        own["count"],
+        json!(1),
+        "obs_gap_snapshots: the seeded snapshot"
+    );
+    assert_eq!(
+        own,
+        door.get(snapshots, operator).await?.json()?,
+        "obs_gap_snapshots: parity"
+    );
+    let telemetry = Telemetry::global();
+    telemetry.inc_counter("synthetic_sample", &[("project_id", "own")], 1);
+    telemetry.inc_counter("synthetic_sample", &[("project_id", "foreign")], 3);
+    let current = door.get("/api/metrics/current", confined).await?;
+    assert_eq!(
+        current.status,
+        StatusCode::OK,
+        "obs_gap_current: confined status"
+    );
+    let keys = |body: &Value| -> Vec<String> {
+        body.as_object()
+            .map(|body| body.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let current = current.json()?;
+    assert_eq!(
+        keys(&current),
+        ["counters", "gauges", "histograms", "uptime_seconds"],
+        "obs_gap_current: Python's top-level shape"
+    );
+    let operator_current = door.get("/api/metrics/current", operator).await?;
+    assert_eq!(operator_current.status, StatusCode::OK);
+    let operator_current = operator_current.json()?;
+    assert_eq!(
+        keys(&current),
+        keys(&operator_current),
+        "obs_gap_current: parity"
+    );
+    let sample = json!({"value": 4, "labels": {}});
+    assert_eq!(current["counters"]["synthetic_sample"], sample);
+    assert_eq!(operator_current["counters"]["synthetic_sample"], sample);
+
+    // A trace is the confined caller's when its root span is own or global; every span a
+    // detail returns passes the same test, and totals count only those spans.
+    let list = door.get("/api/traces", confined).await?;
+    assert_eq!(
+        list.status,
+        StatusCode::OK,
+        "obs_gap_traces_list: confined status"
+    );
+    let list = list.json()?;
+    assert_eq!(
+        trace_ids(&list),
+        [ORPHAN_TRACE, OWN_TRACE],
+        "confined trace list"
+    );
+    assert_eq!(
+        list["total"],
+        json!(3),
+        "confined total counts the visible spans"
+    );
+    let own_root = &list["traces"][1];
+    assert_eq!(own_root["id"], json!("0b5e0000000021a1"));
+    assert_eq!(own_root["project_id"], json!(db.project.to_string()));
+    assert_eq!(own_root["duration_ms"], json!(0.01));
+    assert_eq!(
+        list["traces"][0]["id"],
+        json!("0b5e0000000021c1"),
+        "an orphan lists its first span"
+    );
+
+    let page = door
+        .get("/api/traces?limit=1&offset=1", confined)
+        .await?
+        .json()?;
+    assert_eq!(trace_ids(&page), [OWN_TRACE], "the page follows the filter");
+    assert_eq!(page["total"], json!(3));
+    assert_eq!(
+        (page["limit"].clone(), page["offset"].clone()),
+        (json!(1), json!(1))
+    );
+
+    let by_session = format!("/api/traces?session_id={SPAN_SESSION}");
+    let session = door.get(&by_session, confined).await?.json()?;
+    assert_eq!(
+        trace_ids(&session),
+        [OWN_TRACE],
+        "a foreign trace in the same session is hidden"
+    );
+    assert_eq!(
+        session["total"],
+        json!(1),
+        "the session total follows the filter"
+    );
+
+    let own_selector = format!("/api/traces?project_id={}", db.project);
+    let selected = door.get(&own_selector, confined).await?.json()?;
+    assert_eq!(
+        trace_ids(&selected),
+        [ORPHAN_TRACE, OWN_TRACE],
+        "the own selector narrows nothing more"
+    );
+
+    let detail = door
+        .get(&format!("/api/traces/{OWN_TRACE}"), confined)
+        .await?;
+    assert_eq!(
+        detail.status,
+        StatusCode::OK,
+        "obs_gap_traces_detail: confined status"
+    );
+    let detail = detail.json()?;
+    assert_eq!(
+        span_ids(&detail),
+        ["0b5e0000000021a1"],
+        "the foreign child span is withheld"
+    );
+    assert_eq!(detail["root_span"]["span_id"], json!("0b5e0000000021a1"));
+    let orphan = door
+        .get(&format!("/api/traces/{ORPHAN_TRACE}"), confined)
+        .await?
+        .json()?;
+    assert_eq!(span_ids(&orphan), ["0b5e0000000021c1", "0b5e0000000021c2"]);
+    assert_eq!(
+        orphan["root_span"]["span_id"],
+        json!("0b5e0000000021c1"),
+        "the first span stands as root"
+    );
+    for trace in [FOREIGN_ROOT_TRACE, FOREIGN_SESSION_TRACE] {
+        let hidden = door.get(&format!("/api/traces/{trace}"), confined).await?;
+        assert_eq!(
+            hidden.status,
+            StatusCode::NOT_FOUND,
+            "trace {trace}: confined status"
+        );
+        assert_eq!(
+            hidden.json()?,
+            json!({"detail": format!("Trace {trace} not found")})
+        );
+    }
+
+    // The operator keeps Python's unfiltered answers.
+    let all = door.get("/api/traces", operator).await?.json()?;
+    assert_eq!(
+        trace_ids(&all),
+        [
+            FOREIGN_SESSION_TRACE,
+            ORPHAN_TRACE,
+            FOREIGN_ROOT_TRACE,
+            OWN_TRACE
+        ],
+        "operator trace list"
+    );
+    assert_eq!(all["total"], json!(7), "Python's total counts every span");
+    let session = door.get(&by_session, operator).await?.json()?;
+    assert_eq!(trace_ids(&session), [FOREIGN_SESSION_TRACE, OWN_TRACE]);
+    assert_eq!(session["total"], json!(2));
+    let detail = door
+        .get(&format!("/api/traces/{OWN_TRACE}"), operator)
+        .await?
+        .json()?;
+    assert_eq!(span_ids(&detail), ["0b5e0000000021a1", "0b5e0000000021a2"]);
+    let foreign = door
+        .get(&format!("/api/traces/{FOREIGN_ROOT_TRACE}"), operator)
+        .await?;
+    assert_eq!(
+        foreign.status,
+        StatusCode::OK,
+        "the operator reads the foreign-root trace"
+    );
+
+    for path in CLAIMED_READS {
+        let foreign = door
+            .get(&format!("{path}?project_id={}", db.other_project), confined)
+            .await?;
+        assert_eq!(
+            foreign.status,
+            StatusCode::FORBIDDEN,
+            "GET {path}: a foreign selector is refused"
+        );
+    }
+    let spans: i64 = db
+        .client
+        .query_one("SELECT COUNT(*) FROM spans", &[])
+        .await?
+        .get(0);
+    assert_eq!(spans, 7, "the reads write no span");
     Ok(())
 }

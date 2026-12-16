@@ -68,7 +68,25 @@ pub struct HookDispatchComposition<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
+#[cfg(test)]
+struct DormantHookOwners<'a> {
+    processor: &'a Processor,
+    activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    activation: &'a dyn SessionActivation,
+}
+
 impl HookDispatchComposition<'_> {
+    #[cfg(test)]
+    fn dispatch_with_owners<'a>(
+        &'a self,
+        manager: &'a mut HookManager,
+        delivery: AdmittedDelivery<'a>,
+        owners: DormantHookOwners<'a>,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch_inner(manager, delivery, Some(owners.activation), Some(owners))
+    }
+
     #[cfg(test)]
     fn dispatch_with_activation<'a>(
         &'a self,
@@ -76,7 +94,7 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(activation))
+        self.dispatch_inner(manager, delivery, Some(activation), None)
     }
 
     /// Restore transcript registrations for the dormant manager's processor.
@@ -100,7 +118,13 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, None)
+        self.dispatch_inner(
+            manager,
+            delivery,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn dispatch_inner<'a>(
@@ -108,6 +132,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
+        #[cfg(test)] owners: Option<DormantHookOwners<'a>>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -127,6 +152,15 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
+            #[cfg(test)]
+            let owner = match owners {
+                Some(owners) => owner
+                    .with_processor(owners.processor)
+                    .with_activity_pulse(owners.activity_pulse)
+                    .with_machine_ingress()
+                    .with_native_binding_reconciliation(owners.native_bindings),
+                None => owner,
+            };
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
             let sessions = CoordinatedPreparation {
                 coordinator: self.coordinator,

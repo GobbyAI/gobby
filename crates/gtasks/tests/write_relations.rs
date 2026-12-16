@@ -1,5 +1,8 @@
 mod support;
 
+#[path = "write_relations/http_delete.rs"]
+mod http_delete;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +19,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
+use gobby_tasks::closure::{ClosureEvaluator, ClosureEvaluatorPort};
 use gobby_tasks::family::TasksFamily;
 use gobby_tasks::files::get_artifacts;
 use gobby_tasks::write::WriteError;
@@ -128,7 +132,22 @@ impl FramePublisher for RecordingPublisher {
     }
 }
 
+/// The Tasks family router with an allowing synthetic closure evaluator bound.
 async fn family_router(pool: Pool, publisher: Arc<RecordingPublisher>) -> Result<Router> {
+    let evaluator = Arc::new(http_delete::Synthetic::allowing());
+    bound_router(pool, publisher, Some(evaluator)).await
+}
+
+/// The Tasks family router with `evaluator` bound through the family context, or none.
+async fn bound_router(
+    pool: Pool,
+    publisher: Arc<RecordingPublisher>,
+    evaluator: Option<Arc<dyn ClosureEvaluator>>,
+) -> Result<Router> {
+    let mut extensions = Extensions::new();
+    if let Some(evaluator) = evaluator {
+        extensions.insert(ClosureEvaluatorPort(evaluator));
+    }
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let context = FamilyContext::new(ContextParts {
         publisher,
@@ -141,7 +160,7 @@ async fn family_router(pool: Pool, publisher: Arc<RecordingPublisher>) -> Result
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     });
     let family = TasksFamily::new();
     RouteFamily::<()>::start(&family, &context)

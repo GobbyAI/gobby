@@ -1,12 +1,19 @@
 //! Dormant provider-capability maintenance. Construction performs no I/O and
 //! does not schedule refreshes.
 
+mod catalog;
 pub mod collectors;
 mod context_window;
 pub mod coverage;
 mod seed;
 mod store;
 
+pub(super) use catalog::read_catalog_snapshot;
+pub use catalog::{
+    CatalogAuthority, CatalogMatchKind, CatalogModel, CatalogModelMatch, ProviderCatalog,
+    ProviderCatalogReadError, read_provider_catalog,
+};
+pub use collectors::ReasoningSupport;
 pub use context_window::resolve_context_window;
 pub(super) use context_window::{ContextWindow, resolve_context};
 

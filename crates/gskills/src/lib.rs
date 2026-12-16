@@ -6,6 +6,7 @@ pub mod family;
 pub mod files;
 pub mod local;
 pub mod materialize;
+pub mod mcp;
 pub mod model;
 pub mod parser;
 pub mod registry;

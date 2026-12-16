@@ -1,0 +1,130 @@
+//! `GET /api/metrics/current` and `GET /api/metrics/snapshots`: Python's metrics routes
+//! (`routes/metrics.py`, `telemetry/instruments.py`).
+//!
+//! Neither body names a project or a session, so a confined caller reads what the
+//! operator reads.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::{Response, StatusCode};
+use chrono::{DateTime, Utc};
+use gobby_core::domain_error::http::python;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::telemetry::{SampleValue, Telemetry};
+use serde_json::{Map, Value, json};
+
+use super::query::{Checks, Filter, Pairs};
+use super::{internal, reply};
+
+/// `GET /api/metrics/current`: the process registry, one series per metric name.
+///
+/// Rust series carry labels that can name a session or a project, while Python's
+/// registry reports `labels: {}` on every metric; the series of a name are summed so
+/// no label reaches the body. The registry keeps no buckets, so `buckets` is empty.
+pub(crate) fn current(started: Instant) -> Response<Body> {
+    let mut counters: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut gauges: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut histograms: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
+    for sample in Telemetry::global().snapshot() {
+        match sample.value {
+            SampleValue::Counter(value) => {
+                let total = counters.entry(sample.name).or_default();
+                *total = total.saturating_add(value);
+            }
+            SampleValue::Gauge(value) => *gauges.entry(sample.name).or_default() += value,
+            SampleValue::Histogram { count, sum } => {
+                let total = histograms.entry(sample.name).or_default();
+                total.0 = total.0.saturating_add(count);
+                total.1 += sum;
+            }
+        }
+    }
+    let counters: Map<String, Value> = counters
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), json!({"value": value, "labels": {}})))
+        .collect();
+    let gauges: Map<String, Value> = gauges
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), json!({"value": value, "labels": {}})))
+        .collect();
+    let histograms: Map<String, Value> = histograms
+        .into_iter()
+        .map(|(name, (count, sum))| {
+            let body = json!({"count": count, "sum": sum, "buckets": {}, "labels": {}});
+            (name.to_owned(), body)
+        })
+        .collect();
+    reply((
+        StatusCode::OK,
+        json!({
+            "counters": counters,
+            "gauges": gauges,
+            "histograms": histograms,
+            "uptime_seconds": started.elapsed().as_secs_f64(),
+        }),
+    ))
+}
+
+/// `GET /api/metrics/snapshots`: the stored snapshots of the last `hours`, oldest first.
+pub(crate) async fn snapshots(pool: Option<&Pool>, pairs: &Pairs) -> Response<Body> {
+    let mut checks = Checks::default();
+    let hours = checks.int(pairs, "hours", Some(1), 1, 24).unwrap_or(1);
+    let limit = checks
+        .int(pairs, "limit", Some(120), 1, 1440)
+        .unwrap_or(120);
+    if let Some(refusal) = checks.refusal() {
+        return refusal;
+    }
+    let Some(pool) = pool else {
+        return unavailable();
+    };
+    let Ok(client) = pool.get().await else {
+        return reply(python::hub_unavailable());
+    };
+    let mut filter = Filter::default();
+    filter.newer_than("timestamp", hours, "hour");
+    let limit = filter.bind(limit);
+    let sql = format!(
+        "SELECT timestamp, metrics_json FROM metric_snapshots WHERE TRUE{} \
+         ORDER BY timestamp ASC LIMIT {limit}",
+        filter.sql(),
+    );
+    let Ok(rows) = client.query(&sql, &filter.params()).await else {
+        return internal();
+    };
+    let mut snapshots = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let (Ok(at), Ok(metrics)) = (
+            row.try_get::<_, DateTime<Utc>>(0),
+            row.try_get::<_, Value>(1),
+        ) else {
+            return internal();
+        };
+        snapshots.push(json!({"timestamp": iso(at), "metrics": metrics}));
+    }
+    let count = snapshots.len();
+    reply((
+        StatusCode::OK,
+        json!({"snapshots": snapshots, "count": count, "hours": hours}),
+    ))
+}
+
+/// Python's 503 when the server holds no database.
+pub(crate) fn unavailable() -> Response<Body> {
+    reply((
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": "Database not available"}),
+    ))
+}
+
+/// Python's `datetime.isoformat()` for a UTC instant.
+pub(crate) fn iso(at: DateTime<Utc>) -> String {
+    let format = if at.timestamp_subsec_micros() == 0 {
+        "%Y-%m-%dT%H:%M:%S+00:00"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.6f+00:00"
+    };
+    at.format(format).to_string()
+}

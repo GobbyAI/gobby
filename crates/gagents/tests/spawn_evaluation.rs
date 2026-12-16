@@ -44,7 +44,7 @@ fn explicit_model_matches_recorded_spawn_evaluation() {
     assert_eq!(result, expected);
 }
 
-fn assert_model_diagnostic(model: &str, expected_repr: &str) {
+fn model_diagnostic(model: &str) -> Value {
     let result = evaluate_spawn(SpawnEvaluationInput {
         agent_name: "synthetic-agent",
         argument_diagnostics: Vec::new(),
@@ -57,34 +57,45 @@ fn assert_model_diagnostic(model: &str, expected_repr: &str) {
             ..resolved_agent()
         }),
     });
-    let item = result["items"]
+    result["items"]
         .as_array()
         .expect("diagnostic items")
         .iter()
         .find(|item| item["code"] == "MODEL_RESOLVED")
-        .expect("resolved model diagnostic");
-    assert_eq!(item["detail"]["model"], model);
-    assert_eq!(
-        item["message"],
-        format!("Model resolved to {expected_repr} for provider claude")
-    );
+        .expect("resolved model diagnostic")
+        .clone()
 }
 
 #[test]
 fn model_diagnostic_uses_double_quotes_for_an_apostrophe() {
-    assert_model_diagnostic("owner's/model", r#""owner's/model""#);
+    let model = "owner's/model";
+    let item = model_diagnostic(model);
+    assert_eq!(item["detail"]["model"], model);
+    assert_eq!(
+        item["message"],
+        r#"Model resolved to "owner's/model" for provider claude"#
+    );
 }
 
 #[test]
 fn model_diagnostic_escapes_mixed_quotes_and_backslashes() {
-    assert_model_diagnostic(r#"a'b"c\d"#, r#"'a\'b"c\\d'"#);
+    let model = r#"a'b"c\d"#;
+    let item = model_diagnostic(model);
+    assert_eq!(item["detail"]["model"], model);
+    assert_eq!(
+        item["message"],
+        r#"Model resolved to 'a\'b"c\\d' for provider claude"#
+    );
 }
 
 #[test]
 fn model_diagnostic_escapes_nonprintable_characters() {
-    assert_model_diagnostic(
-        "é\n\t\r\u{1f}\u{a0}\u{2028}\u{f0000}",
-        r"'é\n\t\r\x1f\xa0\u2028\U000f0000'",
+    let model = "é\n\t\r\u{1f}\u{a0}\u{2028}\u{f0000}";
+    let item = model_diagnostic(model);
+    assert_eq!(item["detail"]["model"], model);
+    assert_eq!(
+        item["message"],
+        r"Model resolved to 'é\n\t\r\x1f\xa0\u2028\U000f0000' for provider claude"
     );
 }
 

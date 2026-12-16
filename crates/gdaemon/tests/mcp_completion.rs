@@ -54,6 +54,9 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, watch};
 
+#[path = "mcp_completion/skills_delivery.rs"]
+mod skills_delivery;
+
 /// The synthetic server the fixture tools are registered on.
 const SERVER: &str = "fixture-completion";
 /// The caller session and project every call is seeded with.

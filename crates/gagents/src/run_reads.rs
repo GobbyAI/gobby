@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -141,53 +141,64 @@ pub async fn read_run_list(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    pool.read_snapshot(async |tx| {
-        let mut selector = RunCandidates {
-            status,
-            after: None,
-            batch,
-        };
-        let mut rows = Vec::new();
-        loop {
-            let mut page = candidates.run_candidates(tx, &selector).await?;
-            let exhausted = page.len() < batch.get();
-            selector.after = page.last().map(|row| RunCursor {
-                created_at: row.created_at,
-                id: row.id,
-            });
-            if let Some(project) = project {
-                let parents: Vec<Uuid> = page.iter().map(|row| row.parent_session_id).collect();
-                let in_project: HashSet<Uuid> =
-                    session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
-                        .await?
-                        .into_iter()
-                        .filter(|session| session.project_id == project)
-                        .map(|session| session.id)
-                        .collect();
-                page.retain(|row| in_project.contains(&row.parent_session_id));
-            }
-            rows.extend(page);
-            if rows.len() >= limit || exhausted {
-                break;
-            }
+    pool.read_snapshot(async |tx| run_list_in(tx, candidates, status, project, limit, batch).await)
+        .await
+}
+
+/// [`read_run_list`]'s selection inside the caller's transaction, so the caller can read
+/// more in the same snapshot.
+pub async fn run_list_in(
+    tx: &Transaction<'_>,
+    candidates: &impl RunCandidateRead,
+    status: Option<RunStatus>,
+    project: Option<Uuid>,
+    limit: usize,
+    batch: NonZeroUsize,
+) -> Result<Vec<JoinedRunSummary>, RunReadError> {
+    let mut selector = RunCandidates {
+        status,
+        after: None,
+        batch,
+    };
+    let mut rows = Vec::new();
+    loop {
+        let mut page = candidates.run_candidates(tx, &selector).await?;
+        let exhausted = page.len() < batch.get();
+        selector.after = page.last().map(|row| RunCursor {
+            created_at: row.created_at,
+            id: row.id,
+        });
+        if let Some(project) = project {
+            let parents: Vec<Uuid> = page.iter().map(|row| row.parent_session_id).collect();
+            let in_project: HashSet<Uuid> =
+                session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
+                    .await?
+                    .into_iter()
+                    .filter(|session| session.project_id == project)
+                    .map(|session| session.id)
+                    .collect();
+            page.retain(|row| in_project.contains(&row.parent_session_id));
         }
-        rows.truncate(limit);
-        let children: Vec<Uuid> = rows.iter().filter_map(|row| row.child_session_id).collect();
-        let statuses: HashMap<Uuid, Option<String>> =
-            session_rows(tx, SessionSelector::SessionIds(&children), RowLock::None)
-                .await?
-                .into_iter()
-                .map(|session| (session.id, session.status))
-                .collect();
-        Ok(rows
+        rows.extend(page);
+        if rows.len() >= limit || exhausted {
+            break;
+        }
+    }
+    rows.truncate(limit);
+    let children: Vec<Uuid> = rows.iter().filter_map(|row| row.child_session_id).collect();
+    let statuses: HashMap<Uuid, Option<String>> =
+        session_rows(tx, SessionSelector::SessionIds(&children), RowLock::None)
+            .await?
             .into_iter()
-            .map(|run| JoinedRunSummary {
-                child_status: run
-                    .child_session_id
-                    .and_then(|child| statuses.get(&child).cloned().flatten()),
-                run,
-            })
-            .collect())
-    })
-    .await
+            .map(|session| (session.id, session.status))
+            .collect();
+    Ok(rows
+        .into_iter()
+        .map(|run| JoinedRunSummary {
+            child_status: run
+                .child_session_id
+                .and_then(|child| statuses.get(&child).cloned().flatten()),
+            run,
+        })
+        .collect())
 }

@@ -24,14 +24,14 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::detail::{ContextOverrides, confine_parent, py_int, session_detail};
+use crate::detail::{confine_parent, py_int, session_detail};
 use crate::git_views::{
     CheckoutRead, CheckoutSession, Workspace, changed_files, file_diff, resolve_changes_workspace,
 };
 use crate::list::{HttpListFilters, SessionCursor, list_http_sessions};
 use crate::lookup::{LookupError, find_by_terminal_context, find_current};
 use crate::model::{McpSession, SessionRow, TaskRefs};
-use crate::owner::{CommitCountRead, DetailOwners, ListOwners, internal};
+use crate::owner::{CommitCountRead, ContextOverridesRead, DetailOwners, ListOwners, internal};
 use crate::ports::{
     AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead,
     TaskRead, VariableDefaultsRead, WebChatRead,
@@ -110,10 +110,7 @@ pub struct ReadServices {
     pub variables: Arc<dyn SessionVariablesRead>,
     pub commits: Arc<dyn CommitCountRead>,
     pub checkouts: Arc<dyn CheckoutRead>,
-    /// `context_window_overrides` of the server config, then of the services config, each
-    /// in configured order.
-    pub server_overrides: Option<Vec<(String, i32)>>,
-    pub services_overrides: Option<Vec<(String, i32)>>,
+    pub overrides: Arc<dyn ContextOverridesRead>,
 }
 
 /// The list, usage, detail, changes and diff routes. The family mounts none of them yet.
@@ -435,12 +432,9 @@ async fn detail_route(
         variable_defaults: &*reads.variable_defaults,
         variables: &*reads.variables,
         commits: &*reads.commits,
+        overrides: &*reads.overrides,
     };
-    let overrides = ContextOverrides {
-        server: reads.server_overrides.as_deref(),
-        services: reads.services_overrides.as_deref(),
-    };
-    match session_detail(&reads.pool, id, scope, overrides, &owners).await {
+    match session_detail(&reads.pool, id, scope, &owners).await {
         Ok(Some(session)) => {
             let session = serde_json::to_value(session);
             let body = session.map(|session| json!({"status": "success", "session": session}));

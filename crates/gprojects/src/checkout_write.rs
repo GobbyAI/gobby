@@ -5,21 +5,27 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
-use std::io;
-#[cfg(unix)]
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 #[cfg(unix)]
 use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::CONTENT_TYPE;
+#[cfg(unix)]
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use futures_util::StreamExt as _;
+#[cfg(unix)]
+use gobby_core::admission::scoped_get;
 use gobby_core::admission::{
     Admission, Caller, Refusal, json_decode_error, json_media_type, json_text, of,
 };
+#[cfg(unix)]
+use gobby_core::route_family::ProxiedCheck;
 use gobby_core::route_family::{PathMatch, RouteClaim};
 #[cfg(unix)]
 use rustix::fs::{
@@ -70,6 +76,75 @@ pub(crate) async fn serve(
         ))
     };
     answer.await.unwrap_or_else(|refused| *refused)
+}
+
+#[cfg(unix)]
+pub(crate) async fn check_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    if !status.is_success() {
+        return Skipped;
+    }
+    let Ok([project, path, content]) =
+        parse_fields(&parts.headers, request, ["project_id", "path", "content"])
+    else {
+        return Mismatch("checkout write request fields".into());
+    };
+    let Ok(root) = scoped_get(parts, || async {
+        checkout_root(services, &project)
+            .await
+            .map(|root| Some((root, Some(project))))
+    })
+    .await
+    else {
+        return Skipped;
+    };
+    if status != StatusCode::OK {
+        return Mismatch("checkout write response status".into());
+    }
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("checkout write response body".into());
+    };
+    if answer["success"] != true || answer["path"].as_str() != Some(&path) {
+        return Mismatch("checkout write response outcome".into());
+    }
+    if answer["size"].as_u64() != Some(content.len() as u64) {
+        return Mismatch("/size".into());
+    }
+    let root = root.into_inner();
+    blocking(move || {
+        let target = write_target(&root, &path)?;
+        let file = target
+            .file()
+            .map_err(path_refused)?
+            .open()
+            .map_err(path_refused)?;
+        let metadata = file.metadata().map_err(io_refused)?;
+        if metadata.nlink() != 1 {
+            return Ok(Skipped);
+        }
+        let size = content.len() as u64;
+        if metadata.len() != size {
+            return Ok(Mismatch("checkout file size".into()));
+        }
+        let mut stored = Vec::new();
+        file.take(size.saturating_add(1))
+            .read_to_end(&mut stored)
+            .map_err(io_refused)?;
+        Ok(if stored == content.as_bytes() {
+            Verified
+        } else {
+            Mismatch("checkout file bytes".into())
+        })
+    })
+    .await
+    .unwrap_or(Skipped)
 }
 
 async fn read_fields<const N: usize>(
@@ -196,19 +271,7 @@ async fn write(_root: String, _path: String, _content: String) -> Result<String,
 #[cfg(unix)]
 async fn write(root: String, path: String, content: String) -> Result<String, WriteRefusal> {
     blocking(move || {
-        if path.contains('\0') {
-            return Err(Refused::Internal("the path holds a NUL".into()));
-        }
-        let target = Target::resolve(Path::new(&root), &path).map_err(path_refused)?;
-        if target.relative.starts_with(".git") {
-            return Err(Refused::detail(
-                StatusCode::FORBIDDEN,
-                "Cannot write to .git directory",
-            ));
-        }
-        if target.relative.as_os_str().is_empty() {
-            return Err(Refused::Internal("the checkout root is a directory".into()));
-        }
+        let target = write_target(&root, &path)?;
         let (parent, name) = target.parent().map_err(path_refused)?;
         publish_file(&parent, &name, content.as_bytes(), |directory| {
             File::from(directory.try_clone()?).sync_all()
@@ -217,6 +280,24 @@ async fn write(root: String, path: String, content: String) -> Result<String, Wr
     })
     .await
     .map_err(|refusal| Box::new(refusal.into_response()))
+}
+
+#[cfg(unix)]
+fn write_target(root: &str, path: &str) -> Result<Target, Refused> {
+    if path.contains('\0') {
+        return Err(Refused::Internal("the path holds a NUL".into()));
+    }
+    let target = Target::resolve(Path::new(root), path).map_err(path_refused)?;
+    if target.relative.starts_with(".git") {
+        return Err(Refused::detail(
+            StatusCode::FORBIDDEN,
+            "Cannot write to .git directory",
+        ));
+    }
+    if target.relative.as_os_str().is_empty() {
+        return Err(Refused::Internal("the checkout root is a directory".into()));
+    }
+    Ok(target)
 }
 
 #[cfg(unix)]
