@@ -637,6 +637,9 @@ impl MachineEffects for RemoteEffects {
             if self.pause {
                 self.resume.notified().await;
             }
+            if self.outcome == RemoveOutcome::Removed {
+                return LocalRemoveOutcome::Removed;
+            }
             LocalRemoveOutcome::Refused {
                 error: "Worktree has uncommitted changes. Use force=True to delete anyway.".into(),
                 error_code: None,
@@ -968,6 +971,66 @@ async fn local_worktree_is_deleting_until_held_removal_refuses() -> Result<()> {
         calls[0].surface,
         gobby_agents::effects::LocalRemovalSurface::Mcp
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_worktree_removal_preserves_references_after_reservation_changes() -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, true);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let arguments = json!({"worktree_id": fixture.id});
+    let deletion = fixture.mcp_delete(&arguments);
+    tokio::pin!(deletion);
+    tokio::select! {
+        started = tokio::time::timeout(Duration::from_secs(10), effects.started.notified()) =>
+            started.context("local removal did not reach the paused effect")?,
+        result = &mut deletion => anyhow::bail!("removal finished before the effect paused: {result}"),
+    }
+
+    let updated =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let writer = fixture.pool.get().await?;
+            Ok::<_, anyhow::Error>(writer
+            .execute(
+                "UPDATE worktrees SET status = 'active' WHERE id = $1 AND status = 'deleting'",
+                &[&fixture.id],
+            )
+            .await?)
+        })
+        .await
+        .context("worktree writer blocked while removal was paused")??;
+    assert_eq!(updated, 1, "the writer must replace the deleting status");
+    effects.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), deletion).await?;
+    assert_eq!(
+        result["success"], false,
+        "stale removal completed: {result}"
+    );
+    assert_eq!(result["error_code"], "worktree_removal_incomplete");
+    assert_eq!(fixture.row_status().await?.as_deref(), Some("active"));
+
+    let connection = fixture.pool.get().await?;
+    let task = connection
+        .query_one(
+            "SELECT worktree_id, worktree_path FROM task_artifacts WHERE task_id = $1",
+            &[&fixture.task],
+        )
+        .await?;
+    let session = connection
+        .query_one(
+            "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
+            &[&fixture.session],
+        )
+        .await?;
+    let checkout = fixture.checkout.to_str().context("fixture checkout path")?;
+    assert_eq!(task.get::<_, Option<Uuid>>(0), Some(fixture.id));
+    assert_eq!(task.get::<_, Option<String>>(1).as_deref(), Some(checkout));
+    assert_eq!(
+        session.get::<_, Option<String>>(0).as_deref(),
+        Some(checkout)
+    );
+    assert_eq!(session.get::<_, i32>(1), 0);
+    assert!(fixture.checkout.exists());
     Ok(())
 }
 
