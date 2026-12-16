@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use gobby_voice::stt::{SttError, TranscribeRequest, TranscriptionTask, whisper_engine};
@@ -66,6 +68,7 @@ async fn rejects_short_audio_before_engine_work() {
                     task: TranscriptionTask::Transcribe,
                     language: None,
                     prompt: None,
+                    deadline: Instant::now() + Duration::from_secs(30),
                 })
                 .await;
             assert_eq!(result.err(), Some(expected), "{mime_type}, {length} bytes");
@@ -95,6 +98,7 @@ async fn decode_refusal_reports_invalid_audio() {
             task: TranscriptionTask::Transcribe,
             language: None,
             prompt: None,
+            deadline: Instant::now() + Duration::from_secs(30),
         })
         .await;
 
@@ -104,4 +108,32 @@ async fn decode_refusal_reports_invalid_audio() {
         audio
     );
     assert!(!home.exists(), "decode refusal must precede model work");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_request_does_not_launch_decoder() {
+    let fixture = tempfile::tempdir().expect("Whisper fixture directory");
+    let home = fixture.path().join("gobby-home");
+    let ffmpeg = fixture.path().join("ffmpeg");
+    std::fs::write(&ffmpeg, "#!/bin/sh\nprintf started > \"$0.started\"\n")
+        .expect("fixture FFmpeg executable");
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700))
+        .expect("mark fixture FFmpeg executable");
+    let engine = whisper_engine(&home, &[fixture.path().to_path_buf()])
+        .expect("construct Whisper with the fixture decoder");
+
+    let result = engine
+        .transcribe(TranscribeRequest {
+            audio: &[b'x'; 500],
+            mime_type: "audio/wav",
+            task: TranscriptionTask::Transcribe,
+            language: None,
+            prompt: None,
+            deadline: Instant::now(),
+        })
+        .await;
+
+    assert_eq!(result, Err(SttError::Timeout));
+    assert!(!fixture.path().join("ffmpeg.started").exists());
 }
