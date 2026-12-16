@@ -45,6 +45,59 @@ pub enum LaunchModelError<'a> {
     DefaultModelDenied { model: &'a str },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchReasoning<'a> {
+    pub effort: Option<&'a str>,
+    pub required: Option<bool>,
+}
+
+pub fn launch_reasoning_request<'a>(
+    _source: &LaunchModelSource,
+    _requested: LaunchReasoning<'a>,
+    _policy_effort: Option<&'a str>,
+    _definition: LaunchReasoning<'a>,
+) -> LaunchReasoning<'a> {
+    LaunchReasoning::default()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchFallback<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LaunchChainChoice<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub effort: &'a str,
+}
+
+#[derive(Debug)]
+pub struct LaunchChainInput<'a> {
+    pub provider: &'a str,
+    pub primary: LaunchModelChoice<'a>,
+    pub requested_effort: &'a str,
+    pub reasoning_required: bool,
+    pub effective_effort: Option<&'a str>,
+    pub policy_fallbacks: &'a [LaunchFallback<'a>],
+    pub definition_fallbacks: &'a [LaunchFallback<'a>],
+    pub denylist: &'a [&'a str],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchChainError<'a> {
+    RequiredReasoningUnavailable,
+    FallbackModelDenied { model: &'a str },
+}
+
+pub fn build_launch_model_chain(
+    _input: LaunchChainInput<'_>,
+) -> Result<Vec<LaunchChainChoice<'_>>, LaunchChainError<'_>> {
+    Err(LaunchChainError::RequiredReasoningUnavailable)
+}
+
 /// Resolve the definition's provider input before selecting the effective provider.
 pub fn agent_provider_for_spawn<'a>(
     agent: Option<LaunchModelAgent<'a>>,
