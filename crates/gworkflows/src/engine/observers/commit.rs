@@ -55,7 +55,7 @@ fn mark_committed(scratch: &mut Scratch<'_>) {
 
 /// Python's `AttributeError` from `.get` on a truthy non-dict `tool_input` or `arguments`
 /// (observer_commits.py:67-68).
-struct LinkInputError;
+pub(in crate::engine) struct LinkInputError;
 
 /// `x.get(key, {}) or {}` read as a mapping; a truthy non-mapping raises in Python.
 fn mapping_or_empty<'a>(
@@ -70,7 +70,7 @@ fn mapping_or_empty<'a>(
 }
 
 /// `commit_link_succeeded` (observer_commits.py:49-79).
-fn commit_link_succeeded(event: &HookEvent) -> Result<bool, LinkInputError> {
+pub(in crate::engine) fn commit_link_succeeded(event: &HookEvent) -> Result<bool, LinkInputError> {
     let data = &event.data;
     if data.is_empty() || data.get("mcp_server").and_then(Value::as_str) != Some("gobby-tasks") {
         return Ok(false);
