@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use futures_util::stream;
 use gobby_core::admission::{Caller, ObjectScope, Refusal};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use serde_json::json;
 
 use super::attachment_upload::{PROJECT, confined_caller, json_response, request};
@@ -61,6 +61,82 @@ async fn write_matches_python() {
         fs::metadata(target).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[tokio::test]
+async fn compare_verifies_checkout_write_without_replaying() {
+    let checkout = Checkout::new().await.expect("isolated test hub required");
+    let path = "greeting.txt";
+    let target = checkout.local.join(path);
+    let content = "mañana 🦀\n";
+    let body = payload(path, content);
+    fs::write(&target, "previous").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    let response = serve(
+        &checkout.family,
+        write_request(Body::from(body.clone()), Caller::BreakGlass),
+    )
+    .await;
+    let (status, answer) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer,
+        json!({"success": true, "size": content.len(), "path": path})
+    );
+    assert_eq!(fs::read(&target).unwrap(), content.as_bytes());
+    let published = fs::metadata(&target).unwrap();
+
+    let (parts, _) = write_request(Body::empty(), Caller::BreakGlass).into_parts();
+    let routes: &dyn RouteFamily<()> = &checkout.family;
+    let answer = serde_json::to_vec(&answer).unwrap();
+    let check = routes
+        .check_proxied(&parts, body.as_bytes(), status, &answer)
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Verified),
+        "POST {WRITE}: {check:?}"
+    );
+    let observed = fs::metadata(&target).unwrap();
+    assert_eq!(observed.ino(), published.ino());
+    assert_eq!(observed.mode(), published.mode());
+    assert_eq!(fs::read(&target).unwrap(), content.as_bytes());
+
+    let wrong = serde_json::to_vec(
+        &json!({"success": true, "size": content.len(), "path": "different.txt"}),
+    )
+    .unwrap();
+    let check = routes
+        .check_proxied(&parts, body.as_bytes(), status, &wrong)
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "wrong reply path: {check:?}"
+    );
+
+    let different = "wrong bytes!\n";
+    assert_eq!(different.len(), content.len());
+    fs::write(&target, different).unwrap();
+    let check = routes
+        .check_proxied(&parts, body.as_bytes(), status, &answer)
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Mismatch(_)),
+        "different stored bytes: {check:?}"
+    );
+    let check = routes
+        .check_proxied(
+            &parts,
+            body.as_bytes(),
+            StatusCode::FORBIDDEN,
+            br#"{"detail":"Cannot write to .git directory"}"#,
+        )
+        .await;
+    assert!(
+        matches!(check, ProxiedCheck::Skipped),
+        "refused write: {check:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), different);
+    assert_eq!(fs::metadata(&target).unwrap().ino(), published.ino());
 }
 
 #[tokio::test]

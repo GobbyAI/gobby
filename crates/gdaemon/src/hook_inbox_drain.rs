@@ -1,0 +1,703 @@
+//! The hub's startup inbox drain: one pass over its own local hook inbox
+//! (Python `src/gobby/hooks/inbox.py:496-730`), returned to the recovery barrier as
+//! [`DrainFields`].
+//!
+//! Dormant: nothing registers it for `RecoverySlot::HookInboxDrain` until the flip.
+//! The machine is the hub's own, given at construction and never read from an envelope.
+//! Hook envelopes run through an injected [`ReplayDispatch`] and delivery receipts through
+//! the injected [`ReceiptAck`]; this module makes no HTTP call.
+
+use crate::{
+    hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
+    hook_spool::{self, DrainClaim, SpoolIdentity, hook_paths, prepare_drain, read_bytes},
+};
+use anyhow::{Context, Result};
+use gobby_core::{
+    durable_file::FileLock,
+    family::{FamilyContext, lifecycle::HookError},
+    hook_ledger::{Ledger, envelope_timestamp_ms_from_inbox_path},
+    postgres_pool::{Pool, TransactionError},
+    recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
+    route_family::BoxFut,
+};
+use gobby_ingress::replay_decision::{ReplayRequest, decide_replay};
+use gobby_sessions::{
+    hook_rows::{HookMutationScope, HookRows},
+    mutate::StatusSink,
+};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+const SESSION_HEADER: &str = "X-Gobby-Session-Id";
+/// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
+const PROVIDER_SESSION_KEYS: [&str; 4] = [
+    "session_id",
+    "sessionId",
+    "conversationId",
+    "conversation_id",
+];
+/// The session type the replay fence's provider-id lookup reads.
+const TERMINAL_SESSION_TYPE: &str = "terminal";
+/// Python's receipt claim suffix: `<ack>.json.<owner>.claimed.tmp`.
+const PYTHON_CLAIM_SUFFIX: &str = ".claimed.tmp";
+
+/// The answer of one admitted hook dispatch, in the terms of Python's replay statuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchOutcome {
+    /// 2xx: the hook ran.
+    Settled,
+    /// 409: another owner holds the envelope's processing claim.
+    Duplicate,
+    /// 401.
+    AuthRejected,
+    /// 403 `hook_machine_mismatch`.
+    MachineMismatch,
+    /// The session's admission timed out; its later envelopes wait for the next pass.
+    AdapterTimeout,
+    /// Any other failure. The envelope stays.
+    Failed,
+    /// The dispatcher's mutation fence found the session outside its [`ReplayBinding`]
+    /// before any effect. The envelope stays, unmarked.
+    BindingChanged,
+}
+
+/// The session ownership the drain checked on the hub just before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayBinding {
+    pub hub_machine: Uuid,
+    /// The envelope's session as its row stood at the check; `None` when no row named it.
+    pub session: Option<CheckedSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedSession {
+    pub id: Uuid,
+    pub project_id: Uuid,
+}
+
+impl ReplayBinding {
+    /// The checked session and the scope every hook mutation for it must still match.
+    pub fn mutation_scope(&self) -> Option<(Uuid, HookMutationScope)> {
+        self.session.map(|session| {
+            (
+                session.id,
+                HookMutationScope {
+                    machine_id: self.hub_machine,
+                    project_id: session.project_id,
+                },
+            )
+        })
+    }
+}
+
+/// Runs one admitted hook envelope. The flip binds the admitted dispatcher.
+///
+/// Contract: the dispatcher holds every effect for a bound session to
+/// [`ReplayBinding::mutation_scope`] through the hook mutation fence, which locks the session
+/// row and compares its machine and project. A row that no longer matches answers
+/// [`DispatchOutcome::BindingChanged`] before any effect.
+pub trait ReplayDispatch: Send + Sync {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome>;
+}
+
+/// The native step for `RecoverySlot::HookInboxDrain`.
+pub struct HubInboxDrain {
+    pool: Arc<Pool>,
+    hub_machine: Uuid,
+    inbox: PathBuf,
+    ledger: Ledger,
+    dispatch: Arc<dyn ReplayDispatch>,
+    receipts: Arc<dyn ReceiptAck>,
+    /// One pass at a time per drain; a second waits, as Python's pass lock does.
+    pass: tokio::sync::Mutex<()>,
+}
+
+/// What a supported envelope is, as Python's `load_envelope` validates it.
+enum Shape<'a> {
+    Receipt {
+        receipt_id: &'a str,
+        generation: i64,
+    },
+    Hook,
+}
+
+impl HubInboxDrain {
+    pub fn new(
+        pool: Arc<Pool>,
+        hub_machine: Uuid,
+        inbox: PathBuf,
+        dispatch: Arc<dyn ReplayDispatch>,
+        receipts: Arc<dyn ReceiptAck>,
+    ) -> Self {
+        Self {
+            pool,
+            hub_machine,
+            ledger: Ledger::new(inbox.clone()),
+            inbox,
+            dispatch,
+            receipts,
+            pass: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// One pass. Envelopes whose filename timestamp is at or after `restart_horizon_ms`
+    /// are live and left to the periodic drain. While another owner holds the inbox's
+    /// drain lock the pass changes nothing and only reports what remains.
+    pub async fn drain_once(&self, restart_horizon_ms: i64) -> Result<DrainFields, HookError> {
+        let _pass = self.pass.lock().await;
+        let inbox = self.inbox.clone();
+        let lock = tokio::task::spawn_blocking(move || {
+            let lock = prepare_drain(&inbox)?;
+            if lock.is_some() {
+                restore_python_claims(&inbox)?;
+            }
+            Ok::<_, io::Error>(lock)
+        })
+        .await
+        .map_err(ordinary)?
+        .map_err(ordinary)?;
+        let mut replayed = 0;
+        if let Some(lock) = lock {
+            let lock = Arc::new(lock);
+            let mut timed_out = HashSet::new();
+            for path in self.listing().await? {
+                match self
+                    .drain_file(&path, restart_horizon_ms, &lock, &mut timed_out)
+                    .await
+                {
+                    Ok(settled) => replayed += settled,
+                    Err(error) => tracing::warn!(
+                        target: "gobby.hooks",
+                        "hub hook drain retaining {}: {error:#}",
+                        path.display()
+                    ),
+                }
+            }
+        }
+        self.classify(replayed, restart_horizon_ms).await
+    }
+
+    async fn listing(&self) -> Result<Vec<PathBuf>, HookError> {
+        let inbox = self.inbox.clone();
+        tokio::task::spawn_blocking(move || hook_paths(&inbox))
+            .await
+            .map_err(ordinary)?
+            .map_err(ordinary)
+    }
+
+    /// Python `_classify_inbox_files`, read-only: what remains after the pass.
+    async fn classify(&self, replayed: u64, horizon_ms: i64) -> Result<DrainFields, HookError> {
+        let paths = self.listing().await?;
+        let (residue, live, receipts) = tokio::task::spawn_blocking(move || {
+            let (mut residue, mut live, mut receipts) = (0, 0, 0);
+            for path in paths {
+                let envelope = read_bytes(&path)
+                    .ok()
+                    .and_then(|(bytes, _, _)| serde_json::from_slice::<Value>(&bytes).ok());
+                if envelope
+                    .as_ref()
+                    .is_some_and(|envelope| matches!(shape(envelope), Some(Shape::Receipt { .. })))
+                {
+                    receipts += 1;
+                } else if is_live(&path, horizon_ms) {
+                    live += 1;
+                } else {
+                    residue += 1;
+                }
+            }
+            (residue, live, receipts)
+        })
+        .await
+        .map_err(ordinary)?;
+        Ok(DrainFields {
+            replayed,
+            timed_out: false,
+            unresolved_run_ids: Vec::new(),
+            unresolved_session_ids: Vec::new(),
+            residue_hook_count: residue,
+            live_hook_count: live,
+            receipt_count: receipts,
+        })
+    }
+
+    /// One file; answers how many hooks it settled or refused for good. Any error retains
+    /// the file for the next pass.
+    async fn drain_file(
+        &self,
+        path: &Path,
+        horizon_ms: i64,
+        lock: &Arc<FileLock>,
+        timed_out: &mut HashSet<String>,
+    ) -> Result<u64> {
+        let owned = path.to_owned();
+        let (bytes, age, mut identity) =
+            tokio::task::spawn_blocking(move || read_bytes(&owned)).await??;
+        identity._drain_lock = Some(lock.clone());
+        let Ok(envelope) = serde_json::from_slice::<Value>(&bytes) else {
+            quarantine(path, "invalid_json", &identity).await?;
+            return Ok(0);
+        };
+        let Some(shape) = shape(&envelope) else {
+            quarantine(path, "invalid_envelope", &identity).await?;
+            return Ok(0);
+        };
+        let id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("invalid envelope filename")?;
+        if let Shape::Receipt {
+            receipt_id,
+            generation,
+        } = shape
+        {
+            self.settle_receipt(path, id, receipt_id, generation, &identity)
+                .await?;
+            return Ok(0);
+        }
+        if is_live(path, horizon_ms) {
+            return Ok(0);
+        }
+        let map = envelope.as_object().context("envelope is an object")?;
+        let session = session_key(map);
+        if session.is_some_and(|session| timed_out.contains(session)) {
+            return Ok(0);
+        }
+        let live = self.ledger.is_active(id, None).await?;
+        let processed = self.ledger.is_processed(id).await?;
+        let disposition = self.decide(id, map, age, processed, live).await;
+        if disposition != "execute" {
+            return self.apply(id, path, disposition, &identity).await;
+        }
+        if text(
+            map.get("input_data")
+                .and_then(|data| data.get("machine_id")),
+        ) != Some(self.hub_machine.to_string().as_str())
+        {
+            quarantine(path, "hook_machine_mismatch", &identity).await?;
+            return Ok(1);
+        }
+        let Some(binding) = self.binding_on_hub(map).await else {
+            return Ok(0);
+        };
+        self.ledger.clear_stale(id, None).await?;
+        match self.dispatch.dispatch(id, &envelope, binding).await {
+            DispatchOutcome::Settled => {
+                // The hook ran, so it counts whatever follows; a producer's replacement is
+                // kept by identity. A failed mark or unlink retains the file.
+                let settled = async {
+                    self.ledger
+                        .mark_processed(id, None, text(map.get("hook_type")))
+                        .await?;
+                    let disposition = self.decide(id, map, age, true, false).await;
+                    self.apply(id, path, disposition, &identity).await
+                };
+                if let Err(error) = settled.await {
+                    tracing::warn!(
+                        target: "gobby.hooks",
+                        "hub hook drain retaining settled {}: {error:#}",
+                        path.display()
+                    );
+                }
+                Ok(1)
+            }
+            DispatchOutcome::Duplicate
+            | DispatchOutcome::Failed
+            | DispatchOutcome::BindingChanged => Ok(0),
+            DispatchOutcome::AdapterTimeout => {
+                if let Some(session) = session {
+                    timed_out.insert(session.to_owned());
+                }
+                Ok(0)
+            }
+            DispatchOutcome::AuthRejected => {
+                self.release_claim(id, path, &identity).await?;
+                quarantine(path, "replay_auth_rejected", &identity).await?;
+                Ok(1)
+            }
+            DispatchOutcome::MachineMismatch => {
+                quarantine(path, "hook_machine_mismatch", &identity).await?;
+                Ok(1)
+            }
+        }
+    }
+
+    async fn decide(
+        &self,
+        id: &str,
+        envelope: &Map<String, Value>,
+        age_seconds: f64,
+        processed: bool,
+        live: bool,
+    ) -> &'static str {
+        decide_replay(
+            &self.pool,
+            self.hub_machine,
+            self.hub_machine,
+            ReplayRequest {
+                envelope_id: id,
+                envelope,
+                age_seconds,
+                processed,
+                live,
+            },
+        )
+        .await
+        .disposition
+    }
+
+    /// Applies a non-execute decision; answers whether it counts as replay progress.
+    async fn apply(
+        &self,
+        id: &str,
+        path: &Path,
+        disposition: &str,
+        identity: &SpoolIdentity,
+    ) -> Result<u64> {
+        match disposition {
+            "unlink" => {
+                unlink(path, identity).await?;
+                Ok(0)
+            }
+            "requeued" => {
+                let expected = self.ledger.marker(id).await?;
+                if unlink(path, identity).await? {
+                    let path = path.to_owned();
+                    self.ledger
+                        .remove_spool_marker(
+                            id,
+                            expected,
+                            false,
+                            move || match fs::symlink_metadata(&path) {
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                                Ok(_) => Ok(false),
+                                Err(error) => Err(error),
+                            },
+                        )
+                        .await?;
+                }
+                Ok(0)
+            }
+            "archived" => {
+                quarantine(path, "superseded_hook", identity).await?;
+                Ok(1)
+            }
+            "below_floor" => {
+                self.release_claim(id, path, identity).await?;
+                quarantine(path, "below_floor_response_capability", identity).await?;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    async fn release_claim(&self, id: &str, path: &Path, identity: &SpoolIdentity) -> Result<()> {
+        let expected = self.ledger.marker(id).await?;
+        let (path, identity) = (path.to_owned(), identity.clone());
+        self.ledger
+            .remove_spool_marker(id, expected, true, move || identity.matches(&path))
+            .await?;
+        Ok(())
+    }
+
+    /// The replay fence admits a session it finds on another machine, and one that leaves
+    /// the hub after its match. This recheck reads the fence's session by id alone under a
+    /// row lock and compares its machine here, so a session that moved is retained. The
+    /// lock ends with the read; the dispatcher's mutation fence holds every effect to the
+    /// binding answered here. `None` retains, a failed read included.
+    async fn binding_on_hub(&self, envelope: &Map<String, Value>) -> Option<ReplayBinding> {
+        let checked = async {
+            if let Some(session) =
+                named_session(envelope).and_then(|named| Uuid::try_parse(named).ok())
+                && let Some(owner) = self.owner_of(session).await?
+            {
+                return Ok::<_, anyhow::Error>(self.bind(session, owner));
+            }
+            let unbound = ReplayBinding {
+                hub_machine: self.hub_machine,
+                session: None,
+            };
+            let (Some(external_id), Some(source)) = (
+                provider_session_id(envelope.get("input_data")),
+                text(envelope.get("source")),
+            ) else {
+                return Ok(Some(unbound));
+            };
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&self.pool, &status, None, self.hub_machine);
+            let Some(session) = rows
+                .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
+                .await?
+            else {
+                return Ok(Some(unbound));
+            };
+            Ok(match self.owner_of(session.id).await? {
+                Some(owner) => self.bind(session.id, owner),
+                None => Some(unbound),
+            })
+        };
+        checked.await.unwrap_or_else(|error| {
+            tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+            None
+        })
+    }
+
+    /// A binding for a session row on the hub; another machine's row has none.
+    fn bind(&self, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
+        (machine == self.hub_machine).then_some(ReplayBinding {
+            hub_machine: self.hub_machine,
+            session: Some(CheckedSession { id, project_id }),
+        })
+    }
+
+    /// The session row's machine and project, read under a row lock.
+    async fn owner_of(&self, session: Uuid) -> Result<Option<(Uuid, Uuid)>> {
+        Ok(self
+            .pool
+            .transaction::<_, TransactionError, _>(None, async |tx| {
+                match tx
+                    .query_opt(
+                        "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
+                        &[&session],
+                    )
+                    .await?
+                {
+                    Some(row) => Ok(Some((row.try_get(0)?, row.try_get(1)?))),
+                    None => Ok(None),
+                }
+            })
+            .await?)
+    }
+
+    /// Ruling 682211bb. A receipt id that is not a UUID, or a generation past `i32`, is
+    /// not definitively settled: the file stays, with no acknowledgment.
+    async fn settle_receipt(
+        &self,
+        path: &Path,
+        id: &str,
+        receipt_id: &str,
+        generation: i64,
+        identity: &SpoolIdentity,
+    ) -> Result<()> {
+        let (Ok(receipt_id), Ok(generation)) =
+            (Uuid::try_parse(receipt_id), i32::try_from(generation))
+        else {
+            return Ok(());
+        };
+        let (owned, claimed) = (path.to_owned(), identity.clone());
+        let Some(claim) =
+            tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed)).await??
+        else {
+            return Ok(());
+        };
+        let carriers = match self
+            .receipts
+            .acknowledge(self.hub_machine, receipt_id, generation, id)
+            .await
+        {
+            ReceiptAckOutcome::Committed {
+                carrying_envelope_ids,
+            } => Some(carrying_envelope_ids),
+            ReceiptAckOutcome::Stale | ReceiptAckOutcome::Absent => {
+                tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
+                Some(Vec::new())
+            }
+            ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Refused | ReceiptAckOutcome::Failed => {
+                None
+            }
+        };
+        let marked = match carriers {
+            Some(carriers) => self.mark_acknowledged(&carriers, id).await.map(|()| true),
+            None => Ok(false),
+        };
+        let consume = matches!(marked, Ok(true));
+        // The claim's file work stays off the async threads. Dropping it restores the
+        // receipt in place.
+        tokio::task::spawn_blocking(move || {
+            if consume {
+                hook_spool::remove_if_present(&claim.path)?;
+                File::open(claim.path.parent().context("claim has no parent")?)?.sync_all()?;
+            }
+            drop(claim);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        marked.map(|_| ())
+    }
+
+    async fn mark_acknowledged(&self, carriers: &[String], id: &str) -> Result<()> {
+        for carrier in carriers {
+            self.ledger.mark_acknowledged(carrier).await?;
+        }
+        self.ledger.mark_acknowledged(id).await?;
+        Ok(())
+    }
+}
+
+impl NativeRecoveryStep for HubInboxDrain {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            self.drain_once(input.restart_horizon_ms)
+                .await
+                .map(StepOutput::Drain)
+        })
+    }
+}
+
+fn ordinary(error: impl std::fmt::Display) -> HookError {
+    HookError::Ordinary {
+        message: format!("hub hook drain: {error}"),
+    }
+}
+
+/// A filename timestamp at or after the horizon; a name without one is residue.
+fn is_live(path: &Path, horizon_ms: i64) -> bool {
+    envelope_timestamp_ms_from_inbox_path(path).is_some_and(|ms| ms >= i128::from(horizon_ms))
+}
+
+/// Python `load_envelope`'s checks after the parse.
+fn shape(envelope: &Value) -> Option<Shape<'_>> {
+    let map = envelope.as_object()?;
+    if map.get("schema_version").and_then(Value::as_f64) != Some(1.0) {
+        return None;
+    }
+    if map.get("kind").and_then(Value::as_str) == Some("delivery-receipt") {
+        let receipt_id = text(map.get("receipt_id")).filter(|id| !id.is_empty())?;
+        let generation = map
+            .get("delivery_generation")
+            .and_then(Value::as_i64)
+            .filter(|generation| *generation >= 1)?;
+        return Some(Shape::Receipt {
+            receipt_id,
+            generation,
+        });
+    }
+    (truthy(map.get("hook_type")) && truthy(map.get("source"))).then_some(Shape::Hook)
+}
+
+/// Python truthiness of a JSON value.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+    }
+}
+
+/// The replay fence's named session: the any-case session header, then the terminal context.
+fn named_session(envelope: &Map<String, Value>) -> Option<&str> {
+    envelope
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers.iter().find_map(|(key, value)| {
+                key.eq_ignore_ascii_case(SESSION_HEADER)
+                    .then(|| nonempty(Some(value)))
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            nonempty(
+                envelope
+                    .get("input_data")
+                    .and_then(|data| data.get("terminal_context"))
+                    .and_then(|context| context.get("gobby_session_id")),
+            )
+        })
+}
+
+/// What an adapter timeout holds for the rest of the pass.
+fn session_key(envelope: &Map<String, Value>) -> Option<&str> {
+    named_session(envelope).or_else(|| provider_session_id(envelope.get("input_data")))
+}
+
+fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
+    let data = input_data?.as_object()?;
+    PROVIDER_SESSION_KEYS
+        .iter()
+        .find_map(|key| nonempty(data.get(*key)))
+}
+
+fn text(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str)
+}
+
+fn nonempty(value: Option<&Value>) -> Option<&str> {
+    text(value).filter(|text| !text.is_empty())
+}
+
+/// Returns Python's stranded receipt claims (`<ack>.json.<owner>.claimed.tmp`) to their
+/// public names. A newer file already at the name wins and the claim is dropped. This
+/// assumes no live Python process sweeps this inbox; the caller holds the drain lock. A claim
+/// that cannot be restored stays where it is, and the pass goes on.
+fn restore_python_claims(inbox: &Path) -> io::Result<()> {
+    let mut changed = false;
+    for entry in hook_spool::directory(inbox)? {
+        match entry.and_then(|entry| restore_python_claim(inbox, &entry.path())) {
+            Ok(restored) => changed |= restored,
+            Err(error) => tracing::warn!(
+                target: "gobby.hooks",
+                "hub hook drain leaving a stranded receipt claim: {error}"
+            ),
+        }
+    }
+    if changed {
+        File::open(inbox)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Answers whether `path` was a Python receipt claim, now restored or dropped.
+fn restore_python_claim(inbox: &Path, path: &Path) -> io::Result<bool> {
+    let Some((original, owner)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(PYTHON_CLAIM_SUFFIX))
+        .and_then(|stem| stem.rsplit_once('.'))
+    else {
+        return Ok(false);
+    };
+    if !original.ends_with(".json")
+        || owner.is_empty()
+        || !owner.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !fs::symlink_metadata(path)?.is_file()
+    {
+        return Ok(false);
+    }
+    match fs::hard_link(path, inbox.join(original)) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    hook_spool::remove_if_present(path)?;
+    Ok(true)
+}
+
+/// No test races the hub drain's spool boundaries.
+fn boundary(_path: &Path, _boundary: &'static str) {}
+
+async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
+    hook_spool::unlink(path, identity, boundary).await
+}
+
+async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
+    hook_spool::quarantine(path, reason, identity, boundary).await
+}

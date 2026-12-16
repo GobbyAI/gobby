@@ -739,10 +739,8 @@ async fn workspace_mcp_and_ws_share_one_bag_service() {
     extensions.insert(WorkspaceOps::new(service.clone()));
     let context =
         Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions));
-    let ops = context
-        .extension::<WorkspaceOps>()
-        .expect("composed WorkspaceOps");
-    let registry = mcp_registry(Some(ops));
+    let registry = ToolRegistry::new(vec![Box::new(WorkspaceMcp::from_context(&context))])
+        .expect("compose MCP workspace tools from the WebSocket context");
     let operator = mcp_context(
         Some(ToolCaller::ApiKey {
             user_id: USER.into(),

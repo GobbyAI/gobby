@@ -398,6 +398,13 @@ pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, Gra
 pub struct GraphQueue(Arc<Maintenance>);
 
 impl GraphQueue {
+    pub(crate) async fn reconcile_applied(context: &FamilyContext) -> Result<Value> {
+        match Maintenance::new(context) {
+            Some(maintenance) => maintenance.reconcile(false).await,
+            None => Ok(json!({})),
+        }
+    }
+
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
         self.0.run_queue().await.map_err(|error| {

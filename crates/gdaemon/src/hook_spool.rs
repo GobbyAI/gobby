@@ -69,6 +69,13 @@ impl SpoolIdentity {
 }
 
 pub(crate) fn read_envelope(path: &Path) -> Result<(Value, f64, SpoolIdentity)> {
+    let (bytes, age, identity) = read_bytes(path)?;
+    Ok((serde_json::from_slice(&bytes)?, age, identity))
+}
+
+/// The file's bytes, age and identity, before any parse, so a caller can quarantine
+/// exactly the file it could not parse.
+pub(crate) fn read_bytes(path: &Path) -> Result<(Vec<u8>, f64, SpoolIdentity)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -84,13 +91,12 @@ pub(crate) fn read_envelope(path: &Path) -> Result<(Value, f64, SpoolIdentity)> 
     if bytes.len() as u64 > MAX_ENVELOPE_BYTES {
         bail!("spool envelope exceeds size limit");
     }
-    let envelope = serde_json::from_slice(&bytes)?;
     let age = SystemTime::now()
         .duration_since(metadata.modified()?)
         .unwrap_or_default()
         .as_secs_f64();
     Ok((
-        envelope,
+        bytes,
         age,
         SpoolIdentity {
             file: Arc::new(file),
