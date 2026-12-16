@@ -11,6 +11,9 @@
 
 mod support;
 
+#[path = "close_decision/await_window.rs"]
+mod await_window;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
