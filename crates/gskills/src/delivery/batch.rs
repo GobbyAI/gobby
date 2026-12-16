@@ -14,7 +14,7 @@ use super::{
 use crate::scanner::Scanner;
 
 /// Python `MAX_BATCH_NAMES`.
-const MAX_BATCH_NAMES: usize = 24;
+pub(super) const MAX_BATCH_NAMES: usize = 24;
 const RESTART: &str = "Call get_skill again with names and without cursor to restart.";
 
 /// One exact instruction identity: a skill, or one of its reference files.

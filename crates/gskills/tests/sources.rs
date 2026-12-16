@@ -1,7 +1,175 @@
-use std::io::Cursor;
+use std::cell::Cell;
+use std::fs;
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_skills::archive::read_zip;
+use gobby_skills::sources::{GitHubSource, SkillSource, acquire_github_snapshot, classify_source};
+use uuid::Uuid;
+
+struct GitHubFixture(PathBuf);
+
+impl GitHubFixture {
+    fn new() -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("gobby-skills-sources-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        Ok(Self(root))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for GitHubFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_error(error: io::Error) -> DomainError {
+    DomainError::internal(error)
+}
+
+fn write_skill(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    fs::write(
+        directory.join("SKILL.md"),
+        "---\nname: fixture\ndescription: Source fixture\n---\nSelected content\n",
+    )
+}
+
+#[test]
+fn github_source_explicit_reference_overrides_local_and_bare_prefers_local() -> anyhow::Result<()> {
+    let fixture = GitHubFixture::new()?;
+    let local = fixture.path().join("example/skills");
+    fs::create_dir_all(&local)?;
+    assert_eq!(
+        classify_source(fixture.path(), "example/skills")?,
+        SkillSource::Local(local)
+    );
+    assert!(matches!(
+        classify_source(fixture.path(), "github:example/skills")?,
+        SkillSource::GitHub(_)
+    ));
+    assert!(matches!(
+        classify_source(fixture.path(), "example/other")?,
+        SkillSource::GitHub(_)
+    ));
+    assert_eq!(
+        classify_source(fixture.path(), "./skills.zip")?,
+        SkillSource::Zip(fixture.path().join("skills.zip"))
+    );
+    Ok(())
+}
+
+#[test]
+fn github_source_retains_repository_ref_and_checkout_relative_path() -> anyhow::Result<()> {
+    let source =
+        GitHubSource::parse(" https://github.com/example/skills/tree/stable/docs/fixture ")?;
+    assert_eq!(source.owner(), "example");
+    assert_eq!(source.repository(), "skills");
+    assert_eq!(source.reference(), Some("stable"));
+    assert_eq!(source.path(), Some(Path::new("docs/fixture")));
+
+    let source = GitHubSource::parse("github:example/skills.git#release/stable")?;
+    assert_eq!(source.repository(), "skills");
+    assert_eq!(source.reference(), Some("release/stable"));
+    assert_eq!(source.path(), None);
+    Ok(())
+}
+
+#[test]
+fn github_source_provenance_and_timeout_match() -> anyhow::Result<()> {
+    let fixture = GitHubFixture::new()?;
+    let source = GitHubSource::parse("https://github.com/example/skills/tree/stable/docs/fixture")?;
+    let snapshot = acquire_github_snapshot(
+        fixture.path(),
+        source,
+        || false,
+        |checkout, source, deadline| {
+            assert!(checkout.starts_with(fixture.path()));
+            assert_ne!(checkout.parent(), Some(fixture.path()));
+            assert_eq!(source.reference(), Some("stable"));
+            assert_eq!(deadline, Duration::from_secs(120));
+            write_skill(&checkout.join("docs/fixture")).map_err(fixture_error)
+        },
+    )?;
+    assert_eq!(snapshot.skill.name, "fixture");
+    assert_eq!(snapshot.source.owner(), "example");
+    assert_eq!(snapshot.source.repository(), "skills");
+    assert_eq!(snapshot.source.reference(), Some("stable"));
+    assert_eq!(snapshot.source.path(), Some(Path::new("docs/fixture")));
+    assert_eq!(fs::read_dir(fixture.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn github_source_failed_checkout_discards_partial_stage() -> anyhow::Result<()> {
+    let fixture = GitHubFixture::new()?;
+    let reached = Cell::new(false);
+    let result = acquire_github_snapshot(
+        fixture.path(),
+        GitHubSource::parse("github:example/skills")?,
+        || false,
+        |checkout, _, _| {
+            write_skill(checkout).map_err(fixture_error)?;
+            reached.set(true);
+            Err(fixture_error(io::Error::other("fixture checkout failed")))
+        },
+    );
+    assert!(reached.get());
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(fixture.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn github_source_cancelled_checkout_discards_completed_stage() -> anyhow::Result<()> {
+    let fixture = GitHubFixture::new()?;
+    let cancelled = Cell::new(false);
+    let result = acquire_github_snapshot(
+        fixture.path(),
+        GitHubSource::parse("github:example/skills")?,
+        || cancelled.get(),
+        |checkout, _, _| {
+            write_skill(checkout).map_err(fixture_error)?;
+            cancelled.set(true);
+            Ok(())
+        },
+    );
+    assert!(cancelled.get());
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(fixture.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn github_source_selection_refuses_link_to_sibling_directory() -> anyhow::Result<()> {
+    let fixture = GitHubFixture::new()?;
+    let outside = fixture.path().join("unselected");
+    write_skill(&outside)?;
+    let entered = Cell::new(false);
+    let result = acquire_github_snapshot(
+        fixture.path(),
+        GitHubSource::parse("https://github.com/example/skills/tree/stable/docs")?,
+        || false,
+        |checkout, _, _| {
+            fs::create_dir_all(checkout).map_err(fixture_error)?;
+            std::os::unix::fs::symlink(&outside, checkout.join("docs")).map_err(fixture_error)?;
+            entered.set(true);
+            Ok(())
+        },
+    );
+    assert!(entered.get());
+    assert!(result.is_err());
+    assert!(outside.join("SKILL.md").is_file());
+    assert_eq!(fs::read_dir(fixture.path())?.count(), 1);
+    Ok(())
+}
 
 fn selected(bytes: &[u8]) -> anyhow::Result<String> {
     let snapshots = read_zip(Cursor::new(bytes), None, false)?;

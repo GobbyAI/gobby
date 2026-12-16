@@ -356,7 +356,7 @@ impl ChatRuntime {
             .ok_or_else(|| ConfigError::invalid("Session manager not available"))
     }
 
-    fn configuration_lock(&self, target: &ConfigTarget) -> Arc<Mutex<()>> {
+    pub(crate) fn configuration_lock(&self, target: &ConfigTarget) -> Arc<Mutex<()>> {
         let mut state = self.state();
         let locks = &mut state.configuration_locks;
         if let Some(lock) = locks.get(target).and_then(Weak::upgrade) {

@@ -11,6 +11,7 @@ pub mod store;
 pub mod sweep;
 pub mod wire;
 pub mod ws_config;
+pub mod ws_decisions;
 pub mod ws_heartbeat;
 pub mod ws_observe;
 
