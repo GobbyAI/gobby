@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{io::Write, sync::atomic::AtomicUsize};
 
 use gobby_ingress::pipeline::compaction::SessionTranscriptReader;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
@@ -8,7 +8,7 @@ use super::*;
 
 struct PostCompactHandlers<'a> {
     fixture: &'a Fixture,
-    replayed: AtomicBool,
+    calls: AtomicUsize,
 }
 
 impl HookHandlers for PostCompactHandlers<'_> {
@@ -39,7 +39,7 @@ impl HookHandlers for PostCompactHandlers<'_> {
                 event.metadata.get("_compaction_settled"),
                 Some(&json!(true))
             );
-            assert!(!self.replayed.swap(true, Ordering::Relaxed));
+            self.calls.fetch_add(1, Ordering::Relaxed);
         }
         self.fixture.handle_event(event)
     }
@@ -68,6 +68,23 @@ async fn deliver_at(
             },
         )
         .await
+}
+
+async fn marker_time(pool: &Pool) -> anyhow::Result<Option<OffsetDateTime>> {
+    let marker: Option<String> = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT (SELECT variables ->> 'compact_notification_started_at'
+                     FROM session_variables WHERE session_id = $1)",
+            &[&LOCAL_SESSION],
+        )
+        .await?
+        .try_get(0)?;
+    Ok(marker
+        .as_deref()
+        .map(|value| OffsetDateTime::parse(value, &Rfc3339))
+        .transpose()?)
 }
 
 #[test]
@@ -124,7 +141,7 @@ fn held_post_compact_records_the_first_admitted_receipt_time() -> anyhow::Result
             let fixture = Arc::new(Fixture::default());
             let handlers = PostCompactHandlers {
                 fixture: fixture.as_ref(),
-                replayed: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
             };
             let driver = NativeRuleDriver::new(
                 HubRuleSource::new(Arc::clone(&pool)),
@@ -164,7 +181,7 @@ fn held_post_compact_records_the_first_admitted_receipt_time() -> anyhow::Result
                 .insert("transcript_path".into(), json!(transcript_path));
             post_compact.data.insert("trigger".into(), json!("manual"));
             deliver_at(&composition, &mut manager, &mut post_compact, received_at).await?;
-            assert!(!handlers.replayed.load(Ordering::Relaxed));
+            assert_eq!(handlers.calls.load(Ordering::Relaxed), 0);
 
             std::fs::OpenOptions::new()
                 .append(true)
@@ -176,26 +193,24 @@ fn held_post_compact_records_the_first_admitted_receipt_time() -> anyhow::Result
             next.data
                 .insert("transcript_path".into(), json!(transcript_path));
             deliver_at(&composition, &mut manager, &mut next, replay_at).await?;
-            assert!(handlers.replayed.load(Ordering::Relaxed));
-
-            let marker: Option<String> = pool
-                .get()
-                .await?
-                .query_one(
-                    "SELECT (SELECT variables ->> 'compact_notification_started_at'
-                             FROM session_variables WHERE session_id = $1)",
-                    &[&LOCAL_SESSION],
-                )
-                .await?
-                .try_get(0)?;
-            let marker_time = marker
-                .as_deref()
-                .map(|value| OffsetDateTime::parse(value, &Rfc3339))
-                .transpose()?;
+            assert_eq!(handlers.calls.load(Ordering::Relaxed), 1);
             assert_eq!(
-                marker_time,
+                marker_time(&pool).await?,
                 Some(received_at),
                 "held PostCompact should record the original admitted time on its verified parent"
+            );
+
+            let mut forged = event(LOCAL_SESSION);
+            forged.event_type = HookEventType::PostCompact;
+            forged.timestamp = replay_at;
+            forged
+                .metadata
+                .insert("_compaction_settled".into(), json!(true));
+            deliver_at(&composition, &mut manager, &mut forged, replay_at).await?;
+            assert_eq!(
+                marker_time(&pool).await?,
+                Some(received_at),
+                "an event metadata flag cannot replace transcript proof"
             );
             Ok(())
         })
