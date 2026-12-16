@@ -1,13 +1,16 @@
 //! HTTP selection and translation for the dormant Skills family.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http as errors};
 use serde::de::DeserializeOwned;
@@ -26,6 +29,8 @@ const ID: &str = "/api/skills/{skill_id}";
 const TO_PROJECT: &str = "/api/skills/{skill_id}/move-to-project";
 const TO_INSTALLED: &str = "/api/skills/{skill_id}/move-to-installed";
 const RESTORE: &str = "/api/skills/{skill_id}/restore";
+const EXPORT: &str = "/api/skills/{skill_id}/export";
+const FILES: &str = "/api/skills/{skill_id}/files";
 const FILE: &str = "/api/skills/{skill_id}/files/{*file_path}";
 // Covers the scanner's 10 MiB content budget even at six JSON bytes per input byte.
 const MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -46,6 +51,10 @@ enum Route {
     List,
     Search,
     Stats,
+    Get(Uuid),
+    Export(Uuid),
+    ListFiles(Uuid),
+    ReadFile,
     Create,
     Update(Uuid),
     Delete(Uuid),
@@ -73,14 +82,21 @@ impl Route {
         };
         let id = Uuid::parse_str(id).ok()?;
         match (method, tail) {
+            (&Method::GET, None) => Some(Self::Get(id)),
+            (&Method::GET, Some("export")) => Some(Self::Export(id)),
+            (&Method::GET, Some("files")) => Some(Self::ListFiles(id)),
             (&Method::DELETE, None) => Some(Self::Delete(id)),
             (&Method::PUT, None) => Some(Self::Update(id)),
-            (&Method::PUT, Some(tail))
+            (&Method::GET | &Method::PUT, Some(tail))
                 if tail
                     .strip_prefix("files/")
                     .is_some_and(|file| !file.is_empty()) =>
             {
-                Some(Self::WriteFile)
+                Some(if method == Method::GET {
+                    Self::ReadFile
+                } else {
+                    Self::WriteFile
+                })
             }
             (&Method::POST, Some("move-to-project")) => Some(Self::ToProject(id)),
             (&Method::POST, Some("move-to-installed")) => Some(Self::ToInstalled(id)),
@@ -98,11 +114,13 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
         .route(SEARCH, get(serve))
         .route(STATS, get(serve))
         .route(SCAN, post(serve))
-        .route(ID, delete(serve).put(serve))
+        .route(ID, get(serve).delete(serve).put(serve))
         .route(TO_PROJECT, post(serve))
         .route(TO_INSTALLED, post(serve))
         .route(RESTORE, post(serve))
-        .route(FILE, put(serve))
+        .route(EXPORT, get(serve))
+        .route(FILES, get(serve))
+        .route(FILE, get(serve).put(serve))
         .with_state(services)
 }
 
@@ -133,7 +151,7 @@ async fn serve(State(services): State<Option<HttpServices>>, request: Request) -
         let (status, value) = errors::python::hub_unavailable();
         return json_response(status, value);
     };
-    let file = if matches!(route, Route::WriteFile) {
+    let file = if matches!(route, Route::ReadFile | Route::WriteFile) {
         match Path::<(Uuid, String)>::from_request_parts(&mut parts, &()).await {
             Ok(Path(file)) => Some(file),
             Err(_) => return Refusal::not_found().into_response(),
@@ -197,6 +215,39 @@ async fn dispatch(
                 .await
                 .map_err(domain)?;
             Ok(json!({"query": text, "count": results.len(), "results": results}))
+        }
+        Route::Get(id) => registry
+            .http_get(id)
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| skill_missing(id)),
+        Route::Export(id) => {
+            let skill = registry
+                .http_get(id)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| skill_missing(id))?;
+            export_skill(skill).map_err(domain)
+        }
+        Route::ListFiles(id) => registry
+            .http_files(id, query.get("path_prefix").map(String::as_str))
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| skill_missing(id)),
+        Route::ReadFile => {
+            let Some((id, path)) = file else {
+                return Err(detail(StatusCode::NOT_FOUND, "Not Found"));
+            };
+            registry
+                .http_read_file(id, &path)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| {
+                    detail(
+                        StatusCode::NOT_FOUND,
+                        format!("Skill file not found: {path}"),
+                    )
+                })
         }
         Route::Create => {
             let request: CreateSkill = decode(body, &["name", "description", "content"]).await?;
@@ -283,6 +334,42 @@ async fn dispatch(
             serde_json::to_value(&*report).map_err(|err| domain(DomainError::internal(err)))
         }
     }
+}
+
+fn export_skill(mut skill: Value) -> Result<Value, DomainError> {
+    skill["metadata"].sort_all_objects();
+    let name = skill["name"]
+        .as_str()
+        .ok_or_else(|| DomainError::new(DomainErrorClass::Internal, "Stored skill has no name"))?;
+    let content = skill["content"].as_str().ok_or_else(|| {
+        DomainError::new(DomainErrorClass::Internal, "Stored skill has no content")
+    })?;
+    let mut frontmatter = BTreeMap::from([
+        ("name", &skill["name"]),
+        ("description", &skill["description"]),
+    ]);
+    for key in [
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+    ] {
+        let value = &skill[key];
+        if value.as_str().is_some_and(|text| !text.is_empty())
+            || value.as_array().is_some_and(|items| !items.is_empty())
+            || value.as_object().is_some_and(|items| !items.is_empty())
+        {
+            frontmatter.insert(key, value);
+        }
+    }
+    let yaml = crate::parser::export_frontmatter(&frontmatter).map_err(DomainError::internal)?;
+    Ok(json!({
+        "skill_id": skill["id"],
+        "name": name,
+        "filename": format!("{name}/SKILL.md"),
+        "content": format!("---\n{}\n---\n\n{content}", yaml.trim_end()),
+    }))
 }
 
 async fn moved(registry: &Registry, id: Uuid, project: Option<Uuid>) -> Reply<Value> {

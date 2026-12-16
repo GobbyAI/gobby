@@ -13,6 +13,8 @@
 
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/update.rs"]
+mod update;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

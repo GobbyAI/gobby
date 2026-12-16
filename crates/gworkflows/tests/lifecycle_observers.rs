@@ -3603,7 +3603,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
     use driver_cases::{Admission, Probe, input};
     use gobby_core::hook_ledger::EpochScope;
     use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
-    use gobby_workflows::engine::native_driver::BaseMergeBranches;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::SessionSource;
     use gobby_workflows::seams::{
@@ -3620,9 +3619,10 @@ async fn driver_admits_only_the_original_conflicted_write() {
     use uuid::Uuid;
 
     const ROOT: &str = "/synthetic/node/task-checkout";
+    /// The task's main checkout, on `fixture-integration`.
+    const MAIN: &str = "/synthetic/node/main-checkout";
     const METADATA_NAME: &str = "original_tool_name";
     const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const MACHINE: Uuid = Uuid::from_u128(508);
     const SESSION: Uuid = Uuid::from_u128(509);
     const PROJECT: Uuid = Uuid::from_u128(510);
@@ -3682,7 +3682,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
                     stdin,
                     timeout_ms,
                 } => {
-                    assert_eq!(cwd, ROOT);
                     assert!(stdin.is_none());
                     assert!((1..=5_000).contains(&timeout_ms));
                     self.0.fetch_add(1, Ordering::SeqCst);
@@ -3690,23 +3689,26 @@ async fn driver_admits_only_the_original_conflicted_write() {
                         .iter()
                         .map(|arg| arg.to_str().expect("fixture revision"))
                         .collect();
-                    let stdout = match args.as_slice() {
-                        [
-                            "rev-parse",
-                            "--verify",
-                            "-q",
-                            "MERGE_HEAD" | "refs/heads/fixture-integration^{commit}",
-                        ] => format!("{INTEGRATION_TIP}\n").into_bytes(),
-                        [
-                            "rev-parse",
-                            "--verify",
-                            "-q",
-                            "refs/heads/fixture-landing^{commit}",
-                        ] => format!("{LANDING_TIP}\n").into_bytes(),
-                        ["diff", "-z", "--name-only", "--diff-filter=U"] => {
+                    let stdout = match (cwd.as_str(), args.as_slice()) {
+                        (MAIN, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) => {
+                            format!("{MAIN}/.git\n").into_bytes()
+                        }
+                        (MAIN, ["symbolic-ref", "--quiet", "HEAD"]) => {
+                            b"refs/heads/fixture-integration\n".to_vec()
+                        }
+                        (
+                            ROOT,
+                            [
+                                "rev-parse",
+                                "--verify",
+                                "-q",
+                                "MERGE_HEAD" | "refs/heads/fixture-integration^{commit}",
+                            ],
+                        ) => format!("{INTEGRATION_TIP}\n").into_bytes(),
+                        (ROOT, ["diff", "-z", "--name-only", "--diff-filter=U"]) => {
                             b"conflict.txt\0".to_vec()
                         }
-                        _ => panic!("unexpected read-only Git request {args:?}"),
+                        _ => panic!("unexpected read-only Git request in {cwd}: {args:?}"),
                     };
                     Ok(NodeReply::Git(NodeGitResult {
                         exit_code: Some(0),
@@ -3729,16 +3731,10 @@ async fn driver_admits_only_the_original_conflicted_write() {
         let probe = Arc::new(Probe::default());
         if has_authority {
             probe
-                .base_merge_branches
+                .base_merge_checkouts
                 .lock()
                 .expect("fixture merge authority")
-                .insert(
-                    (SESSION, PROJECT, PathBuf::from(ROOT)),
-                    BaseMergeBranches {
-                        integration: "fixture-integration".into(),
-                        landing: "fixture-landing".into(),
-                    },
-                );
+                .insert((SESSION, PROJECT, PathBuf::from(ROOT)), PathBuf::from(MAIN));
         }
         let original = json!({"file_path": format!("{ROOT}/{path}"), "old_string": "old", "new_string": "new"});
         let rewritten = json!({"file_path": format!("{ROOT}/rewritten.txt"), "old_string": "old", "new_string": "new"});
@@ -3802,7 +3798,7 @@ async fn driver_admits_only_the_original_conflicted_write() {
         assert_eq!(proxy.calls().len(), usize::from(admitted));
         assert_eq!(
             git_reads.load(Ordering::SeqCst),
-            if has_authority { 4 } else { 0 }
+            if has_authority { 5 } else { 0 }
         );
         assert_eq!(outcome.response.decision, HookDecision::Block);
         assert_eq!(admission.0, 1);
@@ -4048,16 +4044,10 @@ async fn driver_admits_only_the_original_conflicted_write() {
     for (name, data, _) in &rows {
         let probe = Arc::new(Probe::default());
         probe
-            .base_merge_branches
+            .base_merge_checkouts
             .lock()
             .expect("fixture merge authority")
-            .insert(
-                (SESSION, PROJECT, PathBuf::from(ROOT)),
-                BaseMergeBranches {
-                    integration: "fixture-integration".into(),
-                    landing: "fixture-landing".into(),
-                },
-            );
+            .insert((SESSION, PROJECT, PathBuf::from(ROOT)), PathBuf::from(MAIN));
         let enforcement = Arc::new(RecordingEnforcement::default());
         let lifecycle = lifecycle_rewrite::subject(Seams {
             enforcement: enforcement.clone(),
@@ -9620,7 +9610,6 @@ mod base_merge_git_step {
 
     use gobby_core::hook_ledger::EpochScope;
     use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
-    use gobby_workflows::engine::native_driver::BaseMergeBranches;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::SessionSource;
     use gobby_workflows::seams::{
@@ -9639,6 +9628,8 @@ mod base_merge_git_step {
     const HOME: &str = "/synthetic/node";
     const ROOT: &str = "/synthetic/node/task-checkout";
     const OTHER: &str = "/synthetic/node/other-checkout";
+    /// The task's main checkout, on `fixture-integration`.
+    const MAIN: &str = "/synthetic/node/main-checkout";
     const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const UNRELATED_TIP: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -9742,7 +9733,6 @@ mod base_merge_git_step {
                 }
                 NodeRequest::Git { cwd, args, .. } => (cwd, args),
             };
-            assert_eq!(cwd, ROOT);
             let args: Vec<_> = args
                 .iter()
                 .map(|arg| arg.to_str().expect("fixture argument"))
@@ -9752,13 +9742,20 @@ mod base_merge_git_step {
                 .expect("fixture reads")
                 .push(args.join(" "));
             let answer = match args.as_slice() {
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"] if cwd == MAIN => {
+                    Some("/synthetic/node/main-checkout/.git\n")
+                }
+                ["symbolic-ref", "--quiet", "HEAD"] if cwd == MAIN => {
+                    Some("refs/heads/fixture-integration\n")
+                }
+                _ if cwd != ROOT => panic!("unexpected Git request in {cwd}: {args:?}"),
                 [verb, ..] if self.failing == Some(*verb) => None,
                 ["rev-parse", "--verify", "-q", revision] => match *revision {
                     "MERGE_HEAD" => self.merge_head,
                     "refs/heads/fixture-integration^{commit}"
                     | "integration^{commit}"
                     | "FETCH_HEAD^{commit}" => Some(INTEGRATION_TIP),
-                    "refs/heads/fixture-landing^{commit}" | "landing^{commit}" => Some(LANDING_TIP),
+                    "landing^{commit}" => Some(LANDING_TIP),
                     "feature^{commit}" => Some(UNRELATED_TIP),
                     _ => None,
                 },
@@ -9819,16 +9816,10 @@ mod base_merge_git_step {
         let probe = Arc::new(Probe::default());
         if granted {
             probe
-                .base_merge_branches
+                .base_merge_checkouts
                 .lock()
                 .expect("fixture merge authority")
-                .insert(
-                    (SESSION, PROJECT, PathBuf::from(ROOT)),
-                    BaseMergeBranches {
-                        integration: "fixture-integration".into(),
-                        landing: "fixture-landing".into(),
-                    },
-                );
+                .insert((SESSION, PROJECT, PathBuf::from(ROOT)), PathBuf::from(MAIN));
         }
         let backend = checkout.clone();
         let driver = driver_cases::subject(rules, probe, lifecycle)
@@ -9870,7 +9861,7 @@ mod base_merge_git_step {
         let mut answers = Vec::new();
         for (checkout, cwd, command) in [
             (&clean, ROOT, "git merge integration"),
-            (&clean, ROOT, "git merge --no-ff --no-edit landing"),
+            (&clean, ROOT, "git merge --no-ff --no-edit integration"),
             (&merging, ROOT, "git commit --no-edit"),
             (
                 &merging,
@@ -9937,6 +9928,12 @@ mod base_merge_git_step {
         let other = format!("git -C {OTHER} merge --abort");
         for (name, checkout, command) in [
             ("ref off the tips", &clean, "git merge feature"),
+            // base_merge_commits.py:131-140: the main checkout's branch is the only tip.
+            (
+                "branch other than the main checkout's",
+                &clean,
+                "git merge landing",
+            ),
             ("unknown ref", &clean, "git merge fixture-unknown"),
             ("fetched heads", &clean, "git merge FETCH_HEAD"),
             ("tracked changes", &unclean, "git merge integration"),

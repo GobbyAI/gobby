@@ -23,7 +23,7 @@ static FLOAT: LazyLock<Result<Regex, fancy_regex::Error>> = LazyLock::new(|| {
     )
 });
 
-pub(super) fn load(input: &str) -> Result<Value, ParseError> {
+fn syntax_tree(input: &str) -> Result<tree_sitter::Tree, ParseError> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_yaml::LANGUAGE.into())
@@ -41,6 +41,68 @@ pub(super) fn load(input: &str) -> Result<Value, ParseError> {
         return Err(invalid(error));
     }
 
+    Ok(tree)
+}
+
+pub(crate) fn export_frontmatter(value: &impl serde::Serialize) -> Result<String, ParseError> {
+    let yaml = serde_yaml::to_string(value).map_err(invalid)?;
+    let tree = syntax_tree(&yaml)?;
+    let mut cursor = tree.walk();
+    let mut output = String::with_capacity(yaml.len());
+    let mut offset = 0;
+    loop {
+        let node = cursor.node();
+        if node.kind() == "plain_scalar" {
+            let span = node.byte_range();
+            let raw = &yaml[span.clone()];
+            if let Some(replacement) = export_scalar(raw) {
+                output.push_str(&yaml[offset..span.start]);
+                output.push_str(&replacement);
+                offset = span.end;
+            }
+        }
+        if !advance(&mut cursor) {
+            break;
+        }
+    }
+    output.push_str(&yaml[offset..]);
+    Ok(output)
+}
+
+// The serializer resolves YAML 1.2 scalars. Exports also need to preserve their
+// types when loaded by the YAML 1.1 reader used by Python.
+fn export_scalar(raw: &str) -> Option<String> {
+    let normalized = normalize(raw);
+    if raw == "<<" || date_like(raw) || !matches!(normalized, Ok(None)) {
+        match serde_yaml::from_str::<Value>(raw).ok()? {
+            Value::String(_) => return Some(format!("'{}'", raw.replace('\'', "''"))),
+            Value::Number(_) if normalized.ok().flatten()?.starts_with('"') => {
+                let (mantissa, exponent) = raw.split_once(['e', 'E'])?;
+                let decimal = if mantissa.contains('.') { "" } else { ".0" };
+                let sign = if exponent.starts_with(['+', '-']) {
+                    ""
+                } else {
+                    "+"
+                };
+                return Some(format!("{mantissa}{decimal}e{sign}{exponent}"));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn date_like(raw: &str) -> bool {
+    raw.as_bytes().get(..10).is_some_and(|prefix| {
+        prefix.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    })
+}
+
+pub(super) fn load(input: &str) -> Result<Value, ParseError> {
+    let tree = syntax_tree(input)?;
     let mut cursor = tree.walk();
     let mut aliases = 0;
     loop {

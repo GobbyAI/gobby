@@ -10,8 +10,8 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::hook_deferred_activation::{
-    AgentInstructions, HubDeferredMaterialization, MaterializedActivation, STARTUP_STAGED_EFFECTS,
-    StartupClaimCommit, TranscriptRederive, UnboundStep,
+    AgentInstructions, HubDeferredMaterialization, HubTranscriptRederive, MaterializedActivation,
+    STARTUP_STAGED_EFFECTS, StartupClaimCommit, TranscriptRederive, UnboundStep,
 };
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
@@ -19,6 +19,7 @@ use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::activation::DeferredMaterialization;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
 };
@@ -486,6 +487,78 @@ fn startup_runs_on_the_verified_row_and_stages_its_context() -> Result<()> {
         variables["grok_pending_turn_context"],
         json!([{"id": "c2", "text": 7}]),
         "a queue with no valid component is left as stored"
+    );
+    Ok(())
+}
+
+#[test]
+fn deferred_activation_derives_and_persists_the_transcript() -> Result<()> {
+    let mut world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let home = tempfile::tempdir()?;
+    let transcript = home
+        .path()
+        .canonicalize()?
+        .join(".grok/sessions/%2Ffixture%2Fdata-cwd")
+        .join(EXTERNAL)
+        .join("updates.jsonl");
+    let parent = transcript.parent().expect("transcript directory");
+    std::fs::create_dir_all(parent)?;
+    std::fs::write(&transcript, b"{}\n")?;
+
+    world.service.transcript = Arc::new(HubTranscriptRederive::new(
+        Arc::clone(&world.hub.pool),
+        Arc::clone(&world.service.status),
+        uuid(HUB)?,
+        TranscriptFolders::new(&home.path().canonicalize()?, None),
+    ));
+    let runtime = runtime()?;
+    let mut database = connect_readwrite_without_grant(world.hub.database.url())?;
+    let mut first_write = None;
+    for _ in 0..2 {
+        let mut delivery = event(
+            HookEventType::BeforeTool,
+            json!({"cwd": "/fixture/data-cwd"}),
+        );
+        assert_eq!(
+            runtime.block_on(world.service.activate(&mut delivery, deadline())),
+            Ok(None)
+        );
+
+        let row = database.query_one(
+            "SELECT transcript_path, updated_at::text FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        let stored: Option<String> = row.try_get(0)?;
+        assert_eq!(
+            stored.as_deref(),
+            transcript.to_str(),
+            "derived transcript persisted"
+        );
+        let wrote_at: String = row.try_get(1)?;
+        if let Some(first_write) = &first_write {
+            assert_eq!(
+                &wrote_at, first_write,
+                "unchanged path does not rewrite the row"
+            );
+        } else {
+            first_write = Some(wrote_at);
+        }
+    }
+
+    let body_call = format!("body {SESSION} {}", transcript.display());
+    assert_eq!(
+        world
+            .calls
+            .all()
+            .iter()
+            .filter(|call| **call == body_call)
+            .count(),
+        2
     );
     Ok(())
 }

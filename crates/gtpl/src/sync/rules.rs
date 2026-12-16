@@ -21,7 +21,8 @@ use super::rule_sweep;
 
 pub use super::revisions::touch_revision_in_pool;
 pub use super::rule_store::{
-    PreparedRule, PublishError, RuleWrite, collect_regex_fields, validate_regex_cap_in_pool,
+    PreparedRule, PublishError, RuleWrite, collect_regex_fields, validate_regex_cap,
+    validate_regex_cap_in_pool,
 };
 
 const RULES_ROOT: &str = "workflows/rules";

@@ -9,7 +9,7 @@
 //! source-derived have no recording; they follow the Python route source. Where FastAPI
 //! answers 422, the native route answers the same body with the `Validation` class's 400
 //! (`docs/contracts/domain-errors.md:121-124`) under the fixture waivers in
-//! `tests/fixtures/lifecycle_validation_waivers.json`.
+//! `tests/fixtures/tasks_validation_waivers.json`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -269,7 +269,7 @@ fn missing(loc: Value, input: Value) -> (u16, Value) {
 }
 
 /// A recorded FastAPI 422 as the native route answers it: the same body with status 400.
-fn waived(case: &Value) -> Result<(u16, Value)> {
+pub(super) fn waived(case: &Value) -> Result<(u16, Value)> {
     ensure!(
         case["response"]["status"] == 422,
         "{} records {}, not FastAPI's 422",
@@ -1020,60 +1020,4 @@ fn a_pool_with_one_free_connection_completes_a_transition() -> Result<()> {
         drop(held);
         Ok(())
     })
-}
-
-/// The fixture copy of the 400-for-422 waivers (D48, D84): one entry per body-reading route,
-/// in the committed manifest's five-field shape, and none committed yet. The activation commit
-/// that flips these surfaces moves the entries into docs/contracts/parity-waivers.json; this
-/// test then fails and tells it to delete the fixture copy.
-#[test]
-fn validation_waivers_stay_a_fixture_copy() -> Result<()> {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../fixtures/lifecycle_validation_waivers.json"
-    ))?;
-    let committed: Value = serde_json::from_str(include_str!(
-        "../../../../docs/contracts/parity-waivers.json"
-    ))?;
-    ensure!(fixture["schema_version"] == committed["schema_version"]);
-    let entries = fixture["waivers"].as_array().cloned().unwrap_or_default();
-    let mut surfaces = Vec::new();
-    for entry in &entries {
-        let fields = entry.as_object().map(|object| {
-            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            keys
-        });
-        ensure!(
-            fields
-                == Some(vec![
-                    "behaviour",
-                    "decision",
-                    "id",
-                    "replacement",
-                    "surface"
-                ])
-                && entry.as_object().is_some_and(|object| object
-                    .values()
-                    .all(|value| { value.as_str().is_some_and(|text| !text.is_empty()) })),
-            "malformed waiver {entry}"
-        );
-        let id = entry["id"].as_str().unwrap_or_default();
-        ensure!(
-            committed["waivers"]
-                .as_array()
-                .is_some_and(|waivers| waivers.iter().all(|waiver| waiver["id"] != id)),
-            "{id} is in the committed manifest; delete the fixture copy"
-        );
-        surfaces.push(entry["surface"].as_str().unwrap_or_default());
-    }
-    ensure!(
-        surfaces
-            == [
-                "HTTP POST /api/tasks/{task_id}/escalate",
-                "HTTP POST /api/tasks/{task_id}/de-escalate",
-                "HTTP POST /api/tasks/{task_id}/reopen",
-            ],
-        "waived surfaces {surfaces:?}"
-    );
-    Ok(())
 }

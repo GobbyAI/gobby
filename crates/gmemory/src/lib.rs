@@ -3,6 +3,7 @@
 pub mod background;
 mod backup;
 mod config;
+pub mod dream;
 pub mod graph;
 mod http;
 pub mod mcp;
