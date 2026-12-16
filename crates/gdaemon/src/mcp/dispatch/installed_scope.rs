@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_templates::{
@@ -50,7 +53,7 @@ struct AdmittedScopeDecision {
 async fn evaluate_installed_scope(
     driver: &PassDriver,
     source: &impl CompiledRuleSource,
-    snapshot: InstalledScopeSnapshot,
+    snapshot: &InstalledScopeSnapshot,
     session: AdmittedScopeSession,
     call: CanonicalCall,
 ) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
@@ -93,9 +96,16 @@ async fn evaluate_with_current_binding(
     snapshot: InstalledScopeSnapshot,
     session: AdmittedScopeSession,
     call: CanonicalCall,
-    _read_current: impl AsyncFnOnce(AdmittedScopeSession) -> Result<InstalledScopeSnapshot, PolicyError>,
+    read_current: impl AsyncFnOnce(AdmittedScopeSession) -> Result<InstalledScopeSnapshot, PolicyError>,
 ) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
-    evaluate_installed_scope(driver, source, snapshot, session, call).await
+    let Some(decision) = evaluate_installed_scope(driver, source, &snapshot, session, call).await?
+    else {
+        return Ok(None);
+    };
+    if read_current(session).await? != snapshot {
+        return Err(PolicyError::Unavailable);
+    }
+    Ok(Some(decision))
 }
 
 /// Projects the effective installed row already resolved for the admitted session.
@@ -274,10 +284,12 @@ struct FixtureRuleSource {
     project_id: Uuid,
     revision: RevisionVector,
     rule_id: Uuid,
+    revision_reads: AtomicUsize,
 }
 
 impl CompiledRuleSource for FixtureRuleSource {
     async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
+        self.revision_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.revision)
     }
 
@@ -322,6 +334,7 @@ async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call
         project_id: session.project_id,
         revision,
         rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
     };
     let call = CanonicalCall {
         server: "fixture-server".into(),
@@ -329,7 +342,7 @@ async fn installed_scope_decision_tracks_the_admitted_session_and_canonical_call
         arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
     };
     assert_eq!(
-        evaluate_installed_scope(&driver, &source, snapshot, session, call.clone()).await,
+        evaluate_installed_scope(&driver, &source, &snapshot, session, call.clone()).await,
         Ok(Some(AdmittedScopeDecision {
             session,
             call,
@@ -360,6 +373,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         project_id: session.project_id,
         revision,
         rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
     };
     let mut call = CanonicalCall {
         server: "fixture-server".into(),
@@ -381,7 +395,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         },
     ] {
         assert_eq!(
-            evaluate_installed_scope(&driver, &source, snapshot(), changed_session, call.clone())
+            evaluate_installed_scope(&driver, &source, &snapshot(), changed_session, call.clone())
                 .await,
             Err(PolicyError::Refused),
             "a different admission context must refuse"
@@ -391,7 +405,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
     let stale_call = call.clone();
     call.tool = "fixture-other-echo".into();
     assert_eq!(
-        evaluate_installed_scope(&driver, &source, snapshot(), session, call).await,
+        evaluate_installed_scope(&driver, &source, &snapshot(), session, call).await,
         Ok(None),
         "the rule for another canonical operation must not produce a decision"
     );
@@ -404,7 +418,7 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         ..source
     };
     assert_eq!(
-        evaluate_installed_scope(&driver, &current_source, snapshot(), session, stale_call).await,
+        evaluate_installed_scope(&driver, &current_source, &snapshot(), session, stale_call).await,
         Err(PolicyError::Unavailable),
         "a stale revision must be unavailable"
     );
@@ -423,6 +437,7 @@ async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation()
         project_id: session.project_id,
         revision,
         rule_id: Uuid::from_u128(5),
+        revision_reads: AtomicUsize::default(),
     };
     let call = CanonicalCall {
         server: "fixture-server".into(),
@@ -437,6 +452,8 @@ async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation()
         session,
         call.clone(),
         async |admitted| {
+            // The cold evaluator reads revisions at load and again after rule selection.
+            assert_eq!(source.revision_reads.load(Ordering::Relaxed), 2);
             rechecked.set(Some(admitted));
             let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
             project_installed_scope(admitted, definition, revision, revision)
@@ -447,7 +464,7 @@ async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation()
         decision,
         Ok(Some(AdmittedScopeDecision {
             session,
-            call,
+            call: call.clone(),
             decision: ScopeDecision {
                 scope: ToolScope::Restrict,
                 rule_id: source.rule_id,
@@ -459,6 +476,27 @@ async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation()
         rechecked.get(),
         Some(session),
         "read the same admitted binding before returning the decision"
+    );
+
+    let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("the initial admitted definition is available");
+    assert_eq!(
+        evaluate_with_current_binding(
+            &driver,
+            &source,
+            snapshot,
+            session,
+            call,
+            async |admitted| {
+                let (_, mut definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+                definition.identity.id = Uuid::from_u128(6).to_string();
+                project_installed_scope(admitted, definition, revision, revision)
+            }
+        )
+        .await,
+        Err(PolicyError::Unavailable),
+        "a different binding must withhold the decision even at the same registry revision"
     );
 }
 
