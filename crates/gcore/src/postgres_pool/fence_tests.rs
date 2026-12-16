@@ -921,3 +921,72 @@ async fn fenced_transaction_until_rechecks_its_deadline_after_a_slow_checkout() 
     assert!(written.is_empty(), "{written:?}");
     Ok(())
 }
+
+/// A one-key lock target for the deadline control.
+struct DeadlineKey;
+
+impl crate::postgres_pool::LockTarget for DeadlineKey {
+    fn priority(&self) -> i32 {
+        1
+    }
+    fn keys(&self) -> Vec<String> {
+        vec!["fence-deadline-control".to_owned()]
+    }
+}
+
+#[tokio::test]
+async fn fenced_transaction_until_charges_its_lock_target_to_the_same_deadline() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let name = "gobby-gdaemon-fence-target-deadline";
+    let pool = named_pool(&scratch, name)?;
+    let (key_holder, connection) = tokio_postgres::connect(&scratch.pool_url, NoTls).await?;
+    tokio::spawn(connection);
+    key_holder.batch_execute("BEGIN").await?;
+    key_holder
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&crate::postgres_pool::LockTarget::keys(&DeadlineKey)[0]],
+        )
+        .await?;
+    let barrier = held_fence(&scratch).await?;
+
+    // The fence is released at 600 ms, so a shared deadline leaves the key 400 ms; a fresh
+    // allowance per wait would give it the whole second again.
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+    let (outcome, released) = tokio::join!(
+        tokio::time::timeout(
+            BOUNDED,
+            pool.fenced_transaction_until(deadline, Some(&DeadlineKey), async |txn| {
+                txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&"late"])
+                    .await
+            }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            barrier.batch_execute("COMMIT").await
+        },
+    );
+    let elapsed = started.elapsed();
+    released?;
+    let left_waiting = fence_waits(&scratch.admin, name).await?;
+    key_holder.batch_execute("COMMIT").await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    let code = match &outcome {
+        Ok(Err(TransactionError::Server(error))) => error.code().map(|code| code.code().to_owned()),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("55P03"), "{outcome:?}");
+    assert!(elapsed < Duration::from_millis(1300), "{elapsed:?}");
+    assert_eq!(
+        left_waiting, 0,
+        "the lock target's wait outlived the deadline"
+    );
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}
