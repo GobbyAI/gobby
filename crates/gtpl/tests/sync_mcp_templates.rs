@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_runtime::secrets::SecretStore;
 use gobby_templates::sync::mcp_templates::{
-    McpTemplateScan, refresh_template_instances, sync_bundled_mcp_templates,
+    McpTemplateRefreshReport, McpTemplateScan, refresh_template_instances,
+    sync_bundled_mcp_templates,
 };
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -54,9 +57,12 @@ fn isolated_database() -> Option<RunDatabase> {
 
 struct Fixture {
     client: Client,
-    pool: Pool,
+    pool: Arc<Pool>,
+    store: SecretStore,
     runtime: Runtime,
     tree: TempDir,
+    // The store's disposable key location, never the operator's home.
+    _home: TempDir,
 }
 
 impl Fixture {
@@ -68,9 +74,8 @@ impl Fixture {
                 &[&PROJECT_ID],
             )
             .unwrap();
-        Self {
-            client,
-            pool: Pool::build(
+        let pool = Arc::new(
+            Pool::build(
                 database.url(),
                 PoolSettings {
                     max_size: 2,
@@ -79,8 +84,15 @@ impl Fixture {
                 },
             )
             .unwrap(),
+        );
+        let home = tempfile::tempdir().unwrap();
+        Self {
+            client,
+            store: SecretStore::new(Arc::clone(&pool), home.path().to_path_buf()),
+            pool,
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
             tree: tempfile::tempdir().unwrap(),
+            _home: home,
         }
     }
 
@@ -94,6 +106,15 @@ impl Fixture {
                 fs::write(path, contents.as_str().unwrap()).unwrap();
             }
         }
+    }
+
+    /// Provisions the store's key material under the fixture's temporary home. The store
+    /// refuses to create a key beside existing secret rows, so a test that seeds raw rows
+    /// and then expects an encrypted write calls this first.
+    fn provision_secret_key(&self) {
+        self.runtime
+            .block_on(self.store.seal(b"fixture", b"fixture"))
+            .expect("fixture secret key provisioning failed");
     }
 
     fn root_path(&self, path: &str) -> PathBuf {
@@ -212,10 +233,13 @@ impl Fixture {
         })
     }
 
+    fn refresh_report(&self) -> McpTemplateRefreshReport {
+        self.runtime
+            .block_on(refresh_template_instances(&self.pool, &self.store))
+    }
+
     fn refresh(&self) -> Value {
-        let report = self
-            .runtime
-            .block_on(refresh_template_instances(&self.pool));
+        let report = self.refresh_report();
         assert!(report.scan_error.is_none(), "{:?}", report.scan_error);
         let errors: Map<String, Value> = report
             .errors
@@ -874,14 +898,14 @@ fn mcp_template_refresh_preserves_python_text_of_stored_non_string_parameters() 
 }
 
 #[test]
-fn mcp_template_refresh_refuses_managed_secret_creation_without_copying_literal() {
+fn mcp_template_refresh_matches_python_managed_secret_creation() {
     let Some(database) = isolated_database() else {
         return;
     };
     let mut fixture = Fixture::new(&database);
     let literal = "synthetic-credential-fixture-value";
     fixture.seed_template(
-        "synth-create",
+        "synth-a",
         "gobby",
         true,
         json!({
@@ -889,85 +913,281 @@ fn mcp_template_refresh_refuses_managed_secret_creation_without_copying_literal(
         }),
     );
     fixture.seed_server(&json!({
-        "name": "synth-create", "project_id": "<global>", "transport": "stdio",
-        "command": "synthetic-prior-command", "template_id": "<template:synth-create>",
+        "name": "synth-a", "project_id": "<global>", "transport": "stdio",
+        "command": "synthetic-prior-command", "template_id": "<template:synth-a>",
     }));
-    let before = fixture.rows();
     let result = fixture.refresh();
-    let errors = result["errors"].as_object().unwrap();
-    assert_eq!(
-        errors.len(),
-        1,
-        "a refresh requiring secret creation must fail closed"
-    );
-    let error = errors.values().next().unwrap();
-    assert_eq!(error["name"], "synth-create");
-    assert_eq!(error["project_id"], GLOBAL_PROJECT_ID);
     assert!(!result.to_string().contains(literal));
-    assert_eq!(result["refreshed"], 0);
-    assert_eq!(fixture.rows(), before);
-    let secret_count: i64 = fixture.client.query_one(
-        "SELECT count(*) FROM secrets WHERE project_id = $1::text::uuid AND category = 'mcp_server'",
-        &[&GLOBAL_PROJECT_ID],
-    ).unwrap().get(0);
-    assert_eq!(secret_count, 0);
+    assert_eq!(result, json!({"refreshed": 1, "errors": {}}));
+    let (slot_name, description) = synthetic_managed_slot();
+    let rows = fixture.rows();
+    assert_eq!(
+        rows["mcp_servers"][0]["env"],
+        json!({"SYNTH_API_KEY": format!("$secret:{slot_name}")})
+    );
+    assert_eq!(rows["mcp_servers"][0]["command"], "synthetic-command");
+    let stored_is_opaque: bool = fixture
+        .client
+        .query_one(
+            "SELECT encrypted_value <> $4 AND length(encrypted_value) > 0 FROM secrets
+             WHERE name = $1 AND description = $2 AND project_id = $3::text::uuid
+             AND category = 'mcp_server'",
+            &[&slot_name, &description, &GLOBAL_PROJECT_ID, &literal],
+        )
+        .unwrap()
+        .get(0);
+    assert!(stored_is_opaque);
+    let round_trip = fixture
+        .runtime
+        .block_on(fixture.store.secret(&slot_name))
+        .unwrap();
+    assert!(
+        round_trip.as_deref() == Some(literal),
+        "the store must return the managed slot's synthetic material"
+    );
+}
+
+/// Every secret row and key material row, with digests standing in for stored payloads.
+fn secret_state(fixture: &mut Fixture) -> Vec<String> {
+    fixture
+        .client
+        .query(
+            "SELECT concat_ws(' ', name, project_id::text, category, description, md5(encrypted_value))
+             FROM secrets
+             UNION ALL SELECT concat_ws(' ', id, md5(wrapped_dek)) FROM secret_key_material
+             ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
 }
 
 #[test]
-fn mcp_template_refresh_refuses_managed_secret_cleanup_without_removing_reference() {
+fn mcp_template_refresh_refuses_stale_authority_without_writes() {
     let Some(database) = isolated_database() else {
         return;
     };
     let mut fixture = Fixture::new(&database);
-    let (slot_name, description, secret_id) = seed_managed_slot(&mut fixture);
+    let literal = "synthetic-credential-fixture-value";
+    let (slot_name, _, _) = seed_managed_slot(&mut fixture);
+    fixture.seed_template(
+        "synth-a",
+        "gobby",
+        true,
+        json!({"env": {"SYNTH_OTHER_KEY": literal}}),
+    );
+    fixture.seed_server(&json!({
+        "name": "synth-a", "project_id": "<global>", "transport": "stdio",
+        "command": "synthetic-prior-command", "template_id": "<template:synth-a>",
+        "env": {"SYNTH_API_KEY": format!("$secret:{slot_name}")},
+    }));
+    let before = (fixture.rows(), secret_state(&mut fixture));
+    fixture.pool.revoke_fence();
+    let report = fixture.refresh_report();
+    let scan_error = report
+        .scan_error
+        .expect("a refresh under invalidated authority must refuse");
+    assert!(!scan_error.contains(literal));
+    assert_eq!(report.refreshed, 0);
+    assert!(report.errors.is_empty());
+    assert_eq!((fixture.rows(), secret_state(&mut fixture)), before);
+}
+
+#[test]
+fn mcp_template_refresh_manages_project_scoped_secrets_and_refreshes_sibling() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let literal = "synthetic-credential-fixture-value";
+    let (slot_name, description) = managed_slot_in(PROJECT_ID);
+    fixture.provision_secret_key();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id)
+             VALUES (gen_random_uuid(), $1, 'opaque-fixture', 'mcp_server', $2, $3::text::uuid)",
+            &[&slot_name, &description, &PROJECT_ID],
+        )
+        .unwrap();
+    fixture.seed_template("synth-a", "gobby", true, json!({}));
+    fixture.seed_template(
+        "synth-b",
+        "gobby",
+        true,
+        json!({"env": {"SYNTH_API_KEY": literal}}),
+    );
+    fixture.seed_template("synth-c", "gobby", true, json!({}));
+    for (name, scope, env) in [
+        (
+            "synth-a",
+            "<project>",
+            json!({"SYNTH_API_KEY": format!("$secret:{slot_name}")}),
+        ),
+        ("synth-b", "<project>", json!({})),
+        ("synth-c", "<global>", json!({})),
+    ] {
+        fixture.seed_server(&json!({
+            "name": name, "project_id": scope, "transport": "stdio",
+            "command": "synthetic-prior-command", "env": env,
+        }));
+    }
+    // Project instances of the global templates: the seed helper resolves only same-scope ones.
+    fixture
+        .client
+        .execute(
+            "UPDATE mcp_servers s SET template_id = t.id FROM mcp_server_templates t
+             WHERE t.name = s.name",
+            &[],
+        )
+        .unwrap();
+    let result = fixture.refresh();
+    assert!(!result.to_string().contains(literal));
+    assert_eq!(result, json!({"refreshed": 3, "errors": {}}));
+    let rows = fixture.rows();
+    assert_eq!(rows["mcp_servers"][0]["env"], json!({}));
+    let reference = rows["mcp_servers"][1]["env"]["SYNTH_API_KEY"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = reference
+        .strip_prefix("$secret:")
+        .filter(|slot| slot.starts_with("mcp_synth_b_env_synth_api_key_"))
+        .expect("a managed reference");
+    for row in rows["mcp_servers"].as_array().unwrap() {
+        assert_eq!(row["command"], "synthetic-command");
+    }
+    // Each managed write lands in the instance's own project scope and none in the global one.
+    let scopes: Vec<(String, String)> = fixture
+        .client
+        .query(
+            "SELECT name, project_id::text FROM secrets WHERE name IN ($1, $2) ORDER BY name",
+            &[&slot_name, &created],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(scopes, [(created.to_owned(), PROJECT_ID.to_owned())]);
+}
+
+/// A secret row under the synthetic global creation slot's name that another owner marked.
+fn seed_foreign_slot(fixture: &mut Fixture) -> String {
+    let (slot_name, _) = synthetic_managed_slot();
+    fixture.provision_secret_key();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id)
+             VALUES (gen_random_uuid(), $1, 'opaque-foreign-fixture', 'general',
+                     'synthetic foreign owner', $2::text::uuid)",
+            &[&slot_name, &GLOBAL_PROJECT_ID],
+        )
+        .unwrap();
+    slot_name
+}
+
+#[test]
+fn mcp_template_refresh_refuses_a_foreign_slot_without_writes() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let literal = "synthetic-credential-fixture-value";
+    seed_foreign_slot(&mut fixture);
+    fixture.seed_template(
+        "synth-a",
+        "gobby",
+        true,
+        json!({"env": {"SYNTH_API_KEY": literal}}),
+    );
+    fixture.seed_server(&json!({
+        "name": "synth-a", "project_id": "<global>", "transport": "stdio",
+        "command": "synthetic-prior-command", "template_id": "<template:synth-a>",
+    }));
+    let before = (fixture.rows(), secret_state(&mut fixture));
+    let result = fixture.refresh();
+    assert!(!result.to_string().contains(literal));
+    assert_eq!(result["refreshed"], 0);
+    let errors = result["errors"].as_object().unwrap();
+    assert_eq!(errors.len(), 1);
+    let error = errors.values().next().unwrap();
+    assert_eq!(error["name"], "synth-a");
+    assert_eq!(
+        error["error"],
+        "MCP template refresh found another owner's managed secret slot for env"
+    );
+    assert_eq!((fixture.rows(), secret_state(&mut fixture)), before);
+}
+
+#[test]
+fn mcp_template_refresh_keeps_a_foreign_slot_it_no_longer_references() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let slot_name = seed_foreign_slot(&mut fixture);
     fixture.seed_template("synth-a", "gobby", true, json!({}));
     fixture.seed_server(&json!({
         "name": "synth-a", "project_id": "<global>", "transport": "stdio",
         "command": "synthetic-prior-command", "template_id": "<template:synth-a>",
         "env": {"SYNTH_API_KEY": format!("$secret:{slot_name}")},
     }));
-    let before = fixture.rows();
-    let result = fixture.refresh();
-    let errors = result["errors"].as_object().unwrap();
-    assert_eq!(
-        errors.len(),
-        1,
-        "a refresh requiring secret cleanup must fail closed"
-    );
-    let error = errors.values().next().unwrap();
-    assert_eq!(error["name"], "synth-a");
-    assert_eq!(error["project_id"], GLOBAL_PROJECT_ID);
-    assert!(!result.to_string().contains(slot_name.as_str()));
-    assert_eq!(result["refreshed"], 0);
-    assert_eq!(fixture.rows(), before);
-    let current_secret_id: String = fixture
-        .client
-        .query_one(
-            "SELECT id::text FROM secrets WHERE name = $1 AND description = $2
-         AND project_id = $3::text::uuid AND category = 'mcp_server'",
-            &[&slot_name, &description, &GLOBAL_PROJECT_ID],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(current_secret_id, secret_id);
+    let secrets = secret_state(&mut fixture);
+    assert_eq!(fixture.refresh(), json!({"refreshed": 1, "errors": {}}));
+    assert_eq!(fixture.rows()["mcp_servers"][0]["env"], json!({}));
+    assert_eq!(secret_state(&mut fixture), secrets);
 }
 
-fn seed_managed_slot(fixture: &mut Fixture) -> (String, String, String) {
+#[test]
+fn mcp_template_refresh_matches_python_managed_secret_cleanup() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let (slot_name, _, secret_id) = seed_managed_slot(&mut fixture);
+    fixture.seed_template("synth-a", "gobby", true, json!({}));
+    fixture.seed_server(&json!({
+        "name": "synth-a", "project_id": "<global>", "transport": "stdio",
+        "command": "synthetic-prior-command", "template_id": "<template:synth-a>",
+        "env": {"SYNTH_API_KEY": format!("$secret:{slot_name}")},
+    }));
+    let result = fixture.refresh();
+    assert!(!result.to_string().contains(slot_name.as_str()));
+    assert_eq!(result, json!({"refreshed": 1, "errors": {}}));
+    let rows = fixture.rows();
+    assert_eq!(rows["mcp_servers"][0]["env"], json!({}));
+    assert_eq!(rows["mcp_servers"][0]["command"], "synthetic-command");
+    let remaining = fixture
+        .client
+        .query_opt(
+            "SELECT id FROM secrets WHERE id = $1::text::uuid",
+            &[&secret_id],
+        )
+        .unwrap();
+    assert!(remaining.is_none());
+}
+
+fn synthetic_managed_slot() -> (String, String) {
+    managed_slot_in(GLOBAL_PROJECT_ID)
+}
+
+fn managed_slot_in(scope: &str) -> (String, String) {
     // Recreate the isolated Python probe's synthetic slot from public fixture fields.
-    let identity = [
-        "database",
-        GLOBAL_PROJECT_ID,
-        "synth-a",
-        "env",
-        "synth_api_key",
-    ]
-    .join("\0");
+    let identity = ["database", scope, "synth-a", "env", "synth_api_key"].join("\0");
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(identity.as_bytes()) {
         write!(digest, "{byte:02x}").unwrap();
     }
     let slot_name = format!("mcp_synth_a_env_synth_api_key_{}", &digest[..16]);
     let description = format!("Gobby-managed MCP secret:{digest}");
+    (slot_name, description)
+}
+
+fn seed_managed_slot(fixture: &mut Fixture) -> (String, String, String) {
+    let (slot_name, description) = synthetic_managed_slot();
     let secret_id: String = fixture
         .client
         .query_one(
@@ -1018,7 +1238,7 @@ fn mcp_template_refresh_keeps_managed_slot_used_only_in_another_project() {
 }
 
 #[test]
-fn mcp_template_refresh_refuses_changed_credential_headers_and_refreshes_sibling() {
+fn mcp_template_refresh_protects_changed_credential_headers_and_refreshes_sibling() {
     let Some(database) = isolated_database() else {
         return;
     };
@@ -1042,28 +1262,50 @@ fn mcp_template_refresh_refuses_changed_credential_headers_and_refreshes_sibling
             "args": [], "env": {}, "headers": headers,
         }));
     }
-    let before = fixture.rows();
+    // Python's `\s` also matches U+001F, so this form is a credential there too.
+    let separated = ["Bearer", "synthetic-form-only"].join("\u{1f}");
+    fixture
+        .client
+        .execute(
+            "UPDATE mcp_server_templates
+             SET definition = jsonb_set(definition, '{headers,X-Synth-Sep}', to_jsonb($1::text))
+             WHERE name = 'synth-form'",
+            &[&separated],
+        )
+        .unwrap();
     let result = fixture.refresh();
-    assert_eq!(result["refreshed"], 1);
-    let errors = result["errors"].as_object().unwrap();
-    assert_eq!(errors.len(), 2);
-    for name in ["synth-form", "synth-key"] {
-        assert!(
-            errors.values().any(|error| error["name"] == name
-                && error["error"].as_str().unwrap().contains("headers"))
-        );
-    }
-    for literal in [bearer.as_str(), keyed] {
+    for literal in [bearer.as_str(), keyed, separated.as_str()] {
         assert!(!result.to_string().contains(literal));
     }
+    assert_eq!(result, json!({"refreshed": 3, "errors": {}}));
     let rows = fixture.rows();
-    assert_eq!(rows["mcp_servers"][0], before["mcp_servers"][0]);
-    assert_eq!(rows["mcp_servers"][1], before["mcp_servers"][1]);
+    for (index, key, prefix) in [
+        (0, "X-Synth", "$secret:mcp_synth_form_headers_x_synth_"),
+        (
+            0,
+            "X-Synth-Sep",
+            "$secret:mcp_synth_form_headers_x_synth_sep_",
+        ),
+        (
+            1,
+            "Authorization",
+            "$secret:mcp_synth_key_headers_authorization_",
+        ),
+    ] {
+        assert!(
+            rows["mcp_servers"][index]["headers"][key]
+                .as_str()
+                .unwrap()
+                .starts_with(prefix)
+        );
+    }
     assert_eq!(
         rows["mcp_servers"][2]["headers"],
-        before["mcp_servers"][2]["headers"]
+        json!({"Authorization": keyed})
     );
-    assert_eq!(rows["mcp_servers"][2]["command"], "synthetic-command");
+    for row in rows["mcp_servers"].as_array().unwrap() {
+        assert_eq!(row["command"], "synthetic-command");
+    }
 }
 
 #[test]

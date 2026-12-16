@@ -8,6 +8,7 @@ pub(crate) mod occupancy;
 )]
 mod ops;
 pub mod pane_io;
+pub(crate) mod read_sweep;
 pub(crate) mod read_ws;
 mod repository;
 pub(crate) mod ws;

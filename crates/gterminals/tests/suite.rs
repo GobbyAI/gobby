@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+mod composer_ledger;
+
 #[path = "control_snapshot.rs"]
 mod control_snapshot;
 

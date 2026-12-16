@@ -60,11 +60,6 @@ impl AgentsRead for PoolAgentsRead {
         })
     }
 
-    /// No caller reads this; its trait method is being removed.
-    fn session_run_parent(&self, _run_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn session_worktrees<'a>(
         &'a self,
         session_ids: &'a [Uuid],

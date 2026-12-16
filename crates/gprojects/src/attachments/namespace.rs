@@ -13,6 +13,13 @@ pub enum AttachmentNamespace {
 }
 
 impl AttachmentNamespace {
+    pub(crate) fn storage_path(self, mut legacy_path: String) -> String {
+        if self == Self::Canonical && legacy_path.starts_with("_personal/") {
+            return legacy_path.split_off("_personal/".len());
+        }
+        legacy_path
+    }
+
     /// Returns the canonical content path once the hub attachment namespace is active.
     pub fn canonical_content_path(self, id: Uuid) -> Option<String> {
         match self {
