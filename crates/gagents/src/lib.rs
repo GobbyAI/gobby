@@ -42,6 +42,7 @@ pub mod spawn_launch_model;
 pub mod spawn_model_compatibility;
 pub mod spawn_occupancy;
 pub mod spawn_provider;
+pub mod spawn_reasoning;
 pub mod stale;
 pub mod step_instances;
 pub mod step_recovery;

@@ -28,6 +28,9 @@ pub(crate) async fn check_proxied(
     if AttachmentRoute::of(&parts.method, path) == Some(AttachmentRoute::Delete) {
         return attachments::check_delete(services, path, status, response).await;
     }
+    if parts.method == Method::DELETE {
+        return projects::check_soft_delete_proxied(services, parts, status, response).await;
+    }
     if parts.method == Method::POST {
         return projects::check_checkout_proxied(services, parts, request, status, response).await;
     }
