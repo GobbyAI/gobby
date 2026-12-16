@@ -375,6 +375,66 @@ fn task_detail_matches_python() -> Result<()> {
     })
 }
 
+/// `<project>#N` (#26234, e4a909d60c): any reference holding a `#` is a sequence reference.
+/// Storage splits at the first `#`, reads the suffix as `int()`, and only then checks the
+/// qualifier against the scoped project's name (storage/tasks/_id.py:60-83). Without a
+/// project, storage `get_task` refuses it before any lookup (storage/tasks/_read.py:25-29).
+#[test]
+fn qualified_references_resolve_only_in_their_own_project() -> Result<()> {
+    with_database(async |client| {
+        for reference in ["seed-primary#3", "seed-primary# +3 ", "#3", "3"] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?["id"],
+                BLOCKED,
+                "{reference}"
+            );
+        }
+        for (reference, error) in [
+            (
+                "seed-other#1",
+                "Task reference 'seed-other#1' does not match scoped project 'seed-primary'",
+            ),
+            (
+                "Seed-primary#3",
+                "Task reference 'Seed-primary#3' does not match scoped project 'seed-primary'",
+            ),
+            ("seed-other#x", "Invalid seq_num format: seed-other#x"),
+            ("seed#primary#3", "Invalid seq_num format: seed#primary#3"),
+            (
+                "seed-other#0",
+                "Invalid seq_num: seed-other#0 (must be positive)",
+            ),
+            (
+                "seed-primary#9090",
+                "Task seed-primary#9090 not found in project",
+            ),
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?,
+                json!({"error": error, "found": false}),
+                "{reference}"
+            );
+        }
+        assert_eq!(
+            get_task(&client, "seed-other#1", FOREIGN_PROJECT, true).await?["id"],
+            FOREIGN
+        );
+        let unknown_project = "10000000-0000-0000-0000-0000000000ff";
+        assert_eq!(
+            get_task(&client, "seed-primary#3", unknown_project, true).await?,
+            json!({
+                "error": "Task reference 'seed-primary#3' has no scoped project",
+                "found": false,
+            }),
+        );
+        assert_eq!(
+            get_task_sessions(&client, "seed-primary#3").await?,
+            json!({"error": "Task seed-primary#3 requires project_id for seq_num lookup"}),
+        );
+        Ok(())
+    })
+}
+
 /// `Task.to_dict` as GET /api/tasks/{id} recorded it, without the route's owner reference:
 /// an agent reads the answer as JSON text, so the key order is part of it.
 #[test]
