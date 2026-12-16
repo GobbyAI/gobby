@@ -580,25 +580,31 @@ fn list_attestations_descriptor_matches_recording() -> Result<()> {
     })
 }
 
+/// Replay `case` with its seeded reader session as the caller.
+async fn reader_context(client: &Client, case: &Case) -> Result<ToolContext> {
+    const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
+    seed_machine(client).await?;
+    let mut context = replay(client, case).await?;
+    let external_id = format!("{}/reader", case.name);
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
+            &[&READER, &external_id, &MACHINE, &case.project],
+        )
+        .await?;
+    context.session_id = Some(READER.to_owned());
+    context.caller = Some(ToolCaller::Session {
+        session_id: READER.to_owned(),
+        project_id: case.project.to_owned(),
+        user_id: None,
+    });
+    Ok(context)
+}
+
 fn replay_list_attestations(case: Case) -> Result<()> {
     with_database_url(async |url, client| {
-        const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
-        seed_machine(&client).await?;
-        let mut context = replay(&client, &case).await?;
-        let external_id = format!("{}/reader", case.name);
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
-                 VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
-                &[&READER, &external_id, &MACHINE, &case.project],
-            )
-            .await?;
-        context.session_id = Some(READER.to_owned());
-        context.caller = Some(ToolCaller::Session {
-            session_id: READER.to_owned(),
-            project_id: case.project.to_owned(),
-            user_id: None,
-        });
+        let context = reader_context(&client, &case).await?;
         let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
         call(&registry, &case, context).await
     })
@@ -620,6 +626,93 @@ fn list_attestations_matches_recorded_not_found() -> Result<()> {
         "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
     ))?;
     Ok(())
+}
+
+/// The shared attestation reader renders a stored `created_at` as Python's `TaskAttestation`
+/// model dump does (`tasks/attestations.py:81,183-191`): six-digit microseconds when nonzero,
+/// `Z` for a zero offset, a nonzero offset kept. Expected values are pydantic 2.12's output for
+/// each stored string. The recorded history's own `+00:00` record leads; a canonical `Z`
+/// record is unchanged.
+#[test]
+fn list_attestations_renders_stored_timestamps_as_python() -> Result<()> {
+    with_database_url(async |url, client| {
+        let case = seeded!(
+            "tasks_mcp_list_attestations_ok",
+            "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
+        );
+        let context = reader_context(&client, &case).await?;
+        let task = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c02";
+        let author = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e06";
+        let stored = [
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e12",
+                2,
+                "2026-01-01T00:00:00.5+00:00",
+            ),
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e13",
+                3,
+                "2026-01-01T05:00:00.25+05:00",
+            ),
+            (
+                "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e14",
+                4,
+                "2026-01-01T00:00:01Z",
+            ),
+        ];
+        for (id, sequence, created_at) in stored {
+            let body = json!({
+                "id": id,
+                "task_id": task,
+                "sequence": sequence,
+                "session_id": author,
+                "agent_definition": "synthetic-plain",
+                "agent_definition_hash": "5e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e1f2a3b5e115e11",
+                "agent_capabilities": [],
+                "kind": "synthetic-implementation",
+                "result": "approved",
+                "summary": "Synthetic implementation recorded.",
+                "evidence": {},
+                "reference": null,
+                "supersedes_id": null,
+                "idempotency_key": null,
+                "created_at": created_at,
+            });
+            client
+                .execute(
+                    "INSERT INTO task_comments (id, task_id, author, author_type, body)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, 'task_attestation', $4)",
+                    &[&id, &task, &author, &body.to_string()],
+                )
+                .await?;
+        }
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        let output = registry
+            .call(
+                TASKS,
+                "list_attestations",
+                context,
+                json!({"task_id": "#1"}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let rendered: Vec<&str> = output["attestations"]
+            .as_array()
+            .expect("attestations")
+            .iter()
+            .map(|record| record["created_at"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00.500000Z",
+                "2026-01-01T05:00:00.250000+05:00",
+                "2026-01-01T00:00:01Z",
+            ]
+        );
+        Ok(())
+    })
 }
 
 #[test]

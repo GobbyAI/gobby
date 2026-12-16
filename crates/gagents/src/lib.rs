@@ -33,6 +33,7 @@ pub mod run_store;
 pub mod runs;
 pub mod session_port;
 pub mod session_start_activation;
+pub mod spawn_occupancy;
 pub mod stale;
 pub mod step_instances;
 pub mod step_recovery;
