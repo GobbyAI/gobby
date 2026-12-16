@@ -96,6 +96,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker: WorkerOps = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,

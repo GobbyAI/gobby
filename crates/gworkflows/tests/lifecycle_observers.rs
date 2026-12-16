@@ -1302,7 +1302,7 @@ async fn lifecycle_corpus_matches_order_overrides_and_agent_recovery() {
         }]))
     );
     let seen = &pass.reads[0].variables;
-    assert_eq!(seen.get("servers_listed"), Some(&json!(true)));
+    assert!(!seen.contains_key("servers_listed"));
     assert_eq!(seen.get("consecutive_tool_blocks"), Some(&json!(0)));
     assert_eq!(seen.get("tool_block_pending"), Some(&json!(false)));
     assert_eq!(seen.get("stop_attempts"), Some(&json!(0)));
@@ -3036,7 +3036,6 @@ fn red9d_turn_start(extra: serde_json::Value) -> Map<String, serde_json::Value> 
             "tool_block_pending": false,
             "stop_attempts": 0,
             "_block_reasons_shown": [],
-            "servers_listed": true,
             "_gobby_feedback_survey_active": false,
         }),
         extra,
@@ -3070,24 +3069,27 @@ async fn turn_start_write_set_is_reported_whole() {
     let lifecycle = seams_subject(Seams::default());
     let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
 
-    // An empty snapshot: all eleven writes.
+    // An empty snapshot reports the resets without marking discovery complete.
     let mut pass = ScriptedPass::default();
     let fresh = run_case(&lifecycle, &start, &Map::new(), &mut pass)
         .await
         .expect("completed fixture turn start");
     assert_eq!(fresh.eager_changes, red9d_turn_start(json!({})));
 
-    // A snapshot already holding the flag and the nine reset values: still all eleven writes.
-    let mut settled = red9d_turn_start(json!({}));
-    settled.remove("servers_listed");
+    // Without a completed inventory, the next turn requests discovery again.
+    let settled = red9d_turn_start(json!({}));
     let mut pass = ScriptedPass::default();
     let again = run_case(&lifecycle, &start, &settled, &mut pass)
         .await
         .expect("completed fixture turn start");
     assert_eq!(again.eager_changes, red9d_turn_start(json!({})));
+    assert_eq!(
+        again.response.metadata["mcp_calls"],
+        fresh.response.metadata["mcp_calls"]
+    );
 
     // A blocked turn end keeps its attempts and shown reasons, and listed servers are not
-    // listed again: those three keys are not written. The top-level pop of
+    // listed again: those attempt counters are left alone. The top-level pop of
     // `_blocked_turn_end_pending` (core.py:459) emits nothing (pop ruling 09c34504).
     let blocked = red9c_vars(json!({
         "_blocked_turn_end_pending": true,
@@ -3100,13 +3102,13 @@ async fn turn_start_write_set_is_reported_whole() {
         .await
         .expect("completed fixture turn start");
     let mut kept = red9d_turn_start(json!({}));
-    for key in ["stop_attempts", "_block_reasons_shown", "servers_listed"] {
+    for key in ["stop_attempts", "_block_reasons_shown"] {
         kept.remove(key);
     }
     assert_eq!(held.eager_changes, kept);
     assert_eq!(held.response.metadata.get("mcp_calls"), None);
 
-    // A subagent context with its own scope: the flat eleven, and no scope write.
+    // A subagent context reports the same flat resets without a scope write.
     let scoped = red9c_vars(json!({
         "_last_blocked_scopes": {"fixture-agent": {
             "consecutive_tool_blocks": 2,

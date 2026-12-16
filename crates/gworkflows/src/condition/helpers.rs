@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use super::regex_specs::{NativeCompiler, PatternCompiler};
 use super::value::{Dict, Value, require_hashable, truthy};
-use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use super::{Args, HelperError};
 use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use paths::{Fault, FileIdentities, PathHost};
@@ -65,7 +65,6 @@ pub const INVENTORY: &[&str] = &[
     "command_sets_environment",
     "context_instructions",
     "credential_file_access",
-    "dev_pod_launch_refusal",
     "dict",
     "first_unloaded_instruction",
     "get_touched_file_paths",
@@ -127,7 +126,6 @@ pub const INVENTORY: &[&str] = &[
     "str",
     "task_commit_project_path_allowlist_violation",
     "task_has_no_commits",
-    "task_label_update_allowed",
     "task_mutation_requires_tasks_skill",
     "task_needs_human_review",
     "task_state_in",
@@ -149,24 +147,6 @@ pub const INVENTORY: &[&str] = &[
 pub fn is_helper(name: &str) -> bool {
     INVENTORY.binary_search(&name).is_ok()
 }
-
-/// The module that owns a helper not bound yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnboundOwner {
-    /// Served by Python until its team binding.
-    Dormant,
-}
-
-impl UnboundOwner {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::Dormant => "helper served by Python until its team binding",
-        }
-    }
-}
-
-/// Helpers whose owning module is not bound yet; a call fails closed.
-const UNBOUND: &[(&str, UnboundOwner)] = &[("dev_pod_launch_refusal", UnboundOwner::Dormant)];
 
 /// Checks the exact instruction identity in its corresponding loaded ledger.
 pub(crate) fn instruction_is_loaded<'a>(
@@ -214,20 +194,6 @@ pub(crate) fn wait_holds(
         }
     };
     Ok(Value::Bool(holds))
-}
-
-/// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.
-pub fn unbound_owner(name: &str) -> Option<UnboundOwner> {
-    UNBOUND
-        .iter()
-        .find(|(unbound, _)| *unbound == name)
-        .map(|(_, owner)| *owner)
-}
-
-/// The deterministic failure of a call to a helper whose owner is not bound, or `None` when
-/// `name` is bound or no helper. Never a default answer.
-pub fn unbound(name: &str) -> Option<ConditionError> {
-    unbound_owner(name).map(|owner| deterministic(Cause::Helper, owner.reason()))
 }
 
 /// `assistant_response_matches_any(patterns, regex=False)` over the host's response text
@@ -377,14 +343,8 @@ async fn call_authority_helper(
                 Err(error) => Err(error),
             }
         }
-        // `resume_session_id` is accepted and ignored: a resume needs the same grant as a
-        // fresh spawn.
-        "spawn_target_allowed" => match bind_with(
-            args,
-            &["caller_ref", "tool_name", "agent", "resume_session_id"],
-            3,
-        ) {
-            Ok([caller, tool, agent, _resume]) => {
+        "spawn_target_allowed" => match bind_with(args, &["caller_ref", "tool_name", "agent"], 3) {
+            Ok([caller, tool, agent]) => {
                 answer(spawn::spawn_target_allowed(reads, &caller, &tool, &agent, None).await)
             }
             Err(error) => Err(error),

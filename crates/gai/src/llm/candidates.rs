@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::generation::{CapabilityUnavailable, GenerationError, TextGenerationRequest};
 use crate::config::AiConfigSnapshot;
-use crate::registry::{AdapterStyle, CapabilityBinding, CapabilityStatus};
+use crate::registry::{AdapterStyle, Capability, CapabilityBinding, CapabilityStatus};
 
 /// `FeatureProfile` values (feature_base.py:27-32).
 const PROFILES: [&str; 3] = ["feature_low", "feature_mid", "feature_high"];
@@ -60,6 +60,14 @@ pub(super) fn candidate_requests(
     request: &TextGenerationRequest,
     config: &AiConfigSnapshot,
 ) -> Result<Vec<Attempt>, GenerationError> {
+    candidate_requests_for(request, config, Capability::TextGenerate)
+}
+
+pub(super) fn candidate_requests_for(
+    request: &TextGenerationRequest,
+    config: &AiConfigSnapshot,
+    capability: Capability,
+) -> Result<Vec<Attempt>, GenerationError> {
     if !request.candidates.is_empty() {
         let entries = runtime_entries(&request.candidates, request.profile.as_deref())?;
         return entries
@@ -101,10 +109,15 @@ pub(super) fn candidate_requests(
                 .map(|entry| candidate_request(request, entry))
                 .collect()
         }
-        _ => Err(GenerationError::Rejected(
-            "provider and model must be supplied together for explicit text generation routing"
-                .into(),
-        )),
+        _ => {
+            let operation = match capability {
+                Capability::TextGenerate => "text generation",
+                operation => operation.value(),
+            };
+            Err(GenerationError::Rejected(format!(
+                "provider and model must be supplied together for explicit {operation} routing"
+            )))
+        }
     }
 }
 
@@ -323,6 +336,15 @@ pub(super) fn select<'a>(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<&'a CapabilityBinding, GenerationError> {
+    select_for(status, provider, model, Capability::TextGenerate)
+}
+
+pub(super) fn select_for<'a>(
+    status: &'a CapabilityStatus,
+    provider: Option<&str>,
+    model: Option<&str>,
+    capability: Capability,
+) -> Result<&'a CapabilityBinding, GenerationError> {
     let provider_key = match provider.filter(|provider| !provider.is_empty()) {
         Some(provider) => {
             let key = lower(strip(provider));
@@ -355,7 +377,14 @@ pub(super) fn select<'a>(
     if let Some(binding) = candidates.iter().copied().find(|binding| binding.available) {
         return Ok(binding);
     }
-    let reason = selection_failure_reason(status, &candidates, provider, model, &provider_bindings);
+    let reason = selection_failure_reason(
+        status,
+        &candidates,
+        provider,
+        model,
+        &provider_bindings,
+        capability.value(),
+    );
     Err(GenerationError::Unavailable(CapabilityUnavailable {
         provider: provider.map(str::to_owned),
         model: model.map(str::to_owned),
@@ -412,6 +441,7 @@ fn selection_failure_reason(
     provider: Option<&str>,
     model: Option<&str>,
     provider_bindings: &[&CapabilityBinding],
+    capability: &str,
 ) -> String {
     let provider = provider.filter(|provider| !provider.is_empty());
     let model_named = model.filter(|model| !model.is_empty());
@@ -427,7 +457,7 @@ fn selection_failure_reason(
     if let Some(provider) = provider {
         if provider_bindings.is_empty() {
             return format!(
-                "No text_generate binding registered for provider {}.",
+                "No {capability} binding registered for provider {}.",
                 repr(provider)
             );
         }
@@ -439,7 +469,7 @@ fn selection_failure_reason(
                 format!(" Supported models: {models}.")
             };
             return format!(
-                "text_generate binding for provider {} requires an explicit supported model.\
+                "{capability} binding for provider {} requires an explicit supported model.\
                  {suffix}",
                 repr(provider)
             );
@@ -454,14 +484,14 @@ fn selection_failure_reason(
                 format!(" Configured models: {models}.")
             };
             return format!(
-                "text_generate binding for provider {} does not support requested model {}.\
+                "{capability} binding for provider {} does not support requested model {}.\
                  {suffix}",
                 repr(provider),
                 repr(model)
             );
         }
     }
-    let fallback = || "No available binding for text_generate.".to_owned();
+    let fallback = || format!("No available binding for {capability}.");
     if candidates.is_empty() {
         return status
             .reason()

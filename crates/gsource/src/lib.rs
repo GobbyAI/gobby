@@ -13,6 +13,8 @@ mod http {
     pub(crate) mod resolve;
 }
 
+pub mod merge;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

@@ -15,7 +15,12 @@ from gobby.mcp_proxy.tools.spawn_agent._provider_resolution import (
 from gobby.providers.capabilities.resolve import CapabilityResolver
 from tests.contracts import agents_launch_corpus, pilot_family
 from tests.contracts.agents_launch_recorder import RECORD_ENV
-from tests.contracts.test_corpus_agents_mcp import HASH_FILE, _schema_cases, _schema_tool, schema_hash
+from tests.contracts.test_corpus_agents_mcp import (
+    HASH_FILE,
+    _schema_cases,
+    _schema_tool,
+    schema_hash,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -44,9 +49,10 @@ def test_spawn_recorder_uses_fake_provider() -> None:
                 assert launches[0]["create_calls"] == 1
                 assert "<case>/bin/claude" in launches[0]["request"]["command"]
                 if case_id == "ag1-claim-task":
-                    assert observed["rows"]["tasks"][0]["claimed_by_session_id"] == reply[
-                        "child_session_id"
-                    ]
+                    assert (
+                        observed["rows"]["tasks"][0]["claimed_by_session_id"]
+                        == reply["child_session_id"]
+                    )
                 elif case_id == "ag1-unclaimed-task":
                     assert observed["rows"]["tasks"][0]["claimed_by_session_id"] is None
                 elif case_id == "ag1-resume-expired":
@@ -111,7 +117,9 @@ def test_ag1_http_admission_refusals_have_no_effects() -> None:
         assert case["response"]["status"] == 401
         assert case["response"]["body"]["code"] == code
         assert {entry["table"] for entry in case["db_delta"]} >= {
-            "agent_runs", "sessions", "terminals"
+            "agent_runs",
+            "sessions",
+            "terminals",
         }
         for entry in case["db_delta"]:
             assert entry["recorded"] == {"added": [], "removed": [], "changed": []}, name

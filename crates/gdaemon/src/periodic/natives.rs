@@ -1,5 +1,7 @@
 //! The native steps bound before admission at each lease's start.
 
+mod skills_retention;
+
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -396,6 +398,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         definition_purge,
     )
     .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
+    NativeEntry::existing(
+        skills_retention::STEP,
+        skills_retention::STEP,
+        Some("skills"),
+        true,
+        skills_retention::step,
+    )
+    .cut(skills_retention::CUT, skills_retention::cut_active),
     NativeEntry::existing(
         "session-process",
         "transcript-processing",

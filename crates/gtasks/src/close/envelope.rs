@@ -1,5 +1,7 @@
 //! The explicit close entry point shared by preview and finalization.
 
+mod effects;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -69,7 +71,7 @@ pub async fn finalize_close_envelope(
     evaluator: &dyn ClosureEvaluator,
     publisher: Option<&dyn FramePublisher>,
 ) -> Result<Closed, CloseRefusal> {
-    finalize(pool, envelope, evaluator, publisher, None).await
+    finalize(pool, envelope, evaluator, publisher, None, "").await
 }
 
 /// Finalize with the same foreign ownership read used by candidate preview.
@@ -80,15 +82,16 @@ pub async fn finalize_close_envelope_with_ownership(
     publisher: Option<&dyn FramePublisher>,
     ownership: &dyn ForeignClosePaths,
 ) -> Result<Closed, CloseRefusal> {
-    finalize(pool, envelope, evaluator, publisher, Some(ownership)).await
+    finalize(pool, envelope, evaluator, publisher, Some(ownership), "").await
 }
 
-async fn finalize(
+pub(crate) async fn finalize(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
     evaluator: &dyn ClosureEvaluator,
     publisher: Option<&dyn FramePublisher>,
     ownership: Option<&dyn ForeignClosePaths>,
+    changes_summary: &str,
 ) -> Result<Closed, CloseRefusal> {
     let observed = hydrate(pool, envelope, ownership).await?;
     let request = &observed.request;
@@ -105,7 +108,7 @@ async fn finalize(
         },
     )
     .await?;
-    let Some(closed) = closed else {
+    let Some((closed, stamp)) = closed else {
         return Ok(Closed {
             task_id: request.task_id.clone(),
             closed_ancestors: Vec::new(),
@@ -120,6 +123,28 @@ async fn finalize(
             publish_close(pool, publisher, task).await;
         }
     }
+    if let Some(evidence) = &observed.evidence {
+        if let Some(session) = evidence.caller {
+            effects::link_closing_session(pool, &closed.task_id, &stamp, session).await;
+        }
+        if let Some(owner) = evidence.attribution_owner {
+            let has_commits = request.facts["commit_shas"]
+                .as_array()
+                .is_some_and(|commits| !commits.is_empty());
+            effects::queue_memory_review(
+                pool,
+                &closed.task_id,
+                &stamp,
+                owner,
+                changes_summary,
+                has_commits,
+            )
+            .await;
+            effects::clear_finished_claim(pool, &closed.task_id, &stamp, owner, has_commits).await;
+        }
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    effects::archive_terminal_plan(pool, &closed.task_id, &stamp, envelope.machine_id).await;
     Ok(closed)
 }
 
@@ -773,9 +798,8 @@ async fn inspect_attribution(
                             .foreign_dirty(owner, &input.project, checkout.root, &eligible)
                             .await
                         {
-                            Some(foreign) => dirty.retain(|path| {
-                                !eligible.contains(path) || !foreign.contains(path)
-                            }),
+                            Some(foreign) => dirty
+                                .retain(|path| !eligible.contains(path) || !foreign.contains(path)),
                             None => result.complete = false,
                         }
                     }
@@ -806,7 +830,11 @@ fn clear_of_owned_dirt(
     owned.retain(|path| visible.contains(path) || !recorded.contains(path));
     dirty
         .iter()
-        .filter(|path| !owned.iter().any(|owned_path| paths_overlap(path, owned_path)))
+        .filter(|path| {
+            !owned
+                .iter()
+                .any(|owned_path| paths_overlap(path, owned_path))
+        })
         .cloned()
         .collect()
 }

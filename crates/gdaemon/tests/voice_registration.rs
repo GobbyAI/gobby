@@ -17,7 +17,9 @@ use futures_util::stream;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::start_families;
-use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::family::{
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
+};
 use gobby_core::grant::presentation::sign_grant;
 use gobby_core::grant::{
     AiCapability, EXPECTED_API_CONTRACT, FalkorCapability, GRANT_VERSION, GrantBundle,
@@ -224,6 +226,7 @@ fn status_grant(audio_transcribe: AiCapability) -> String {
 }
 
 struct StatusFixture {
+    config_publisher: Arc<ConfigEpochPublisher>,
     door: FrontDoor,
     key: String,
     requests: UnboundedReceiver<Seen>,
@@ -290,7 +293,7 @@ async fn voice_http_fixture(
         config,
         home: home.path().to_owned(),
         degraded: Default::default(),
-        config_publisher,
+        config_publisher: Arc::clone(&config_publisher),
         startup: None,
         extensions,
     }));
@@ -319,6 +322,7 @@ async fn voice_http_fixture(
     state.context = context;
     let table = RouteTable::new(&families, &routes, &state);
     StatusFixture {
+        config_publisher,
         door: FrontDoor::new(state, table),
         key,
         requests,

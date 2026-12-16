@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::ensure;
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_tasks::admission::{AdmissionPolicy, Declaration, Evidence, PolicyError};
@@ -54,7 +55,12 @@ impl AdmissionPolicy for FixtureAdmission {
         Ok((false, Vec::new()))
     }
 
-    fn evidence_grant(&self, definition: &Value, _kind: &str, _result: &str) -> Result<Value, String> {
+    fn evidence_grant(
+        &self,
+        definition: &Value,
+        _kind: &str,
+        _result: &str,
+    ) -> Result<Value, String> {
         if definition["task_attestation_writes"] == json!(["*"]) {
             return Ok(json!({}));
         }
@@ -114,12 +120,18 @@ fn close_descriptors_are_dormant_and_match_python() -> Result<()> {
         production.extend(write_fragments(Arc::clone(&pool)));
         let active = registry(production)?;
         let candidate = registry(candidate_fragments(pool))?;
-        let names = ["close_task", "repair_closed_candidate", "record_attestation"];
+        let names = [
+            "close_task",
+            "repair_closed_candidate",
+            "record_attestation",
+        ];
         assert_eq!(super::names(&candidate, TASKS), names);
         let listing = recorded_listing(TASKS);
         for (name, recording) in names.into_iter().zip([
             include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_close_task.json"),
-            include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_repair_closed_candidate.json"),
+            include_str!(
+                "../../../../tests/contracts/v3/tasks_mcp_schema_repair_closed_candidate.json"
+            ),
             include_str!("../../../../tests/contracts/v3/tasks_mcp_schema_record_attestation.json"),
         ]) {
             assert!(active.tool(TASKS, name).is_none());
@@ -128,8 +140,14 @@ fn close_descriptors_are_dormant_and_match_python() -> Result<()> {
             assert_eq!(definition.description(), expected["description"]);
             assert_eq!(definition.input_schema(), &expected["inputSchema"]);
             assert!(!definition.read_only());
-            let listed = listing.iter().find(|entry| entry["name"] == name).expect(name);
-            assert_eq!(definition.brief().map(Value::from), Some(listed["brief"].clone()));
+            let listed = listing
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .expect(name);
+            assert_eq!(
+                definition.brief().map(Value::from),
+                Some(listed["brief"].clone())
+            );
         }
         Ok(())
     })
@@ -140,15 +158,19 @@ fn record_attestation_requires_a_writer_and_appends_one_correction() -> Result<(
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
         seed_link_claim_grant(&client).await?;
-        client.execute(
-            "UPDATE sessions SET agent_depth = 1 WHERE id = $1::text::uuid",
-            &[&LINK_OWNER],
-        ).await?;
-        client.execute(
-            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+        client
+            .execute(
+                "UPDATE sessions SET agent_depth = 1 WHERE id = $1::text::uuid",
+                &[&LINK_OWNER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
              WHERE name = 'claim-link-fixture'",
-            &[&json!({"task_attestation_writes": ["*"]})],
-        ).await?;
+                &[&json!({"task_attestation_writes": ["*"]})],
+            )
+            .await?;
         let registry = registry(candidate_fragments(pool(&url)?))?;
         let submission = json!({
             "task_id": LINK_TASK, "kind": "fixture-proof", "result": "verified",
@@ -156,7 +178,10 @@ fn record_attestation_requires_a_writer_and_appends_one_correction() -> Result<(
         });
         let tool = "record_attestation";
         let denied = call_close_tool(&registry, tool, LINK_OWNER, submission.clone()).await?;
-        assert_eq!(denied["error"], "attestation author requires an enabled installed definition");
+        assert_eq!(
+            denied["error"],
+            "attestation author requires an enabled installed definition"
+        );
         let first = call_close_tool(&registry, tool, LINK_CALLER, submission.clone()).await?;
         assert_eq!(first["created"], true, "{first}");
         assert_eq!(first["record"]["sequence"], 1);
@@ -209,6 +234,21 @@ fn closing_session_is_linked_once() -> Result<()> {
 fn close_queues_review_on_the_pre_close_owner_lineage() -> Result<()> {
     with_database_url(async |url, client| {
         let registry = close_effects_registry(&client, &url).await?;
+        let interactive_parent = "d5000000-0000-4000-8000-000000000006";
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                 VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', 3)",
+                &[&interactive_parent, &MACHINE, &LINK_PROJECT],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET parent_session_id = $2::text::uuid, agent_depth = 1
+                 WHERE id = $1::text::uuid",
+                &[&LINK_OWNER, &interactive_parent],
+            )
+            .await?;
         client
             .execute(
                 "UPDATE tasks SET category = 'manual' WHERE id = $1::text::uuid",
@@ -227,7 +267,7 @@ fn close_queues_review_on_the_pre_close_owner_lineage() -> Result<()> {
             .query_one(
                 "SELECT COALESCE((SELECT variables->'_memory_pending_task_reviews'
                    FROM session_variables WHERE session_id = $1::text::uuid), '[]'::jsonb)",
-                &[&LINK_OWNER],
+                &[&interactive_parent],
             )
             .await?
             .get(0);
@@ -235,6 +275,15 @@ fn close_queues_review_on_the_pre_close_owner_lineage() -> Result<()> {
         assert_eq!(pending[0]["task_id"], LINK_TASK);
         assert_eq!(pending[0]["task_ref"], "#1");
         assert_eq!(pending[0]["changes_summary"], "Verify the completed setup.");
+        let other_targets: i64 = client
+            .query_one(
+                "SELECT count(*) FROM session_variables WHERE session_id <> $1::text::uuid
+                   AND variables->'_memory_pending_task_reviews' @> $2::jsonb",
+                &[&interactive_parent, &json!([{"task_id": LINK_TASK}])],
+            )
+            .await?
+            .get(0);
+        assert_eq!(other_targets, 0);
         Ok(())
     })
 }
@@ -302,13 +351,23 @@ fn terminal_epic_archives_its_plan_once() -> Result<()> {
         checkout.git(&["commit", "--allow-empty", "-m", "Fixture base"])?;
         let plan = ".gobby/plans/fixture.md";
         let completed = ".gobby/plans/completed/fixture.md";
+        let coverage_dir = checkout
+            .0
+            .join(format!(".gobby/plans/coverage/{LINK_PROJECT}/1"));
+        let coverage = coverage_dir.join("fixture.coverage.yaml");
         fs::create_dir_all(checkout.0.join(".gobby/plans"))?;
         fs::write(checkout.0.join(plan), "# Fixture plan\n")?;
+        fs::create_dir_all(coverage_dir)?;
+        fs::write(&coverage, "fixture: true\n")?;
         client
             .execute(
                 "INSERT INTO project_checkouts (machine_id, project_id, root_path)
                  VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().expect("fixture path")],
+                &[
+                    &MACHINE,
+                    &LINK_PROJECT,
+                    &checkout.0.to_str().expect("fixture path"),
+                ],
             )
             .await?;
         client
@@ -324,6 +383,17 @@ fn terminal_epic_archives_its_plan_once() -> Result<()> {
                 &[&LINK_PROJECT, &plan],
             )
             .await?;
+        let preview = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "preview": true}),
+        )
+        .await?;
+        assert_eq!(preview["can_close"], true, "{preview}");
+        assert!(checkout.0.join(plan).is_file());
+        assert!(coverage.is_file());
+        assert!(!checkout.0.join(completed).exists());
         for _ in 0..2 {
             let response = call_close_tool(
                 &registry,
@@ -345,7 +415,11 @@ fn terminal_epic_archives_its_plan_once() -> Result<()> {
         assert_eq!(row.get::<_, String>(1), completed);
         assert!(row.get::<_, bool>(2));
         assert!(!checkout.0.join(plan).exists());
-        assert_eq!(fs::read_to_string(checkout.0.join(completed))?, "# Fixture plan\n");
+        assert!(!coverage.exists());
+        assert_eq!(
+            fs::read_to_string(checkout.0.join(completed))?,
+            "# Fixture plan\n"
+        );
         Ok(())
     })
 }
@@ -354,11 +428,17 @@ fn terminal_epic_archives_its_plan_once() -> Result<()> {
 fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
     with_database_url(async |url, client| {
         let registry = close_effects_registry(&client, &url).await?;
+        client
+            .execute(
+                "UPDATE tasks SET category = 'manual' WHERE id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?;
         let preview = call_close_tool(
             &registry,
             "close_task",
             LINK_CALLER,
-            json!({"task_id": LINK_TASK, "preview": true}),
+            json!({"task_id": LINK_TASK, "preview": true, "changes_summary": "Verified the setup."}),
         )
         .await?;
         assert_eq!(preview["can_close"], true, "{preview}");
@@ -366,7 +446,7 @@ fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
             &registry,
             "close_task",
             LINK_CALLER,
-            json!({"task_id": LINK_TASK, "expected_closure_revision": "stale-fixture"}),
+            json!({"task_id": LINK_TASK, "expected_closure_revision": "stale-fixture", "changes_summary": "Verified the setup."}),
         )
         .await?;
         assert_eq!(refused["error"], "close_state_changed", "{refused}");
@@ -381,11 +461,27 @@ fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
         assert!(row.get::<_, bool>(0));
         assert_eq!(row.get::<_, String>(1), LINK_OWNER);
         assert!(row.get::<_, bool>(2));
+        let pending: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM session_variables
+                 WHERE session_id = $1::text::uuid
+                   AND variables->'_memory_pending_task_reviews' @> $2::jsonb)",
+                &[&LINK_OWNER, &json!([{"task_id": LINK_TASK}])],
+            )
+            .await?
+            .get(0);
+        assert!(!pending);
         Ok(())
     })
 }
 
 async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
+    Ok(registry(candidate_fragments(
+        close_effects_pool(client, url).await?,
+    ))?)
+}
+
+async fn close_effects_pool(client: &Client, url: &str) -> Result<Arc<Pool>> {
     seed_guarded_links(client).await?;
     seed_link_claim_grant(client).await?;
     client
@@ -412,7 +508,93 @@ async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegist
         },
     )?
     .with_fence(WriteFence::new(token, 1));
-    Ok(registry(candidate_fragments(Arc::new(pool)))?)
+    Ok(Arc::new(pool))
+}
+
+struct ReclaimOnClose {
+    url: String,
+    renewed: Value,
+}
+
+impl FramePublisher for ReclaimOnClose {
+    fn publish_frames(&self, event: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        assert_eq!(event["state"], "closed");
+        assert_eq!(event["task_id"], LINK_TASK);
+        // The fixture's current-thread runtime is inside this synchronous callback.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    let mut client = connect_readwrite_without_grant(&self.url)?;
+                    client.batch_execute("SET statement_timeout = '5s'")?;
+                    let inserted = client.execute(
+                        "WITH reclaimed AS (
+                        UPDATE tasks SET closed_at = NULL, closed_reason = NULL,
+                            claimed_by_session_id = $2::text::uuid
+                        WHERE id = $1::text::uuid AND closed_at IS NOT NULL
+                        RETURNING claimed_by_session_id
+                     )
+                     INSERT INTO session_variables (session_id, variables)
+                     SELECT claimed_by_session_id, $3 FROM reclaimed",
+                        &[&LINK_TASK, &LINK_OWNER, &self.renewed],
+                    )?;
+                    ensure!(inserted == 1, "expected the first close to have committed");
+                    Ok(())
+                })
+                .join()
+                .expect("reclaim thread")
+                .expect("reclaim closed fixture task");
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn delayed_close_effects_leave_a_renewed_claim_intact() -> Result<()> {
+    with_database_url(async |url, client| {
+        let pool = close_effects_pool(&client, &url).await?;
+        client.execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt, task_id)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'codex', 'running',
+                     'fixture', $3::text::uuid)",
+            &[&MACHINE, &LINK_OWNER, &LINK_TASK],
+        ).await?;
+        let renewed = json!({
+            "task_claimed": true,
+            "active_task_id": LINK_TASK,
+            "claimed_tasks": {(LINK_TASK): {}},
+            "task_edited_files": {(LINK_TASK): ["renewed.rs"]},
+        });
+        let services = CloseCandidateServices {
+            publisher: Some(Arc::new(ReclaimOnClose {
+                url,
+                renewed: renewed.clone(),
+            })),
+            ..candidate_services()
+        };
+        let registry = registry(close_candidate_fragments(pool, services))?;
+        let response = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "changes_summary": "Completed before reopening."}),
+        )
+        .await?;
+        assert_eq!(response["closed"], true, "{response}");
+        let row = client
+            .query_one(
+                "SELECT t.closed_at IS NULL, t.claimed_by_session_id::text, v.variables,
+                    EXISTS (SELECT 1 FROM session_tasks WHERE task_id = t.id AND action = 'closed')
+             FROM tasks t JOIN session_variables v ON v.session_id = t.claimed_by_session_id
+             WHERE t.id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?;
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, String>(1), LINK_OWNER);
+        assert_eq!(row.get::<_, Value>(2), renewed);
+        assert!(!row.get::<_, bool>(3));
+        Ok(())
+    })
 }
 
 #[test]
@@ -420,15 +602,19 @@ fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> 
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
         seed_link_claim_grant(&client).await?;
-        client.execute(
-            "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
-            &[&LINK_CALLER, &LINK_TASK],
-        ).await?;
-        client.execute(
-            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&LINK_CALLER, &LINK_TASK],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
              WHERE name = 'claim-link-fixture'",
-            &[&json!({"respect_task_protections": false})],
-        ).await?;
+                &[&json!({"respect_task_protections": false})],
+            )
+            .await?;
         let token = "task-mcp-close-test";
         client
             .execute(
@@ -448,31 +634,56 @@ fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> 
         .with_fence(WriteFence::new(token, 1));
         let registry = registry(candidate_fragments(Arc::new(pool)))?;
         let preview = call_close_tool(
-            &registry, "close_task", LINK_CALLER, json!({"task_id": "#1", "preview": true}),
-        ).await?;
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": "#1", "preview": true}),
+        )
+        .await?;
         assert_eq!(preview["preview"], true, "{preview}");
         assert_eq!(preview["can_close"], true, "{preview}");
-        let revision = preview["snapshot_revision"].as_str().expect("close snapshot revision");
-        client.execute(
-            "UPDATE tasks SET title = 'Changed after preview', updated_at = clock_timestamp()
+        let revision = preview["snapshot_revision"]
+            .as_str()
+            .expect("close snapshot revision");
+        client
+            .execute(
+                "UPDATE tasks SET title = 'Changed after preview', updated_at = clock_timestamp()
              WHERE id = $1::text::uuid",
-            &[&LINK_TASK],
-        ).await?;
+                &[&LINK_TASK],
+            )
+            .await?;
         let stale = call_close_tool(
-            &registry, "close_task", LINK_CALLER,
+            &registry,
+            "close_task",
+            LINK_CALLER,
             json!({"task_id": LINK_TASK, "expected_closure_revision": revision}),
-        ).await?;
+        )
+        .await?;
         assert_eq!(stale["error"], "close_state_changed", "{stale}");
-        let open: bool = client.query_one(
-            "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid", &[&LINK_TASK],
-        ).await?.get(0);
+        let open: bool = client
+            .query_one(
+                "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid",
+                &[&LINK_TASK],
+            )
+            .await?
+            .get(0);
         assert!(open);
         let fresh = call_close_tool(
-            &registry, "close_task", LINK_CALLER, json!({"task_id": LINK_TASK, "preview": true}),
-        ).await?;
-        let close = call_close_tool(&registry, "close_task", LINK_CALLER, json!({
-            "task_id": LINK_TASK, "expected_closure_revision": fresh["snapshot_revision"]
-        })).await?;
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({"task_id": LINK_TASK, "preview": true}),
+        )
+        .await?;
+        let close = call_close_tool(
+            &registry,
+            "close_task",
+            LINK_CALLER,
+            json!({
+                "task_id": LINK_TASK, "expected_closure_revision": fresh["snapshot_revision"]
+            }),
+        )
+        .await?;
         assert_eq!(close["closed"], true, "{close}");
         Ok(())
     })
@@ -496,11 +707,13 @@ fn close_scope_refuses_another_claim_before_policy_evaluation() -> Result<()> {
     with_database_url(async |url, client| {
         seed_guarded_links(&client).await?;
         seed_link_claim_grant(&client).await?;
-        client.execute(
-            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+        client
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
              WHERE name = 'claim-link-fixture'",
-            &[&json!({"task_close_scope": {"own_claim_only": true}})],
-        ).await?;
+                &[&json!({"task_close_scope": {"own_claim_only": true}})],
+            )
+            .await?;
         let registry = registry(close_candidate_fragments(
             pool(&url)?,
             CloseCandidateServices {
@@ -510,11 +723,17 @@ fn close_scope_refuses_another_claim_before_policy_evaluation() -> Result<()> {
         ))?;
         for preview in [true, false] {
             let result = call_close_tool(
-                &registry, "close_task", LINK_CALLER,
+                &registry,
+                "close_task",
+                LINK_CALLER,
                 json!({"task_id": LINK_TASK, "preview": preview}),
-            ).await?;
+            )
+            .await?;
             assert_eq!(result["error"], "task_close_scope_forbidden", "{result}");
-            assert_eq!(result["message"], "The definition's task scope requires the caller's own claim.");
+            assert_eq!(
+                result["message"],
+                "The definition's task scope requires the caller's own claim."
+            );
             assert_eq!(result["closed"], false);
         }
         Ok(())
@@ -539,10 +758,19 @@ impl CloseCheckout {
             .env_clear()
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
             .args(args)
             .output()?;
-        ensure!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
     }
 }
@@ -578,11 +806,13 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
             .replace("427e27558468", linked)
             .replace("0, 1, '1'", "0, 3, '3'");
         client.batch_execute(&archive).await?;
-        client.execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
              VALUES ($1::text::uuid, $2::text::uuid, $3)",
-            &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().unwrap()],
-        ).await?;
+                &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().unwrap()],
+            )
+            .await?;
         let registry = registry(candidate_fragments(pool(&url)?))?;
         let tool = "repair_closed_candidate";
         let mut args = json!({
@@ -593,9 +823,13 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
         assert_eq!(preview["applied"], false, "{preview}");
         assert_eq!(preview["candidate_commit_sha"], candidate);
         assert_eq!(preview["commit_shas"], json!([linked]));
-        let before: Value = client.query_one(
-            "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid", &[&TASK],
-        ).await?.get(0);
+        let before: Value = client
+            .query_one(
+                "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid",
+                &[&TASK],
+            )
+            .await?
+            .get(0);
         assert_eq!(before["closed_commit_sha"], base);
 
         args["preview"] = json!(false);
@@ -603,15 +837,23 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
         wrong["expected_closed_commit_sha"] = json!("changed marker");
         let refused = call_close_tool(&registry, tool, LINK_CALLER, wrong).await?;
         assert_eq!(refused["error"], "closed_candidate_repair_refused");
-        assert_eq!(refused["message"], "The closed marker changed; inspect canonical state before retrying.");
-        client.execute(
-            "UPDATE task_close_review_history SET caller_session_id = $2::text::uuid
+        assert_eq!(
+            refused["message"],
+            "The closed marker changed; inspect canonical state before retrying."
+        );
+        client
+            .execute(
+                "UPDATE task_close_review_history SET caller_session_id = $2::text::uuid
              WHERE id = $1::text::uuid",
-            &[&REVIEW, &LINK_CALLER],
-        ).await?;
+                &[&REVIEW, &LINK_CALLER],
+            )
+            .await?;
         let refused = call_close_tool(&registry, tool, LINK_CALLER, args.clone()).await?;
         assert_eq!(refused["error"], "closed_candidate_repair_refused");
-        assert_eq!(refused["message"], "The review does not prove this original closed state.");
+        assert_eq!(
+            refused["message"],
+            "The review does not prove this original closed state."
+        );
         client.execute(
             "UPDATE task_close_review_history
              SET caller_session_id = (SELECT closed_in_session_id FROM tasks WHERE id = $2::text::uuid)
@@ -624,17 +866,31 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
              CREATE TRIGGER fixture_refuse_repair_audit BEFORE INSERT ON task_lifecycle_events
              FOR EACH ROW EXECUTE FUNCTION fixture_refuse_repair_audit();",
         ).await?;
-        assert!(call_close_tool(&registry, tool, LINK_CALLER, args.clone()).await.is_err());
-        let marker: String = client.query_one(
-            "SELECT closed_commit_sha FROM tasks WHERE id = $1::text::uuid", &[&TASK],
-        ).await?.get(0);
+        assert!(
+            call_close_tool(&registry, tool, LINK_CALLER, args.clone())
+                .await
+                .is_err()
+        );
+        let marker: String = client
+            .query_one(
+                "SELECT closed_commit_sha FROM tasks WHERE id = $1::text::uuid",
+                &[&TASK],
+            )
+            .await?
+            .get(0);
         assert_eq!(marker, base);
-        client.batch_execute("DROP TRIGGER fixture_refuse_repair_audit ON task_lifecycle_events").await?;
+        client
+            .batch_execute("DROP TRIGGER fixture_refuse_repair_audit ON task_lifecycle_events")
+            .await?;
         let applied = call_close_tool(&registry, tool, LINK_CALLER, args).await?;
         assert_eq!(applied["applied"], true, "{applied}");
-        let after: Value = client.query_one(
-            "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid", &[&TASK],
-        ).await?.get(0);
+        let after: Value = client
+            .query_one(
+                "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid",
+                &[&TASK],
+            )
+            .await?
+            .get(0);
         let mut expected = before;
         expected["closed_commit_sha"] = json!(candidate);
         assert_eq!(after, expected);
@@ -686,11 +942,13 @@ fn close_attribution_excludes_foreign_dirt_but_preserves_the_owners_edit() -> Re
         }
         let root = checkout.0.to_str().unwrap();
         let other_checkout = format!("{root}/other");
-        client.execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
              VALUES ($1::text::uuid, $2::text::uuid, $3)",
-            &[&MACHINE, &LINK_PROJECT, &root],
-        ).await?;
+                &[&MACHINE, &LINK_PROJECT, &root],
+            )
+            .await?;
         client.execute(
             "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
             &[&LINK_OWNER, &json!({
@@ -714,8 +972,11 @@ fn close_attribution_excludes_foreign_dirt_but_preserves_the_owners_edit() -> Re
             expected_closure_revision: None,
         };
         let preview = prepare_close_envelope_with_ownership(
-            pool(&url)?.as_ref(), &request, &ForeignPathsFixture,
-        ).await?;
+            pool(&url)?.as_ref(),
+            &request,
+            &ForeignPathsFixture,
+        )
+        .await?;
         let facts = preview.snapshot.facts;
         assert_eq!(facts["attribution_complete"], true);
         assert_eq!(facts["dirty_checkouts"][root], json!(["mine.txt"]));

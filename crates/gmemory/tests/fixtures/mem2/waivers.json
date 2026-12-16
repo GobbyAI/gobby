@@ -1,0 +1,248 @@
+{
+  "http_graph": {
+    "sentinel": "S4_HTTP_GRAPH",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Memory graph lookup failed"
+  },
+  "http_crossrefs": {
+    "sentinel": "S4_HTTP_CROSSREFS",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Cross-reference rebuild failed"
+  },
+  "http_reconcile": {
+    "sentinel": "S4_HTTP_RECONCILE",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Memory reconciliation failed"
+  },
+  "http_reindex": {
+    "sentinel": "S4_HTTP_REINDEX",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Embedding reindex failed"
+  },
+  "http_invalidate": {
+    "sentinel": "S4_HTTP_INVALIDATE",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Memory index clear failed"
+  },
+  "mcp_crossrefs": {
+    "sentinel": "S4_MCP_CROSSREFS",
+    "pointer": "/error",
+    "reason": "Cross-reference rebuild failed",
+    "counters": { "/success": false }
+  },
+  "mcp_related": {
+    "sentinel": "S4_MCP_RELATED",
+    "pointer": "/error",
+    "reason": "Related memory lookup failed"
+  },
+  "mcp_graph_search": {
+    "sentinel": "S4_MCP_GRAPH_SEARCH",
+    "pointer": "/error",
+    "reason": "Knowledge graph search failed"
+  },
+  "http_counts": {
+    "sentinel": "S4_HTTP_COUNTS",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Graph count lookup failed"
+  },
+  "http_entities": {
+    "sentinel": "S4_HTTP_ENTITIES",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Entity graph lookup failed"
+  },
+  "http_neighbors": {
+    "sentinel": "S4_HTTP_NEIGHBORS",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Entity neighbor lookup failed"
+  },
+  "http_graph_clear": {
+    "sentinel": "S4_HTTP_GRAPH_CLEAR",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Knowledge graph clear failed"
+  },
+  "http_graph_rebuild": {
+    "sentinel": "S4_HTTP_GRAPH_REBUILD",
+    "status": 500,
+    "pointer": "/detail",
+    "reason": "Knowledge graph rebuild failed"
+  },
+  "http_job_error": {
+    "sentinel": "S4_HTTP_JOB_ERROR",
+    "status": 200,
+    "pointer": "/error",
+    "reason": "Knowledge graph rebuild failed",
+    "counters": {
+      "/status": "failed",
+      "/errors": 1,
+      "/result": null
+    }
+  },
+  "mcp_recluster": {
+    "sentinel": "S4_MCP_RECLUSTER",
+    "pointer": "/error",
+    "reason": "Entity reclustering failed",
+    "counters": {
+      "/success": false
+    }
+  },
+  "mcp_densify": {
+    "sentinel": "S4_MCP_DENSIFY",
+    "pointer": "/error",
+    "reason": "Knowledge graph densify failed",
+    "counters": {
+      "/success": false
+    }
+  },
+  "invalidate_crossrefs": {
+    "sentinel": "S4_INVALIDATE_CROSSREFS",
+    "status": 200,
+    "pointer": "/crossrefs_error",
+    "reason": "Cross-reference clear failed",
+    "counters": {
+      "/crossrefs_cleared": 0,
+      "/rebuild_status": "started"
+    }
+  },
+  "qdrant_report": {
+    "sentinel": "S4_QDRANT_REPORT",
+    "status": 200,
+    "pointer": "/qdrant/error",
+    "reason": "Vector reconciliation failed",
+    "counters": {
+      "/qdrant/errors": 1,
+      "/qdrant/missing_embedded": 0
+    }
+  },
+  "invalidate_vectors": {
+    "sentinel": "S4_INVALIDATE_VECTORS",
+    "status": 200,
+    "pointer": "/vectors_error",
+    "reason": "Vector clear failed",
+    "counters": {
+      "/vectors_cleared": false,
+      "/rebuild_status": "started"
+    }
+  },
+  "http_reindex_project_result": {
+    "sentinel": "S4_HTTP_REINDEX_PROJECT_RESULT",
+    "status": 200,
+    "pointer": "/error",
+    "reason": "Embedding reindex failed",
+    "counters": {
+      "/success": false,
+      "/total_memories": 1
+    }
+  },
+  "http_reindex_global_result": {
+    "sentinel": "S4_HTTP_REINDEX_GLOBAL_RESULT",
+    "status": 200,
+    "pointer": "/error",
+    "reason": "Embedding reindex failed",
+    "counters": {
+      "/success": false,
+      "/total_memories": 3
+    }
+  },
+  "mcp_reindex_project_result": {
+    "sentinel": "S4_MCP_REINDEX_PROJECT_RESULT",
+    "pointer": "/error",
+    "reason": "Embedding reindex failed",
+    "counters": {
+      "/success": false,
+      "/total_memories": 1
+    }
+  },
+  "mcp_reindex_global_result": {
+    "sentinel": "S4_MCP_REINDEX_GLOBAL_RESULT",
+    "pointer": "/error",
+    "reason": "Embedding reindex failed",
+    "counters": {
+      "/success": false,
+      "/total_memories": 3
+    }
+  },
+  "mcp_reindex": {
+    "sentinel": "S4_MCP_REINDEX",
+    "pointer": "/error",
+    "reason": "Embedding reindex failed",
+    "counters": {
+      "/success": false,
+      "/total_memories": 0
+    }
+  },
+  "mcp_graph_rebuild": {
+    "sentinel": "S4_MCP_GRAPH_REBUILD",
+    "pointer": "/error",
+    "reason": "Knowledge graph rebuild failed",
+    "counters": {
+      "/success": false
+    }
+  },
+  "reindex_failure_upsert": {
+    "sentinel": "S4_REINDEX_FAILURE_UPSERT",
+    "status": 200,
+    "pointer": "/qdrant/reindex_failures/0/error",
+    "reason": "vector upsert failed: vector store operation failed",
+    "counters": {
+      "/qdrant/missing_embedded": 0
+    }
+  },
+  "reindex_failure_item": {
+    "sentinel": "S4_REINDEX_FAILURE_ITEM",
+    "status": 200,
+    "pointer": "/qdrant/reindex_failures/0/error",
+    "reason": "Memory vector backfill failed",
+    "counters": {
+      "/qdrant/missing_embedded": 0
+    }
+  },
+  "entity_reembed_report": {
+    "sentinel": "S4_ENTITY_REEMBED",
+    "status": 200,
+    "pointer": "/falkordb/error",
+    "reason": "Entity vector re-embedding failed",
+    "counters": {
+      "/falkordb/orphan_memories_found": 0,
+      "/falkordb/orphan_entities_deleted": 0
+    }
+  },
+  "reindex_failure_load": {
+    "sentinel": "S4_REINDEX_FAILURE_LOAD",
+    "status": 200,
+    "pointer": "/qdrant/reindex_failures/0/error",
+    "reason": "memory load failed: database operation failed",
+    "counters": {
+      "/qdrant/missing_embedded": 0
+    }
+  },
+  "failed_memory_errors": {
+    "sentinel": "S4_FAILED_MEMORY",
+    "pointer": "/errors/0",
+    "reason": "Graph extraction failed"
+  },
+  "failed_memory_state": {
+    "sentinel": "S4_FAILED_MEMORY_STATE",
+    "pointer": "/errors/1",
+    "reason": "Failed to persist graph retry state: database operation failed"
+  },
+  "falkor_report": {
+    "sentinel": "S4_FALKOR_REPORT",
+    "status": 200,
+    "pointer": "/falkordb/error",
+    "reason": "Graph reconciliation failed",
+    "counters": {
+      "/falkordb/orphan_memories_found": 0,
+      "/falkordb/orphan_memories_deleted": 0,
+      "/falkordb/orphan_entities_deleted": 0
+    }
+  }
+}

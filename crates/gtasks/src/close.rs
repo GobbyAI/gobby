@@ -209,6 +209,7 @@ pub async fn close_task(
     Ok(
         commit_close(pool, request, evaluator, None, async || Ok(()))
             .await?
+            .map(|(closed, _)| closed)
             .unwrap_or_else(|| Closed {
                 task_id: request.task_id.clone(),
                 closed_ancestors: Vec::new(),
@@ -222,7 +223,7 @@ async fn commit_close(
     evaluator: &dyn ClosureEvaluator,
     evidence: Option<&envelope::GitEvidence>,
     recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
-) -> Result<Option<Closed>, CloseRefusal> {
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let task = validate(request)?;
     let pool_identity = std::ptr::from_ref(pool).addr();
     let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
@@ -243,6 +244,7 @@ async fn commit_close(
                 facts: &facts,
                 check_protections: true,
                 evidence,
+                fence: false,
             };
             let prepared = capture::capture(tx, &capture).await?;
             let parent = parent_of(tx, &request.task_id).await?;
@@ -279,14 +281,20 @@ async fn commit_close(
         .await?;
     recheck().await?;
     pool.fenced_transaction(None, async |tx| {
-        let held = walk.replay(tx).await?;
-        Ok(Some(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: walk.levels[1..held]
-                .iter()
-                .map(|level| level.request.task_id.clone())
-                .collect(),
-        }))
+        let held = walk.replay(tx, true).await?;
+        let stamp = walk.stamp.take().ok_or(CloseRefusal::SnapshotUnavailable(
+            "missing committed closure time",
+        ))?;
+        Ok(Some((
+            Closed {
+                task_id: request.task_id.clone(),
+                closed_ancestors: walk.levels[1..held]
+                    .iter()
+                    .map(|level| level.request.task_id.clone())
+                    .collect(),
+            },
+            stamp,
+        )))
     })
     .await
 }
@@ -308,7 +316,7 @@ pub(crate) async fn close_vacated_parent(
         return Ok(());
     }
     pool.fenced_transaction(None, async |tx| {
-        walk.replay(tx).await?;
+        walk.replay(tx, false).await?;
         Ok(())
     })
     .await
@@ -331,6 +339,7 @@ impl Level {
             facts: &self.facts,
             check_protections: self.explicit,
             evidence: self.evidence.as_ref(),
+            fence: false,
         }
     }
 }
@@ -392,8 +401,9 @@ impl Walk {
 
     /// Relocks, recaptures and compares each evaluated level in order, closing each one that
     /// still matches. A changed leaf refuses `Stale`; a missing, closed or changed ancestor
-    /// ends the walk there. Returns how many levels it closed.
-    async fn replay(&mut self, tx: &Transaction<'_>) -> Result<usize, CloseRefusal> {
+    /// ends the walk there. Returns how many levels it closed. `fence` marks the final replay,
+    /// whose explicit level holds its scope's assignment until the close commits.
+    async fn replay(&mut self, tx: &Transaction<'_>, fence: bool) -> Result<usize, CloseRefusal> {
         if let Some(leaf) = self.levels.first().filter(|level| level.explicit)
             && persisted_session(tx, leaf.request.session_id.as_deref()).await? != self.session
         {
@@ -402,7 +412,15 @@ impl Walk {
         for (index, level) in self.levels.iter().enumerate() {
             let task_id = &level.request.task_id;
             let matches = is_open(tx, task_id).await? == Some(true)
-                && match capture::capture(tx, &level.capture()).await {
+                && match capture::capture(
+                    tx,
+                    &capture::Capture {
+                        fence: fence && level.explicit,
+                        ..level.capture()
+                    },
+                )
+                .await
+                {
                     Ok(current) => same(&current, &level.prepared),
                     Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) if !level.explicit => {
                         false
@@ -453,7 +471,7 @@ async fn prospective(
 ) -> Result<Option<(PreparedClosure, Option<String>)>, CloseRefusal> {
     let outcome = pool
         .fenced_transaction(None, async |tx| -> Result<std::convert::Infallible, Pass> {
-            if walk.replay(tx).await? < walk.levels.len()
+            if walk.replay(tx, false).await? < walk.levels.len()
                 || is_open(tx, &ancestor.task_id).await? != Some(true)
             {
                 return Err(Pass::Stop);
@@ -463,6 +481,7 @@ async fn prospective(
                 facts,
                 check_protections: false,
                 evidence: None,
+                fence: false,
             };
             let prepared = match capture::capture(tx, &capture).await {
                 Ok(prepared) => prepared,

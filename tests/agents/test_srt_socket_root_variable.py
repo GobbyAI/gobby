@@ -32,8 +32,8 @@ from tests.agents.test_resume_executor import (
     _spawn_result,
 )
 from tests.agents.test_spawn_executor_providers import _seat_request
-from tests.fixtures.landing_case import make_landing_case
-from tests.fixtures.team_case import TeamWorld, make_team_world
+from tests.fixtures.landing_case import LandingCase, make_landing_case
+from tests.fixtures.seat_case import make_seat_case
 from tests.fixtures.workspace_seat import WorkspaceSeat
 
 pytestmark = pytest.mark.unit
@@ -49,9 +49,9 @@ def world(
     sample_project: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> TeamWorld:
+) -> LandingCase:
     """A project with real session rows; Gobby home sits under the test's HOME."""
-    world = make_team_world(
+    world = make_seat_case(
         make_landing_case(temp_db, sample_project, tmp_path), tmp_path, monkeypatch
     )
     home = (tmp_path / "home").resolve()
@@ -92,18 +92,18 @@ def test_workspace_binding_variables_are_reserved_from_agent_writes(name: str) -
     assert is_reserved_workflow_variable(name)
 
 
-def test_launch_socket_root_is_recorded_on_the_session(world: TeamWorld) -> None:
-    db = world.case.db
-    session = world.case.session(SEAT)
+def test_launch_socket_root_is_recorded_on_the_session(world: LandingCase) -> None:
+    db = world.db
+    session = world.session(SEAT)
 
     record_run_socket_root(db, session, _srt_launch())
 
     assert _socket_root(db, session) == {SOCKET_ROOT_VARIABLE: RUN_ROOT}
 
 
-def test_relaunch_without_a_socket_root_withdraws_the_stale_one(world: TeamWorld) -> None:
-    db = world.case.db
-    session = world.case.session(SEAT)
+def test_relaunch_without_a_socket_root_withdraws_the_stale_one(world: LandingCase) -> None:
+    db = world.db
+    session = world.session(SEAT)
     record_run_socket_root(db, session, _srt_launch())
     assert _socket_root(db, session) == {SOCKET_ROOT_VARIABLE: RUN_ROOT}
 
@@ -112,10 +112,10 @@ def test_relaunch_without_a_socket_root_withdraws_the_stale_one(world: TeamWorld
     assert _socket_root(db, session) == {}
 
 
-def test_sandboxed_clear_successor_inherits_the_socket_root(world: TeamWorld) -> None:
-    db = world.case.db
-    predecessor = world.case.session(SEAT)
-    successor = world.case.session(SEAT)
+def test_sandboxed_clear_successor_inherits_the_socket_root(world: LandingCase) -> None:
+    db = world.db
+    predecessor = world.session(SEAT)
+    successor = world.session(SEAT)
     db.execute("UPDATE sessions SET sandbox_enabled = TRUE WHERE id = %s", (predecessor,))
     record_run_socket_root(db, predecessor, _srt_launch())
 
@@ -124,10 +124,10 @@ def test_sandboxed_clear_successor_inherits_the_socket_root(world: TeamWorld) ->
     assert _socket_root(db, successor) == {SOCKET_ROOT_VARIABLE: RUN_ROOT}
 
 
-def test_unsandboxed_clear_successor_does_not_inherit_a_socket_root(world: TeamWorld) -> None:
-    db = world.case.db
-    predecessor = world.case.session(SEAT)
-    successor = world.case.session(SEAT)
+def test_unsandboxed_clear_successor_does_not_inherit_a_socket_root(world: LandingCase) -> None:
+    db = world.db
+    predecessor = world.session(SEAT)
+    successor = world.session(SEAT)
     SessionVariableManager(db).merge_variables(predecessor, {SOCKET_ROOT_VARIABLE: RUN_ROOT})
 
     inherit_run_socket_root(db, successor, predecessor)
