@@ -1,5 +1,7 @@
 //! Byte decoding and fence masking for plan documents.
 
+use sha2::{Digest, Sha256};
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanSource<'a> {
     pub source_hash: String,
@@ -13,13 +15,105 @@ pub struct PlanDecodingError {
     pub message: String,
 }
 
-pub fn decode_plan(_bytes: &[u8]) -> Result<PlanSource<'_>, PlanDecodingError> {
+/// Hash the original bytes and borrow lines from the UTF-8 text after its BOM.
+pub fn decode_plan(bytes: &[u8]) -> Result<PlanSource<'_>, PlanDecodingError> {
+    let text_bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text =
+        std::str::from_utf8(text_bytes).map_err(|error| decoding_error(text_bytes, error))?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut source_hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        source_hash.push(char::from(HEX[usize::from(byte >> 4)]));
+        source_hash.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
     Ok(PlanSource {
-        source_hash: String::new(),
-        lines: Vec::new(),
+        source_hash,
+        lines: split_plan_lines(text),
     })
 }
 
+fn decoding_error(bytes: &[u8], error: std::str::Utf8Error) -> PlanDecodingError {
+    let start = error.valid_up_to();
+    let first = bytes[start];
+    let (length, reason) = match error.error_len() {
+        None => (bytes.len() - start, "unexpected end of data"),
+        Some(length) if (0xc2..=0xf4).contains(&first) => (length, "invalid continuation byte"),
+        Some(length) => (length, "invalid start byte"),
+    };
+    let location = if length == 1 {
+        format!("byte 0x{first:02x} in position {start}")
+    } else {
+        format!("bytes in position {start}-{}", start + length - 1)
+    };
+    PlanDecodingError {
+        line: 1,
+        message: format!("invalid UTF-8: 'utf-8' codec can't decode {location}: {reason}"),
+    }
+}
+
+fn split_plan_lines(text: &str) -> Vec<&str> {
+    // Match Python's str.splitlines(), including CRLF as one separator.
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if !matches!(
+            character,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}'
+                ..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        ) {
+            continue;
+        }
+        lines.push(&text[start..index]);
+        start = index + character.len_utf8();
+        if character == '\r' && chars.next_if(|&(_, next)| next == '\n').is_some() {
+            start += 1;
+        }
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Mask both fence delimiters and their contents. Report an unclosed opener's one-based line.
 pub fn compute_fence_mask(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
-    (vec![false; lines.len()], None)
+    let mut mask = Vec::with_capacity(lines.len());
+    let mut open = None;
+    for (index, line) in lines.iter().enumerate() {
+        let fence = fence_prefix(line);
+        if let Some((marker, width, _)) = open {
+            mask.push(true);
+            if let Some((candidate, length, suffix)) = fence
+                && candidate == marker
+                && length >= width
+                // Python's strip() includes these four additional control characters.
+                && suffix.chars().all(|character| {
+                    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
+                })
+            {
+                open = None;
+            }
+        } else {
+            mask.push(fence.is_some());
+            if let Some((marker, width, _)) = fence {
+                open = Some((marker, width, index + 1));
+            }
+        }
+    }
+    (mask, open.map(|(_, _, line)| line))
+}
+
+fn fence_prefix(line: &str) -> Option<(u8, usize, &str)> {
+    if line.starts_with("    ") {
+        return None;
+    }
+    let stripped = line.trim_start_matches(' ');
+    let marker = *stripped.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = stripped.bytes().take_while(|&byte| byte == marker).count();
+    (width >= 3).then_some((marker, width, &stripped[width..]))
 }
