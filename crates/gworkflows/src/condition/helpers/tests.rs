@@ -289,6 +289,41 @@ fn authority_helpers_dispatch_under_their_python_names() {
     );
 }
 
+/// `spawn_target_allowed` takes exactly the caller, tool and agent. With three it reaches
+/// its first read, which this stub refuses; a fourth parameter, positional or keyword, raises
+/// at binding before any read.
+#[test]
+fn spawn_target_binds_exactly_caller_tool_and_agent() {
+    let caller = text("11111111-1111-4111-8111-111111111111");
+    let three = || {
+        vec![
+            caller.clone(),
+            text("synthetic-tool"),
+            text("synthetic-agent"),
+        ]
+    };
+    assert_eq!(
+        shown(call("spawn_target_allowed", &args(three(), &[]))),
+        Some(Err(HelperError::Seam)),
+        "three parameters bind and reach the session read"
+    );
+    let mut four = three();
+    four.push(caller.clone());
+    for (extra, refused) in [
+        ("positional", args(four, &[])),
+        (
+            "keyword",
+            args(three(), &[("resume_session_id", caller.clone())]),
+        ),
+    ] {
+        assert_eq!(
+            shown(call("spawn_target_allowed", &refused)),
+            Some(Err(HelperError::Exception)),
+            "a fourth {extra} parameter is refused at binding"
+        );
+    }
+}
+
 fn response_match(response: &str, patterns: &[&str], regex: bool) -> Result<Value, HelperError> {
     let patterns = Value::List(patterns.iter().map(|pattern| text(pattern)).collect());
     super::assistant_response_matches_any(response, &args(vec![patterns, Value::Bool(regex)], &[]))
