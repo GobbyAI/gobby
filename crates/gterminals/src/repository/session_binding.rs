@@ -60,25 +60,38 @@ pub async fn bound_holder(
     .transpose()
 }
 
-/// Bind `session_id` to the terminal it started in. Returns whether the row was bound.
+/// What [`bind_session`] did to the terminal row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindOutcome {
+    /// The row did not satisfy the bind guards and nothing changed.
+    Refused,
+    /// The row is bound to the session. `cleared_pane` names the pane whose label the
+    /// bind cleared, for the caller to announce after commit.
+    Bound { cleared_pane: Option<Uuid> },
+}
+
+/// Bind `session_id` to the terminal it started in.
 ///
 /// Only a `terminal` session of the row's project binds a pending or live row no agent
 /// run owns, and only while the row is unbound, already its own, or still bound to
 /// `previous`: the holder the caller found no longer owns it. A bound session's other
-/// settled gobby rows are detached in the same transaction. The pane label of a rebound
-/// terminal is not cleared here.
+/// settled gobby rows are detached in the same transaction. A bind that takes the row
+/// from the session it was last bound to clears its pane label in the same transaction.
 pub async fn bind_session(
     tx: &Transaction<'_>,
     terminal_id: Uuid,
     session_id: Uuid,
     project_id: Uuid,
     previous: Option<Uuid>,
-) -> Result<bool, RepositoryError> {
+) -> Result<BindOutcome, RepositoryError> {
     let terminal = terminal_id.to_string();
     let session = session_id.to_string();
     let bound = tx
         .query_opt(
-            "WITH prior AS (SELECT id FROM terminals WHERE id = $1::text::uuid FOR UPDATE)
+            "WITH prior AS (
+                 SELECT id, last_bound_session_id FROM terminals
+                 WHERE id = $1::text::uuid FOR UPDATE
+             )
              UPDATE terminals t
              SET session_id = s.id, last_bound_session_id = s.id, updated_at = now()
              FROM sessions s, prior
@@ -88,7 +101,7 @@ pub async fn bind_session(
                AND t.state IN ('pending', 'live')
                AND s.session_type = 'terminal'
                AND (t.session_id IS NOT DISTINCT FROM $4::text::uuid OR t.session_id = s.id)
-             RETURNING t.id",
+             RETURNING prior.last_bound_session_id",
             &[
                 &terminal,
                 &session,
@@ -97,9 +110,14 @@ pub async fn bind_session(
             ],
         )
         .await?;
-    if bound.is_none() {
-        return Ok(false);
-    }
+    let Some(bound) = bound else {
+        return Ok(BindOutcome::Refused);
+    };
+    let prior: Option<Uuid> = bound.try_get(0).map_err(TransactionError::from)?;
+    let cleared_pane = match prior {
+        Some(prior) if prior != session_id => crate::clear_pane_label(tx, terminal_id).await?,
+        _ => None,
+    };
     tx.execute(
         "UPDATE terminals SET session_id = NULL, updated_at = now()
          WHERE session_id = $1::text::uuid AND id <> $2::text::uuid
@@ -108,5 +126,5 @@ pub async fn bind_session(
         &[&session, &terminal],
     )
     .await?;
-    Ok(true)
+    Ok(BindOutcome::Bound { cleared_pane })
 }

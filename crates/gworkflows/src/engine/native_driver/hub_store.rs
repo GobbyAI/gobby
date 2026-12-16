@@ -20,7 +20,8 @@ use super::{
     ProjectRecord, ReleaseBounds, ReleaseError, base_merge_authority, project, release_bounds,
 };
 use crate::engine::observers::{
-    MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
+    MalformedLiveStarts, RELEASE_KEYS, TaskRow, normalize_task_checkout_root,
+    release_session_dirty_files, skill_state,
 };
 
 /// The hub store: `session_variables` and block rows in `workflow_audit_log`.
@@ -63,6 +64,7 @@ impl<'p> HubDriverStore<'p> {
     ) -> Result<(), DriverError> {
         let mut keys: Vec<&str> = changes.keys().map(String::as_str).collect();
         keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
+        keys.extend(SKILL_KEYS);
         let mut task_ids = claim_ids(changes);
         task_ids.extend(claim_ids(&self.load(session_id).await?));
         task_ids.extend(claims.observed_claim_task_id.clone());
@@ -76,6 +78,9 @@ impl<'p> HubDriverStore<'p> {
                         .await?;
                     let mut covered = task_ids.clone();
                     let mut owned = Map::new();
+                    // The owned rows, locked above, in `claimed_tasks` order for the skill
+                    // refresh (:96).
+                    let mut tasks = Vec::new();
                     for row in rows {
                         let id: String = row.get(0);
                         covered.insert(id.clone());
@@ -85,6 +90,14 @@ impl<'p> HubDriverStore<'p> {
                                 Some(seq) if seq != 0 => format!("#{seq}"),
                                 _ => id[..8].to_owned(),
                             };
+                            tasks.push(TaskRow {
+                                id: id.clone(),
+                                labels: row.get(3),
+                                additional_skills: row.get(4),
+                                validation_criteria: row.get(5),
+                                category: row.get(6),
+                                ..TaskRow::default()
+                            });
                             owned.insert(id, Value::String(label));
                         }
                     }
@@ -93,11 +106,17 @@ impl<'p> HubDriverStore<'p> {
                         if !current.is_subset(&covered) {
                             return (Some(current), false);
                         }
-                        // :89-93: the stored selection survives the changes while it is still
-                        // owned; with no claim state, a sole claim is the active one.
-                        let mut active = variables
-                            .get("active_task_id")
-                            .and_then(Value::as_str)
+                        // :77-83: with no claim state, a predecessor's selection that is still
+                        // owned replaces the stored one.
+                        let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
+                            current.is_empty()
+                                && !variables.contains_key("task_selection_history")
+                                && owned.contains_key(*id)
+                        });
+                        // :89-93: the selection survives the changes while it is still owned;
+                        // with no claim state, a sole claim is the active one.
+                        let mut active = inherited
+                            .or_else(|| variables.get("active_task_id").and_then(Value::as_str))
                             .filter(|id| owned.contains_key(*id))
                             .map(str::to_owned);
                         if active.is_none() && owned.len() == 1 && current.is_empty() {
@@ -110,6 +129,8 @@ impl<'p> HubDriverStore<'p> {
                             variables.insert("task_has_commits".to_owned(), false.into());
                         }
                         variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
+                        let refreshed = skill_state(&tasks, claims.tdd_skill.as_deref(), variables);
+                        variables.extend(refreshed);
                         (None, true)
                     })
                     .await
@@ -242,10 +263,18 @@ const SET_RELEASE_BOUNDS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('statement_timeout', $2, true)";
 const LOAD_VARIABLES: &str =
     "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
+/// The keys the claimed-task extra-skill refresh writes (task_claim_projection.py:107-110).
+const SKILL_KEYS: [&str; 4] = [
+    "claimed_task_extra_skills",
+    "unresolvable_claimed_task_extra_skills",
+    "claimed_task_requires_tdd",
+    "claimed_task_is_source_work",
+];
 /// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
-/// output column.
+/// output column. The skill columns feed the refresh (:96) from the locked rows.
 const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
-     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL \
+     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL, \
+     labels, additional_skills, validation_criteria, category \
      FROM tasks WHERE id = ANY($1::text[]::uuid[]) OR claimed_by_session_id = $2::text::uuid \
      ORDER BY tasks.id FOR UPDATE";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \

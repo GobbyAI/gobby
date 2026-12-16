@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod family;
 mod http;
+pub mod mcp;
 pub mod model;
 mod query;
 pub mod store;
