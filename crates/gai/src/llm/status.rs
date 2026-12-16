@@ -1,4 +1,4 @@
-//! Read-only embedding metadata for status and doctor clients.
+//! Read-only capability status and embedding diagnostics.
 
 use std::sync::Arc;
 
@@ -9,9 +9,48 @@ use serde_json::{Value, json};
 
 use crate::AiState;
 use crate::config::AiConfigSnapshot;
-use crate::registry::embedding_binding;
+use crate::registry::{CapabilityRegistry, embedding_binding};
 
 const OPENAI_CLOUD_ENDPOINT: &str = "https://api.openai.com/v1";
+
+/// Voice-owned audio facts supplied to the capability status projection.
+#[derive(Default)]
+pub struct VoiceAudioStatus {
+    pub whisper: Option<WhisperAudioStatus>,
+    pub openai_compatible: Vec<OpenAiAudioStatus>,
+}
+
+/// Whisper configuration and resolved availability, with no probe side effects.
+pub struct WhisperAudioStatus {
+    pub model: String,
+    pub device: String,
+    pub compute_type: String,
+    pub availability: WhisperAvailability,
+}
+
+/// The Voice subsystem's decision about the local Whisper binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhisperAvailability {
+    VoiceDisabled,
+    SttDisabled,
+    RuntimeUnavailable,
+    Available,
+}
+
+/// Public status fields for a compatible audio endpoint in provider order.
+pub struct OpenAiAudioStatus {
+    pub provider: String,
+    pub url: String,
+    pub model: String,
+    pub transcription_enabled: bool,
+    pub translation_enabled: bool,
+    pub timeout_seconds: f64,
+}
+
+/// Returns the read-only capability snapshot for a supplied Voice status.
+pub fn llm_status(state: &AiState, _voice: &VoiceAudioStatus) -> Value {
+    CapabilityRegistry::build(state).status_snapshot()
+}
 
 fn endpoint(config: &AiConfigSnapshot) -> String {
     config

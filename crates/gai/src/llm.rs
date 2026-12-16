@@ -14,7 +14,7 @@ pub mod generation;
 pub(crate) mod images;
 pub mod readiness;
 pub mod startup;
-pub(crate) mod status;
+pub mod status;
 pub mod tool_chat;
 pub mod tools;
 

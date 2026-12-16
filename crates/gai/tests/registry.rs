@@ -8,6 +8,9 @@ use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
+use gobby_ai::llm::status::{
+    VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability, llm_status,
+};
 use gobby_ai::providers::version_gate::{peek, publish};
 use gobby_ai::registry::{AdapterStyle, Capability, CapabilityRegistry};
 use gobby_ai::{AiState, LocalStore};
@@ -585,4 +588,28 @@ async fn llm_status_without_audio_matches_python() {
         );
         assert_eq!(actual, expected, "recorded Python LLM status for {group}");
     }
+}
+
+#[test]
+fn llm_status_matches_python() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_status_default_capabilities.json"
+    ))
+    .expect("recorded default LLM status");
+    let ai = state(json!({}), Arc::new(FixtureHost::default()));
+    let voice = VoiceAudioStatus {
+        whisper: Some(WhisperAudioStatus {
+            model: "base".into(),
+            device: "auto".into(),
+            compute_type: "int8".into(),
+            availability: WhisperAvailability::VoiceDisabled,
+        }),
+        ..VoiceAudioStatus::default()
+    };
+    let mut expected = CapabilityRegistry::build(&ai).status_snapshot();
+    for capability in ["audio_transcribe", "audio_translate"] {
+        expected["capabilities"][capability] =
+            recorded["response"]["body"]["capabilities"][capability].clone();
+    }
+    assert_eq!(llm_status(&ai, &voice), expected);
 }
