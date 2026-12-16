@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project_fence::{ProjectFenceError, ProjectWriteFence};
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, MetadataRefusal};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -51,6 +52,12 @@ pub enum CheckoutRegistrationError {
 
 impl From<TransactionError> for CheckoutRegistrationError {
     fn from(error: TransactionError) -> Self {
+        store_error(error)
+    }
+}
+
+impl From<ProjectFenceError> for CheckoutRegistrationError {
+    fn from(error: ProjectFenceError) -> Self {
         store_error(error)
     }
 }
@@ -633,16 +640,23 @@ impl RegistrationStore for Arc<Pool> {
         name: &'a str,
     ) -> BoxFut<'a, Result<(), CheckoutRegistrationError>> {
         Box::pin(async move {
-            self.transaction(None, async |tx| -> Result<_, CheckoutRegistrationError> {
-                tx.execute(
-                    "INSERT INTO projects (id, name) VALUES ($1, $2)
-                     ON CONFLICT (id) DO UPDATE SET updated_at = now()",
-                    &[&id, &name],
-                )
-                .await?;
-                Ok(())
-            })
-            .await
+            let fence = ProjectWriteFence::new(Arc::clone(self));
+            fence
+                .shared_transaction(id, MAX_LOCK_WAIT, async |tx| {
+                    let changed = tx
+                        .execute(
+                            "INSERT INTO projects (id, name) VALUES ($1, $2)
+                         ON CONFLICT (id) DO UPDATE SET updated_at = now()
+                         WHERE projects.deleted_at IS NULL",
+                            &[&id, &name],
+                        )
+                        .await?;
+                    if changed == 0 {
+                        return Err(soft_deleted(&id.to_string()));
+                    }
+                    Ok(())
+                })
+                .await
         })
     }
 
@@ -722,23 +736,37 @@ impl RegistrationStore for Arc<Pool> {
     ) -> BoxFut<'a, Result<CheckoutInsert, CheckoutRegistrationError>> {
         Box::pin(async move {
             let root = root.to_string_lossy().into_owned();
-            self.transaction(None, async |tx| {
-                Ok(match write_checkout(tx, machine, id, &root, false).await? {
-                    CheckoutWrite::Inserted | CheckoutWrite::Existing | CheckoutWrite::Rebound => {
-                        CheckoutInsert::Registered
+            let fence = ProjectWriteFence::new(Arc::clone(self));
+            fence
+                .shared_transaction(id, MAX_LOCK_WAIT, async |tx| {
+                    let project = tx
+                        .query_opt(
+                            "SELECT deleted_at IS NOT NULL FROM projects WHERE id = $1 FOR UPDATE",
+                            &[&id],
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            store_error(format_args!("Project {id} no longer exists"))
+                        })?;
+                    if project.try_get::<_, bool>(0).map_err(store_error)? {
+                        return Err(soft_deleted(&id.to_string()));
                     }
-                    CheckoutWrite::OtherRoot(existing) => {
-                        CheckoutInsert::Conflict(PathBuf::from(existing))
-                    }
-                    CheckoutWrite::RootTaken => CheckoutInsert::RootTaken,
-                    CheckoutWrite::Overlay => {
-                        return Err(CheckoutRegistrationError::OverlayRejected(format!(
-                            "root {root} is a registered overlay on machine {machine}"
-                        )));
-                    }
+                    Ok(match write_checkout(tx, machine, id, &root, false).await? {
+                        CheckoutWrite::Inserted
+                        | CheckoutWrite::Existing
+                        | CheckoutWrite::Rebound => CheckoutInsert::Registered,
+                        CheckoutWrite::OtherRoot(existing) => {
+                            CheckoutInsert::Conflict(PathBuf::from(existing))
+                        }
+                        CheckoutWrite::RootTaken => CheckoutInsert::RootTaken,
+                        CheckoutWrite::Overlay => {
+                            return Err(CheckoutRegistrationError::OverlayRejected(format!(
+                                "root {root} is a registered overlay on machine {machine}"
+                            )));
+                        }
+                    })
                 })
-            })
-            .await
+                .await
         })
     }
 }

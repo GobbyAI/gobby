@@ -192,6 +192,51 @@ impl ProjectWriteFence {
             .await
     }
 
+    /// Wait for shared write admission on one project. The callback owns any
+    /// existence and liveness checks, including when it creates the project.
+    pub async fn shared_transaction<T, E>(
+        &self,
+        project_id: Uuid,
+        timeout: Duration,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<ProjectFenceError> + From<TransactionError>,
+    {
+        let parent = ADMISSION.try_with(Arc::clone).ok();
+        if self.owned_admissions(&parent).next().is_some() {
+            return Err(ProjectFenceError::Busy.into());
+        }
+        if timeout.is_zero() {
+            return Err(TransactionError::DeadlinePassed.into());
+        }
+        let _slot = tokio::time::timeout(
+            self.pool.acquire_timeout(),
+            self.pool.project_fence_permit(),
+        )
+        .await
+        .map_err(|_| ProjectFenceError::Pool(PoolError::AcquireTimeout))?
+        .map_err(ProjectFenceError::from)?;
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128);
+        let project = project_key(project_id);
+        // Both locks are shared and transaction-scoped. Taking the global key
+        // first excludes a global drain, even when its project differs.
+        let prelude = format!(
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             SET LOCAL statement_timeout = '{timeout_ms}ms';
+             WITH global_gate AS MATERIALIZED
+                (SELECT pg_advisory_xact_lock_shared(hashtextextended('{GLOBAL_KEY}', 0)))
+             SELECT pg_advisory_xact_lock_shared(hashtextextended('{project}', 0)) FROM global_gate;
+             SET LOCAL statement_timeout TO DEFAULT"
+        );
+        let admission = self.admission(Scope::Project(project_id), None, parent);
+        self.pool
+            .transaction_with_local(Some(&prelude), None, async |tx| {
+                ADMISSION.scope(admission, work(tx)).await
+            })
+            .await
+    }
+
     async fn shared<T>(
         &self,
         scope: Scope,
