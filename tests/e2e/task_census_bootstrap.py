@@ -32,8 +32,8 @@ if sys.platform != "win32":
 TEST_HUB_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test"
 TEST_HUB_USER = "gobby_test"
 TEST_HUB_PASSWORD = "gobby_test"
-# The four isolated test hubs' ports (tests/fixtures/hub_guard.py TEST_HUB_PORTS).
-TEST_HUB_PORTS = frozenset({60892, 60893, 60894, 60895})
+# The six isolated test hubs' ports (tests/fixtures/hub_guard.py TEST_HUB_PORTS).
+TEST_HUB_PORTS = frozenset({60892, 60893, 60894, 60895, 60896, 60897})
 TEST_HUB_DATABASE = "gobby_test"
 ISOLATED_DATABASE_PREFIX = "gobby_test_"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -51,7 +51,7 @@ def database_url_is_test_hub(url: str | None) -> bool:
     """Whether a DSN names an isolated test hub (R57).
 
     The parts are compared, not the string: the user, password, loopback host (127.0.0.1 or
-    localhost), a port from 60892 to 60895, and a database that is ``gobby_test`` or an isolated
+    localhost), a port from 60892 to 60897, and a database that is ``gobby_test`` or an isolated
     ``gobby_test_*`` database. The query string is ignored, because the e2e bootstrap adds a
     search-path option to it.
     """

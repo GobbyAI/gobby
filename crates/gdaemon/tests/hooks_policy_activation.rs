@@ -579,6 +579,7 @@ fn dormant_session_start_persists_only_the_admitted_definition_binding() -> Resu
         "provider": "inherit",
         "surfaces": ["persona"],
         "prompts": {"persona": "Fixture SessionStart persona."},
+        "workflows": {"rule_selectors": {"include": []}},
     });
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(

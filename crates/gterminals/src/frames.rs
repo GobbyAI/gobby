@@ -119,6 +119,10 @@ pub enum ClientMessage {
     SetTerminalTheme {
         theme: ThemeDeclaration,
     },
+    /// A relay attachment on hosts advertising `proxy_attachment_counts`.
+    AttachProxyTerminal {
+        host_terminal_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

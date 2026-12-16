@@ -15,17 +15,21 @@ use uuid::Uuid;
 
 use super::{Fixture, fixture_pool, wall_time};
 
+mod end_turn;
+
 async fn seed_session(fixture: &Fixture, status: &str) -> Result<Uuid> {
     let session = Uuid::new_v4();
     let owner = Uuid::new_v4();
     let machine = Uuid::new_v4();
     let project = Uuid::new_v4();
+    let email = format!("turn-{owner}@example.test");
+    let project_name = format!("turn-{project}");
     let client = &fixture.client;
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash)
-             VALUES ($1, 'turn@example.test', 'Fixture', 'fixture')",
-            &[&owner],
+             VALUES ($1, $2, 'Fixture', 'fixture')",
+            &[&owner, &email],
         )
         .await?;
     client
@@ -36,8 +40,8 @@ async fn seed_session(fixture: &Fixture, status: &str) -> Result<Uuid> {
         .await?;
     client
         .execute(
-            "INSERT INTO projects (id, name) VALUES ($1, 'Fixture')",
-            &[&project],
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&project, &project_name],
         )
         .await?;
     client

@@ -215,6 +215,11 @@ pub trait ChatTransport {
     /// Issue one completion turn.
     fn complete(&self, request: ChatCompletionRequest<'_>) -> Result<ChatCompletion, AiError>;
 
+    /// Tool selection before any tool has been called, when tools are offered.
+    fn initial_tool_choice(&self) -> ToolChoice {
+        ToolChoice::Required
+    }
+
     /// Static route label for observability (`direct`, `daemon`, `stub`).
     fn route(&self) -> &'static str;
 
@@ -590,7 +595,9 @@ pub(super) fn run_tool_loop_with_clock<C: FnMut() -> Duration>(
         // model routinely ignores it and one-shots), so the forcing window
         // stays open across turns until the first tool call lands; afterward
         // the model finalizes freely (`auto`).
-        let forcing = tool_call_count == 0 && !tools.is_empty();
+        let forcing = tool_call_count == 0
+            && !tools.is_empty()
+            && transport.initial_tool_choice() == ToolChoice::Required;
         let tool_choice = if forcing {
             ToolChoice::Required
         } else {

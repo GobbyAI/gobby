@@ -1,9 +1,8 @@
 //! The daemon's summary text model: Sessions' [`SummaryModel`] over the AI family's
 //! text-generation service, the in-process call Python's `llm_service.call_feature` makes.
 //!
-//! Dormant: the daemon holds no text-generation service yet, so nothing inserts the port.
-//! The AI family's activation builds the service and inserts [`summary_model_port`]'s value
-//! into the family extensions.
+//! The serve pool's AI install inserts [`summary_model_port`]'s value over the shared
+//! text-generation service. With AI config unpublished it answers `Unavailable`.
 
 use std::sync::Arc;
 
