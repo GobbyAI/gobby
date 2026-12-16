@@ -756,30 +756,65 @@ async fn sync_clone(fixture: &Fixture) -> Value {
         .await
 }
 
-/// One sync holds a clone at a time: while another holder has the clone's sync lock, a sync
-/// is refused and runs no Git; a clone being deleted is refused and stays `deleting`.
+fn spawn_sync(fixture: &Arc<Fixture>) -> tokio::task::JoinHandle<Value> {
+    let fixture = Arc::clone(fixture);
+    tokio::spawn(async move { sync_clone(&fixture).await })
+}
+
+fn sync_in_progress() -> Value {
+    json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "clone_sync_in_progress"}})
+}
+
+fn synced() -> Value {
+    json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
+}
+
+/// Make the clone's fetches wait: Git runs the clone's own upload-pack command, which marks
+/// `started` and serves only once `release` exists.
+fn hold_clone_fetch(fixture: &Fixture) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture.root.to_str().context("fixture root")?;
+    let script = fixture.root.join("wait-pack.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntouch '{root}/started'\nwhile [ ! -e '{root}/release' ]; do sleep 0.05; done\nexec git upload-pack \"$@\"\n"
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    git(
+        &fixture.clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            script.to_str().context("script path")?,
+        ],
+    )?;
+    Ok(())
+}
+
+async fn wait_for_fetch(fixture: &Fixture) -> Result<()> {
+    let started = fixture.root.join("started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the clone's fetch never started"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+fn release_fetch(fixture: &Fixture) -> Result<()> {
+    Ok(std::fs::write(fixture.root.join("release"), b"")?)
+}
+
+/// A clone being deleted is refused, runs no Git and stays `deleting`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_clone_refuses_held_and_deleting_rows() -> Result<()> {
+async fn sync_clone_refuses_a_deleting_row() -> Result<()> {
     let fixture = Fixture::open(Base::Advanced).await?;
     let before = tokio::task::block_in_place(|| fixture.git_state())?;
-    {
-        let mut conn = fixture.pool.get().await?;
-        let hold = conn.transaction().await?;
-        let held: bool = hold
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
-                &[&format!("gobby.clone_sync:{CLONE}")],
-            )
-            .await?
-            .get(0);
-        assert!(held, "the test holds the clone's sync lock");
-        assert_eq!(
-            sync_clone(&fixture).await,
-            json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "clone_sync_in_progress"}})
-        );
-        assert_eq!(clone_status(&fixture).await?, "active");
-        hold.rollback().await?;
-    }
     set_clone_status(&fixture, "deleting").await?;
     assert_eq!(
         sync_clone(&fixture).await,
@@ -801,6 +836,84 @@ async fn sync_clone_takes_over_an_unheld_mark() -> Result<()> {
         json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
     );
     assert_eq!(clone_status(&fixture).await?, "active");
+    Ok(())
+}
+
+/// One sync holds a clone at a time: a second sync while the first runs Git is refused and
+/// the row stays `syncing`. No pool connection is held across Git: both of the pool's two
+/// connections answer while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_refuses_a_second_sync_while_git_runs() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
+    hold_clone_fetch(&fixture)?;
+    let first = spawn_sync(&fixture);
+    wait_for_fetch(&fixture).await?;
+    assert_eq!(sync_clone(&fixture).await, sync_in_progress());
+    assert_eq!(clone_status(&fixture).await?, "syncing");
+    let both = (fixture.pool.get().await?, fixture.pool.get().await?);
+    for conn in [&both.0, &both.1] {
+        conn.query_one("SELECT 1", &[]).await?;
+    }
+    drop(both);
+    release_fetch(&fixture)?;
+    assert_eq!(first.await?, synced());
+    assert_eq!(clone_status(&fixture).await?, "active");
+    Ok(())
+}
+
+/// A request dropped while its sync runs Git leaves the sync running: the clone stays held
+/// until Git ends, then is handed back `active` and released, and the next sync succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_cancelled_during_git_releases_the_clone_when_git_ends() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
+    hold_clone_fetch(&fixture)?;
+    let first = spawn_sync(&fixture);
+    wait_for_fetch(&fixture).await?;
+    first.abort();
+    assert!(first.await.is_err_and(|error| error.is_cancelled()));
+    assert_eq!(sync_clone(&fixture).await, sync_in_progress());
+    release_fetch(&fixture)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let next = loop {
+        let result = sync_clone(&fixture).await;
+        if result != sync_in_progress() || tokio::time::Instant::now() >= deadline {
+            break result;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(next, synced());
+    assert_eq!(clone_status(&fixture).await?, "active");
+    Ok(())
+}
+
+/// Any other writer of the clone's status during Git wins: the sync records nothing, answers
+/// `clone_sync_unsettled`, and the row keeps the other writer's status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_clone_yields_to_a_status_written_during_git() -> Result<()> {
+    for status in ["deleting", "stale", "merged"] {
+        let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
+        hold_clone_fetch(&fixture)?;
+        let first = spawn_sync(&fixture);
+        wait_for_fetch(&fixture).await?;
+        set_clone_status(&fixture, status).await?;
+        release_fetch(&fixture)?;
+        assert_eq!(
+            first.await?,
+            json!({"result": {
+                "success": false,
+                "id": CLONE.to_string(),
+                "error_code": "clone_sync_unsettled",
+                "error": format!("Clone {CLONE} left 'syncing' during the sync; its result was not recorded"),
+            }}),
+            "{status}"
+        );
+        assert_eq!(clone_status(&fixture).await?, status);
+        assert_eq!(
+            fixture.rows().await?.1["clone"]["last_sync_at"],
+            false,
+            "{status}"
+        );
+    }
     Ok(())
 }
 

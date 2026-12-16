@@ -16,9 +16,10 @@ use gobby_core::{
     session_ref::python_uuid,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -267,7 +268,7 @@ async fn sync_tool(
                 )));
             };
             Ok(
-                match clone_sync(Arc::clone(&pool), checkout, direction).await? {
+                match clone_sync(context.home(), Arc::clone(&pool), checkout, direction).await? {
                     Ok(message) => json!({"message": message}),
                     Err(refusal) => refusal,
                 },
@@ -333,20 +334,52 @@ async fn worktree_tool(
     }))
 }
 
+/// The clones a sync holds in this daemon, keyed by the daemon's home and the clone. One
+/// daemon owns a machine's clone rows, so holding the clone here makes its sync exclusive.
+static SYNCING: LazyLock<Mutex<HashSet<(PathBuf, Uuid)>>> = LazyLock::new(Default::default);
+
+/// One sync's hold on a clone, released when the guard drops: at the sync's end, on a panic
+/// or when its task is cancelled.
+struct SyncGuard((PathBuf, Uuid));
+
+impl SyncGuard {
+    fn take(home: &Path, id: Uuid) -> Option<Self> {
+        let key = (home.to_path_buf(), id);
+        held_clones().insert(key.clone()).then_some(Self(key))
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        held_clones().remove(&self.0);
+    }
+}
+
+fn held_clones() -> std::sync::MutexGuard<'static, HashSet<(PathBuf, Uuid)>> {
+    SYNCING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Mark the clone syncing, pull and push as asked, then record the sync or restore the
 /// status. `Ok` carries the success message, `Err` the failure result. The work runs as its
-/// own task, so a dropped request still releases the row.
+/// own task, so a dropped request neither stops Git nor releases the clone before Git ends.
 async fn clone_sync(
+    home: &Path,
     pool: Arc<Pool>,
     checkout: Checkout,
     direction: Direction,
 ) -> Result<Result<String, Value>, DomainError> {
-    tokio::spawn(clone_sync_owned(pool, checkout, direction))
-        .await
-        .map_err(DomainError::internal)?
+    tokio::spawn(clone_sync_owned(
+        home.to_path_buf(),
+        pool,
+        checkout,
+        direction,
+    ))
+    .await
+    .map_err(DomainError::internal)?
 }
 
 async fn clone_sync_owned(
+    home: PathBuf,
     pool: Arc<Pool>,
     checkout: Checkout,
     direction: Direction,
@@ -357,24 +390,17 @@ async fn clone_sync_owned(
             "Detached clone '{id}' cannot be synced"
         ))));
     }
-    // One sync holds the clone at a time: the holder owns the clone's advisory lock in an
-    // open transaction, from before its mark to after its final write. The lock ends with
-    // that transaction, so a crashed or dropped sync frees the clone at once, and a `syncing`
-    // mark nobody holds is taken over.
-    let mut lock_conn = pool.get().await.map_err(DomainError::internal)?;
-    let hold = lock_conn
-        .transaction()
-        .await
-        .map_err(DomainError::internal)?;
-    if !try_hold(&hold, id).await? {
+    // Every database step takes its own short connection, and none is held across Git.
+    let Some(_guard) = SyncGuard::take(&home, id) else {
+        let conn = pool.get().await.map_err(DomainError::internal)?;
         return Ok(Err(
-            clone_unavailable(&pool, id, "clone_sync_in_progress").await?
+            clone_unavailable(&conn, id, "clone_sync_in_progress").await?
         ));
-    }
-    let marked = pool
-        .get()
-        .await
-        .map_err(DomainError::internal)?
+    };
+    // With the clone held here, a `syncing` mark already on the row is stale and is taken
+    // over.
+    let conn = pool.get().await.map_err(DomainError::internal)?;
+    let marked = conn
         .execute(
             "UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting'",
             &[&id],
@@ -383,37 +409,33 @@ async fn clone_sync_owned(
         .map_err(DomainError::internal)?;
     if marked == 0 {
         return Ok(Err(clone_unavailable(
-            &pool,
+            &conn,
             id,
             "worktree_removal_in_progress",
         )
         .await?));
     }
+    drop(conn);
     let result = run_blocking({
         let path = PathBuf::from(&checkout.path);
         move || sync_clone(&path, direction)
     })
     .await;
     let succeeded = matches!(&result, Ok(outcome) if outcome.success);
-    // The final write runs in the holding transaction and commits with the lock's release.
-    // It needs the clone still `syncing`: a deletion since the mark wins.
+    // The final write needs the clone still `syncing`: any other writer of its status since
+    // the mark (a deletion, Python's stale cleanup or merge) wins, and nothing is recorded.
     let sql = if succeeded {
         "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1 AND status='syncing'"
     } else {
         RESTORE_CLONE
     };
-    let settled = match hold.execute(sql, &[&id]).await {
-        Ok(rows) => hold.commit().await.map(|()| rows),
-        Err(error) => Err(error),
-    };
-    let settled = match settled {
+    let settled = match write_clone(&pool, sql, id).await {
         Ok(rows) => rows,
         Err(error) => {
-            // Python's `finally`: hand the clone back, under a fresh hold so a sync that
-            // started since the lost one keeps its mark. Should that fail too, the next sync
-            // takes the unheld mark over.
-            let _ = restore_clone(&pool, id).await;
-            return Err(DomainError::internal(error));
+            // Python's `finally`: one more try to hand the clone back while it is still held
+            // here. Should that fail too, the next sync takes the stale mark over.
+            let _ = write_clone(&pool, RESTORE_CLONE, id).await;
+            return Err(error);
         }
     };
     if settled == 0 {
@@ -434,39 +456,26 @@ async fn clone_sync_owned(
     ))))
 }
 
+/// One autocommit write on its own short connection, so its `now()` is the write's moment.
+async fn write_clone(pool: &Pool, sql: &str, id: Uuid) -> Result<u64, DomainError> {
+    pool.get()
+        .await
+        .map_err(DomainError::internal)?
+        .execute(sql, &[&id])
+        .await
+        .map_err(DomainError::internal)
+}
+
 const RESTORE_CLONE: &str =
     "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing'";
 
-/// Take the clone's sync lock for the life of `hold`, or `false` when another sync has it.
-async fn try_hold(hold: &tokio_postgres::Transaction<'_>, id: Uuid) -> Result<bool, DomainError> {
-    Ok(hold
-        .query_one(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&format!("gobby.clone_sync:{id}")],
-        )
-        .await
-        .map_err(DomainError::internal)?
-        .get(0))
-}
-
-async fn restore_clone(pool: &Pool, id: Uuid) -> Result<(), DomainError> {
-    let mut conn = pool.get().await.map_err(DomainError::internal)?;
-    let hold = conn.transaction().await.map_err(DomainError::internal)?;
-    if try_hold(&hold, id).await? {
-        hold.execute(RESTORE_CLONE, &[&id])
-            .await
-            .map_err(DomainError::internal)?;
-        hold.commit().await.map_err(DomainError::internal)?;
-    }
-    Ok(())
-}
-
 /// The refusal for a clone no sync may take: `deleting`, gone, or else `held`.
-async fn clone_unavailable(pool: &Pool, id: Uuid, held: &str) -> Result<Value, DomainError> {
-    let status = pool
-        .get()
-        .await
-        .map_err(DomainError::internal)?
+async fn clone_unavailable(
+    conn: &tokio_postgres::Client,
+    id: Uuid,
+    held: &str,
+) -> Result<Value, DomainError> {
+    let status = conn
         .query_opt("SELECT status FROM clones WHERE id=$1", &[&id])
         .await
         .map_err(DomainError::internal)?
@@ -611,7 +620,9 @@ async fn http_sync(
                 ));
             }
             Ok(
-                match clone_sync(Arc::clone(&pool), checkout, Direction::Pull).await? {
+                match clone_sync(context.home(), Arc::clone(&pool), checkout, Direction::Pull)
+                    .await?
+                {
                     Ok(message) => (
                         StatusCode::OK,
                         json!({"success": true, "message": message, "id": id}),
@@ -885,5 +896,30 @@ fn sync_clone(path: &Path, direction: Direction) -> GitResult {
             format!("Error syncing clone: {error}"),
             Some(error.to_string()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sync that panics while it holds a clone releases the clone as the panic unwinds.
+    #[test]
+    fn sync_guard_releases_the_clone_on_panic() {
+        let home = Path::new("/sync-guard-test-home");
+        let id = Uuid::from_u128(0x5afe);
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = SyncGuard::take(home, id).expect("the first sync takes the clone");
+            assert!(
+                SyncGuard::take(home, id).is_none(),
+                "a held clone is refused"
+            );
+            panic!("sync panicked while holding the clone");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            SyncGuard::take(home, id).is_some(),
+            "the panic released the clone"
+        );
     }
 }
