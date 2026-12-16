@@ -312,6 +312,8 @@ async fn dispatch_routed(
     admission: &mut dyn AdmissionRelease,
     effect: RoutedEffect<'_>,
 ) -> Result<(HookResponse, Option<PreparedReceipt>), DispatchError> {
+    // Only the in-process deferred activation may leave startup effects for the receipt.
+    event.metadata.remove(STARTUP_STAGED_EFFECTS);
     if let Some(response) = ensure_daemon_ready(ports.health, event.event_type).await? {
         return Ok((response, None));
     }
@@ -337,6 +339,7 @@ async fn dispatch_routed(
     if project.source == ProjectSource::Skipped {
         return Ok((HookResponse::default(), None));
     }
+    let mut startup = StagedEffects::default();
     if !start {
         if let Some(response) = ports
             .sessions
@@ -345,12 +348,40 @@ async fn dispatch_routed(
         {
             return Ok((response, None));
         }
-        if let Some(response) =
+        let activated =
             flush_deferred_session_materialization(ports.deferred, event, deadline, ports.grok)
                 .await
-                .map_err(DispatchError::Handler)?
-        {
-            return Ok((response, None));
+                .map_err(DispatchError::Handler)?;
+        startup = take_startup_staged_effects(event)?;
+        if let Some(response) = activated {
+            if startup == StagedEffects::default() {
+                return Ok((response, None));
+            }
+            // A blocked start still records what its pass staged, under the delivery.
+            let session = session_id(event)
+                .map(str::parse::<Uuid>)
+                .transpose()
+                .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))?
+                .map(|session| session.to_string());
+            let prepared = match (effect, session) {
+                (RoutedEffect::Receipt(owner, envelope_id), Some(session_id)) => {
+                    owner
+                        .prepare(receipt_request(
+                            event,
+                            &response,
+                            scope,
+                            &session_id,
+                            envelope_id,
+                            &startup,
+                        ))
+                        .await?
+                }
+                _ => None,
+            };
+            if prepared.is_none() {
+                return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+            }
+            return Ok((response, prepared));
         }
     }
     if let Some(response) = ports.sessions.post_activation(event, scope).await? {
@@ -414,6 +445,8 @@ async fn dispatch_routed(
     } else {
         Vec::new()
     };
+    // The startup pass staged first; the delivery's own effects win.
+    let staged_effects = startup.merge(&staged_effects);
     let has_staged_effects = staged_effects != StagedEffects::default();
     if receipt.is_none() && (has_eager_changes || has_staged_effects) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
@@ -451,19 +484,14 @@ async fn dispatch_routed(
     let prepared = match receipt {
         Some(((owner, envelope_id), session_id)) => {
             let session_id = session_id.to_string();
-            let request = ReceiptRequest {
+            let request = receipt_request(
+                event,
+                &response,
                 scope,
-                session_id: &session_id,
+                &session_id,
                 envelope_id,
-                execution_num: requests_force_continue(event, &response)
-                    .then(|| execution_num_from_fields(&event.data))
-                    .flatten(),
-                staged_effects: &staged_effects,
-                skip_empty_receipt: matches!(
-                    event.event_type,
-                    HookEventType::BeforeTool | HookEventType::PermissionRequest
-                ),
-            };
+                &staged_effects,
+            );
             if has_staged_effects {
                 owner.prepare(request).await?
             } else {
@@ -480,6 +508,45 @@ async fn dispatch_routed(
     let response =
         complete_response(ports, event, response, rule, preserve_original, false).await?;
     Ok((response, prepared))
+}
+
+/// The event metadata key the deferred activation leaves its synthetic start pass's staged
+/// effects under, for the delivery's receipt.
+pub const STARTUP_STAGED_EFFECTS: &str = "_startup_staged_effects";
+
+/// Take the startup pass's staged effects off the event. A value that does not read as staged
+/// effects refuses the delivery rather than losing them.
+fn take_startup_staged_effects(event: &mut HookEvent) -> Result<StagedEffects, DispatchError> {
+    event
+        .metadata
+        .remove(STARTUP_STAGED_EFFECTS)
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))
+}
+
+fn receipt_request<'a>(
+    event: &HookEvent,
+    response: &HookResponse,
+    scope: EpochScope,
+    session_id: &'a str,
+    envelope_id: &'a str,
+    staged_effects: &'a StagedEffects,
+) -> ReceiptRequest<'a> {
+    ReceiptRequest {
+        scope,
+        session_id,
+        envelope_id,
+        execution_num: requests_force_continue(event, response)
+            .then(|| execution_num_from_fields(&event.data))
+            .flatten(),
+        staged_effects,
+        skip_empty_receipt: matches!(
+            event.event_type,
+            HookEventType::BeforeTool | HookEventType::PermissionRequest
+        ),
+    }
 }
 
 fn requests_force_continue(event: &HookEvent, response: &HookResponse) -> bool {
