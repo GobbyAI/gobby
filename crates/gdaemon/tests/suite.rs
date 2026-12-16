@@ -391,6 +391,7 @@ mod service_drain;
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 
+mod skills_family;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;
