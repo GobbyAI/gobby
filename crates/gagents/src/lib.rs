@@ -20,6 +20,7 @@ mod deletion;
 pub mod effects;
 pub mod family;
 pub mod host;
+pub mod idle_activity;
 pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
