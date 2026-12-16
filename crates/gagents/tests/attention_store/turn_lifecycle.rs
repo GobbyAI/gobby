@@ -4,8 +4,9 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::TimeDelta;
 use gobby_agents::turn::{
-    Cursor, ResumedTool, TransitionReason, TurnEvidence, WaitKind, WaitResolution, begin_turn,
-    enter_wait, resolve_wait, resumed_work,
+    Cursor, QueuedPromptObservation, ResumedTool, TransitionReason, TurnEvidence, WaitKind,
+    WaitResolution, begin_turn, enter_wait, resolve_wait, resumed_work,
+    resumed_work_with_queued_prompt,
 };
 use gobby_core::json::Json;
 use gobby_sessions::mutate::StatusSink;
@@ -75,6 +76,203 @@ fn evidence(key: &str, seconds: u64) -> TurnEvidence {
 
 fn status_sink() -> StatusSink {
     Arc::new(|_| {})
+}
+
+fn queued_prompt(key: &str, seconds: u64) -> QueuedPromptObservation {
+    QueuedPromptObservation {
+        provider_turn_key: key.into(),
+        submitted_at: wall_time(seconds),
+    }
+}
+
+fn prompt_evidence(key: &str, seconds: u64) -> TurnEvidence {
+    TurnEvidence {
+        source: "claude".into(),
+        request_id: Some("new-request".into()),
+        ..evidence(key, seconds)
+    }
+}
+
+#[tokio::test]
+async fn resumed_work_adopts_a_newer_matching_queued_prompt_once() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("previous", 10), status_sink()).await?;
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "old-input",
+        evidence("previous", 11),
+        status_sink(),
+    )
+    .await?;
+
+    let adopted = resumed_work_with_queued_prompt(
+        &pool,
+        session,
+        prompt_evidence("queued", 20),
+        None,
+        queued_prompt("queued", 15),
+        status_sink(),
+    )
+    .await?;
+    assert!(
+        adopted.queued_prompt_adopted,
+        "matching newer prompt must be adopted"
+    );
+    assert!(adopted.applied);
+    assert_eq!(adopted.generation, 2);
+    assert_eq!(adopted.status.as_deref(), Some("active"));
+    let persisted = stored_turn(&fixture, session).await?;
+    assert_eq!(persisted.0, "active");
+    let payload = persisted.1.as_ref().expect("persisted turn lifecycle");
+    let lifecycle = &payload["turn_lifecycle"];
+    assert_eq!(lifecycle["generation"], 2);
+    assert_eq!(lifecycle["provider_turn_key"], "queued");
+    assert_eq!(lifecycle["started_at"], wall_time(15).to_rfc3339());
+    assert_eq!(lifecycle["prior_status"], "awaiting_input");
+    assert_eq!(lifecycle["outstanding_wait_tokens"], json!([]));
+    assert_eq!(lifecycle["request_ids"], json!(["new-request"]));
+
+    let repeated = resumed_work_with_queued_prompt(
+        &pool,
+        session,
+        prompt_evidence("queued", 20),
+        None,
+        queued_prompt("queued", 15),
+        status_sink(),
+    )
+    .await?;
+    assert!(!repeated.queued_prompt_adopted);
+    assert!(!repeated.applied);
+    assert_eq!(repeated.reason, Some(TransitionReason::Duplicate));
+    assert_eq!(stored_turn(&fixture, session).await?, persisted);
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_work_refuses_conflicting_queued_prompt_evidence_even_when_the_wait_is_resolving()
+-> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("previous", 10), status_sink()).await?;
+    enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "wait",
+        evidence("previous", 11),
+        status_sink(),
+    )
+    .await?;
+    resolve_wait(
+        &pool,
+        session,
+        "wait",
+        WaitResolution::Ambiguous,
+        evidence("previous", 12),
+        status_sink(),
+    )
+    .await?;
+    let before = stored_turn(&fixture, session).await?;
+    let mut already_attributed = prompt_evidence("queued", 20);
+    already_attributed.generation = Some(1);
+    for (event, observation) in [
+        (
+            prompt_evidence("different", 20),
+            queued_prompt("queued", 15),
+        ),
+        (already_attributed, queued_prompt("queued", 15)),
+        (prompt_evidence("queued", 20), queued_prompt("queued", 21)),
+    ] {
+        let result = resumed_work_with_queued_prompt(
+            &pool,
+            session,
+            event,
+            None,
+            observation,
+            status_sink(),
+        )
+        .await?;
+        assert_eq!(result.reason, Some(TransitionReason::StaleProviderTurn));
+        assert!(!result.applied);
+        assert!(!result.queued_prompt_adopted);
+        assert_eq!(result.generation, 1);
+        assert_eq!(stored_turn(&fixture, session).await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_work_keeps_current_work_when_the_observed_prompt_is_ineligible() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("current", 10), status_sink()).await?;
+    let mut different_provider = prompt_evidence("unrelated", 20);
+    different_provider.source = "codex".into();
+    for (token, event, observation) in [
+        (
+            "old-observation",
+            prompt_evidence("other", 20),
+            queued_prompt("other", 9),
+        ),
+        (
+            "known-key",
+            prompt_evidence("current", 20),
+            queued_prompt("later", 18),
+        ),
+        (
+            "provider",
+            different_provider,
+            queued_prompt("unrelated", 18),
+        ),
+    ] {
+        enter_wait(
+            &pool,
+            session,
+            WaitKind::Input,
+            token,
+            evidence("current", 11),
+            status_sink(),
+        )
+        .await?;
+        resolve_wait(
+            &pool,
+            session,
+            token,
+            WaitResolution::Ambiguous,
+            evidence("current", 12),
+            status_sink(),
+        )
+        .await?;
+        let result = resumed_work_with_queued_prompt(
+            &pool,
+            session,
+            event,
+            None,
+            observation,
+            status_sink(),
+        )
+        .await?;
+        assert!(!result.queued_prompt_adopted);
+        assert!(result.applied);
+        assert_eq!(result.status.as_deref(), Some("active"));
+        assert_eq!(result.generation, 1);
+        let (_, payload) = stored_turn(&fixture, session).await?;
+        let payload = payload.expect("persisted turn lifecycle");
+        assert_eq!(payload["turn_lifecycle"]["provider_turn_key"], "current");
+        assert_eq!(
+            payload["turn_lifecycle"]["started_at"],
+            wall_time(10).to_rfc3339()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

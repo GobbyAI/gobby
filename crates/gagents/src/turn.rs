@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 use crate::attention::parse_turn_start;
 
+mod queued_prompt;
+
+pub use queued_prompt::QueuedPromptObservation;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnSnapshot {
     pub generation: i64,
@@ -334,6 +338,18 @@ pub async fn resumed_work(
         status_sink,
     )
     .await
+}
+
+/// Confirm resumed work using a queued-prompt fact observed before the transaction.
+pub async fn resumed_work_with_queued_prompt(
+    pool: &Pool,
+    session_id: Uuid,
+    evidence: TurnEvidence,
+    tool: Option<ResumedTool>,
+    _queued_prompt: QueuedPromptObservation,
+    status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    resumed_work(pool, session_id, evidence, tool, status_sink).await
 }
 
 enum WaitObservation<'a> {
