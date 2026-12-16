@@ -410,9 +410,13 @@ def await_startup_notice(
         if STARTUP_NOTICE_LOGGED.search(text):
             return
         if process is not None and process.poll() is not None:
-            raise RuntimeError("the daemon exited before it sent its startup notice")
+            raise RuntimeError(
+                f"the daemon exited before it sent its startup notice; see {log_file}"
+            )
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"the daemon logged no startup notice within {timeout:.0f}s")
+            raise RuntimeError(
+                f"the daemon logged no startup notice within {timeout:.0f}s; see {log_file}"
+            )
         time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 

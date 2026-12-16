@@ -17,15 +17,6 @@ use crate::owner::{DetailOwners, internal};
 use crate::ports::ProjectScope;
 use crate::store::session_row;
 
-/// The configured context windows by model substring, in configured order: the first
-/// match wins, so a map that sorts its keys cannot hold them.
-#[derive(Default)]
-pub struct ContextOverrides<'a> {
-    pub server: Overrides<'a>,
-    /// Read only when there is no `server` configuration.
-    pub services: Overrides<'a>,
-}
-
 /// Keep `row`'s parent for a caller confined to `project` only when that parent is a
 /// session in `project`; otherwise the row names no parent.
 pub(crate) async fn confine_parent(
@@ -52,7 +43,6 @@ pub async fn session_detail(
     pool: &Pool,
     session_id: Uuid,
     scope: ProjectScope,
-    overrides: ContextOverrides<'_>,
     owners: &DetailOwners<'_>,
 ) -> Result<Option<HttpSession>, DomainError> {
     let found = pool
@@ -81,9 +71,10 @@ pub async fn session_detail(
         .remove(&row.id)
         .unwrap_or_else(TaskRefs::none);
     let variables = variables(&row, owners).await?;
-    let overrides = overrides.server.or(overrides.services);
+    // The owner keeps its last good read, so an error here means none has succeeded.
+    let overrides = owners.overrides.context_window_overrides().await?;
     let mut session = McpSession::from_row(&row, task_refs);
-    session.context_window = effective_window(pool, &row, &variables, overrides).await;
+    session.context_window = effective_window(pool, &row, &variables, Some(&overrides)).await;
     let activity = SessionActivity {
         tasks_closed: counted(
             "closed task",

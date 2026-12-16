@@ -57,7 +57,7 @@ pub(crate) enum Reach {
     /// Any row, or with an owner only that project's rows. The HTTP routes use only this.
     Owner(Option<Uuid>),
     /// Python's `project_visible` scope (memories_scope.py:79-82): the project's rows or any
-    /// global row. Only the MCP update of an unconfined caller passes it.
+    /// global row. MCP writes use it for unconfined updates or an explicit visible-global policy.
     Visible(Uuid),
     /// Python's `delete_memory_scoped` (memories_crud.py:800-828): the project's rows, or a
     /// global row when the project is the live one named `gobby` (`GOBBY_PROJECT_NAME`,

@@ -328,6 +328,18 @@ class TestPipelineDefinition:
         step = pipeline.get_step("nonexistent")
         assert step is None
 
+    def test_stored_claim_flow_key_is_ignored(self) -> None:
+        """A stored definition that still carries a claim_flow mapping loads without it."""
+        pipeline = PipelineDefinition.model_validate(
+            {
+                "name": "stored",
+                "steps": [{"id": "only", "exec": "echo 1"}],
+                "claim_flow": {"review": {"seat": "absent-step", "next": "missing", "extra": True}},
+            }
+        )
+        assert [step.id for step in pipeline.steps] == ["only"]
+        assert "claim_flow" not in pipeline.model_dump()
+
 
 class TestStepOutputReferences:
     """Tests for $step.output reference pattern validation."""

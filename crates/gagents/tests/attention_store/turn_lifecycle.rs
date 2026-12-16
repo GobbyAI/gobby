@@ -1,11 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::TimeDelta;
 use gobby_agents::turn::{
-    Cursor, QueuedPromptObservation, ResumedTool, TransitionReason, TurnEvidence, WaitKind,
-    WaitResolution, begin_turn, enter_wait, resolve_wait, resumed_work,
+    Cursor, DatabaseTurnReducer, QueuedPromptObservation, ResumedTool, TransitionReason,
+    TurnDisposition, TurnError, TurnEvidence, TurnReducer, TurnSnapshot, WaitKind, WaitResolution,
+    begin_turn, current_turn, enter_wait, resolve_wait, resumed_work,
     resumed_work_with_queued_prompt,
 };
 use gobby_core::json::Json;
@@ -17,6 +19,165 @@ use super::{Fixture, fixture_pool, wall_time};
 
 mod end_turn;
 mod provider_failure;
+
+#[tokio::test]
+async fn current_turn_reads_only_the_exact_session_snapshot() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    let other = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, other, evidence("other", 10), status_sink()).await?;
+    assert_eq!(current_turn(&pool, session).await, Ok(None));
+    assert_eq!(current_turn(&pool, Uuid::new_v4()).await, Ok(None));
+    assert_eq!(stored_turn(&fixture, session).await?, ("idle".into(), None));
+
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    let entry_id = format!("session:{session}");
+    for (payload, expected) in [
+        (
+            json!({"turn_lifecycle": {"generation": 8, "provider_turn_key": "stored"}, "other": 1}),
+            Some(TurnSnapshot {
+                generation: 8,
+                provider_turn_key: Some("stored".into()),
+            }),
+        ),
+        (
+            json!({"turn_lifecycle": {"generation": true, "provider_turn_key": ""}}),
+            Some(TurnSnapshot {
+                generation: 1,
+                provider_turn_key: None,
+            }),
+        ),
+        (
+            json!({"turn_lifecycle": {"generation": -3, "provider_turn_key": ["bad"]}}),
+            Some(TurnSnapshot {
+                generation: 0,
+                provider_turn_key: None,
+            }),
+        ),
+        (json!({"other": 1}), None),
+        (json!({"turn_lifecycle": []}), None),
+    ] {
+        fixture
+            .client
+            .execute(
+                "UPDATE attention_states SET payload = $2 WHERE entry_id = $1",
+                &[&entry_id, &payload],
+            )
+            .await?;
+        let before = stored_turn(&fixture, session).await?;
+        assert_eq!(
+            current_turn(&pool, session).await,
+            Ok(expected),
+            "{payload}"
+        );
+        assert_eq!(stored_turn(&fixture, session).await?, before);
+    }
+    let overflow = json!({"turn_lifecycle": {"generation": u64::MAX}});
+    fixture
+        .client
+        .execute(
+            "UPDATE attention_states SET payload = $2 WHERE entry_id = $1",
+            &[&entry_id, &overflow],
+        )
+        .await?;
+    assert!(matches!(
+        current_turn(&pool, session).await,
+        Err(TurnError::Storage(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_turn_reducer_drives_the_existing_turn_transactions() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    let events = Arc::new(AtomicUsize::new(0));
+    let sink_events = Arc::clone(&events);
+    let reducer = DatabaseTurnReducer::new(
+        pool,
+        Arc::new(move |_| {
+            sink_events.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let reducer: &dyn TurnReducer = &reducer;
+    assert_eq!(
+        reducer.current(session).await,
+        Ok(Some(TurnSnapshot {
+            generation: 1,
+            provider_turn_key: Some("turn".into()),
+        }))
+    );
+    let entered = reducer
+        .enter_wait(session, WaitKind::Input, "wait", evidence("turn", 11))
+        .await
+        .expect("enter input wait");
+    assert!(entered.applied);
+    assert_eq!(entered.status.as_deref(), Some("awaiting_input"));
+    let resolved = reducer
+        .resolve_wait(
+            session,
+            "wait",
+            WaitResolution::Resumed,
+            evidence("turn", 12),
+        )
+        .await
+        .expect("resolve input wait");
+    assert!(resolved.applied);
+    assert_eq!(resolved.status.as_deref(), Some("active"));
+    let ended = reducer
+        .end_turn(
+            session,
+            TurnDisposition::UserInterrupted,
+            evidence("turn", 13),
+        )
+        .await
+        .expect("end interrupted turn");
+    assert!(ended.applied);
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "interrupted");
+    assert_eq!(
+        payload.expect("persisted turn")["turn_lifecycle"]["disposition"],
+        "user_interrupted"
+    );
+    assert_eq!(events.load(Ordering::Relaxed), 3);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_turn_reducer_distinguishes_invalid_tokens_from_stale_turns() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+    let reducer = DatabaseTurnReducer::new(pool, status_sink());
+    let before = stored_turn(&fixture, session).await?;
+    assert!(matches!(
+        reducer
+            .enter_wait(session, WaitKind::Input, "", evidence("turn", 11))
+            .await,
+        Err(TurnError::InvalidToken)
+    ));
+    assert!(matches!(
+        reducer
+            .resolve_wait(session, "", WaitResolution::Resumed, evidence("turn", 11))
+            .await,
+        Err(TurnError::InvalidToken)
+    ));
+    let mut stale = evidence("turn", 11);
+    stale.generation = Some(0);
+    let refused = reducer
+        .end_turn(session, TurnDisposition::UserInterrupted, stale)
+        .await
+        .expect("stale observation returns a transition");
+    assert!(!refused.applied);
+    assert_eq!(refused.reason, Some(TransitionReason::StaleGeneration));
+    assert_eq!(stored_turn(&fixture, session).await?, before);
+    Ok(())
+}
 
 async fn seed_session(fixture: &Fixture, status: &str) -> Result<Uuid> {
     let session = Uuid::new_v4();

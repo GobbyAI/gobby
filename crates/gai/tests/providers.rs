@@ -26,6 +26,9 @@ use tower_service::Service;
 use super::config::isolated_database;
 use super::registry::{FixtureHost, state, state_with_store};
 
+#[path = "providers/catalog_inventory.rs"]
+mod catalog_inventory;
+
 struct HealthyFixture;
 
 impl WebChatHealth for HealthyFixture {

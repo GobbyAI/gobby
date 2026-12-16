@@ -46,7 +46,7 @@ const REMOTE: CheckoutSession = CheckoutSession {
 #[derive(Default)]
 struct CheckoutFixture {
     primary: Option<PathBuf>,
-    isolated: Option<Workspace>,
+    isolated: Vec<Workspace>,
     isolated_fault: bool,
     isolated_calls: AtomicUsize,
     primary_calls: AtomicUsize,
@@ -57,7 +57,7 @@ impl CheckoutRead for CheckoutFixture {
         &self,
         _: CheckoutSession,
         _: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>> {
         Box::pin(async {
             self.isolated_calls.fetch_add(1, Ordering::Relaxed);
             if self.isolated_fault {
@@ -210,7 +210,7 @@ async fn changes_prefers_isolated_checkout_and_falls_back_on_lookup_error() -> R
     chosen.base_ref = "synthetic-base".into();
     let owner = CheckoutFixture {
         primary: Some(primary.path().into()),
-        isolated: Some(chosen.clone()),
+        isolated: vec![chosen.clone()],
         ..CheckoutFixture::default()
     };
     let found =
@@ -229,6 +229,77 @@ async fn changes_prefers_isolated_checkout_and_falls_back_on_lookup_error() -> R
             .await?;
     assert_eq!(found, workspace(primary.path()));
     assert_eq!(fallback.primary_calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// Python serves the first claimed checkout whose directory exists
+/// (`session_changes.py:205-222`). A candidate outside a confined caller's project
+/// refuses before anything is stat'ed, even ahead of a live in-scope candidate.
+#[tokio::test]
+async fn changes_walk_isolated_candidates_in_order() -> Result<()> {
+    let primary = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let later = tempfile::tempdir()?;
+    let gone = live.path().join("removed-worktree");
+    let mut missing = workspace(&gone);
+    missing.mode = CheckoutMode::Worktree;
+    let mut chosen = workspace(live.path());
+    chosen.mode = CheckoutMode::Clone;
+    chosen.base_ref = "synthetic-base".into();
+    let owner = CheckoutFixture {
+        primary: Some(primary.path().into()),
+        isolated: vec![missing.clone(), chosen.clone(), workspace(later.path())],
+        ..CheckoutFixture::default()
+    };
+    let found =
+        resolve_changes_workspace(Some(LOCAL), MACHINE, ProjectScope::Unconfined, &owner).await?;
+    assert_eq!(
+        found, chosen,
+        "a removed directory is skipped, the next live one wins"
+    );
+    assert_eq!(owner.primary_calls.load(Ordering::Relaxed), 0);
+
+    let all_gone = CheckoutFixture {
+        primary: Some(primary.path().into()),
+        isolated: vec![missing.clone()],
+        ..CheckoutFixture::default()
+    };
+    let found =
+        resolve_changes_workspace(Some(LOCAL), MACHINE, ProjectScope::Unconfined, &all_gone)
+            .await?;
+    assert_eq!(
+        found,
+        workspace(primary.path()),
+        "no live candidate: the primary checkout"
+    );
+    assert_eq!(all_gone.primary_calls.load(Ordering::Relaxed), 1);
+
+    let mut foreign = workspace(later.path());
+    foreign.project_id = AWAY_PROJECT;
+    let confined = CheckoutFixture {
+        primary: Some(primary.path().into()),
+        isolated: vec![missing, foreign, chosen.clone()],
+        ..CheckoutFixture::default()
+    };
+    let refused = resolve_changes_workspace(
+        Some(LOCAL),
+        MACHINE,
+        ProjectScope::Confined(PROJECT),
+        &confined,
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "a foreign candidate ahead of a live one refuses"
+    );
+    assert_eq!(confined.primary_calls.load(Ordering::Relaxed), 0);
+    let served =
+        resolve_changes_workspace(Some(LOCAL), MACHINE, ProjectScope::Unconfined, &confined)
+            .await?;
+    assert_eq!(
+        served.project_id, AWAY_PROJECT,
+        "unconfined, Python's first live candidate"
+    );
     Ok(())
 }
 

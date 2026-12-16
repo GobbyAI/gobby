@@ -16,7 +16,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::model::{SessionRow, TaskRefs};
-use gobby_sessions::owner::CommitCountRead;
+use gobby_sessions::owner::{CommitCountRead, ContextOverridesRead};
 use gobby_sessions::ports::{
     AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead,
     TaskRead, VariableDefaultsRead, WebChatRead, WebChatResume, Worktree,
@@ -97,17 +97,6 @@ impl TaskRead for ReadFixture {
         })
     }
 
-    fn sessions_with_task_refs(&self, task_ref: i32, scope: ProjectScope) -> Read<'_, Vec<Uuid>> {
-        Box::pin(async move {
-            self.note_scope(&[], scope);
-            Ok(if task_ref == 7 {
-                vec![SESSION, CHILD]
-            } else {
-                Vec::new()
-            })
-        })
-    }
-
     fn closed_task_count(&self, id: Uuid, scope: ProjectScope) -> Read<'_, i64> {
         Box::pin(async move {
             self.note_scope(&[id], scope);
@@ -116,13 +105,6 @@ impl TaskRead for ReadFixture {
             } else {
                 9
             })
-        })
-    }
-
-    fn checkout_worktree(&self, id: Uuid, scope: ProjectScope) -> Read<'_, Option<Worktree>> {
-        Box::pin(async move {
-            let trees = self.session_worktrees(&[id], scope).await?;
-            Ok(trees.into_values().next())
         })
     }
 }
@@ -236,22 +218,31 @@ impl CommitCountRead for ReadFixture {
     }
 }
 
+impl ContextOverridesRead for ReadFixture {
+    fn context_window_overrides(&self) -> Read<'_, Vec<(String, i32)>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 impl CheckoutRead for ReadFixture {
     fn isolated_workspace(
         &self,
         session: CheckoutSession,
         scope: ProjectScope,
-    ) -> Read<'_, Option<Workspace>> {
+    ) -> Read<'_, Vec<Workspace>> {
         Box::pin(async move {
             self.note_scope(&[session.id], scope);
-            Ok((session.id == SESSION).then(|| Workspace {
-                directory: self.foreign_checkout.clone(),
-                project_id: FOREIGN,
-                base_ref: "HEAD".into(),
-                mode: CheckoutMode::Worktree,
-                base_branch: None,
-                base_tip: None,
-            }))
+            Ok((session.id == SESSION)
+                .then(|| Workspace {
+                    directory: self.foreign_checkout.clone(),
+                    project_id: FOREIGN,
+                    base_ref: "HEAD".into(),
+                    mode: CheckoutMode::Worktree,
+                    base_branch: None,
+                    base_tip: None,
+                })
+                .into_iter()
+                .collect())
         })
     }
 
@@ -361,9 +352,8 @@ fn native_router(fixture: Arc<ReadFixture>) -> Router {
         variable_defaults: fixture.clone(),
         variables: fixture.clone(),
         commits: fixture.clone(),
+        overrides: fixture.clone(),
         checkouts: fixture,
-        server_overrides: None,
-        services_overrides: None,
     }))
 }
 

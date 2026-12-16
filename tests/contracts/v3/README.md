@@ -288,7 +288,6 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 - `project`: the case's project. A case seeds its project once. A `project` step with `as` seeds a second project under that alias.
 - `principal`: a principal under a label, of kind `session`, `agent_run`, `tool` or `maintenance`. Its `project` key names the alias of the project it belongs to.
 - `git`: a named history from the startup's `git_histories`, built in the case checkout, with the linked worktrees and dirty files that the step names (`tests/contracts/recorder_v3_git.py`).
-- `team`: an admitted claim-flow team on a fresh task, with one principal per seat under its label (`tests/contracts/recorder_v3_team.py`).
 - `files`: a step with `root` and `entries`. The root is `files_home` (the files directory of the run home) or `checkout` (the seeded checkout). Each entry has a `path`, a `mode` and one payload of `text`, `base64` or `symlink`. Every entry is checked before the first is written, so a refused step writes nothing (`apply_files_seed` in `tests/contracts/recorder_v3_files_seed.py`).
 - `file`: one file in the case checkout, with a `path`, an aware ISO 8601 `mtime` and exactly one of `text` or `content_base64` (`apply_file_seed` in the seeds module).
 - `symlink`: one symlink in the case checkout, with a `path`, a `target` that resolves inside the checkout and an `mtime`.

@@ -901,6 +901,8 @@ impl Fixture {
                 gobby_tasks::mcp::claim_candidate_fragments(
                     Arc::new(pool),
                     AGENT_MACHINE.parse().expect("fixture machine UUID"),
+                    None,
+                    None,
                 ),
             ));
         }

@@ -1,0 +1,433 @@
+use super::{
+    Backend, BackendTable, CallEntry, CanonicalCall, Completion, DISPATCH_PROJECT, EntryCall,
+    FixtureSessions, Hub, Json, Map, NativeTools, NoUpstream, PROJECT, Preflight, Registry,
+    Request, SESSION, Step, ToolContext, ToolError, ToolKey, ToolRegistry, Worker, after_ran,
+    connect_readwrite_without_grant, json,
+};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_skills::{mcp::DeliveryFamily, registry::Registry as SkillsRegistry};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const SERVER: &str = "gobby-skills";
+const TOOL: &str = "get_skill";
+const NAME: &str = "fixture-field-notes";
+const DISPATCH_CONTENT: &str = "# Field notes\n\nRecord the observation date.";
+
+fn registry(skills: &Arc<SkillsRegistry>) -> ToolRegistry {
+    ToolRegistry::new(vec![Box::new(DeliveryFamily::new(Arc::clone(skills)))])
+        .expect("the dormant delivery family composes")
+}
+
+async fn call(registry: ToolRegistry, table: BackendTable, arguments: Map<String, Json>) -> Json {
+    call_on(
+        NativeTools::new(registry, table, Arc::new(FixtureSessions)),
+        arguments,
+    )
+    .await
+}
+
+async fn call_on(tools: NativeTools, arguments: Map<String, Json>) -> Json {
+    let entry = CallEntry::new(
+        Arc::new(tools),
+        Arc::new(Registry::new()),
+        Arc::new(NoUpstream),
+    );
+    let inbound = Request::new(()).into_parts().0;
+    entry
+        .call(EntryCall {
+            inbound: &inbound,
+            scope: None,
+            call_id: None,
+            session_ref: "#1",
+            project: None,
+            call: CanonicalCall {
+                server: SERVER.into(),
+                tool: TOOL.into(),
+                arguments,
+            },
+        })
+        .await
+        .expect("the fixture session resolves")
+}
+
+fn selected(worker: &Worker) -> BackendTable {
+    BackendTable::new(
+        [(ToolKey::new(SERVER, TOOL), Backend::Native)],
+        Some(Arc::new(Preflight::new(worker.handle()))),
+    )
+    .expect("the native entry requires preflight")
+}
+
+#[test]
+fn selected_skill_delivery_uses_verified_dispatch_project() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    for (id, project, content) in [
+        (
+            "4e000000-0000-4000-8000-000000000011",
+            PROJECT,
+            "# Opening hours\n\nThe library opens at nine.",
+        ),
+        (
+            "4e000000-0000-4000-8000-000000000022",
+            DISPATCH_PROJECT,
+            DISPATCH_CONTENT,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO skills (id, project_id, name, description, content, source)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, 'Fixture notes', $4, 'project')",
+            &[&id, &project, &NAME, &content],
+        )
+        .expect("seed same-name project skills");
+    }
+    drop(db);
+
+    hub.runtime.block_on(async {
+        let pool = Pool::build(
+            hub.run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-skills-mcp-delivery-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a Skills registry pool");
+        let skills = Arc::new(SkillsRegistry::new(pool, |_| {}));
+        let arguments = Map::from_iter([("name".to_owned(), json!(NAME))]);
+        let tools = registry(&skills);
+        let default = BackendTable::compiled_default(&tools);
+        assert_eq!(
+            default.entries().collect::<Vec<_>>(),
+            [(&ToolKey::new(SERVER, TOOL), Backend::Proxy)]
+        );
+        assert_eq!(
+            call(tools, default, arguments.clone()).await,
+            json!({"success": false, "error": "no fixture tool is upstream"})
+        );
+
+        let refusal = json!({"success": false, "error": "fixture policy refused delivery"});
+        let denied = Worker::new([Step::Result(
+            json!({"decision": "deny", "payload": refusal}),
+        )]);
+        assert_eq!(
+            call(registry(&skills), selected(&denied), arguments.clone()).await,
+            refusal
+        );
+        assert_eq!(denied.script.phases(), ["before"]);
+
+        let allowed = Worker::new([Step::Result(json!({
+            "decision": "allow",
+            "server_name": SERVER,
+            "tool_name": TOOL,
+            "arguments": arguments,
+            "effective_session_id": SESSION,
+            "project_id": PROJECT,
+            "dispatch_project_id": DISPATCH_PROJECT,
+            "outcome_class": "allowed",
+        }))]);
+        let result = call(registry(&skills), selected(&allowed), arguments.clone()).await;
+        assert_eq!(allowed.script.phases(), ["before"]);
+        assert_eq!(
+            result.pointer("/result/skill/content"),
+            Some(&json!(DISPATCH_CONTENT)),
+            "the selected native entry must deliver the dispatch project's skill: {result}",
+        );
+
+        let rejected = registry(&skills)
+            .call(
+                SERVER,
+                TOOL,
+                ToolContext {
+                    session_id: Some(SESSION.into()),
+                    project_id: Some(DISPATCH_PROJECT.into()),
+                    ..ToolContext::default()
+                },
+                Json::Object(arguments),
+            )
+            .await;
+        assert!(matches!(
+            rejected,
+            Err(ToolError::Failed { code, .. }) if code == "CALLER_REQUIRED"
+        ));
+    });
+}
+
+const SECOND: &str = "fixture-bird-count";
+const LONG: &str = "fixture-long-observation";
+const GUIDE: &str = "fixture-field-notes:references/guide.md";
+
+fn long_observation() -> String {
+    "Observation entry.\n".repeat(1_000)
+}
+
+async fn observe_batch(
+    hub: &Hub,
+    skills: &Arc<SkillsRegistry>,
+    arguments: Map<String, Json>,
+) -> Json {
+    let worker = Worker::new([
+        Step::Result(json!({
+            "decision": "allow", "server_name": SERVER, "tool_name": TOOL,
+            "arguments": arguments, "effective_session_id": SESSION, "project_id": PROJECT,
+            "dispatch_project_id": DISPATCH_PROJECT, "outcome_class": "allowed",
+        })),
+        after_ran(),
+    ]);
+    let tools = NativeTools::new(
+        registry(skills),
+        selected(&worker),
+        Arc::new(FixtureSessions),
+    )
+    .with_post_dispatch(Arc::new(Completion::new(
+        worker.handle(),
+        Arc::clone(&hub.pool),
+    )));
+    let result = call_on(tools, arguments).await;
+    assert!(
+        result.pointer("/result/page").is_some(),
+        "the selected route must return a batch page: {result}"
+    );
+    assert_eq!(worker.script.phases(), ["before", "after"]);
+    let observed = &worker.script.requests()[1];
+    assert_eq!(observed["effective_session_id"], SESSION);
+    assert_eq!(observed["dispatch_project_id"], DISPATCH_PROJECT);
+    assert_eq!(observed["result"], result);
+    result
+}
+
+#[derive(Clone, Default)]
+struct Diagnostics(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Diagnostics {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("diagnostic buffer").write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn completion_state(db: &mut postgres::Client) -> (Vec<String>, Json) {
+    let usage = db
+        .query(
+            "SELECT skill_name FROM session_skills WHERE session_id = $1::text::uuid ORDER BY skill_name",
+            &[&SESSION],
+        )
+        .expect("read fixture usage")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    let variables = db
+        .query_opt(
+            "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )
+        .expect("read fixture variables")
+        .map_or_else(|| json!({}), |row| row.get(0));
+    (usage, variables)
+}
+
+fn seed_observer(db: &mut postgres::Client) {
+    db.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+           ('4e000000-0000-4000-8000-000000000001', 'observer@example.test', 'Observer', 'fixture');
+         INSERT INTO machines (id, owner_user_id) VALUES
+           ('4e000000-0000-4000-8000-000000000002', '4e000000-0000-4000-8000-000000000001');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id) VALUES
+           ('{SESSION}', 'observer-fixture', '4e000000-0000-4000-8000-000000000002', 'codex', '{PROJECT}');"
+    ))
+    .expect("seed the observer session");
+    for (id, name, content) in [
+        (
+            "4e000000-0000-4000-8000-000000000011",
+            NAME,
+            DISPATCH_CONTENT.to_owned(),
+        ),
+        (
+            "4e000000-0000-4000-8000-000000000022",
+            SECOND,
+            "Count the birds.".to_owned(),
+        ),
+        (
+            "4e000000-0000-4000-8000-000000000033",
+            LONG,
+            long_observation(),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO skills (id, project_id, name, description, content, source, metadata)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, 'Observer fixture', $4, 'project', $5)",
+            &[
+                &id,
+                &DISPATCH_PROJECT,
+                &name,
+                &content,
+                &json!({"gobby":{"default_level":"quick","levels":["quick","deep"]}}),
+            ],
+        )
+        .expect("seed a dispatch project instruction");
+    }
+    db.batch_execute(
+        "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
+         VALUES ('4e000000-0000-4000-8000-000000000044', '4e000000-0000-4000-8000-000000000011',
+                 'references/guide.md', 'reference', 'Use the tally sheet.', 'fixture', 20)",
+    )
+    .expect("seed the reference");
+}
+
+#[test]
+fn native_batch_output_credits_the_existing_observer() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    seed_observer(&mut db);
+    let skills = hub.runtime.block_on(async {
+        let pool = Pool::build(
+            hub.run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-skills-observer-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a Skills registry pool");
+        Arc::new(SkillsRegistry::new(pool, |_| {}))
+    });
+    let batch = Map::from_iter([
+        ("names".into(), json!([NAME, GUIDE, SECOND, NAME])),
+        ("levels".into(), json!({(NAME): "deep"})),
+    ]);
+    let page = json!({
+        "result": {
+            "view": "brief",
+            "instructions": [
+                {"identity": NAME, "content": format!("Active level: deep\n\n{DISPATCH_CONTENT}\n<!-- end: {NAME} -->\n")},
+                {"identity": GUIDE, "content": format!("Use the tally sheet.\n<!-- end: {GUIDE} -->\n")},
+                {"identity": SECOND, "content": format!("Active level: quick\n\nCount the birds.\n<!-- end: {SECOND} -->\n")},
+            ],
+            "page": {"completed": [NAME, GUIDE, SECOND], "complete": true, "next_cursor": null},
+        },
+    });
+
+    let delivered = hub
+        .runtime
+        .block_on(observe_batch(&hub, &skills, batch.clone()));
+    assert_eq!(
+        delivered, page,
+        "the gateway must deliver the completed batch envelope"
+    );
+    let credited = (
+        vec![SECOND.to_owned(), NAME.to_owned()],
+        json!({"loaded_skills": [NAME, SECOND], "loaded_skill_references": [GUIDE],
+               "fixture_field_notes_level": "deep", "fixture_bird_count_level": "quick"}),
+    );
+    assert_eq!(completion_state(&mut db), credited);
+    assert_eq!(
+        hub.runtime
+            .block_on(observe_batch(&hub, &skills, batch.clone())),
+        page
+    );
+    assert_eq!(completion_state(&mut db), credited);
+
+    let mut partial = hub.runtime.block_on(observe_batch(
+        &hub,
+        &skills,
+        Map::from_iter([("names".into(), json!([LONG]))]),
+    ));
+    assert_eq!(partial["result"]["page"]["complete"], false);
+    let body = format!(
+        "Active level: quick\n\n{}<!-- end: {LONG} -->\n",
+        long_observation()
+    );
+    let mut remaining = body.as_str();
+    loop {
+        let chunk = partial["result"]["instructions"][0]["content"]
+            .as_str()
+            .expect("each long-observation page carries content");
+        assert!(!chunk.is_empty(), "each continuation advances the body");
+        remaining = remaining
+            .strip_prefix(chunk)
+            .expect("pages serve the original body in order");
+        let page = &partial["result"]["page"];
+        if remaining.is_empty() {
+            assert_eq!(
+                page,
+                &json!({"completed": [LONG], "complete": true, "next_cursor": null})
+            );
+            break;
+        }
+        assert_eq!(page["complete"], false);
+        assert_eq!(page["completed"], json!([]));
+        assert_eq!(completion_state(&mut db), credited);
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("an unfinished instruction has a continuation");
+        partial = hub.runtime.block_on(observe_batch(
+            &hub,
+            &skills,
+            Map::from_iter([("cursor".into(), json!(cursor))]),
+        ));
+    }
+    assert_eq!(
+        completion_state(&mut db).1["loaded_skills"],
+        json!([NAME, SECOND, LONG])
+    );
+
+    db.batch_execute("DELETE FROM session_skills; DELETE FROM session_variables")
+        .expect("reset the isolated completion ledgers");
+    let refusal = json!({"success": false, "error": "fixture policy refused delivery"});
+    hub.runtime.block_on(async {
+        let denied = Worker::new([Step::Result(
+            json!({"decision": "deny", "payload": refusal}),
+        )]);
+        let tools = NativeTools::new(
+            registry(&skills),
+            selected(&denied),
+            Arc::new(FixtureSessions),
+        )
+        .with_post_dispatch(Arc::new(Completion::new(
+            denied.handle(),
+            Arc::clone(&hub.pool),
+        )));
+        assert_eq!(call_on(tools, batch.clone()).await, refusal);
+        assert_eq!(denied.script.phases(), ["before"]);
+    });
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+
+    db.batch_execute(
+        "ALTER TABLE session_variables ADD CONSTRAINT fixture_private_tracking_refusal CHECK (false)",
+    )
+    .expect("force the isolated completion transaction to roll back");
+    let diagnostics = Diagnostics::default();
+    let writer = diagnostics.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    // CallEntry detaches the handler. Run it on this thread so its private
+    // event reaches the scoped subscriber without changing global tracing.
+    let diagnostic_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the scoped diagnostic");
+    let after_failure = tracing::subscriber::with_default(subscriber, || {
+        diagnostic_runtime.block_on(observe_batch(&hub, &skills, batch))
+    });
+    assert_eq!(
+        serde_json::to_vec(&after_failure).unwrap(),
+        serde_json::to_vec(&delivered).unwrap()
+    );
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+    let output = diagnostics.0.lock().expect("diagnostic buffer");
+    assert_eq!(
+        String::from_utf8_lossy(&output)
+            .matches("Best-effort completed skill tracking failed")
+            .count(),
+        1,
+    );
+}

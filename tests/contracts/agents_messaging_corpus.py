@@ -1,7 +1,7 @@
 """Loader and public API for the agents messaging vector family.
 
 Each case runs a sequence of steps against Python's mailbox, wake dispatcher, turn-end replay
-coordinator or team tools on an isolated test-hub schema, with a frozen clock, synthetic
+coordinator tools on an isolated test-hub schema, with a frozen clock, synthetic
 sessions and recording doubles for every terminal, node, web-chat, SDK and launch
 collaborator. Seed steps bring the state a case needs. Every other step is a production call;
 its ``expect`` entry holds the return (or the raised error), the collaborator calls it made,
@@ -28,10 +28,9 @@ IDENTITY_KEYS = (
     "run_id",
     "project",
     "machine_id",
-    "team_id",
     "definition",
 )
-_MANIFEST_KEYS = ("case_kinds", "step_ops", "collaborators", "team_pipeline")
+_MANIFEST_KEYS = ("case_kinds", "step_ops", "collaborators")
 
 
 def _read_json(path: Path) -> Any:

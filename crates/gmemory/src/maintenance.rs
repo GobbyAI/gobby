@@ -25,7 +25,7 @@ use super::clustering;
 use crate::{
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
-    write::projection::{rebuild_links, reconcile_vector},
+    write::projection::{VectorRepairError, rebuild_links, reconcile_vector, repair_vector},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -104,7 +104,7 @@ impl Maintenance {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
                 Err(error) => {
                     log::warn!("Graph entity vector repair failed: {error}");
-                    report["falkordb"]["error"] = json!("Graph entity vector repair failed");
+                    report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
         }
@@ -183,16 +183,25 @@ impl Maintenance {
             if !missing.contains(id) {
                 continue;
             }
-            match reconcile_vector(&self.store, row).await {
-                Ok(true) => missing_embedded += 1,
-                result => {
-                    if let Err(error) = result {
-                        log::warn!("Memory vector refill failed: {error}");
-                    }
-                    failures
-                        .push(json!({"memory_id": id, "error": "Memory vector backfill failed"}));
+            let reason = match repair_vector(&self.store, row).await {
+                Ok(true) => {
+                    missing_embedded += 1;
+                    continue;
                 }
-            }
+                Ok(false) | Err(VectorRepairError::Backfill) => "Memory vector backfill failed",
+                Err(VectorRepairError::Upsert) => {
+                    "vector upsert failed: vector store operation failed"
+                }
+                Err(VectorRepairError::Load(error)) => {
+                    log::warn!("Memory vector refill failed: {error}");
+                    "memory load failed: database operation failed"
+                }
+                Err(VectorRepairError::Store(error)) => {
+                    log::warn!("Memory vector refill failed: {error}");
+                    "Memory vector backfill failed"
+                }
+            };
+            failures.push(json!({"memory_id": id, "error": reason}));
         }
         qdrant["missing_embedded"] = json!(missing_embedded);
         qdrant["errors"] = json!(errors + failures.len());
@@ -398,6 +407,13 @@ pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, Gra
 pub struct GraphQueue(Arc<Maintenance>);
 
 impl GraphQueue {
+    pub(crate) async fn reconcile_applied(context: &FamilyContext) -> Result<Value> {
+        match Maintenance::new(context) {
+            Some(maintenance) => maintenance.reconcile(false).await,
+            None => Ok(json!({})),
+        }
+    }
+
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
         self.0.run_queue().await.map_err(|error| {
@@ -430,9 +446,33 @@ pub(super) async fn fixture_tool(
             })
         }
         "reindex_embeddings" => Some(service.reindex(None).await),
+        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture().await),
         "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
         "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
         _ => None,
+    }
+}
+
+pub(super) async fn fixture_project_reindex(
+    context: &FamilyContext,
+    project: Uuid,
+) -> Option<Value> {
+    Some(Maintenance::new(context)?.reindex(Some(project)).await)
+}
+
+impl Maintenance {
+    async fn rebuild_graph_fixture(self: &Arc<Self>) -> Value {
+        let result = match self.prepare_graph().await {
+            Ok(Some(run)) => self.run_graph(run, None, None).await,
+            Ok(None) => {
+                return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+            }
+            Err(_) => return json!({"success": false, "error": "Knowledge graph rebuild failed"}),
+        };
+        match result {
+            Ok(report) => json!({"success": true, "result": report}),
+            Err(_) => json!({"success": false, "error": "Knowledge graph rebuild failed"}),
+        }
     }
 }
 
@@ -466,7 +506,14 @@ impl Maintenance {
         };
         match result {
             Ok(report) => report,
-            Err(error) => json!({"success": false, "error": error.to_string()}),
+            Err(
+                error @ (clustering::Error::MinClusterSize
+                | clustering::Error::MinSamples
+                | clustering::Error::TooManySamples { .. }
+                | clustering::Error::ProjectPurging(_)
+                | clustering::Error::MissingProject(_)),
+            ) => json!({"success": false, "error": error.to_string()}),
+            Err(_) => json!({"success": false, "error": "Entity reclustering failed"}),
         }
     }
 }

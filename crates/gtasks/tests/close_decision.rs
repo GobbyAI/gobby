@@ -1,6 +1,6 @@
 //! The native close service around one scripted evaluation boundary (tasks-family 3.7.1,
 //! 3.7.8 and 3.7.12; D41; D63). Python's contract: `_evaluate_close`
-//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:46-273`), `prepare_closure`
+//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:46-277`), `prepare_closure`
 //! (`src/gobby/tasks/closure_snapshot.py:138-269`), `_close_task_in_txn` and
 //! `close_eligible_parent_chain` (`src/gobby/storage/tasks/_close.py:32-208`).
 //!
@@ -13,6 +13,9 @@ mod support;
 
 #[path = "close_decision/await_window.rs"]
 mod await_window;
+
+#[path = "close_decision/envelope.rs"]
+mod envelope;
 
 #[path = "close_decision/vacated_parent.rs"]
 mod vacated_parent;
@@ -383,6 +386,39 @@ fn matching_snapshot_revision_closes() -> Result<()> {
         let outcome = close_task(&pool, &close, &Scripted::allowing()).await;
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(closed(&client, CHILD).await?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn allowed_close_records_the_commit_set_used_for_the_decision() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let evaluator = Scripted::allowing();
+        let mut close = request(CHILD, Some(CALLER));
+        close.prospective_commits = Some(vec![LINKED_SHA.to_owned()]);
+        close
+            .facts
+            .insert("candidate_commit_sha".to_owned(), json!(LINKED_SHA));
+        close_task(&pool, &close, &evaluator).await?;
+        assert_eq!(
+            evaluator.calls.lock().unwrap()[0].snapshot.task["commits"],
+            json!([LINKED_SHA]),
+            "the evaluator must see the commits the close will record"
+        );
+        let row = client
+            .query_one(
+                "SELECT commits, closed_commit_sha FROM tasks WHERE id = $1::text::uuid",
+                &[&CHILD],
+            )
+            .await?;
+        assert_eq!(
+            row.try_get::<_, Option<Value>>(0)?,
+            Some(json!([LINKED_SHA]))
+        );
+        assert_eq!(
+            row.try_get::<_, Option<String>>(1)?.as_deref(),
+            Some(LINKED_SHA)
+        );
         Ok(())
     })
 }

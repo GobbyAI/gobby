@@ -220,12 +220,15 @@ def test_startup_notice_wait_returns_once_the_notice_is_logged(tmp_path: Path) -
 def test_startup_notice_wait_raises_without_the_notice(tmp_path: Path) -> None:
     log_file = tmp_path / "daemon.log"
     log_file.write_text("INFO - runner - Daemon health ok\n")
-    with pytest.raises(RuntimeError, match="no startup notice"):
+    with pytest.raises(RuntimeError, match="no startup notice") as timed_out:
         recorder_v3_isolation.await_startup_notice(log_file, timeout=0.3)
     exited = subprocess.Popen(["true"])
     exited.wait()
-    with pytest.raises(RuntimeError, match="exited before"):
+    with pytest.raises(RuntimeError, match="exited before") as ended:
         recorder_v3_isolation.await_startup_notice(log_file, process=exited, timeout=5.0)
+    for error in (timed_out.value, ended.value):
+        assert str(log_file) in str(error), "the error does not name the daemon log"
+        assert "Daemon health ok" not in str(error), "the error carries raw daemon log text"
 
 
 def test_principal_seed_source_key_sets_the_session_source(tmp_path: Path) -> None:

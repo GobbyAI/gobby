@@ -1038,7 +1038,7 @@
         "default": 1,
         "config_key": null,
         "wake": null,
-        "source": "src/gobby/runner_maintenance/isolation.py:57"
+        "source": "src/gobby/runner_maintenance/isolation.py:46"
       },
       "one_shot": false,
       "census": [
