@@ -39,11 +39,19 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
 }
 
 /// Open and verify a pinned artifact through the supplied cache opener.
+///
+/// The opener receives only the pinned filename and must confine the open to the
+/// trusted cache. Unknown model names return `Ok(None)` without calling it.
+/// Open and verification errors propagate. A verified file is returned rewound.
 pub fn resolve_installed_artifact(
-    _request: ArtifactRequest<'_>,
-    _open: impl FnOnce(&str) -> io::Result<File>,
+    request: ArtifactRequest<'_>,
+    open: impl FnOnce(&str) -> io::Result<File>,
 ) -> io::Result<Option<File>> {
-    Ok(None)
+    let Some(artifact) = lookup(request) else {
+        return Ok(None);
+    };
+    let file = open(artifact.filename)?;
+    verify_installed_artifact(file, artifact.sha256).map(Some)
 }
 
 /// Verify and atomically publish bytes in a trusted destination directory.
