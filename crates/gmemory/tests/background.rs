@@ -532,3 +532,115 @@ async fn startup_jobs_finish_before_serving() {
         "lease loss revokes the existing claim"
     );
 }
+
+async fn publish(context: &FamilyContext, epoch: ConfigEpoch) {
+    context
+        .config_publisher()
+        .reload(|| async { Ok::<_, ()>(epoch) })
+        .await
+        .expect("publish fixture settings");
+}
+
+#[tokio::test]
+async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
+    let db = database().await;
+    seed_authoritative_scopes(&db).await;
+    let mut graph = GraphFixture::new(&db);
+    graph.query(
+        "CREATE (:Memory {memory_id: '00000000-0000-4000-8000-000000000003', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: true, marker: 'keep'})",
+    );
+    let stale = graph.memory_scopes();
+    let vectors = VectorFixture::start().await;
+    vectors.release.add_permits(2);
+    let progress = RecoveryProgress::new();
+    let registry = RecoveryRegistry::default();
+    let (_lease, lease_state) = watch::channel(LeaseState::Active);
+    let context = context(
+        &db,
+        registry.clone(),
+        progress.clone(),
+        lease_state,
+        &graph,
+        &vectors,
+    )
+    .await;
+    let fixture = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &fixture;
+    let (request, _) = Request::builder()
+        .uri("/api/memories")
+        .extension(Admission::Admitted(Caller::BreakGlass))
+        .body(())
+        .expect("build admitted memory request")
+        .into_parts();
+    progress.begin_attempt(1);
+    family.start(&context).await.expect("start isolated family");
+    progress.succeed(1, RecoverySlot::CoreServices);
+    let registrations = registry.freeze();
+    let repair = registrations
+        .iter()
+        .find(|registration| registration.slot == SLOT)
+        .expect("memory registers its isolated repair step");
+    let input = StepInput {
+        spawn: SpawnKind::FirstStart,
+        restart_horizon_ms: 0,
+        drain: None,
+        outcome: None,
+        barrier: None,
+        barrier_complete: None,
+    };
+
+    let reachable = context.config_epoch();
+    let closed = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("reserve a closed graph port");
+    let port = closed.local_addr().expect("closed graph port").port();
+    drop(closed);
+    let mut values = (*reachable.active_values).clone();
+    values.insert("databases.falkordb.port".into(), json!(port));
+    publish(
+        &context,
+        ConfigEpoch {
+            revision: reachable.revision,
+            active_values: Arc::new(values),
+        },
+    )
+    .await;
+    assert!(
+        repair.step.run(&context, input).await.is_err(),
+        "a configured graph outage fails the repair"
+    );
+    progress.fail(1, SLOT);
+    assert!(
+        !family.claims(&request),
+        "a graph outage keeps admission closed"
+    );
+    assert_eq!(
+        graph.memory_scopes(),
+        stale,
+        "the outage wrote no graph scope"
+    );
+
+    publish(&context, reachable).await;
+    assert_eq!(
+        repair
+            .step
+            .run(&context, input)
+            .await
+            .expect("the same spawn repairs once the graph returns"),
+        StepOutput::Done
+    );
+    progress.succeed(1, SLOT);
+    assert!(
+        family.claims(&request),
+        "the same spawn serves after its repair succeeds"
+    );
+    assert_eq!(
+        json!(graph.memory_scopes()),
+        json!([[
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-0000000000b1",
+            false,
+            "keep"
+        ]])
+    );
+}
