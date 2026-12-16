@@ -7,6 +7,7 @@ pub mod family;
 mod query;
 pub mod resume_read;
 mod routes;
+pub mod session_create;
 pub mod store;
 pub mod sweep;
 pub mod wire;
