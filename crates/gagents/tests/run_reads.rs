@@ -456,8 +456,12 @@ impl RunCandidateRead for StoredRuns<'_> {
                      FROM agent_runs
                      WHERE ($1::text IS NULL OR status = $1)
                        AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid))
+                       AND ($5::uuid IS NULL OR EXISTS (
+                           SELECT 1 FROM sessions parent
+                           WHERE parent.id = agent_runs.parent_session_id
+                             AND parent.project_id = $5))
                      ORDER BY created_at DESC, id DESC LIMIT $4",
-                    &[&status, &at, &id, &limit],
+                    &[&status, &at, &id, &limit, &selector.project],
                 )
                 .await?;
             let summaries = rows
@@ -670,6 +674,7 @@ fn paging_fixture(runs: &[(Uuid, Uuid, Duration)]) -> StoredFixture {
 fn page_selector(after: Option<(Uuid, Duration)>) -> RunCandidates {
     RunCandidates {
         status: Some(RunStatus::Running),
+        project: None,
         after: after.map(|(id, time)| RunCursor {
             created_at: UNIX_EPOCH + time,
             id,
@@ -713,8 +718,11 @@ fn listed_ids(rows: &[JoinedRunSummary]) -> Vec<Uuid> {
     rows.iter().map(|row| row.run.id).collect()
 }
 
+/// Python filters the parent project in the candidate query before its LIMIT
+/// (src/gobby/storage/agents/_queries.py:393-397), so a project's runs never wait behind
+/// pages of other projects' runs.
 #[test]
-fn full_project_miss_batch_does_not_end_the_list() {
+fn the_project_filter_reaches_the_candidate_query_before_the_batch_limit() {
     let [q1, q2, p1, p2] = [421, 422, 423, 424].map(Uuid::from_u128);
     let [t1, t2, t3, t4] = [40, 30, 20, 10].map(Duration::from_secs);
     let fixture = paging_fixture(&[
@@ -727,7 +735,10 @@ fn full_project_miss_batch_does_not_end_the_list() {
     assert_eq!(listed_ids(&rows), [p1, p2]);
     assert_eq!(
         selectors,
-        [page_selector(None), page_selector(Some((q2, t2)))]
+        [RunCandidates {
+            project: Some(PROJECT_P),
+            ..page_selector(None)
+        }]
     );
 }
 

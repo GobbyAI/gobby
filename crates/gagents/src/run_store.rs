@@ -25,6 +25,8 @@ pub struct RunCursor {
 pub struct RunCandidates {
     /// Only runs in this status, or every status when `None`.
     pub status: Option<RunStatus>,
+    /// Only runs whose parent session is in this project, or every project when `None`.
+    pub project: Option<Uuid>,
     pub after: Option<RunCursor>,
     pub batch: NonZeroUsize,
 }

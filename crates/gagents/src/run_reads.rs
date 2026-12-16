@@ -157,6 +157,7 @@ pub async fn run_list_in(
 ) -> Result<Vec<JoinedRunSummary>, RunReadError> {
     let mut selector = RunCandidates {
         status,
+        project: None,
         after: None,
         batch,
     };
