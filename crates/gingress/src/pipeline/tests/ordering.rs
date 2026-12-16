@@ -85,6 +85,10 @@ struct Script {
     startup_staged: Option<Value>,
     /// The delivery's own rule pass stages these.
     rule_staged: StagedEffects,
+    /// What the activation leaves as the startup pass's staged effects on a non-prompt event.
+    held_startup_staged: Option<Value>,
+    /// The post-activation step answers this.
+    post_activation_response: Option<HookResponse>,
     inventory: Option<&'static str>,
     replay_fixture: bool,
     routed: Mutex<Vec<HookEventType>>,
@@ -112,6 +116,8 @@ impl Script {
             activate_deferred: false,
             startup_staged: None,
             rule_staged: StagedEffects::default(),
+            held_startup_staged: None,
+            post_activation_response: None,
             inventory: None,
             replay_fixture: false,
             routed: Mutex::new(vec![]),
@@ -244,7 +250,7 @@ impl SessionPreparation for Script {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async {
             self.call(Action::PostActivation);
-            Ok(None)
+            Ok(self.post_activation_response.clone())
         })
     }
     fn reconcile<'a>(
@@ -287,7 +293,12 @@ impl DeferredMaterialization for Script {
                 !event.metadata.contains_key(STARTUP_STAGED),
                 "the activation never sees an inbound startup staged key"
             );
-            if let Some(staged) = &self.startup_staged {
+            let staged = if event.event_type == HookEventType::BeforeAgent {
+                &self.startup_staged
+            } else {
+                &self.held_startup_staged
+            };
+            if let Some(staged) = staged {
                 event.metadata.insert(STARTUP_STAGED.into(), staged.clone());
             }
             Ok(self.deferred_response.clone())
@@ -1688,4 +1699,190 @@ fn startup_staged_effects_without_a_receipt_route_refuse() {
     );
     assert!(staged.is_none());
     script.finished();
+}
+
+/// The phases of a deferred activation that answers nothing, through post-activation.
+fn activated_until_post_activation() -> Vec<Action> {
+    use Action::*;
+    vec![
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        Activate,
+        PostActivation,
+    ]
+}
+
+/// What the activation stages in the early-exit rows.
+fn started() -> Value {
+    json!({"session_variables": {"started": true}})
+}
+
+#[test]
+fn a_post_activation_answer_keeps_startup_staged_effects_in_the_receipt() {
+    let mut script = Script::new(activated_until_post_activation());
+    script.activate_deferred = true;
+    script.startup_staged = Some(started());
+    script.post_activation_response = Some(HookResponse {
+        reason: Some("post-activation answer".into()),
+        ..Default::default()
+    });
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    let response = result.unwrap();
+    script.finished();
+    assert_eq!(response.reason.as_deref(), Some("post-activation answer"));
+    let staged = staged.expect("the post-activation answer prepares the delivery's receipt");
+    assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+#[test]
+fn a_delivery_without_a_handler_keeps_startup_staged_effects_in_the_receipt() {
+    let mut calls = activated_until_post_activation();
+    calls.push(Action::HandlerExists);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.has_handler = false;
+    script.startup_staged = Some(started());
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    assert_eq!(result, Ok(HookResponse::default()));
+    script.finished();
+    let staged = staged.expect("a handlerless delivery prepares its receipt");
+    assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+#[test]
+fn a_failed_handler_first_post_compact_keeps_startup_staged_effects_in_the_receipt() {
+    use Action::*;
+    let mut calls = activated_until_post_activation();
+    calls.extend([HandlerExists, Briefing, Handle]);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.held_startup_staged = Some(started());
+    script.handler_response = Err(HandlerError::Handler {
+        message: "fixture handler error".into(),
+    });
+    let mut delivery = event(HookEventType::PostCompact);
+    delivery.source = SessionSource::Grok;
+    let (result, staged) = startup_delivery(&script, &mut delivery, true);
+    let response = result.unwrap();
+    script.finished();
+    assert_eq!(
+        response.reason.as_deref(),
+        Some("Handler error: fixture handler error")
+    );
+    let staged = staged.expect("the failed handler-first delivery prepares its receipt");
+    assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+#[test]
+fn startup_staged_effects_at_an_early_exit_without_a_receipt_route_refuse() {
+    let mut calls = activated_until_post_activation();
+    calls.push(Action::HandlerExists);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.has_handler = false;
+    script.startup_staged = Some(started());
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, staged) = startup_delivery(&script, &mut delivery, false);
+    assert_eq!(
+        result,
+        Err(DispatchError::Rule(DriverError::SeamUnavailable))
+    );
+    assert!(staged.is_none());
+    script.finished();
+}
+
+#[test]
+fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() {
+    use Action::*;
+    let routed = [
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        Activate,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+    ];
+    let mut calls = vec![ScanNewest, ScanAfter];
+    // The held Claude PostCompact replays rule first.
+    calls.extend(routed);
+    calls.extend([
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    // The settling delivery.
+    calls.extend(routed);
+    calls.extend([
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    let mut script = Script::new(calls);
+    script.replay_fixture = true;
+    script.activate_deferred = true;
+    script.held_startup_staged = Some(json!({
+        "session_variables": {"replayed": true},
+        "pending_message_ids": ["held-message"],
+    }));
+    let receipt = Arc::new(InventoryReceipt::default());
+    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let ports = script.ports();
+    let mut release = Release;
+    let mut dispatch_one = |kind, receipt_delivery_id| {
+        let mut delivery = event(kind);
+        delivery.data = json!({"source": "compact", "trigger": "auto", "transcript_path": "/synthetic/main.jsonl"})
+            .as_object()
+            .unwrap()
+            .clone();
+        ready(manager.dispatch(
+            &ports,
+            AdmittedDelivery {
+                event: &mut delivery,
+                receipt_delivery_id,
+                scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Operator),
+                received_at: OffsetDateTime::UNIX_EPOCH,
+                deadline: script.deadline,
+                admission: &mut release,
+            },
+        ))
+    };
+    assert_eq!(
+        dispatch_one(HookEventType::PostCompact, None),
+        Ok(HookResponse::default())
+    );
+    let response = dispatch_one(HookEventType::BeforeAgent, Some("settling-delivery")).unwrap();
+    assert_eq!(response.context.as_deref(), Some("settling"));
+    script.finished();
+    let staged = receipt
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the delivery's receipt was prepared");
+    assert_eq!(staged.session_variables, Some(json!({"replayed": true})));
+    assert_eq!(staged.pending_message_ids, Some(json!(["held-message"])));
 }
