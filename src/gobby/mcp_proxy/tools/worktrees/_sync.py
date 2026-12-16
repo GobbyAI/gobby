@@ -25,6 +25,7 @@ from gobby.mcp_proxy.tools.worktrees._merge_recovery import MergeRecovery
 from gobby.utils.git import (
     get_checkout_mutation_lock,
     new_stash_marker,
+    run_thread_to_completion,
     run_to_completion,
     stash_oid_for_marker,
 )
@@ -137,7 +138,7 @@ def create_sync_registry(ctx: RegistryContext) -> InternalToolRegistry:
         if not result.success:
             return {"success": False, "error": result.error or "Sync failed"}
 
-        ctx.worktree_storage.touch(worktree_id)
+        await run_thread_to_completion(ctx.worktree_storage.touch, worktree_id)
 
         return {
             "success": True,
@@ -367,7 +368,7 @@ def create_sync_registry(ctx: RegistryContext) -> InternalToolRegistry:
                 }
             reconciled_target_sha = target_sha_result.stdout.strip()
             if await _worktree_branch_is_merged_into_base(True):
-                ctx.worktree_storage.mark_merged(worktree_id)
+                await run_thread_to_completion(ctx.worktree_storage.mark_merged, worktree_id)
             return _with_cutover_advisory(
                 {
                     "success": True,
@@ -753,7 +754,7 @@ def create_sync_registry(ctx: RegistryContext) -> InternalToolRegistry:
             git_merged = await _source_is_merged_into_target()
             if git_merged:
                 if await _worktree_branch_is_merged_into_base(git_merged):
-                    ctx.worktree_storage.mark_merged(worktree_id)
+                    await run_thread_to_completion(ctx.worktree_storage.mark_merged, worktree_id)
                 target_sha_result = await run_to_completion(
                     resolved_git_mgr.run_git_command(
                         ["rev-parse", target_ref],
@@ -841,7 +842,9 @@ def create_sync_registry(ctx: RegistryContext) -> InternalToolRegistry:
                                 await _source_is_merged_into_target()
                             )
                         ):
-                            ctx.worktree_storage.mark_merged(worktree_id)
+                            await run_thread_to_completion(
+                                ctx.worktree_storage.mark_merged, worktree_id
+                            )
                     except Exception as metadata_error:
                         recovery.warn("mark-merged", metadata_error)
                 else:
