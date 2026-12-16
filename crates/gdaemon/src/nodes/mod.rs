@@ -3,6 +3,7 @@ pub mod admission_api;
 pub mod agents;
 pub mod channel;
 pub mod hooks;
+pub mod hub_ingress;
 pub mod internal_api;
 pub mod machines_api;
 #[cfg(all(test, unix))]
