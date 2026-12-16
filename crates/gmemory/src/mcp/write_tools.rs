@@ -19,6 +19,7 @@ use super::{
     },
 };
 use crate::{
+    MemoryWritePolicy,
     search::{Search, search_candidates},
     store::{MemoryStore, Result, StoreError},
     write::{
@@ -62,15 +63,21 @@ pub(crate) async fn invoke(
     tool: WriteTool,
     context: &ToolContext,
     arguments: Value,
+    policy: MemoryWritePolicy,
 ) -> Value {
     let scope = match ToolScope::of(context) {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
+    if matches!(policy, MemoryWritePolicy::Restrict) && !scope.confined {
+        return json!({"success":false,"error":"Memory write policy requires a verified session or agent"});
+    }
+    // Confined callers already use owner reach for the other writes, including
+    // create's same-project supersession and move's destination check.
     let result = match tool {
         WriteTool::Create => create(store, &scope, arguments).await,
         WriteTool::Update => update(store, &scope, arguments).await,
-        WriteTool::Delete => delete(store, &scope, arguments).await,
+        WriteTool::Delete => delete(store, &scope, arguments, policy).await,
         WriteTool::Restore => restore(store, &scope, arguments).await,
         WriteTool::Promote => promote(store, &scope, arguments).await,
         WriteTool::Demote => demote(store, &scope, arguments).await,
@@ -218,19 +225,28 @@ async fn update(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
 /// Port of `delete_memory` (memory_write.py:413-442): a hard delete of an owned row, or of a
 /// global row by the live project named gobby (`delete_memory_scoped`, memories_crud.py:800-828),
 /// for every caller.
-async fn delete(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+async fn delete(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    policy: MemoryWritePolicy,
+) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
     let id = resolve_id(store, scope, &request.memory_id).await?;
     let previous = store
-        .delete_reaching(id, delete_reach(scope, false))
+        .delete_reaching(id, delete_reach(scope, policy))
         .await
         .map_err(|error| store_failure(&request.memory_id, error))?;
     projection::purge_deleted(store, id, &previous).await;
     Ok(json!({"success":true}))
 }
 
-fn delete_reach(scope: &ToolScope, _restrict: bool) -> Reach {
-    Reach::GobbyGlobals(scope.project())
+fn delete_reach(scope: &ToolScope, policy: MemoryWritePolicy) -> Reach {
+    let project = scope.project();
+    match policy {
+        MemoryWritePolicy::Compiled => Reach::GobbyGlobals(project),
+        MemoryWritePolicy::Restrict => Reach::Owner(Some(project)),
+    }
 }
 
 #[test]
@@ -242,7 +258,7 @@ fn restricted_delete_selects_the_callers_project_for_the_transaction() {
         session_id: Some(Uuid::from_u128(2)),
     };
     assert!(matches!(
-        delete_reach(&scope, true),
+        delete_reach(&scope, MemoryWritePolicy::Restrict),
         Reach::Owner(Some(owner)) if owner == project
     ));
 }
