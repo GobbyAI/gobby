@@ -137,14 +137,27 @@ pub(super) fn dispatch(
             offset,
             token_budget: _,
         } => {
-            let paths = resolve_filters(ctx, cwd, paths)?;
-            let globs = resolve_globs(ctx, cwd, glob)?;
+            // A held checkout is read as indexed: its filters are checked by spelling alone, and
+            // no refresh reads a file by its name.
+            let anchored = config::anchored::current().is_some();
+            let (paths, globs) = if anchored {
+                (spelled(paths)?, spelled(glob)?)
+            } else {
+                (
+                    resolve_filters(ctx, cwd, paths)?,
+                    resolve_globs(ctx, cwd, glob)?,
+                )
+            };
             let freshness_timings = crate::index::indexer::IndexTimings::new("grep.freshness");
-            let known_stale = super::ensure_scope_fresh(
-                ctx,
-                allow_stale,
-                grep_freshness_scope(&ctx.project_root, &paths),
-            )?;
+            let known_stale = if anchored {
+                Some(Vec::new())
+            } else {
+                super::ensure_scope_fresh(
+                    ctx,
+                    allow_stale,
+                    grep_freshness_scope(&ctx.project_root, &paths),
+                )?
+            };
             drop(freshness_timings);
             commands::grep::run(
                 ctx,
@@ -182,9 +195,11 @@ pub(super) fn dispatch(
             commands::symbols::symbol(ctx, id, format)?;
         }
         Command::SymbolAt { location, line } => {
-            let file =
-                commands::symbol_at::requested_file_for_freshness(ctx, cwd, location, *line)?;
-            super::ensure_file_fresh(ctx, allow_stale, &file)?;
+            if config::anchored::current().is_none() {
+                let file =
+                    commands::symbol_at::requested_file_for_freshness(ctx, cwd, location, *line)?;
+                super::ensure_file_fresh(ctx, allow_stale, &file)?;
+            }
             commands::symbol_at::run(ctx, cwd, location, *line, format)?;
         }
         Command::Symbols {
@@ -319,6 +334,14 @@ pub(super) fn grep_freshness_scope(
         return freshness::FreshnessScope::ProjectRead;
     }
     freshness::FreshnessScope::Files(paths.iter().map(PathBuf::from).collect())
+}
+
+/// Checkout-relative spellings of path and glob filters, for a read through a held checkout.
+fn spelled(inputs: &[String]) -> anyhow::Result<Vec<String>> {
+    inputs
+        .iter()
+        .map(|input| config::anchored::spelled(input))
+        .collect()
 }
 
 fn resolve_globs(

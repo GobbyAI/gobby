@@ -392,6 +392,22 @@ impl Context {
         quiet: bool,
         services: ServiceConfigSelection,
     ) -> anyhow::Result<Self> {
+        if let Some(anchor) = super::anchored::current() {
+            // Identity comes from the held checkout, so the grant is asked for that project id
+            // rather than one read again through the checkout's name.
+            let (identity, checkout_id) = anchor.identity()?;
+            let mut request =
+                grant::AcquireRequest::from_process(&identity.root).map_err(CliError::grant)?;
+            request.project_id = Some(checkout_id);
+            let acquired = grant::acquire_with(&request).map_err(CliError::grant)?;
+            return Self::resolve_from_identity(
+                identity.root.clone(),
+                identity,
+                acquired,
+                quiet,
+                services,
+            );
+        }
         let project_root = match project_override {
             Some(value) => resolve_override_root(value)?,
             None => detect_project_root()
@@ -434,10 +450,19 @@ impl Context {
     ) -> anyhow::Result<Self> {
         let identity = identity_for_resolved_root(&project_root, explicit_root)?;
         warn_project_identity(&identity, quiet);
+        let acquired = grant::acquire(&project_root).map_err(CliError::grant)?;
+        Self::resolve_from_identity(project_root, identity, acquired, quiet, services)
+    }
+
+    fn resolve_from_identity(
+        project_root: PathBuf,
+        identity: ProjectIdentity,
+        acquired: grant::AcquiredGrant,
+        quiet: bool,
+        services: ServiceConfigSelection,
+    ) -> anyhow::Result<Self> {
         let project_id = identity.project_id;
         let index_scope = identity.index_scope;
-
-        let acquired = grant::acquire(&project_root).map_err(CliError::grant)?;
         let database_url = db::database_url_from_acquired(&acquired)?;
         let falkordb = services
             .falkordb
@@ -785,7 +810,7 @@ fn resolve_non_isolated_project_identity(root: PathBuf) -> anyhow::Result<Projec
 
 use gobby_core::project::{is_self_referential_isolation_marker, resolve_parent_project_root};
 
-fn normalize_project_id(project_id: &str) -> anyhow::Result<String> {
+pub(super) fn normalize_project_id(project_id: &str) -> anyhow::Result<String> {
     let project_id = project_id.trim();
     if project_id.is_empty() {
         anyhow::bail!("--project-id must not be empty");

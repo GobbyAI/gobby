@@ -381,6 +381,8 @@ fn run() -> anyhow::Result<()> {
         Err(error) => return usage::handle_parse_error(error),
     };
     init_logger(cli.quiet);
+    // A tool-chat principal is held to its checkout before any path is resolved.
+    config::anchored::admit(&cli)?;
     let format = cli::effective_format(cli.format, &cli.command);
     let effective_token_budget = cli::effective_token_budget(format, &cli.command);
     let evidence_request = match &cli.command {
@@ -420,6 +422,7 @@ fn run() -> anyhow::Result<()> {
             error
         }
     })?;
+    config::anchored::bind(&ctx)?;
     if let Some(timings) = &mut index_timings {
         timings.phase("dispatch.command");
     }
