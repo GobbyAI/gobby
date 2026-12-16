@@ -148,6 +148,12 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// Lend the delivery's fact reads and its admitted project path, None when empty, on any
+    /// event and without resolving a checkout path. None when the caller lent no reads.
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        None
+    }
+
     /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
@@ -651,6 +657,10 @@ struct Runner<'d, S, T> {
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
+    }
+
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        self.ownership.as_ref().map(ownership::LentOwnership::reads)
     }
 
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
