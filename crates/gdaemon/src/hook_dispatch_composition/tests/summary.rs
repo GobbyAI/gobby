@@ -200,6 +200,7 @@ fn dormant_dispatch_schedules_summary_at_admitted_boundaries() -> Result<()> {
         let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
         let worker: WorkerOps = WorkerOps::new(worker_rx);
         let composition = HookDispatchComposition {
+            mcp_registry: None,
             pool: &pool,
             rows: &rows,
             coordinator: &coordinator,

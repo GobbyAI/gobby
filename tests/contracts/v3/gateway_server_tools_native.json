@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "agent_run:caller",
   "tags": [
-    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+    "head:78c15f92594d13e282a9d11dc55ec36bbc41638d"
   ],
   "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
   "request": {
@@ -114,14 +114,6 @@
           "brief": "Get all sessions that touched a task. Requires: task_id"
         },
         {
-          "name": "team_progress",
-          "brief": "Report a team's task progress: each stage's span in seconds, claim-to-close time, and flags (handoff"
-        },
-        {
-          "name": "get_team",
-          "brief": "Read a team's admitted binding: its task, branch, worktree, mode, parent team and reviewer seats."
-        },
-        {
           "name": "search_tasks",
           "brief": "Search tasks using keyword search. Requires: query"
         },
@@ -186,7 +178,7 @@
           "brief": "List immutable task evidence history. Requires: task_id"
         }
       ],
-      "tool_count": 37
+      "tool_count": 35
     }
   },
   "mask": []

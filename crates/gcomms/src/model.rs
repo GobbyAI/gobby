@@ -1,0 +1,43 @@
+//! Row types of the communications tables, as Python's `communications/models.py` reads them.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+/// The direction a message travelled, `comms_messages_direction_check`'s two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Inbound,
+    Outbound,
+}
+
+impl Direction {
+    /// The stored spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
+}
+
+/// One `comms_messages` row: every column, as Python's `CommsMessage` carries it.
+/// `channel_id` is always the internal `comms_channels.id`, never a platform channel.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommsMessage {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub direction: Direction,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    pub identity_id: Option<Uuid>,
+    pub content_type: String,
+    pub platform_message_id: Option<String>,
+    pub platform_thread_id: Option<String>,
+    pub session_id: Option<Uuid>,
+    pub status: String,
+    pub error: Option<String>,
+    pub metadata_json: Value,
+}

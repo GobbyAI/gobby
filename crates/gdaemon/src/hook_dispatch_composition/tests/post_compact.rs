@@ -153,6 +153,7 @@ fn held_post_compact_records_the_first_admitted_receipt_time() -> anyhow::Result
             let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
             let worker = WorkerOps::new(worker_rx);
             let composition = HookDispatchComposition {
+                mcp_registry: None,
                 pool: &pool,
                 rows: &rows,
                 coordinator: &coordinator,

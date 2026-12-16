@@ -30,7 +30,7 @@ use gobby_core::schema::auth_schema_for;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
@@ -405,7 +405,9 @@ async fn issue_for_agent(
                 Box::new(credential_failed())
             })?
     };
-    let dsn = bootstrap_dsn(&credential.bootstrap_path).ok_or_else(credential_failed)?;
+    let dsn = credential
+        .scoped_database_url()
+        .ok_or_else(credential_failed)?;
     let valid_until = credential
         .expires_at
         .duration_since(UNIX_EPOCH)
@@ -445,12 +447,6 @@ async fn issue_for_agent(
 /// `<gobby home>/runtime/managed-executions` (runner_init/storage.py:218-222).
 pub(crate) fn managed_runtime_root(home: &Path) -> PathBuf {
     home.join("runtime").join("managed-executions")
-}
-
-/// `_managed_bootstrap_dsn` (runner_init/servers.py:674-676): the bootstrap's `database_url`.
-fn bootstrap_dsn(bootstrap_path: &Path) -> Option<String> {
-    let payload: Value = serde_json::from_slice(&std::fs::read(bootstrap_path).ok()?).ok()?;
-    payload["database_url"].as_str().map(str::to_owned)
 }
 
 /// `issue_grant_postgres`'s `except` arms (runner_init/servers.py:558-574): an authorization

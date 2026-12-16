@@ -1,0 +1,419 @@
+//! The delivery's path host reaches the native pass's path helpers, in conditions, templates
+//! and the block-only replay of a rewritten input.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_workflows::condition::helpers::paths::PathHost;
+use gobby_workflows::definitions::StoredRule;
+use gobby_workflows::engine::driver::{
+    DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
+};
+use gobby_workflows::engine::native_driver::CheckoutRoots;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::driver_cases::{
+    Admission, BlockAuditRow, ClaimMerge, DriverStore, Probe, ProbeStore, event, input, note_row,
+    subject_with_store,
+};
+use crate::lifecycle_rewrite::{Seams, subject as lifecycle};
+use crate::ownership_release::fixture_fact_reads;
+
+const SESSION: Uuid = Uuid::from_u128(901);
+const PROJECT: Uuid = Uuid::from_u128(902);
+const SCRATCH: &str = "/fixture/scratch";
+const CHECKOUT: &str = "/fixture/checkout";
+const SPOOFED: &str = "/fixture/spoofed";
+const SCRATCH_REASON: &str = "Fixture write left the host scratch root";
+const PLAN_REASON: &str = "Fixture write is not the current plan artifact";
+const SCRATCH_TEMPLATE: &str = "{{ temp_scratchpad_write(event.data, tool_input) }}";
+
+/// The probe store, with one registered primary checkout for every project.
+struct CheckoutStore(ProbeStore);
+
+impl DriverStore for CheckoutStore {
+    fn checkout_roots<'a>(
+        &'a self,
+        _origin: EpochScope,
+        _project_id: Uuid,
+        _overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async {
+            Ok(CheckoutRoots {
+                primary: Some(CHECKOUT.into()),
+                overlay: None,
+            })
+        })
+    }
+
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        self.0.load(session_id)
+    }
+
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        self.0.merge(session_id, changes, claims)
+    }
+
+    fn audit<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
+        self.0.audit(session_id, step, tool_name, rows)
+    }
+}
+
+fn rule(id: u128, name: &str, definition: Value) -> StoredRule {
+    StoredRule {
+        id: Uuid::from_u128(id),
+        name: name.into(),
+        definition: Some(definition),
+        ..note_row()
+    }
+}
+
+fn scratch_gate() -> StoredRule {
+    rule(
+        911,
+        "fixture-scratch-gate",
+        json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "not temp_scratchpad_write(event.data, tool_input)",
+            "effects": [{"type": "block", "reason": SCRATCH_REASON}],
+        }),
+    )
+}
+
+fn plan_gate() -> StoredRule {
+    rule(
+        912,
+        "fixture-plan-gate",
+        json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "not is_current_plan_artifact(tool_input.get('file_path'), 'docs/plan.md')",
+            "effects": [{"type": "block", "reason": PLAN_REASON}],
+        }),
+    )
+}
+
+fn scratch_value() -> StoredRule {
+    rule(
+        913,
+        "fixture-scratch-value",
+        json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "effects": [{
+                "type": "set_variable",
+                "variable": "fixture_scratch_write",
+                "value": SCRATCH_TEMPLATE,
+            }],
+        }),
+    )
+}
+
+/// A rewrite with a deferred proxy hook: the lifecycle replays the rewritten input only when
+/// the first pass deferred one.
+fn rewrite(file_path: &str) -> StoredRule {
+    rule(
+        914,
+        "fixture-rewrite",
+        json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "effects": [
+                {"type": "rewrite_input", "input_updates": {"file_path": file_path}},
+                {"type": "proxy_hook", "handler": "fixture-handler"},
+            ],
+        }),
+    )
+}
+
+fn scratch_host() -> PathHost {
+    PathHost {
+        temp_roots: vec![PathBuf::from(SCRATCH)],
+        ..PathHost::default()
+    }
+}
+
+/// One Claude write delivery. `None` lends no path host, as every caller does today.
+async fn deliver(
+    rules: Vec<StoredRule>,
+    file_path: &str,
+    session: Option<Uuid>,
+    project: PassProject,
+    host: Option<&PathHost>,
+) -> DriverOutcome {
+    deliver_with(rules, file_path, session, project, host, None, SPOOFED).await
+}
+
+/// As `deliver`, with the checkout the delivery owner admitted and the caller's metadata path.
+async fn deliver_with(
+    rules: Vec<StoredRule>,
+    file_path: &str,
+    session: Option<Uuid>,
+    project: PassProject,
+    host: Option<&PathHost>,
+    admitted: Option<&str>,
+    metadata_path: &str,
+) -> DriverOutcome {
+    let reads = fixture_fact_reads(None, false);
+    let probe = Arc::new(Probe::default());
+    let driver = subject_with_store(
+        rules,
+        probe.clone(),
+        Arc::new(lifecycle(Seams::default())),
+        CheckoutStore(ProbeStore(probe)),
+    );
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!("Write")),
+        (
+            "tool_input".to_owned(),
+            json!({"file_path": file_path, "content": "fixture"}),
+        ),
+    ]);
+    // A caller-asserted checkout the driver must not adopt.
+    hook.metadata
+        .insert("project_path".into(), json!(metadata_path));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission::default();
+    let input = DriverInput {
+        project,
+        ownership: admitted.map(|path| DeliveryOwnership {
+            reads: &reads,
+            project_path: path.to_owned(),
+        }),
+        ..input(&mut hook, session, &classes, &mut admission)
+    };
+    let outcome = match host {
+        Some(host) => driver.evaluate_with_path_host(input, host, None).await,
+        None => driver.evaluate(input).await,
+    }
+    .expect("complete the admitted fixture delivery");
+    assert_eq!(admission.0, 1, "the driver releases the admission slot");
+    outcome
+}
+
+fn blocked_by(outcome: &DriverOutcome, reason: &str) -> bool {
+    outcome.response.decision == HookDecision::Block
+        && outcome
+            .response
+            .reason
+            .as_deref()
+            .is_some_and(|text| text.contains(reason))
+}
+
+#[tokio::test]
+async fn delivered_host_answers_path_conditions_and_no_host_stays_conservative() {
+    let host = scratch_host();
+    let inside = format!("{SCRATCH}/note.md");
+    let session = Some(SESSION);
+    let global = PassProject::GlobalOnly;
+
+    let admitted = deliver(vec![scratch_gate()], &inside, session, global, Some(&host)).await;
+    assert_eq!(
+        admitted.response.decision,
+        HookDecision::Allow,
+        "the lent host's temp root admits the write: {:?}",
+        admitted.response.reason,
+    );
+
+    // Another host answers from its own roots: no temp root, so the write is outside.
+    let empty = PathHost::default();
+    let other = deliver(vec![scratch_gate()], &inside, session, global, Some(&empty)).await;
+    assert!(blocked_by(&other, SCRATCH_REASON));
+
+    let outside = deliver(
+        vec![scratch_gate()],
+        "/fixture/elsewhere/note.md",
+        session,
+        global,
+        Some(&host),
+    )
+    .await;
+    assert!(blocked_by(&outside, SCRATCH_REASON));
+
+    // Today's entry lends no host: the helper is unavailable and the block rule fails closed.
+    let unhosted = deliver(vec![scratch_gate()], &inside, session, global, None).await;
+    assert!(blocked_by(&unhosted, SCRATCH_REASON));
+}
+
+#[tokio::test]
+async fn delivered_host_renders_template_path_helpers() {
+    let host = scratch_host();
+    let inside = format!("{SCRATCH}/note.md");
+    let global = PassProject::GlobalOnly;
+
+    let hosted = deliver(
+        vec![scratch_value()],
+        &inside,
+        Some(SESSION),
+        global,
+        Some(&host),
+    )
+    .await;
+    assert_eq!(
+        hosted.eager_changes.get("fixture_scratch_write"),
+        Some(&json!(true)),
+    );
+
+    // Without a host the render fails and the template's own text is kept.
+    let unhosted = deliver(vec![scratch_value()], &inside, Some(SESSION), global, None).await;
+    assert_eq!(
+        unhosted.eager_changes.get("fixture_scratch_write"),
+        Some(&json!(SCRATCH_TEMPLATE)),
+    );
+}
+
+#[tokio::test]
+async fn block_only_replay_reads_the_rewritten_input_through_the_lent_host() {
+    let host = scratch_host();
+    let inside = format!("{SCRATCH}/note.md");
+    let global = PassProject::GlobalOnly;
+
+    let kept = deliver(
+        vec![scratch_gate(), rewrite(&format!("{SCRATCH}/other.md"))],
+        &inside,
+        Some(SESSION),
+        global,
+        Some(&host),
+    )
+    .await;
+    assert_eq!(
+        kept.response.decision,
+        HookDecision::Allow,
+        "the replay of a rewrite inside the temp root admits it: {:?}",
+        kept.response.reason,
+    );
+    assert!(
+        kept.response.modified_input.is_some(),
+        "the rewrite applied"
+    );
+
+    let moved = deliver(
+        vec![scratch_gate(), rewrite("/fixture/elsewhere/note.md")],
+        &inside,
+        Some(SESSION),
+        global,
+        Some(&host),
+    )
+    .await;
+    assert!(
+        blocked_by(&moved, SCRATCH_REASON),
+        "the replay reads the rewritten path: {:?} {:?} {:?}",
+        moved.response.decision,
+        moved.response.reason,
+        moved.response.modified_input,
+    );
+}
+
+#[tokio::test]
+async fn plan_project_is_the_admitted_checkout_never_the_callers() {
+    // The caller's host and metadata both name another checkout.
+    let host = PathHost {
+        plan_project_path: Some(SPOOFED.into()),
+        ..PathHost::default()
+    };
+    let project = PassProject::Project(PROJECT);
+    let session = Some(SESSION);
+
+    let admitted = deliver_with(
+        vec![plan_gate()],
+        &format!("{CHECKOUT}/docs/plan.md"),
+        session,
+        project,
+        Some(&host),
+        Some(CHECKOUT),
+        SPOOFED,
+    )
+    .await;
+    assert_eq!(
+        admitted.response.decision,
+        HookDecision::Allow,
+        "the admitted checkout anchors the plan artifact: {:?}",
+        admitted.response.reason,
+    );
+
+    let spoofed = deliver_with(
+        vec![plan_gate()],
+        &format!("{SPOOFED}/docs/plan.md"),
+        session,
+        project,
+        Some(&host),
+        Some(CHECKOUT),
+        SPOOFED,
+    )
+    .await;
+    assert!(blocked_by(&spoofed, PLAN_REASON));
+
+    // Without an admitted checkout the plan project stays absent, even with a registered row.
+    let unadmitted = deliver(
+        vec![plan_gate()],
+        &format!("{CHECKOUT}/docs/plan.md"),
+        session,
+        project,
+        Some(&host),
+    )
+    .await;
+    assert!(blocked_by(&unadmitted, PLAN_REASON));
+}
+
+#[tokio::test]
+async fn a_real_unrelated_checkout_in_caller_metadata_is_never_the_plan_project() {
+    // This crate's own checkout exists and answers git, so the driver's worktree root would
+    // adopt it from the caller's metadata path.
+    let real = env!("CARGO_MANIFEST_DIR");
+    let toplevel = std::process::Command::new("git")
+        .args(["-C", real, "rev-parse", "--show-toplevel"])
+        .output()
+        .expect("read the fixture checkout's toplevel");
+    let toplevel = String::from_utf8(toplevel.stdout).expect("a UTF-8 toplevel");
+    let file_path = format!("{}/docs/plan.md", toplevel.trim());
+    let host = PathHost::default();
+    for project in [PassProject::GlobalOnly, PassProject::Project(PROJECT)] {
+        let outcome = deliver_with(
+            vec![plan_gate()],
+            &file_path,
+            Some(SESSION),
+            project,
+            Some(&host),
+            None,
+            real,
+        )
+        .await;
+        assert!(blocked_by(&outcome, PLAN_REASON), "{project:?}");
+    }
+}
+
+#[tokio::test]
+async fn unbound_session_reads_the_same_lent_host() {
+    let host = scratch_host();
+    let inside = format!("{SCRATCH}/note.md");
+    let global = PassProject::GlobalOnly;
+
+    let hosted = deliver(vec![scratch_gate()], &inside, None, global, Some(&host)).await;
+    assert_eq!(
+        hosted.response.decision,
+        HookDecision::Allow,
+        "path helpers need no session: {:?}",
+        hosted.response.reason,
+    );
+
+    let unhosted = deliver(vec![scratch_gate()], &inside, None, global, None).await;
+    assert!(blocked_by(&unhosted, SCRATCH_REASON));
+}

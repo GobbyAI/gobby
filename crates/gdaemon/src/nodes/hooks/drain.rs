@@ -319,7 +319,9 @@ async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
 }
 
 async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
-    hook_spool::quarantine(path, reason, identity, boundary).await
+    hook_spool::quarantine(path, reason, identity, boundary)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

@@ -1,9 +1,33 @@
 //! Starting a child in a directory that is held open, whatever its name leads to by then.
 
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
+
+/// Open the directory itself. Refuse a final symlink or a non-directory.
+pub fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Check that a registered path still names the held directory.
+pub fn still_names(path: &Path, directory: &File) -> bool {
+    let Ok(opened) = directory.metadata() else {
+        return false;
+    };
+    fs::symlink_metadata(path).is_ok_and(|named| {
+        opened.is_dir()
+            && named.is_dir()
+            && opened.dev() == named.dev()
+            && opened.ino() == named.ino()
+    })
+}
 
 /// Makes `command` start in `directory`. It overrides [`Command::current_dir`], and the command
 /// keeps the descriptor open until it is dropped.

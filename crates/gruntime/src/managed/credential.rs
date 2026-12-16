@@ -141,6 +141,15 @@ pub struct ManagedCredential {
     pub bootstrap_path: PathBuf,
 }
 
+impl ManagedCredential {
+    /// Read this generation's scoped URL for signed grant presentation.
+    pub fn scoped_database_url(&self) -> Option<String> {
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.bootstrap_path).ok()?).ok()?;
+        payload["database_url"].as_str().map(str::to_owned)
+    }
+}
+
 /// Python's `MaintenanceCredential`: the maintenance role and the DSN its grant carries. The DSN
 /// holds the role password, so the type has no `Debug`.
 pub struct MaintenanceCredential {
@@ -290,6 +299,19 @@ impl ManagedCredentials {
         self.issue_rewriting(request, None).await
     }
 
+    /// Mint a ToolChat credential only while the session belongs to the admitted project.
+    pub async fn issue_tool_chat_for_project(
+        &self,
+        request: IssueRequest<'_>,
+        project: Uuid,
+    ) -> Result<ManagedCredential, CredentialError> {
+        if !matches!(request.owner_kind, OwnerKind::ToolChat) {
+            return Err(CredentialError::Authorization);
+        }
+        self.issue_attempt_for_project(request, None, Some(project))
+            .await?
+    }
+
     /// [`Self::issue`] with Python's bound launch-grant rewriter: a later generation rewrites the
     /// `grant.json` it finds (:198-203).
     pub(super) async fn issue_rewriting(
@@ -308,6 +330,16 @@ impl ManagedCredentials {
         request: IssueRequest<'_>,
         rewriter: Option<&RotationContext<'_>>,
     ) -> Result<Result<ManagedCredential, CredentialError>, CredentialError> {
+        self.issue_attempt_for_project(request, rewriter, None)
+            .await
+    }
+
+    async fn issue_attempt_for_project(
+        &self,
+        request: IssueRequest<'_>,
+        rewriter: Option<&RotationContext<'_>>,
+        project: Option<Uuid>,
+    ) -> Result<Result<ManagedCredential, CredentialError>, CredentialError> {
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, request.expires_at)?;
         self.heartbeat().await?;
@@ -320,13 +352,21 @@ impl ManagedCredentials {
                 &password,
                 rewriter,
                 &mut minted,
+                project,
             )
             .await;
         drop(password);
         match issued {
-            Ok(credential) => Ok(Ok(credential)),
+            Ok(Some(credential)) => Ok(Ok(credential)),
+            Ok(None) => Ok(Err(CredentialError::Authorization)),
             Err(failure) => {
                 self.roll_back(request.managed_execution_id, minted).await?;
+                // The bound ToolChat issuer uses 23503 for an unregistered checkout or session.
+                if project.is_some()
+                    && failure == Failure::Hub(Some(SqlState::FOREIGN_KEY_VIOLATION))
+                {
+                    return Ok(Err(CredentialError::Authorization));
+                }
                 Ok(Err(issue_refusal(failure)))
             }
         }
@@ -340,27 +380,45 @@ impl ManagedCredentials {
         password: &str,
         rewriter: Option<&RotationContext<'_>>,
         minted: &mut Option<i32>,
-    ) -> Result<ManagedCredential, Failure> {
+        project: Option<Uuid>,
+    ) -> Result<Option<ManagedCredential>, Failure> {
         let execution = request.managed_execution_id;
         let (role_name, generation) = {
             let auth = self.auth_schema().await?;
             let row = match request.owner_kind {
                 OwnerKind::ToolChat => {
-                    self.write(
-                        &format!(
-                            "SELECT role_name::text, credential_generation \
-                             FROM {auth}.issue_tool_principal($1, $2, $3, $4, $5, $6)"
-                        ),
-                        &[
-                            &execution,
-                            &request.session_id,
-                            &self.machine_id,
-                            &expires_at,
-                            &password,
-                            &request.requested_project_path,
-                        ],
-                    )
-                    .await
+                    self.pool
+                        .transaction(None, async |tx| {
+                            // Keep the admitted project fixed through the issuer's lookup and mint.
+                            if let Some(project) = project
+                                && tx
+                                    .query_opt(
+                                        "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 \
+                                         AND project_id = $3 FOR SHARE",
+                                        &[&request.session_id, &self.machine_id, &project],
+                                    )
+                                    .await?
+                                    .is_none()
+                            {
+                                return Ok(None);
+                            }
+                            tx.query_opt(
+                                &format!(
+                                    "SELECT role_name::text, credential_generation \
+                                         FROM {auth}.issue_tool_principal($1, $2, $3, $4, $5, $6)"
+                                ),
+                                &[
+                                    &execution,
+                                    &request.session_id,
+                                    &self.machine_id,
+                                    &expires_at,
+                                    &password,
+                                    &request.requested_project_path,
+                                ],
+                            )
+                            .await
+                        })
+                        .await
                 }
                 OwnerKind::AgentRun => {
                     let project_path = match request.requested_project_path {
@@ -385,8 +443,12 @@ impl ManagedCredentials {
                     )
                     .await
                 }
-            }?
-            .ok_or(Failure::Issuance)?;
+            }?;
+            let row = match row {
+                Some(row) => row,
+                None if project.is_some() => return Ok(None),
+                None => return Err(Failure::Issuance),
+            };
             let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
             let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
             (role_name, generation)
@@ -423,7 +485,7 @@ impl ManagedCredentials {
                 .await
                 .map_err(|()| Failure::Issuance)?;
         }
-        Ok(credential)
+        Ok(Some(credential))
     }
 
     /// `issue_maintenance` (:226-288): the expiry check and the heartbeat, then

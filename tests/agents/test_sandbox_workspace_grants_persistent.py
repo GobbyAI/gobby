@@ -25,8 +25,8 @@ from tests.agents.test_resume_executor import (
     _runner,
 )
 from tests.agents.test_sandbox_workspace_grants import _assert_only_own_folders, _covered, _seq
-from tests.fixtures.landing_case import make_landing_case
-from tests.fixtures.team_case import TeamWorld, make_team_world
+from tests.fixtures.landing_case import LandingCase, make_landing_case
+from tests.fixtures.seat_case import make_seat_case
 
 pytestmark = pytest.mark.unit
 
@@ -39,9 +39,9 @@ def world(
     sample_project: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> TeamWorld:
+) -> LandingCase:
     """A project with real session rows; Gobby home sits under the test's HOME."""
-    world = make_team_world(
+    world = make_seat_case(
         make_landing_case(temp_db, sample_project, tmp_path), tmp_path, monkeypatch
     )
     home = (tmp_path / "home").resolve()
@@ -59,11 +59,11 @@ def _persistent_seat(db: HubDatabase, session_id: str) -> None:
 
 @pytest.mark.asyncio
 async def test_resume_of_a_new_owner_grants_its_stable_folder(
-    world: TeamWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    world: LandingCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A resumed persistent owner receives only its stable live folder as a write grant."""
-    db = world.case.db
-    project = workspace_project_name(world.case.db, world.case.project_id)
+    db = world.db
+    project = workspace_project_name(world.db, world.project_id)
     AgentDefinitionManager(db).upsert_with_steps(
         ARCHIVIST,
         {
@@ -76,8 +76,8 @@ async def test_resume_of_a_new_owner_grants_its_stable_folder(
         {"steps": [{"name": "work"}]},
         source="custom",
     )
-    predecessor = world.case.session(ARCHIVIST)
-    successor = world.case.session(ARCHIVIST)
+    predecessor = world.session(ARCHIVIST)
+    successor = world.session(ARCHIVIST)
     _persistent_seat(db, predecessor)
     _persistent_seat(db, successor)
     first = bind_session_workspace(db, predecessor)

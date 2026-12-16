@@ -20,6 +20,7 @@ mod rewrite;
 mod state;
 mod stop_analysis;
 mod triggers;
+mod unclaimed_work;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,6 +35,7 @@ use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, Session
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
+use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
@@ -280,6 +282,8 @@ impl NativeLifecycle {
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
         }
+        // hooks.py:774-795 reads and latches before the rule pass and its early returns.
+        let unclaimed = unclaimed_work::observe(&context, pass, &mut state).await;
 
         // core.py:280-306.
         let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
@@ -371,6 +375,17 @@ impl NativeLifecycle {
         let anchored = dirty_facts::anchored(&context, pass);
         dirty_facts::write(&context, anchored, &data, &state.vars, target, &mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
+        let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
+            (Some(host), Some(session_id)) => Some(
+                stop_wait_facts(host.reads, turn_end, &session_id.to_string(), &state.vars).await,
+            ),
+            (Some(_), None) if !turn_end => Some(StopWaitFacts::default()),
+            _ => None,
+        };
+        if let Some(stop_wait) = &stop_wait {
+            stop_wait.write_facts(&mut facts);
+        }
+        unclaimed_work::write_facts(unclaimed, &mut facts);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
