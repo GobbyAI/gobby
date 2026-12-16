@@ -496,6 +496,82 @@ const MISSING_AUTH: &str = "401 missing_auth";
 const SESSION_INVALID: &str = "401 session_invalid";
 const AUTHORITY_REFUSED: &str = "403 browser_authority_refused";
 
+async fn memory_post_outcomes(path: &'static str, tool_names: &[&str]) -> Vec<String> {
+    let (backend, seen) = recording_backend().await;
+    let prefixes: &'static [&'static str] = if tool_names.is_empty() {
+        &["/api/memories"]
+    } else {
+        &["/api/mcp"]
+    };
+    let mutation = TableFamily::leak(
+        "confined-mutation-fixture",
+        prefixes,
+        path,
+        RouteBackend::Native,
+    );
+    let registry = native_registry();
+    let liveness = Arc::new(Liveness::new(true));
+    let cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let door = native_door(backend, None, &[mutation], &registry, &liveness);
+    let pairs = [
+        HOST,
+        ("cookie", cookie.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let mut outcomes = Vec::new();
+    if tool_names.is_empty() {
+        outcomes.push(outcome(&door, request(Method::POST, path, &pairs)).await);
+    }
+    for name in tool_names {
+        let (parts, _) = request(Method::POST, path, &pairs).into_parts();
+        let body = Body::from(
+            serde_json::json!({"server_name": "gobby-memory", "tool_name": name, "arguments": {}})
+                .to_string(),
+        );
+        outcomes.push(outcome(&door, Request::from_parts(parts, body)).await);
+    }
+    assert_eq!(mutation.hits(), 0);
+    assert!(forwarded(&seen).is_empty());
+    outcomes
+}
+
+macro_rules! confined_memory_post {
+    ($name:ident, $path:literal) => {
+        #[tokio::test]
+        async fn $name() {
+            assert_eq!(
+                memory_post_outcomes(concat!("/api/memories", $path), &[]).await,
+                [AUTHORITY_REFUSED]
+            );
+        }
+    };
+}
+
+confined_memory_post!(
+    confined_crossref_rebuild_is_refused_at_door,
+    "/crossrefs/rebuild"
+);
+confined_memory_post!(confined_reindex_is_refused_at_door, "/embeddings/reindex");
+confined_memory_post!(confined_graph_clear_is_refused_at_door, "/graph/clear");
+confined_memory_post!(confined_graph_rebuild_is_refused_at_door, "/graph/rebuild");
+confined_memory_post!(confined_invalidate_is_refused_at_door, "/invalidate");
+confined_memory_post!(confined_reconcile_is_refused_at_door, "/reconcile");
+
+#[tokio::test]
+async fn confined_tool_post_is_refused_before_dispatch() {
+    let tools = [
+        "get_related_memories",
+        "search_knowledge_graph",
+        "recluster_knowledge_graph_entities",
+        "densify_knowledge_graph_cooccurrence",
+        "rebuild_crossrefs",
+        "rebuild_knowledge_graph",
+        "reindex_embeddings",
+    ];
+    let outcomes = memory_post_outcomes("/api/mcp/tools/call", &tools).await;
+    assert_eq!(outcomes, [AUTHORITY_REFUSED; 7], "tool order: {tools:?}");
+}
+
 #[tokio::test]
 async fn a_class_b_cookie_on_a_route_table_entry_reaches_python() {
     let (backend, seen) = recording_backend().await;
