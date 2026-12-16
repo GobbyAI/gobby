@@ -141,6 +141,8 @@ pub mod capability_signing_key;
 #[cfg(feature = "route-family")]
 pub mod capability_token;
 #[cfg(feature = "route-family")]
+pub mod comms_mirror_read;
+#[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
 pub mod periodic;

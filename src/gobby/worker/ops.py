@@ -256,6 +256,24 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"run_id": Str(), "result": Optional(JsonObject()), "message": Str()},
     ),
     DomainOp(
+        name="agent_runtime_spawn",
+        func="gobby.worker.agent_runtime_spawn:agent_runtime_spawn",
+        params={
+            "argv": StrArray(),
+            "env": JsonObject(),
+            "project_id": Str(),
+            "machine_id": Str(),
+            "child_session_id": Str(),
+            "parent_session_id": Str(),
+            "agent_run_id": Str(),
+            "title": Optional(Str()),
+            "auth_cli": Str(),
+            "cwd": Str(),
+            "timeout_ms": Int(),
+            "retry_terminal_id": Optional(Str()),
+        },
+    ),
+    DomainOp(
         name="recovery.restart_session_reconciliation",
         func="gobby.worker.recovery:restart_session_reconciliation",
         params={
