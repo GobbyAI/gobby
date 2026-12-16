@@ -143,6 +143,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
             pool: self.pool(),
             publisher,
             assignment: self.assignment(),
+            closure: self.closure_evaluator(),
         })
     }
 
