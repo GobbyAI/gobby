@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gobby_ai::AiState;
 use gobby_ai::config::{DecisionKind, DecisionRoute};
-use gobby_ai::decisions::evaluate_tool_with_timeout;
+use gobby_ai::decisions::{evaluate_tool_with_timeout, validate_tool_questions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -50,13 +50,16 @@ impl ToolFamily for DecisionsFamily {
 }
 
 async fn evaluate_request(ai: &AiState, args: EvaluateArgs) -> Value {
-    if !(1..=64).contains(&args.questions.len()) {
-        return request_failure("invalid_request", "questions must hold 1 to 64 entries");
-    }
     let timeout = match args.timeout_seconds.as_ref().map(parse_timeout).transpose() {
         Ok(timeout) => timeout,
         Err(detail) => return request_failure("invalid_request", detail),
     };
+    if !(1..=64).contains(&args.questions.len()) {
+        return request_failure("invalid_request", "questions must hold 1 to 64 entries");
+    }
+    if let Err(detail) = validate_tool_questions(&args.questions) {
+        return request_failure("invalid_request", detail);
+    }
     if ai.config().is_none_or(|config| {
         DecisionKind::ALL.iter().all(|&kind| {
             matches!(

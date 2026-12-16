@@ -3,8 +3,7 @@
 //! `agent_models.py:37-51,420-433`).
 //!
 //! Every unresolvable identity is an error, as Python raises, so a block condition fails
-//! closed. Not ported: the team manager's resume of its own seat
-//! (`_manager_resumes_own_seat`), which only admits more.
+//! closed.
 
 use std::collections::HashSet;
 

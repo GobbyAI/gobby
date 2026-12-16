@@ -180,7 +180,6 @@ The current `AgentDefinitionBody` schema accepts these primary fields:
 | `blocked_tools` / `blocked_mcp_tools` | Definition-level restrictions |
 | `spawnable_agents` | What a spawned run of this definition may spawn: `["*"]` any agent, named agents, or empty (the default) none. See [Spawn Scope](#spawn-scope) |
 | `spawner_capabilities` | Capabilities a caller must hold, any one of them, to spawn this definition, whatever the caller's `spawnable_agents` or capability set says; empty (the default) admits every caller. A fallback hop to this definition is checked the same way. The bundled Assistant requires `spawn_any_definition`, so only the Orchestrator can spawn it. |
-| `resumable_team_agents` | Existing agent definitions a running team manager may resume within its own admitted team, retaining the seat's stored type. Empty by default; fresh spawns still use `spawnable_agents`, and a single-task team's manager relaunches only a seat type its team recorded and no longer runs. |
 | `send_message_targets` | `send_message` target modes a spawned agent may use (default `["parent"]`), enforced by the `scope-spawned-agent-send-message` rule |
 | `step_workflow` | Optional nested object with `steps`, `variables`, and `exit_condition` |
 | `enabled` | Whether the definition is active |

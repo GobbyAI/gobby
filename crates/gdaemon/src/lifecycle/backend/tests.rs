@@ -453,6 +453,7 @@ async fn assert_admission_resets_on_exit(
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert!(writer.worker_serving(generation));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
         assert!(admission.snapshot().opened_worker_live);
         // A lifecycle claim entering now, while admission reads Open.
@@ -754,6 +755,7 @@ async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<
     writer.bound(round);
     writer.carry_set(round, true, None);
     assert!(writer.slot_ok(round, RecoverySlot::DeadHandoffResume));
+    assert!(writer.worker_serving(round));
     assert_eq!(admission.snapshot().state, AdmissionState::Open);
     let (mut backend, descendant) = spawn_with_descendant(
         &home,
@@ -844,6 +846,7 @@ async fn observe_armed_stop_drain(
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert!(writer.worker_serving(generation));
         if let Some(armed) = armed {
             let armed = home.path().join(armed);
             while !armed.exists() {

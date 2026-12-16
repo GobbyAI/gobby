@@ -16,6 +16,8 @@ use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
 };
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::hook_preparation::HookPreparationOwner;
 
@@ -107,6 +109,18 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
         self.remaining.reconcile(event)
+    }
+
+    fn record_post_compact<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        parent_id: Uuid,
+        received_at: OffsetDateTime,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(
+            self.sessions
+                .record_post_compact(event, parent_id, received_at),
+        )
     }
 
     fn tool_classes<'a>(
@@ -431,6 +445,7 @@ mod tests {
             .prepare(
                 &mut event,
                 EpochScope::Local,
+                None,
                 Instant::now() + Duration::from_secs(5),
             )
             .await;

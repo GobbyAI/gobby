@@ -36,16 +36,16 @@ use gobby_ingress::{
         project::{ProjectCheckout, ProjectReads, ProjectSession},
         rules::{CapturedResult, DiscoveryResults, process_dispatch_results},
     },
-    seams::{HandlerError, HookHandlers},
+    seams::{HandlerError, HookHandlers, PendingContextError},
     sessions::{
-        activation::UnboundDeferredMaterialization,
+        activation::{DeferredMaterialization, UnboundDeferredMaterialization},
         coordinator::{SessionCoordinator, StartupKey, StartupMark, StartupRegistration},
         lookup::{BindingRow, BoundSession, TerminalChecks},
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
 use gobby_sessions::{
-    hook_rows::{HookRows, HookSessionPatch},
+    hook_rows::{HookExternalSession, HookRows, HookSessionPatch},
     mutate::StatusSink,
     transcripts::raw_read::TranscriptRoots,
 };
@@ -57,7 +57,9 @@ use gobby_workflows::{
     definitions::RuleTriggerEvent,
     engine::{
         compiled::HubRuleSource,
-        driver::{AdmissionRelease, DriverError, DriverOutcome, PassProject},
+        driver::{
+            AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
+        },
         native_driver::{
             DriverLifecycle, LifecycleContext, NativeRuleDriver, OwnedHubDriverStore, PassMode,
             PassRunner,
@@ -71,7 +73,10 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::HookDispatchComposition;
+use super::{
+    ComposedPreparationOwner, CoordinatedPreparation, DispatchPorts, GrokPendingOwner,
+    HookDispatchComposition, HookPreparationOwner, HubRuns, ManagedResumeOwner,
+};
 use crate::{hook_definition_reads::hook_definition_reads, lifecycle::worker_ops::WorkerOps};
 
 const HUB: Uuid = Uuid::from_u128(301);
@@ -81,6 +86,7 @@ const LOCAL_SESSION: Uuid = Uuid::from_u128(304);
 const FOREIGN_SESSION: Uuid = Uuid::from_u128(305);
 const FOREIGN_EXTERNAL: &str = "4f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
 const COMPACTION_CONTEXT: &str = "Context restored after the fresh compaction boundary.";
+const GROK_STARTUP_CONTEXT: &str = "Startup context from the synthetic SessionStart.";
 
 #[derive(Default)]
 struct ReplayPorts {
@@ -115,7 +121,17 @@ impl DriverLifecycle for ReplayPorts {
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            assert_eq!(context.session_id, Some(LOCAL_SESSION));
+            if context.event.source == SessionSource::Grok {
+                let session = context
+                    .session_id
+                    .expect("the Grok replay has a bound session");
+                assert_eq!(
+                    context.event.metadata["_platform_session_id"],
+                    json!(session)
+                );
+            } else {
+                assert_eq!(context.session_id, Some(LOCAL_SESSION));
+            }
             assert_eq!(context.project, PassProject::Project(PROJECT));
             self.passes.fetch_add(1, Ordering::Relaxed);
             let kind = context.event.event_type;
@@ -157,6 +173,16 @@ impl DriverLifecycle for ReplayPorts {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
             let mut response = outcome.response;
+            if context
+                .event
+                .metadata
+                .get("_synthetic_session_start")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                assert_eq!(kind, HookEventType::SessionStart);
+                response.add_context([("startup".into(), GROK_STARTUP_CONTEXT.into())], false);
+            }
             let captured = self.captured_discovery.lock().unwrap().take();
             if let Some(mut captured) = captured {
                 let session = context.session_id.map(|id| id.to_string());
@@ -1411,4 +1437,371 @@ fn dormant_dispatch_replays_recorded_agy_and_grok_phases() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+struct GrokReplayPreparation<'a>(ComposedPreparationOwner<'a>);
+
+impl StartupRegistration for GrokReplayPreparation<'_> {
+    fn read_mark<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupMark>, DispatchError>> {
+        self.0.read_mark(key)
+    }
+
+    fn register<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+        event: &'a HookEvent,
+        mark: Option<StartupMark>,
+    ) -> BoxFut<'a, Result<BindingRow, DispatchError>> {
+        self.0.register(key, event, mark)
+    }
+
+    fn delete_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        self.0.delete_mark(key)
+    }
+}
+
+impl PreparationOwner for GrokReplayPreparation<'_> {
+    fn select<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        scope: EpochScope,
+        how: Selection<'a>,
+    ) -> BoxFut<'a, Result<SelectedSession, DispatchError>> {
+        match how {
+            // The isolated fixture has no cached mapping, child, or prior session to recover.
+            Selection::ProjectCache(_)
+            | Selection::Mapping
+            | Selection::NativeGrokChild
+            | Selection::Recover
+            | Selection::Compact => Box::pin(async { Ok(SelectedSession::Miss) }),
+            _ => self.0.select(event, scope, how),
+        }
+    }
+
+    fn effect<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        session: Option<&'a BoundSession>,
+        effect: PreparationEffect,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        self.0.effect(event, scope, session, effect)
+    }
+
+    fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+        self.0.reconcile(event)
+    }
+
+    fn tool_classes<'a>(
+        &'a self,
+        event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
+        self.0.tool_classes(event)
+    }
+}
+
+struct GrokReplayActivation<'a> {
+    rows: &'a HookRows<'a>,
+    rules: &'a dyn RuleDriver,
+}
+
+impl DeferredMaterialization for GrokReplayActivation<'_> {
+    fn has_deferred_help_activation<'a>(&'a self, _: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn activate<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        Box::pin(async move {
+            assert_eq!(event.source, SessionSource::Grok);
+            assert_eq!(event.event_type, HookEventType::BeforeTool);
+            let row = self
+                .rows
+                .find_by_external_id(HookExternalSession {
+                    external_id: &event.session_id,
+                    source: event.source.as_str(),
+                    project_id: Some(PROJECT),
+                    session_type: None,
+                })
+                .await
+                .expect("read the registered Grok session")
+                .expect("activation follows session registration");
+            assert_eq!(row.machine_id, HUB);
+            assert_eq!(row.project_id, PROJECT);
+            assert_eq!(event.metadata["_platform_session_id"], json!(row.id));
+
+            let mut data = serde_json::Map::from_iter([("source".into(), json!("startup"))]);
+            for key in ["cwd", "transcript_path", "terminal_context"] {
+                if let Some(value) = event.data.get(key) {
+                    data.insert(key.into(), value.clone());
+                }
+            }
+            let mut startup = HookEvent {
+                event_type: HookEventType::SessionStart,
+                session_id: event.session_id.clone(),
+                source: event.source,
+                timestamp: event.timestamp,
+                data,
+                machine_id: Some(row.machine_id.to_string()),
+                cwd: event.cwd.clone(),
+                user_id: None,
+                project_id: Some(row.project_id.to_string()),
+                task_id: None,
+                workflow_id: None,
+                metadata: serde_json::Map::from_iter([
+                    ("_platform_session_id".into(), json!(row.id)),
+                    ("_synthetic_session_start".into(), json!(true)),
+                ]),
+                lifecycle: Default::default(),
+            };
+            let outcome = self
+                .rules
+                .evaluate(DriverInput {
+                    event: &mut startup,
+                    supports_model_context: false,
+                    session_id: Some(row.id),
+                    project: PassProject::Project(row.project_id),
+                    checkout_origin: EpochScope::Local,
+                    tool_classes: &ToolClassPolicy::default(),
+                    deadline,
+                    admission: &mut Release,
+                    ownership: None,
+                    session_queries: None,
+                })
+                .await
+                .expect("evaluate the synthetic Grok SessionStart");
+            event.metadata.insert(
+                "_startup_context".into(),
+                json!(outcome.response.context_contributors()),
+            );
+            Ok(None)
+        })
+    }
+
+    fn report_activation_error(&self, error: &HandlerError) {
+        panic!("unexpected Grok startup activation error: {error}");
+    }
+
+    fn report_flush_error(&self, error: &PendingContextError) {
+        panic!("unexpected Grok startup context flush error: {error}");
+    }
+}
+
+async fn dispatch_grok_startup_replay(
+    composition: &HookDispatchComposition<'_>,
+    manager: &mut HookManager,
+    event: &mut HookEvent,
+) -> Result<HookResponse, DispatchError> {
+    let caller = Some(HookCallerScope::Project {
+        caller_project: PROJECT,
+        admitted_project: Some(PROJECT),
+    });
+    let scope = EpochScope::Local;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    composition
+        .check_explicit_session_scope(event, scope, caller)
+        .await?;
+    let hub_machine = composition.hub_machine.to_string();
+    let owner = GrokReplayPreparation(
+        ComposedPreparationOwner::new(
+            HookPreparationOwner::new(
+                composition.pool,
+                composition.rows,
+                composition.coordinator,
+                composition.hub_machine,
+                composition.project,
+            ),
+            composition.remaining_preparation,
+        )
+        .with_receipt_inbox(composition.receipt_inbox),
+    );
+    let managed = ManagedResumeOwner::new(composition.pool, &HubRuns, composition.worker);
+    let sessions = CoordinatedPreparation {
+        coordinator: composition.coordinator,
+        hub_machine: &hub_machine,
+        owner: &owner,
+        terminal: composition.terminal,
+        managed: &managed,
+        refs: composition.refs,
+    };
+    let grok = GrokPendingOwner::new(composition.pool);
+    let ports = DispatchPorts {
+        project_reads: composition.project_reads,
+        hub_machine: &hub_machine,
+        health: composition.health,
+        transcript: composition.transcript,
+        sessions: &sessions,
+        deferred: composition.deferred,
+        handlers: composition.handlers,
+        grok: &grok,
+        rules: composition.rules,
+        observers: composition.observers,
+        webhooks: composition.webhooks,
+    };
+    let delivery = AdmittedDelivery {
+        event,
+        receipt_delivery_id: None,
+        scope,
+        caller,
+        received_at: OffsetDateTime::UNIX_EPOCH,
+        deadline,
+        admission: &mut Release,
+    };
+    tokio::time::timeout_at(deadline.into(), manager.dispatch(&ports, delivery))
+        .await
+        .unwrap_or(Err(DispatchError::Rule(DriverError::DeadlineExceeded)))
+}
+
+#[test]
+fn dormant_dispatch_runs_grok_synthetic_start_once() -> Result<()> {
+    use HookEventType::{BeforeTool, Notification, SessionStart};
+    use ReplayStep::{Broadcast, EventHandler, Pass, ReceiptSettlement};
+
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/adapters/cases/grok.json"
+    )))?;
+    let tool = recorded_case(&corpus, "grok-in-pre_tool_use")?;
+    let notification = recorded_case(&corpus, "grok-in-notification")?;
+    let external = Uuid::from_u128(308).to_string();
+    let lookup = HookExternalSession {
+        external_id: &external,
+        source: SessionSource::Grok.as_str(),
+        project_id: Some(PROJECT),
+        session_type: None,
+    };
+
+    with_replay(tool, async |composition, fixture, checkout| {
+        let activation = GrokReplayActivation {
+            rows: composition.rows,
+            rules: composition.rules,
+        };
+        let composition = &HookDispatchComposition {
+            deferred: &activation,
+            ..*composition
+        };
+        fixture.trace_compaction.store(true, Ordering::Relaxed);
+        let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+        let adapter = GrokAdapter::new(EpochScope::Local);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+        let mut normalize = |row: &Value, external_id: &str, platform_id: Option<Uuid>| {
+            let hook = row["hook_type"]
+                .as_str()
+                .context("recorded Grok hook type")?;
+            let mut payload = row["payload"].clone();
+            payload["sessionId"] = json!(external_id);
+            payload["cwd"] = json!(root);
+            payload["workspaceRoot"] = json!(root);
+            payload["machine_id"] = json!(HUB);
+            adapter
+                .translate_event(
+                    &AdapterDelivery {
+                        source: "grok",
+                        hook_type: hook,
+                        key: None,
+                        platform_session_id: platform_id.map(|id| id.to_string()),
+                        enqueued_at: None,
+                        input_data: payload,
+                    },
+                    &mut reads,
+                    None,
+                )?
+                .context("the recorded Grok hook translates to an event")
+        };
+        let take_steps = || std::mem::take(&mut *fixture.steps.lock().unwrap());
+        let mut manager = HookManager::default();
+        assert!(
+            composition
+                .rows
+                .find_by_external_id(lookup)
+                .await?
+                .is_none()
+        );
+
+        let mut passive = normalize(notification, &external, None)?;
+        assert_eq!(passive.event_type, Notification);
+        let response = dispatch_grok_startup_replay(composition, &mut manager, &mut passive)
+            .await
+            .context("dispatch passive Grok Notification before materialization")?;
+        assert_eq!(response.context, None);
+        assert!(
+            composition
+                .rows
+                .find_by_external_id(lookup)
+                .await?
+                .is_none()
+        );
+        assert!(take_steps().is_empty());
+
+        let mut foreign = normalize(tool, FOREIGN_EXTERNAL, Some(FOREIGN_SESSION))?;
+        let refusal = dispatch_grok_startup_replay(composition, &mut manager, &mut foreign)
+            .await
+            .expect_err("dispatch Grok tool with an explicit foreign session must fail");
+        assert_eq!(
+            refusal,
+            DispatchError::CallerScopeRefused,
+            "foreign Grok tool refusal"
+        );
+        assert!(take_steps().is_empty());
+
+        let mut first = normalize(tool, &external, None)?;
+        assert_eq!(first.event_type, BeforeTool);
+        assert!(!first.metadata.contains_key("_session_just_materialized"));
+        first
+            .data
+            .insert("source_event_id".into(), json!("grok-first-tool"));
+        let response = dispatch_grok_startup_replay(composition, &mut manager, &mut first)
+            .await
+            .expect("first admitted Grok tool runs deferred synthetic SessionStart");
+        let row = composition
+            .rows
+            .find_by_external_id(lookup)
+            .await?
+            .context("first admitted tool registered the Grok session")?;
+        assert_eq!(row.machine_id, HUB);
+        assert_eq!(row.project_id, PROJECT);
+        assert_eq!(first.metadata["_platform_session_id"], json!(row.id));
+        assert_eq!(response.decision, HookDecision::Allow);
+        let output = adapter.translate_response("pre_tool_use", response)?;
+        assert_eq!(
+            output["hookSpecificOutput"]["additionalContext"],
+            json!(GROK_STARTUP_CONTEXT)
+        );
+        assert_eq!(
+            take_steps(),
+            [
+                ReceiptSettlement,
+                Pass(SessionStart),
+                Pass(BeforeTool),
+                EventHandler(BeforeTool),
+                Broadcast(BeforeTool),
+            ]
+        );
+
+        // A later direct hook has no envelope to redeliver unacknowledged context.
+        let mut later = normalize(tool, &external, None)?;
+        let response = dispatch_grok_startup_replay(composition, &mut manager, &mut later)
+            .await
+            .context("dispatch later Grok tool for the materialized session")?;
+        assert_eq!(response.context, None);
+        assert_eq!(later.metadata["_platform_session_id"], json!(row.id));
+        assert_eq!(
+            take_steps(),
+            [
+                ReceiptSettlement,
+                Pass(BeforeTool),
+                EventHandler(BeforeTool),
+                Broadcast(BeforeTool),
+            ]
+        );
+        Ok(())
+    })
 }

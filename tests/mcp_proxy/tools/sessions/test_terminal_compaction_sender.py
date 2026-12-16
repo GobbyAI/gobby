@@ -508,16 +508,19 @@ async def test_stale_held_frame_after_every_enter_leaves_the_command_pending_its
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "verb"), [("claude", "/compact"), ("droid", "/compress")])
 async def test_unsubmitted_command_awaits_the_boundary_and_times_out_unconfirmed(
     monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    verb: str,
 ) -> None:
     monkeypatch.setattr(f"{_COMPACTION}._SUBMIT_VERIFY_SETTLE_SECONDS", _SETTLE)
     monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_CONFIRM_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr(f"{_COMPACTION}._COMPACTION_REJECTION_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr("gobby.terminals.pane_io.SUBMIT_HELD_RETRY_SECONDS", 0.04)
-    pane = _UnsubmittedPane()
+    pane = _UnsubmittedPane() if source == "claude" else _ConfirmModalPane()
     session_manager = MagicMock()
-    session_manager.get.return_value = SimpleNamespace(id="session-1", source="claude")
+    session_manager.get.return_value = SimpleNamespace(id="session-1", source=source)
     record = MagicMock(return_value=True)
     clear_pending = MagicMock(return_value=True)
     boundary = MagicMock(return_value=_COMPACT_BOUNDARY_TIMEOUT_REASON)
@@ -529,7 +532,10 @@ async def test_unsubmitted_command_awaits_the_boundary_and_times_out_unconfirmed
         patch(f"{_DELIVERY}._resolve_pane_io", return_value=(pane, None)),
         patch(f"{_DELIVERY}._interrupt_observer", return_value=(None, None)),
         patch(f"{_DELIVERY}._turn_settled_observer", return_value=None),
-        patch(f"{_DELIVERY}.composer_reader", return_value=_CLAUDE_READ),
+        patch(
+            f"{_DELIVERY}.composer_reader",
+            return_value=_CLAUDE_READ if source == "claude" else None,
+        ),
         patch(f"{_DELIVERY}.mark_handoff_compact_continuation_pending", return_value=True),
         patch(f"{_DELIVERY}.clear_handoff_compact_continuation_pending", clear_pending),
         patch(f"{_DELIVERY}._wait_for_compact_boundary", boundary_never_arrives),
@@ -552,7 +558,15 @@ async def test_unsubmitted_command_awaits_the_boundary_and_times_out_unconfirmed
     assert result["error_code"] == "compact_unconfirmed"
     clear_pending.assert_not_called()
     record.assert_not_called()
-    assert pane.typed == ["/compact\n"]
+    (submitted,) = pane.typed
+    assert submitted.startswith(f"{verb} Gobby saved a structured handoff.")
+    assert submitted.splitlines() == [submitted.removesuffix("\n")]
+    assert "active holds" in submitted and "unsaved state" in submitted
+    assert "stay paused" in submitted
+    assert "handoff-1" not in submitted
+    if source == "droid":
+        # The modal still names the bare verb, even with summary instructions.
+        assert pane.keys.count("enter") == 2
 
 
 @pytest.mark.asyncio

@@ -341,13 +341,45 @@ async fn start_resolves_provider_and_live_model_like_python() {
     assert_eq!(target.provider, "vllm");
     assert_eq!(target.target_model, MODEL);
     automatic.assert_drained();
+}
 
-    let unidentified = FixtureHost::new((0..3).map(|_| response(StatusCode::NOT_FOUND, json!({}))));
+#[tokio::test]
+async fn auto_detection_reports_an_unset_api_base() {
+    let captured = EmbeddingBinding {
+        api_base: None,
+        api_key: None,
+        ..binding()
+    };
+    let request = StageRequest {
+        api_base: None,
+        ..request(None, None)
+    };
+    let host = FixtureHost::new([]);
+    let error = resolve_target(request, &captured, &host, now(), SUFFIX)
+        .await
+        .expect_err("an unset endpoint cannot be identified");
+    host.assert_drained();
     assert_eq!(
-        resolve_target(request(None, None), &captured, &unidentified, now(), SUFFIX).await,
-        Err(StageError::UnsupportedProvider)
+        error.to_string(),
+        "Cannot identify the embedding server at (unset api_base); pass --provider explicitly."
     );
-    unidentified.assert_drained();
+}
+
+#[tokio::test]
+async fn auto_detection_reports_only_the_configured_origin() {
+    let captured = EmbeddingBinding {
+        api_base: Some("http://127.0.0.1:9/private/v1?token=fixture-query#fixture-fragment".into()),
+        ..binding()
+    };
+    let host = FixtureHost::new((0..3).map(|_| response(StatusCode::NOT_FOUND, json!({}))));
+    let error = resolve_target(request(None, None), &captured, &host, now(), SUFFIX)
+        .await
+        .expect_err("three unsuccessful probes cannot identify the embedding server");
+    host.assert_drained();
+    assert_eq!(
+        error.to_string(),
+        "Cannot identify the embedding server at http://127.0.0.1:9; pass --provider explicitly."
+    );
 }
 
 use gobby_ai::switch::coordinator::{

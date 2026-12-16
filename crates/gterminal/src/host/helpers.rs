@@ -70,18 +70,6 @@ pub(crate) fn list_rows(inner: &Inner) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn native_entitlements(inner: &Inner) -> u32 {
-    let terminals = inner.terminals.values();
-    #[cfg(feature = "vt-engine")]
-    let terminals = terminals.filter(|slot| !matches!(slot.observer_bind, ObserverBind::None));
-    terminals.count() as u32
-        + inner
-            .reservations
-            .values()
-            .filter(|res| !res.prepared)
-            .count() as u32
-}
-
 pub(crate) fn spawn_fingerprint(
     argv: &[String],
     env: &[(String, String)],

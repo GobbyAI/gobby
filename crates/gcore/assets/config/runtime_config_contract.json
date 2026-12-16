@@ -5636,7 +5636,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 8,
+      "default": 32,
       "description": "Maximum user frame attachments on one terminal.",
       "key": "terminal_host.max_attachments_per_terminal",
       "machineExport": false,
@@ -5648,13 +5648,16 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 128,
-      "description": "Attachment pool including four reserved lifecycle slots.",
+      "default": null,
+      "description": "Optional attachment ceiling including four reserved lifecycle slots.",
       "key": "terminal_host.max_attachments_total",
       "machineExport": false,
       "namespace": "terminal_host",
       "secrecy": "none",
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
       "visibility": "public"
     },
     {

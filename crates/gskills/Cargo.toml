@@ -13,13 +13,14 @@ workspace = true
 
 [dependencies]
 fancy-regex = "=0.11.0"
-gobby-core = { path = "../gcore", features = ["route-family", "search"] }
+gobby-core = { path = "../gcore", features = ["child-process", "route-family", "search"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 rustix = { version = "=1.1.4", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 sha2 = "=0.11.0"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 tree-sitter = "=0.25.10"
 tree-sitter-python = "=0.25.0"
 tree-sitter-yaml = "=0.7.2"

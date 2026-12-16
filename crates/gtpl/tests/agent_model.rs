@@ -213,7 +213,6 @@ fn document_body_matches_python_order_and_optional_field_projection() {
         },
         "enabled": true,
         "spawnable_agents": [],
-        "resumable_team_agents": [],
         "reviews": [],
         "blocked_tools": [],
         "blocked_mcp_tools": [],
@@ -369,6 +368,25 @@ fn stored_body_ignores_extras_and_generic_crud_refuses_them() {
             .expect_err("generic CRUD must reject the unknown field"),
         [issue(
             &["synthetic_unknown"],
+            "Extra inputs are not permitted"
+        )],
+    );
+}
+
+#[test]
+fn removed_resumable_team_agents_field_is_not_declared() {
+    let raw = definition(json!({"resumable_team_agents": ["synthetic-seat"]}));
+    let body = AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)
+        .expect("stored bodies drop the removed field");
+    assert!(body.normalized().get("resumable_team_agents").is_none());
+    let bare = AgentDefinitionBody::validate(definition(json!({})), InputMode::IgnoreExtras)
+        .expect("bare body validates");
+    assert!(bare.normalized().get("resumable_team_agents").is_none());
+    assert_eq!(
+        AgentDefinitionBody::validate(raw, InputMode::RejectExtras)
+            .expect_err("generic CRUD must reject the removed field"),
+        [issue(
+            &["resumable_team_agents"],
             "Extra inputs are not permitted"
         )],
     );

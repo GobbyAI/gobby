@@ -2249,6 +2249,66 @@ fn a_bound_decision_with_staged_effects_carries_its_receipt() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn receipt_contains_only_step_notices_emitted_by_the_adapter() -> Result<()> {
+    const EMITTED: Uuid = Uuid::from_u128(40);
+    const OMITTED: Uuid = Uuid::from_u128(41);
+    const NOTICE: &str = "Fixture step transition";
+
+    fn notice(decision: HookDecision) -> DriverOutcome {
+        let mut response = HookResponse {
+            decision,
+            ..Default::default()
+        };
+        response.add_context(
+            [(format!("step_transition:{EMITTED}"), NOTICE.into())],
+            true,
+        );
+        let mut outcome = decided(response);
+        outcome.staged_effects = StagedEffects {
+            session_id: Some(json!(SESSION)),
+            step_transition_notice_ids: vec![EMITTED, OMITTED],
+            ..Default::default()
+        };
+        outcome
+    }
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["hook_event_name"] = json!("pre_tool_use");
+    let delivery = Delivery::claude("pre_tool_use", EpochScope::Local, input)
+        .source("grok")
+        .header(SESSION)
+        .envelope(ENVELOPE);
+    let allow: Reply = || Ok(notice(HookDecision::Allow));
+    let deny: Reply = || Ok(notice(HookDecision::Deny));
+    for (reply, expected_context, expected_ids) in [
+        (allow, Some(NOTICE), json!([EMITTED])),
+        (deny, None, Value::Null),
+    ] {
+        let pass = Recorder::new(reply);
+        let receipts = Receipts::new(prepared);
+        let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?
+            .expect("render a native decision");
+        assert_eq!(
+            outcome
+                .response
+                .get("hookSpecificOutput")
+                .and_then(|output| output.get("additionalContext"))
+                .and_then(Value::as_str),
+            expected_context,
+        );
+        let seen = receipts.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].staged_effects["step_transition_notice_ids"],
+            expected_ids
+        );
+    }
+    Ok(())
+}
+
 /// hooks.py:263 and :281: a delivery with neither an envelope id nor a live decision id has no
 /// delivery id, so the store is never asked and the decision renders without a receipt.
 #[test]
@@ -4033,7 +4093,8 @@ fn a_soft_deleted_project_is_an_invalid_request() -> Result<()> {
     refused(
         || Err(CheckoutRegistrationError::SoftDeleted("soft".to_owned())),
         invalid("soft"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4045,7 +4106,8 @@ fn a_missing_machine_context_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("none"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4057,7 +4119,8 @@ fn an_invalid_checkout_root_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("root"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4069,7 +4132,8 @@ fn a_marker_mismatch_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("marker"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4081,7 +4145,8 @@ fn an_isolated_agent_project_path_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("iso"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4093,7 +4158,8 @@ fn a_rejected_overlay_is_an_invalid_request() -> Result<()> {
             ))
         },
         invalid("overlay"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4105,7 +4171,8 @@ fn a_machine_ownership_mismatch_fails() -> Result<()> {
             ))
         },
         failure("owner"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -4117,7 +4184,8 @@ fn a_project_missing_after_its_upsert_fails() -> Result<()> {
             ))
         },
         failure("gone"),
-    )
+    )?;
+    Ok(())
 }
 
 #[test]

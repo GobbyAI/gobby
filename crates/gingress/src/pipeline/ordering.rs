@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     DispatchError,
-    compaction::{CompactionOwnership, CompactionReader, claude_subagent},
+    compaction::{CompactionOwnership, CompactionReader, VerifiedPostCompact, claude_subagent},
     health::{HealthMonitor, ensure_daemon_ready},
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
     receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt},
@@ -32,7 +32,10 @@ use super::{
 use crate::{
     adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
     seams::{GrokPendingContext, HandlerError, HookHandlers},
-    sessions::activation::{DeferredMaterialization, flush_deferred_session_materialization},
+    sessions::{
+        activation::{DeferredMaterialization, flush_deferred_session_materialization},
+        preparation::CachedProjectSession,
+    },
 };
 
 /// The later session-binding pair supplies this ordered preparation port.
@@ -41,6 +44,7 @@ pub trait SessionPreparation: Send + Sync {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        cached_session: Option<&'a CachedProjectSession>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn post_activation<'a>(
@@ -53,6 +57,14 @@ pub trait SessionPreparation: Send + Sync {
         event: &'a mut HookEvent,
         scope: EpochScope,
     ) -> BoxFut<'a, Result<(), DispatchError>>;
+    fn record_post_compact<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _scope: EpochScope,
+        _verified: VerifiedPostCompact,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn tool_classes<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -187,7 +199,7 @@ impl HookManager {
             // The shared M7 producer runs at the admitted boundary, before any
             // session preparation or collaborator sees this event.
             correlate_hook_lifecycle(event);
-            let route = self
+            let (route, verified_post) = self
                 .compaction
                 .route_in_project(event, scope, project, received_at, ports.transcript)
                 .await?;
@@ -197,6 +209,12 @@ impl HookManager {
             let mut replayed_context = Vec::new();
             for mut replay in route.replays {
                 // The replay cannot spend the current delivery's receipt identity.
+                let effect = match (replay.event_type, verified_post) {
+                    (HookEventType::PostCompact, Some(verified)) => {
+                        RoutedEffect::PostCompact(verified)
+                    }
+                    _ => RoutedEffect::None,
+                };
                 match dispatch_routed(
                     ports,
                     &mut replay,
@@ -204,7 +222,7 @@ impl HookManager {
                     project,
                     deadline,
                     admission,
-                    None,
+                    effect,
                 )
                 .await
                 {
@@ -218,12 +236,15 @@ impl HookManager {
                     ),
                 }
             }
-            let receipt = self
+            let effect = self
                 .receipt_preparation
                 .as_deref()
-                .zip(receipt_delivery_id.filter(|id| !id.is_empty()));
+                .zip(receipt_delivery_id.filter(|id| !id.is_empty()))
+                .map_or(RoutedEffect::None, |(owner, id)| {
+                    RoutedEffect::Receipt(owner, id)
+                });
             let (mut response, prepared) =
-                match dispatch_routed(ports, event, scope, project, deadline, admission, receipt)
+                match dispatch_routed(ports, event, scope, project, deadline, admission, effect)
                     .await
                 {
                     Err(DispatchError::Handler(HandlerError::Ingress { reason })) => (
@@ -274,6 +295,12 @@ impl HookManager {
     }
 }
 
+enum RoutedEffect<'a> {
+    None,
+    Receipt(&'a dyn ReceiptPreparation, &'a str),
+    PostCompact(VerifiedPostCompact),
+}
+
 async fn dispatch_routed(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
@@ -281,7 +308,7 @@ async fn dispatch_routed(
     admitted_project: Option<Uuid>,
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
-    receipt: Option<(&dyn ReceiptPreparation, &str)>,
+    effect: RoutedEffect<'_>,
 ) -> Result<(HookResponse, Option<PreparedReceipt>), DispatchError> {
     if let Some(response) = ensure_daemon_ready(ports.health, event.event_type).await? {
         return Ok((response, None));
@@ -294,13 +321,14 @@ async fn dispatch_routed(
         return Ok((HookResponse::default(), None));
     }
     let start = event.event_type == HookEventType::SessionStart;
-    if start && let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
+    if start && let Some(response) = ports.sessions.prepare(event, scope, None, deadline).await? {
         return Ok((response, None));
     }
     let project = match admitted_project {
         Some(project) => ProjectResolution {
             project: pin_project(event, project),
             source: ProjectSource::Explicit,
+            cached_session: None,
         },
         None => resolve_project(event, scope, ports.hub_machine, ports.project_reads).await?,
     };
@@ -308,7 +336,11 @@ async fn dispatch_routed(
         return Ok((HookResponse::default(), None));
     }
     if !start {
-        if let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
+        if let Some(response) = ports
+            .sessions
+            .prepare(event, scope, project.cached_session.as_ref(), deadline)
+            .await?
+        {
             return Ok((response, None));
         }
         if let Some(response) =
@@ -360,7 +392,10 @@ async fn dispatch_routed(
         staged_effects,
         has_eager_changes,
     } = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
-    let receipt = receipt.zip(session_id);
+    let receipt = match effect {
+        RoutedEffect::Receipt(owner, id) => session_id.map(|session| ((owner, id), session)),
+        _ => None,
+    };
     let has_staged_effects = staged_effects != StagedEffects::default();
     if receipt.is_none() && (has_eager_changes || has_staged_effects) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
@@ -385,6 +420,16 @@ async fn dispatch_routed(
             },
         }
     };
+
+    if let RoutedEffect::PostCompact(verified) = effect
+        && !preserve_original
+        && response.decision == HookDecision::Allow
+    {
+        ports
+            .sessions
+            .record_post_compact(event, scope, verified)
+            .await?;
+    }
 
     let prepared = match receipt {
         Some(((owner, envelope_id), session_id)) => {

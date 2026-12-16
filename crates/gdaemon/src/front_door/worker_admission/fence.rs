@@ -15,6 +15,7 @@ impl Worker {
         self.writer.bound(1);
         self.seal(true);
         assert!(self.writer.slot_ok(1, RecoverySlot::PipelineRecovery));
+        assert!(self.writer.worker_serving(1));
     }
 
     /// The worker of `generation` exits and the next one binds the same address, pending.

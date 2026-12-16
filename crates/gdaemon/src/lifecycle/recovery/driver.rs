@@ -204,6 +204,12 @@ impl RecoveryDriver {
         }
     }
 
+    pub(crate) fn worker_serving(&self) {
+        if let Some(writer) = &self.admission {
+            writer.worker_serving(self.round().n);
+        }
+    }
+
     pub(crate) fn reset_admission(&self) {
         if let Some(writer) = &self.admission {
             writer.reset(self.round().n);

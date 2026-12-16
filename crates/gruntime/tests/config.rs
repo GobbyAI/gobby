@@ -1071,7 +1071,8 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             | "/api/config/prompts/{*path}"
             | "/api/config/secrets"
             | "/api/config/secrets/{name}"
-            | "/api/config/validation-detection/preview" => {
+            | "/api/config/validation-detection/preview"
+            | "/api/config/generation-endpoints/{endpoint_name}/activate" => {
                 &[CallerClass::ApiKey, CallerClass::Browser]
             }
             path => panic!("no caller classes pinned for {path}"),

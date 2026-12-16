@@ -278,6 +278,7 @@ async def deliver_staged_compact_handoff(
             command,
             session_id,
             cli_source=source,
+            staged_handoff=True,
             mark_continuation_pending=lambda: mark_handoff_compact_continuation_pending(
                 db,
                 session_id,

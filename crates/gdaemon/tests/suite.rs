@@ -158,6 +158,9 @@ mod hooks_node;
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
 
+#[path = "hooks_replay.rs"]
+mod hooks_replay;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
@@ -384,6 +387,8 @@ mod service_drain;
 
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
+
+mod skills_node_transport;
 
 #[path = "src_admission.rs"]
 mod src_admission;

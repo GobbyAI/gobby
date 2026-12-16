@@ -8,9 +8,12 @@ use gobby_workflows::{
     event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pipeline::{DispatchError, ordering::SessionPreparation};
+use crate::pipeline::{
+    DispatchError, compaction::VerifiedPostCompact, ordering::SessionPreparation,
+};
 
 use super::{
     coordinator::{SessionCoordinator, StartupRegistration, register_startup},
@@ -30,7 +33,7 @@ mod tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection<'a> {
     PlatformId(&'a str),
-    ProjectCache,
+    ProjectCache(Option<&'a CachedProjectSession>),
     Mapping,
     NativeGrokChild,
     NamedLiveGit,
@@ -45,6 +48,13 @@ pub enum Selection<'a> {
 pub struct SessionCandidate {
     pub row: BindingRow,
     pub expected_run_id: Option<String>,
+}
+
+/// A session row supplied by trusted project resolution for the same delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedProjectSession {
+    pub project_id: Uuid,
+    pub candidate: SessionCandidate,
 }
 
 /// Compact resolution can stop lookup without yielding a candidate.
@@ -92,6 +102,15 @@ pub trait PreparationOwner: StartupRegistration {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
+
+    fn record_post_compact<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _parent_id: Uuid,
+        _received_at: OffsetDateTime,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn tool_classes<'a>(
         &'a self,
@@ -174,11 +193,12 @@ impl CoordinatedPreparation<'_> {
         &self,
         event: &HookEvent,
         scope: EpochScope,
+        cached_session: Option<&CachedProjectSession>,
     ) -> Result<Option<Resolution>, DispatchError> {
         if event.session_id.is_empty() {
             return Ok(None);
         }
-        for selection in [Selection::ProjectCache, Selection::Mapping] {
+        for selection in [Selection::ProjectCache(cached_session), Selection::Mapping] {
             if let Some(resolved) = self.select_ordinary(event, scope, selection).await? {
                 return Ok(Some(resolved));
             }
@@ -363,6 +383,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        cached_session: Option<&'a CachedProjectSession>,
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
@@ -377,7 +398,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                     .await;
             }
-            let Some(resolved) = self.resolve_non_start(event, scope).await? else {
+            let Some(resolved) = self.resolve_non_start(event, scope, cached_session).await? else {
                 enrich_admitted_context(event, scope).await;
                 return Ok(None);
             };
@@ -503,6 +524,31 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 self.coordinator.clear_transcript_rechecks(id);
             }
             self.owner.reconcile(event).await
+        })
+    }
+
+    fn record_post_compact<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        verified: VerifiedPostCompact,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            if !matches!(scope, EpochScope::Local) {
+                return Ok(());
+            }
+            let Some((session, _)) = self
+                .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+                .await?
+            else {
+                return Ok(());
+            };
+            if Uuid::parse_str(&session.row().id).ok() != Some(verified.parent_id) {
+                return Ok(());
+            }
+            self.owner
+                .record_post_compact(event, verified.parent_id, verified.received_at)
+                .await
         })
     }
 

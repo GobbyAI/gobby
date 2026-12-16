@@ -177,6 +177,7 @@ async fn current_step_context_reaches_observers_and_rules_with_event_specific_re
                     tool_classes: &ToolClassPolicy::default(),
                     variables: &variables,
                     can_rewrite_input: false,
+                    supports_model_context: false,
                     is_spawned_agent: spawned,
                     deadline: Instant::now() + Duration::from_secs(5),
                     base_merge_write: false,

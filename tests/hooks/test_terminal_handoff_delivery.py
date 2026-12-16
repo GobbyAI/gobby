@@ -1092,7 +1092,10 @@ async def test_native_worker_receives_the_continuation_after_set_handoff_compact
             terminal_runtime_registry=registry,
         )
     compact_writes = len(runtime.write_log)
-    assert ("text", "/compact\n") in runtime.write_log
+    (command,) = [text for kind, text in runtime.write_log if kind == "text"]
+    assert isinstance(command, str)
+    assert command.startswith("/compact Gobby saved a structured handoff.")
+    assert command.count("\n") == 1 and command.endswith("\n")
     assert HANDOFF_COMPACT_CONTINUE_VARIABLE in SessionVariableManager(hub_db).get_variables(
         SESSION_ID
     )
@@ -1100,9 +1103,23 @@ async def test_native_worker_receives_the_continuation_after_set_handoff_compact
     # Claude restarts in place: SessionStart source=compact on the pre-created row.
     runtime.snapshot_text = f"{'─' * 20}\n❯\xa0\n{'─' * 20}\n"
     handler = _session_start_handler(session_manager, store, registry)
-    with patch(
-        "gobby.sessions.compact_continuation._composer_reader",
-        return_value=IdleDetector(BundledDetectionRegistry(), "claude").composer_read,
+    prompt = f"{build_handoff_continue_prompt()}\n"
+
+    async def acknowledge_submission(
+        db: HubDatabase, session_id: str, *, baseline_generation: int | None
+    ) -> bool:
+        # FakeRuntime records the submit but has no CLI to emit BEFORE_AGENT.
+        return session_id == SESSION_ID and ("text", prompt) in runtime.write_log[compact_writes:]
+
+    with (
+        patch(
+            "gobby.sessions.compact_continuation._composer_reader",
+            return_value=IdleDetector(BundledDetectionRegistry(), "claude").composer_read,
+        ),
+        patch(
+            "gobby.sessions.continuation_retry.await_before_agent",
+            side_effect=acknowledge_submission,
+        ) as ack,
     ):
         scheduled = _consume_pending_handoff_compact_continuation(
             handler,
@@ -1113,12 +1130,11 @@ async def test_native_worker_receives_the_continuation_after_set_handoff_compact
         await _await_continuations()
 
     assert scheduled is True
+    ack.assert_awaited_once()
     # FakeRuntime records submit=True as a trailing newline; RuntimePaneIO strips the
     # newline it was given, so this entry is the prompt written and submitted natively.
-    assert (
-        "text",
-        f"{build_handoff_continue_prompt()}\n",
-    ) in runtime.write_log[compact_writes:]
+    writes = [text for kind, text in runtime.write_log[compact_writes:] if kind == "text"]
+    assert writes == [prompt]
     assert HANDOFF_COMPACT_CONTINUE_VARIABLE not in SessionVariableManager(hub_db).get_variables(
         SESSION_ID
     )

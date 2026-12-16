@@ -2935,21 +2935,24 @@ fn lease_home(mode: &str) -> tempfile::TempDir {
     home
 }
 
-const SESSION_EXPIRY_STEPS: [&str; 5] = [
+/// The sessions steps that bind together on a hub or standalone lease whose sessions family
+/// is Native: the five expiry steps and transcript processing.
+const SESSION_HUB_STEPS: [&str; 6] = [
     "idle-inactive-sessions",
     "expire-orphaned-handoffs",
     "expire-stale-sessions",
     "expire-empty-sessions",
     "prune-empty-sessions",
+    "transcript-processing",
 ];
 
-fn assert_session_expiry_bindings(registry: &Registry, expected: bool, case: &str) {
+fn assert_session_hub_bindings(registry: &Registry, expected: bool, case: &str) {
     let bound = registry.bound_natives();
     assert!(
         bound.iter().all(|step| step != "expired-session-variables"),
         "{case}: expired-session-variables must stay unbound"
     );
-    for step in SESSION_EXPIRY_STEPS {
+    for step in SESSION_HUB_STEPS {
         assert_eq!(
             bound.iter().any(|name| name == step),
             expected,
@@ -2985,7 +2988,7 @@ async fn job_runs_only_when_native_and_single_owner() {
             None,
         );
         assert!(deps.hub, "read the hub bootstrap");
-        assert_session_expiry_bindings(
+        assert_session_hub_bindings(
             &registry,
             backend == RouteBackend::Native,
             &format!("{backend:?}"),
@@ -3023,7 +3026,7 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
             None,
         );
         assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
-        assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
+        assert_session_hub_bindings(&registry, expected_hub, &format!("{mode:?}"));
     }
 }
 
@@ -3041,7 +3044,7 @@ async fn sessions_expiry_stays_unbound_without_family_context() {
         None,
     );
     assert!(deps.hub, "read the hub bootstrap");
-    assert_session_expiry_bindings(&registry, false, "no family context");
+    assert_session_hub_bindings(&registry, false, "no family context");
 }
 
 /// Whether the daemon's own lease under `mode` is a hub, and whether it binds the credential
