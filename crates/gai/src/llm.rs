@@ -14,6 +14,7 @@ pub(crate) mod images;
 pub mod readiness;
 pub mod startup;
 pub(crate) mod status;
+pub mod tools;
 
 pub(crate) use endpoint::vllm_origin;
 pub use generate::generation_router;

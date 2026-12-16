@@ -24,6 +24,8 @@ mod db;
 mod definition_binding;
 #[path = "activation/reads.rs"]
 mod reads;
+#[path = "activation/session_start.rs"]
+mod session_start;
 #[path = "activation/step_instances.rs"]
 mod step_instances;
 #[path = "activation/step_recovery.rs"]
