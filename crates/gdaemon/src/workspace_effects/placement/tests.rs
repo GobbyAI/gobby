@@ -172,19 +172,27 @@ fn ready_owner() -> Result<SpawnOccupancy> {
 async fn marks_both_resources_before_pane_insert_and_persists_key_before_dispatch() -> Result<()> {
     let fixture = Fixture::new().await?;
     let owner = ready_owner()?;
-    reserve(&fixture.pool, &owner, ATTEMPT, &pending(), async |tx| {
-        assert_eq!(
-            owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id])?,
-            [ATTEMPT.pane_id],
-            "pane must be held before insert"
-        );
-        assert_eq!(
-            owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?,
-            [ATTEMPT.terminal_id],
-            "terminal must be held before insert"
-        );
-        insert_pane(tx).await
-    })
+    let (locks, _events) = Registry::new(1);
+    reserve(
+        &fixture.pool,
+        &locks,
+        &owner,
+        ATTEMPT,
+        &pending(),
+        async |tx| {
+            assert_eq!(
+                owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id])?,
+                [ATTEMPT.pane_id],
+                "pane must be held before insert"
+            );
+            assert_eq!(
+                owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?,
+                [ATTEMPT.terminal_id],
+                "terminal must be held before insert"
+            );
+            insert_pane(tx).await
+        },
+    )
     .await?;
     let dispatch_reader = Fixture::connect(&fixture.db)?;
     let terminal = read_attempt(&dispatch_reader).await?;
@@ -196,7 +204,7 @@ async fn marks_both_resources_before_pane_insert_and_persists_key_before_dispatc
             ATTEMPT.pane_id, ATTEMPT.attempt_id
         )),
     );
-    assert!(!release_settled(&fixture.pool, &owner, ATTEMPT).await?);
+    assert!(!release_settled(&fixture.pool, &locks, &owner, ATTEMPT).await?);
     Ok(())
 }
 
@@ -205,6 +213,7 @@ async fn fresh_owner_recovers_exact_attempt_then_settles_only_after_durable_bind
     let fixture = Fixture::new().await?;
     fixture.seed_attempt(State::Live).await?;
     let restarted_pool = Fixture::connect(&fixture.db)?;
+    let (locks, _events) = Registry::new(1);
     let owner = SpawnOccupancy::default();
     restore(&restarted_pool, MACHINE, &owner, async {
         assert_eq!(
@@ -216,7 +225,7 @@ async fn fresh_owner_recovers_exact_attempt_then_settles_only_after_durable_bind
             read_attempt(&restarted_pool).await?.host_epoch.as_deref(),
             Some("fixture-host")
         );
-        Ok(())
+        Ok(Vec::new())
     })
     .await?;
     assert_eq!(
@@ -228,7 +237,7 @@ async fn fresh_owner_recovers_exact_attempt_then_settles_only_after_durable_bind
         owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?,
         [ATTEMPT.terminal_id]
     );
-    assert!(!release_settled(&restarted_pool, &owner, ATTEMPT).await?);
+    assert!(!release_settled(&restarted_pool, &locks, &owner, ATTEMPT).await?);
     fixture
         .pool
         .get()
@@ -242,12 +251,12 @@ async fn fresh_owner_recovers_exact_attempt_then_settles_only_after_durable_bind
         attempt_id: Uuid::from_u128(9),
         ..ATTEMPT
     };
-    assert!(!release_settled(&restarted_pool, &owner, stale).await?);
+    assert!(!release_settled(&restarted_pool, &locks, &owner, stale).await?);
     assert_eq!(
         owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?,
         [ATTEMPT.terminal_id]
     );
-    assert!(release_settled(&restarted_pool, &owner, ATTEMPT).await?);
+    assert!(release_settled(&restarted_pool, &locks, &owner, ATTEMPT).await?);
     assert!(
         owner
             .workspace_spawns_in_flight(&[ATTEMPT.pane_id])?
@@ -299,9 +308,14 @@ async fn unreadable_database_snapshot_keeps_owner_closed() -> Result<()> {
     )?;
     let owner = SpawnOccupancy::default();
     assert!(
-        restore(&missing_relation_pool, MACHINE, &owner, ready(Ok(())))
-            .await
-            .is_err(),
+        restore(
+            &missing_relation_pool,
+            MACHINE,
+            &owner,
+            ready(Ok(Vec::new()))
+        )
+        .await
+        .is_err(),
         "an unreadable snapshot must refuse restoration"
     );
     assert_eq!(
@@ -326,14 +340,9 @@ async fn hold_acquired_between_guard_and_kill_never_dispatches_host_io() -> Resu
     let held_lock = locks.lock(captured.id).await;
     assert!(owner.terminal_spawns_in_doubt(&[captured.id])?.is_empty());
     let calls = Cell::new(0);
-    let operation = kill_after_guard(
-        &fixture.pool,
-        &locks,
-        &owner,
-        &captured,
-        true,
-        host_kill(&calls),
-    );
+    let operation = kill_after_guard(&fixture.pool, &locks, &owner, &captured, true, async |_| {
+        host_kill(&calls).await
+    });
     tokio::pin!(operation);
     tokio::select! {
         biased;
@@ -360,14 +369,9 @@ async fn adopted_terminal_and_unproven_pending_attempt_never_dispatch_host_io() 
     let owner = ready_owner()?;
     let (locks, _events) = Registry::new(1);
     let calls = Cell::new(0);
-    kill_after_guard(
-        &fixture.pool,
-        &locks,
-        &owner,
-        &pending,
-        false,
-        host_kill(&calls),
-    )
+    kill_after_guard(&fixture.pool, &locks, &owner, &pending, false, async |_| {
+        host_kill(&calls).await
+    })
     .await?;
     assert_eq!(
         calls.get(),
@@ -375,14 +379,9 @@ async fn adopted_terminal_and_unproven_pending_attempt_never_dispatch_host_io() 
         "an adopted terminal is never compensation-killed"
     );
     owner.mark(claim(SpawnResource::Terminal(pending.id)))?;
-    kill_after_guard(
-        &fixture.pool,
-        &locks,
-        &owner,
-        &pending,
-        true,
-        host_kill(&calls),
-    )
+    kill_after_guard(&fixture.pool, &locks, &owner, &pending, true, async |_| {
+        host_kill(&calls).await
+    })
     .await?;
     assert_eq!(calls.get(), 0, "an unproven pending attempt is kept");
     assert_eq!(read_attempt(&fixture.pool).await?, pending);
@@ -393,7 +392,16 @@ async fn adopted_terminal_and_unproven_pending_attempt_never_dispatch_host_io() 
 async fn cancelled_dispatch_keeps_claims_until_rollback_is_durable() -> Result<()> {
     let fixture = Fixture::new().await?;
     let owner = ready_owner()?;
-    reserve(&fixture.pool, &owner, ATTEMPT, &pending(), insert_pane).await?;
+    let (locks, _events) = Registry::new(1);
+    reserve(
+        &fixture.pool,
+        &locks,
+        &owner,
+        ATTEMPT,
+        &pending(),
+        insert_pane,
+    )
+    .await?;
     let host_received = Cell::new(false);
     {
         let client = async {
@@ -408,7 +416,7 @@ async fn cancelled_dispatch_keeps_claims_until_rollback_is_durable() -> Result<(
         }
     }
     assert!(host_received.get());
-    assert!(!release_settled(&fixture.pool, &owner, ATTEMPT).await?);
+    assert!(!release_settled(&fixture.pool, &locks, &owner, ATTEMPT).await?);
     assert_eq!(
         owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id])?,
         [ATTEMPT.pane_id],
@@ -434,7 +442,7 @@ async fn cancelled_dispatch_keeps_claims_until_rollback_is_durable() -> Result<(
             Ok::<_, anyhow::Error>(())
         })
         .await?;
-    assert!(release_settled(&fixture.pool, &owner, ATTEMPT).await?);
+    assert!(release_settled(&fixture.pool, &locks, &owner, ATTEMPT).await?);
     assert!(
         owner
             .workspace_spawns_in_flight(&[ATTEMPT.pane_id])?
@@ -444,6 +452,171 @@ async fn cancelled_dispatch_keeps_claims_until_rollback_is_durable() -> Result<(
         owner
             .terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?
             .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_durable_key_keeps_both_owner_sets_closed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.seed_attempt(State::Pending).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET spawn_key='workspace:bad:key' WHERE id=$1",
+            &[&ATTEMPT.terminal_id],
+        )
+        .await?;
+    let owner = SpawnOccupancy::default();
+    let result = restore(&fixture.pool, MACHINE, &owner, ready(Ok(Vec::new()))).await;
+    assert!(matches!(
+        result
+            .unwrap_err()
+            .downcast_ref::<storage::PlacementError>(),
+        Some(storage::PlacementError::Identity)
+    ));
+    assert_eq!(
+        owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id]),
+        Err(OccupancyError::Unavailable)
+    );
+    assert_eq!(
+        owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id]),
+        Err(OccupancyError::Unavailable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_kill_skips_replacement_and_current_kill_records_proof() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET attempt_generation=attempt_generation+1 WHERE id=$1",
+            &[&ATTEMPT.terminal_id],
+        )
+        .await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let calls = Cell::new(0);
+    let outcome = kill_after_guard(&fixture.pool, &locks, &owner, &captured, true, async |_| {
+        host_kill(&calls).await
+    })
+    .await?;
+    assert_eq!(outcome, KillOutcome::Retained);
+    assert_eq!(calls.get(), 0);
+    let current = read_attempt(&fixture.pool).await?;
+    assert_eq!(current.state, State::Live);
+    let outcome = kill_after_guard(
+        &fixture.pool,
+        &locks,
+        &owner,
+        &current,
+        true,
+        async |target| {
+            assert_eq!(target, &current);
+            host_kill(&calls).await
+        },
+    )
+    .await?;
+    assert_eq!(outcome, KillOutcome::Killed);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(read_attempt(&fixture.pool).await?.state, State::Exited);
+    Ok(())
+}
+
+#[tokio::test]
+async fn moved_pane_cannot_settle_or_restore_outside_terminal_scope() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.seed_attempt(State::Live).await?;
+    let owner = ready_owner()?;
+    let (locks, _events) = Registry::new(1);
+    for claim in claims(ATTEMPT) {
+        owner.mark(claim)?;
+    }
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE workspace_panes SET terminal_id=$1 WHERE id=$2",
+            &[&ATTEMPT.terminal_id, &ATTEMPT.pane_id],
+        )
+        .await?;
+    let other_project = Uuid::from_u128(11);
+    let other_machine = Uuid::from_u128(12);
+    client
+        .execute(
+            "INSERT INTO projects (id,name) VALUES ($1,'Other')",
+            &[&other_project],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id,hostname,owner_user_id) VALUES ($1,'other',$2)",
+            &[&other_machine, &USER],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&other_project, &TAB],
+        )
+        .await?;
+    assert_scope_refused(&fixture.pool, &locks, &owner).await?;
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&PROJECT, &TAB],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspaces SET machine_id=$1 WHERE id=$2",
+            &[&other_machine, &WORKSPACE],
+        )
+        .await?;
+    assert_scope_refused(&fixture.pool, &locks, &owner).await?;
+    client
+        .execute(
+            "UPDATE workspaces SET machine_id=$1 WHERE id=$2",
+            &[&MACHINE, &WORKSPACE],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_panes SET terminal_id=NULL, owns_terminal=false WHERE id=$1",
+            &[&ATTEMPT.pane_id],
+        )
+        .await?;
+    assert_scope_refused(&fixture.pool, &locks, &owner).await?;
+    Ok(())
+}
+
+async fn assert_scope_refused(pool: &Pool, locks: &Registry, owner: &SpawnOccupancy) -> Result<()> {
+    assert!(!release_settled(pool, locks, owner, ATTEMPT).await?);
+    assert_eq!(
+        owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id])?,
+        [ATTEMPT.pane_id]
+    );
+    assert_eq!(
+        owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?,
+        [ATTEMPT.terminal_id]
+    );
+    let fresh = SpawnOccupancy::default();
+    let result = restore(pool, MACHINE, &fresh, ready(Ok(Vec::new()))).await;
+    assert!(matches!(
+        result
+            .unwrap_err()
+            .downcast_ref::<storage::PlacementError>(),
+        Some(storage::PlacementError::Identity)
+    ));
+    assert_eq!(
+        fresh.workspace_spawns_in_flight(&[ATTEMPT.pane_id]),
+        Err(OccupancyError::Unavailable)
     );
     Ok(())
 }
