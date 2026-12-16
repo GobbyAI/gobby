@@ -1,13 +1,16 @@
 use std::{sync::Arc, time::SystemTime};
 
-use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
+use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::Value;
 use tokio_postgres::{Row, error::SqlState};
 use uuid::Uuid;
 
-use super::options;
+use super::{decisions::seal_decisions, options};
 
 const ADMISSION_ATTEMPTS: usize = 3;
+const PLATFORM_TRUTH_SCOPE: &str = "__gobby_platform__";
+const INTERRUPTED_RESTART_ERROR: &str =
+    "Interrupted: daemon restarted while the dream run was in progress";
 pub(super) const RESTART_RESUME_PENDING: &str = "_restart_resume_pending";
 
 pub(super) const RUN_COLUMNS: &str =
@@ -52,6 +55,26 @@ pub enum Admission {
     Conflict(ActiveRun),
 }
 
+/// Run outcomes that seal pending decision evidence.
+#[derive(Debug, Clone, Copy)]
+pub enum RunEnding {
+    Completed,
+    Partial,
+    Failed,
+    Interrupted,
+}
+
+impl RunEnding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DreamStoreError {
     #[error("memory dream database pool failed")]
@@ -64,6 +87,18 @@ pub enum DreamStoreError {
     Json(#[from] serde_json::Error),
     #[error("memory dream admission did not converge after 3 attempts")]
     AdmissionRace,
+    #[error("offset must be nonnegative and limit must be between 1 and 100")]
+    InvalidDecisionPage,
+    #[error("Unknown Dream run: {0}")]
+    UnknownRun(Uuid),
+    #[error("Unknown Dream decision: {0}")]
+    UnknownDecision(Uuid),
+    #[error("older_than_days must be positive")]
+    InvalidRetention,
+    #[error("memory dream decision evidence must contain JSON objects")]
+    InvalidDecisionEvidence,
+    #[error("memory dream decision ordinal exceeds the database integer range")]
+    DecisionOrdinalOverflow,
 }
 
 /// Access to the existing shared dream tables without activating the family.
@@ -144,6 +179,133 @@ impl DreamStore {
             .await
     }
 
+    /// Seal evidence and persist a terminal transition in the same transaction.
+    pub async fn finish_run(
+        &self,
+        id: Uuid,
+        ending: RunEnding,
+        summary: &Value,
+        error: Option<&str>,
+    ) -> Result<Option<DreamRun>, DreamStoreError> {
+        let now = SystemTime::now();
+        self.pool
+            .transaction(None, async |tx| {
+                let Some(run) = lock_run(tx, id).await? else {
+                    return Ok(None);
+                };
+                finish_run_row(tx, run, ending, Some(summary), error, now, false)
+                    .await
+                    .map(Some)
+            })
+            .await
+    }
+
+    /// The startup owner calls this before serving requests or admitting new runs.
+    pub async fn reconcile_interrupted_runs(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT id FROM memory_dream_runs WHERE status IN ('running', 'started')",
+                &[],
+            )
+            .await?;
+        let completed_at = SystemTime::now();
+        let mut reconciled = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.try_get(0)?;
+            let changed = self
+                .pool
+                .transaction(None, async |tx| {
+                    let Some(run) = lock_run(tx, id).await? else {
+                        return Ok::<_, DreamStoreError>(false);
+                    };
+                    if !matches!(run.status.as_str(), "running" | "started") {
+                        return Ok(false);
+                    }
+                    let restart_pending =
+                        run.status == "running" && run.options["aggregate"] == true && !run.dry_run;
+                    finish_run_row(
+                        tx,
+                        run,
+                        RunEnding::Interrupted,
+                        None,
+                        Some(INTERRUPTED_RESTART_ERROR),
+                        completed_at,
+                        restart_pending,
+                    )
+                    .await?;
+                    Ok(true)
+                })
+                .await?;
+            if changed {
+                reconciled.push(id);
+            }
+        }
+        Ok(reconciled)
+    }
+
+    /// A missing project selects the platform-wide truth digest.
+    pub async fn truth_digest(
+        &self,
+        project_id: Option<Uuid>,
+    ) -> Result<Option<String>, DreamStoreError> {
+        let scope = truth_scope(project_id);
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT digest_hash FROM memory_dream_truth_state WHERE project_id = $1",
+                &[&scope],
+            )
+            .await?;
+        Ok(row.map(|row| row.try_get(0)).transpose()?)
+    }
+
+    pub async fn set_truth_digest(
+        &self,
+        project_id: Option<Uuid>,
+        digest: &str,
+    ) -> Result<(), DreamStoreError> {
+        let scope = truth_scope(project_id);
+        self.pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "INSERT INTO memory_dream_truth_state (project_id, digest_hash, updated_at)
+                     VALUES ($1, $2, now())
+                     ON CONFLICT (project_id) DO UPDATE
+                     SET digest_hash = EXCLUDED.digest_hash, updated_at = EXCLUDED.updated_at",
+                    &[&scope, &digest],
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Remove aged terminal rows and their dependent evidence by cascade.
+    pub async fn prune_runs(&self, older_than_days: i32) -> Result<u64, DreamStoreError> {
+        if older_than_days <= 0 {
+            return Err(DreamStoreError::InvalidRetention);
+        }
+        let days = f64::from(older_than_days);
+        self.pool
+            .transaction(None, async |tx| {
+                Ok(tx
+                    .execute(
+                        "DELETE FROM memory_dream_runs WHERE status IN (
+                             'completed', 'failed', 'interrupted', 'partial',
+                             'reverted', 'revert_failed', 'revert_forfeited'
+                         ) AND created_at < now() - ($1::double precision * interval '1 day')",
+                        &[&days],
+                    )
+                    .await?)
+            })
+            .await
+    }
+
     async fn active_run(&self) -> Result<Option<DreamRun>, DreamStoreError> {
         let sql =
             format!("SELECT {RUN_COLUMNS} FROM memory_dream_runs WHERE status = 'running' LIMIT 1");
@@ -204,6 +366,81 @@ impl DreamStore {
             })
             .await
     }
+}
+
+fn truth_scope(project_id: Option<Uuid>) -> String {
+    project_id.map_or_else(|| PLATFORM_TRUTH_SCOPE.to_owned(), |id| id.to_string())
+}
+
+async fn lock_run(tx: &Transaction<'_>, id: Uuid) -> Result<Option<DreamRun>, DreamStoreError> {
+    let sql = format!("SELECT {RUN_COLUMNS} FROM memory_dream_runs WHERE id = $1 FOR UPDATE");
+    let row = tx.query_opt(&sql, &[&id]).await?;
+    row.as_ref().map(DreamRun::decode).transpose()
+}
+
+async fn finish_run_row(
+    tx: &Transaction<'_>,
+    mut run: DreamRun,
+    ending: RunEnding,
+    summary: Option<&Value>,
+    error: Option<&str>,
+    completed_at: SystemTime,
+    restart_pending: bool,
+) -> Result<DreamRun, DreamStoreError> {
+    let evidence = seal_decisions(tx, run.id).await?;
+    let summary = match evidence {
+        Some(evidence) => {
+            let mut merged = match run.summary.take() {
+                Some(Value::Object(previous)) => previous,
+                Some(previous) if options::truthy(&previous) => {
+                    return Err(DreamStoreError::InvalidDecisionEvidence);
+                }
+                _ => Default::default(),
+            };
+            match summary {
+                Some(Value::Object(supplied)) => merged.extend(supplied.clone()),
+                Some(supplied) if options::truthy(supplied) => {
+                    return Err(DreamStoreError::InvalidDecisionEvidence);
+                }
+                _ => {}
+            }
+            merged.extend(evidence);
+            Some(Value::Object(merged))
+        }
+        None => summary.cloned(),
+    };
+    let replace_summary = summary.is_some();
+    let summary = summary
+        .filter(|value| !value.is_null())
+        .map(|value| value.to_string());
+    let options = restart_pending.then(|| {
+        // This flag is set only for a run whose stored options contain aggregate: true.
+        run.options[RESTART_RESUME_PENDING] = Value::Bool(true);
+        run.options.to_string()
+    });
+    let updated_at = SystemTime::now();
+    let sql = format!(
+        "UPDATE memory_dream_runs SET status = $2, completed_at = $3, error = $4,
+             summary = CASE WHEN $5 THEN $6::text::jsonb ELSE summary END,
+             options = COALESCE($7::text::jsonb, options), updated_at = $8
+         WHERE id = $1 RETURNING {RUN_COLUMNS}"
+    );
+    let row = tx
+        .query_one(
+            &sql,
+            &[
+                &run.id,
+                &ending.as_str(),
+                &completed_at,
+                &error,
+                &replace_summary,
+                &summary,
+                &options,
+                &updated_at,
+            ],
+        )
+        .await?;
+    DreamRun::decode(&row)
 }
 
 impl DreamRun {
