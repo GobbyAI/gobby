@@ -19,6 +19,8 @@ pub mod projects;
 mod scope;
 pub mod services;
 pub mod user_document;
+#[cfg(unix)]
+pub mod verification;
 
 use std::net::SocketAddr;
 use std::sync::{LazyLock, OnceLock};

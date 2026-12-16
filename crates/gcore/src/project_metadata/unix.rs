@@ -335,8 +335,36 @@ fn recovery_io(_: io::Error) -> MetadataRefusal {
 /// waiting on a FIFO, classifies the open object, sweeps a stale marker temp link when it is
 /// multiply linked, and reads it. `None` when it does not exist.
 pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    open_metadata(dir)?
+        .map(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+pub(super) fn read_metadata_bounded(
+    dir: &Dir,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    let Some(file) = open_metadata(dir)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(MetadataRefusal::Unreadable(io::ErrorKind::InvalidData));
+    }
+    Ok(Some(bytes))
+}
+
+fn open_metadata(dir: &Dir) -> Result<Option<File>, MetadataRefusal> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let mut file = match openat(dir.as_fd(), METADATA, flags, 0) {
+    let file = match openat(dir.as_fd(), METADATA, flags, 0) {
         Ok(fd) => File::from(fd),
         Err(error) => {
             return match error.raw_os_error() {
@@ -355,10 +383,7 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
     if meta.nlink() != 1 {
         sweep(dir.as_fd(), &file, || dir.sync_all())?;
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
-    Ok(Some(bytes))
+    Ok(Some(file))
 }
 
 pub(super) fn store_metadata(
@@ -372,14 +397,55 @@ pub(super) fn store_metadata(
 }
 
 fn store_metadata_bytes(dir: &Dir, bytes: &[u8], existing: ExistingMarker) -> io::Result<bool> {
+    store_metadata_bytes_with_mode(dir, bytes, existing, 0o600)
+}
+
+pub(super) fn replace_preserving_mode(
+    dir: &Dir,
+    marker: &Metadata,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serialized project marker exceeds the replacement byte limit",
+        ));
+    }
+
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mode = match openat(dir.as_fd(), METADATA, flags, 0) {
+        Ok(file) => {
+            let metadata = File::from(file).metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != effective_uid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe marker",
+                ));
+            }
+            metadata.mode() & 0o777
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0o600,
+        Err(error) => return Err(error),
+    };
+    store_metadata_bytes_with_mode(dir, &bytes, ExistingMarker::Replace, mode).map(|_| ())
+}
+
+fn store_metadata_bytes_with_mode(
+    dir: &Dir,
+    bytes: &[u8],
+    existing: ExistingMarker,
+    mode: u32,
+) -> io::Result<bool> {
     require_private_writer(dir)?;
     let name = CString::new(format!(".project.json.{}.tmp", uuid::Uuid::new_v4()))
         .map_err(io::Error::other)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     let mut staged = File::from(openat(dir.as_fd(), &name, flags, 0o600)?);
     let install = (|| {
-        staged.set_permissions(Permissions::from_mode(0o600))?;
         staged.write_all(bytes)?;
+        staged.set_permissions(Permissions::from_mode(mode))?;
         staged.sync_all()?;
         install_metadata(dir, &name, existing)
     })();
@@ -399,6 +465,65 @@ fn store_metadata_bytes(dir: &Dir, bytes: &[u8], existing: ExistingMarker) -> io
         dir.sync_all()?;
     }
     Ok(installed)
+}
+
+#[cfg(test)]
+#[test]
+fn mode_preserving_replacement_keeps_current_mode_and_private_defaults() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let gobby_dir = checkout.path().join(".gobby");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&gobby_dir)
+        .unwrap();
+    let guard = super::lock(checkout.path(), super::MAX_LOCK_WAIT).unwrap();
+    let path = guard.metadata_path();
+    let marker = Metadata::new();
+    let mode = || fs::metadata(path).unwrap().mode() & 0o777;
+
+    guard.replace_preserving_mode(&marker, u64::MAX).unwrap();
+    assert_eq!(mode(), 0o600);
+    fs::set_permissions(path, Permissions::from_mode(0o640)).unwrap();
+    guard.replace_preserving_mode(&marker, u64::MAX).unwrap();
+    assert_eq!(mode(), 0o640);
+
+    let prior = fs::read(path).unwrap();
+    let inode = fs::metadata(path).unwrap().ino();
+    let mut replacement = Metadata::new();
+    replacement.insert(
+        "verification".to_owned(),
+        serde_json::json!({"lint": "cargo clippy"}),
+    );
+    let budget_without_newline = serde_json::to_vec_pretty(&replacement).unwrap().len() as u64;
+    assert_eq!(
+        guard
+            .replace_preserving_mode(&replacement, budget_without_newline)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(path).unwrap(), prior);
+    assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+    assert_eq!(mode(), 0o640);
+    let exact_budget = budget_without_newline + 1;
+    guard
+        .replace_preserving_mode(&replacement, exact_budget)
+        .unwrap();
+    assert_eq!(guard.read_bounded(exact_budget).unwrap(), Some(replacement));
+
+    guard.replace(&marker).unwrap();
+    assert_eq!(mode(), 0o600);
+
+    let length = fs::metadata(path).unwrap().len();
+    assert_eq!(
+        guard.read_bounded(length - 1).unwrap_err(),
+        MetadataRefusal::Unreadable(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(guard.read_bounded(length).unwrap(), Some(marker.clone()));
+    assert_eq!(guard.read().unwrap(), Some(marker));
 }
 
 fn install_metadata(dir: &Dir, staged: &CStr, existing: ExistingMarker) -> io::Result<bool> {

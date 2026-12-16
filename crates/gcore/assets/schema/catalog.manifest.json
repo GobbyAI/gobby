@@ -3465,6 +3465,18 @@
       "definition": "timestamp with time zone|timestamptz|NO|now()|NEVER"
     },
     {
+      "name": "session_agent_definition_bindings.definition_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "session_agent_definition_bindings.session_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "session_agent_definition_bindings.session_project_id",
+      "definition": "uuid|uuid|YES||NEVER"
+    },
+    {
       "name": "session_feedback.created_at",
       "definition": "timestamp with time zone|timestamptz|NO|now()|NEVER"
     },
@@ -6895,6 +6907,18 @@
       "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE"
     },
     {
+      "name": "session_agent_definition_bindings.session_agent_definition_bindings_definition_id_fkey",
+      "definition": "FOREIGN KEY (definition_id) REFERENCES agent_definitions(id) ON DELETE CASCADE"
+    },
+    {
+      "name": "session_agent_definition_bindings.session_agent_definition_bindings_pkey",
+      "definition": "PRIMARY KEY (session_id)"
+    },
+    {
+      "name": "session_agent_definition_bindings.session_agent_definition_bindings_session_id_fkey",
+      "definition": "FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE"
+    },
+    {
       "name": "session_feedback.session_feedback_disposition_nonblank",
       "definition": "CHECK (disposition IS NULL OR btrim(disposition) <> ''::text)"
     },
@@ -9541,6 +9565,14 @@
     {
       "name": "secrets_pkey",
       "definition": "CREATE UNIQUE INDEX secrets_pkey ON $schema.secrets USING btree (id)"
+    },
+    {
+      "name": "session_agent_definition_bindings_definition_id_idx",
+      "definition": "CREATE INDEX session_agent_definition_bindings_definition_id_idx ON $schema.session_agent_definition_bindings USING btree (definition_id)"
+    },
+    {
+      "name": "session_agent_definition_bindings_pkey",
+      "definition": "CREATE UNIQUE INDEX session_agent_definition_bindings_pkey ON $schema.session_agent_definition_bindings USING btree (session_id)"
     },
     {
       "name": "session_feedback_pkey",

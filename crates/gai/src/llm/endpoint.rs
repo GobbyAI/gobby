@@ -12,13 +12,15 @@ use serde_json::{Map, Value, json};
 
 use super::candidates::{Attempt, py_str};
 use super::generation::{
-    GenerationError, GenerationFailure, GenerationFormat, JsonExhaustionKind,
-    TextGenerationRequest, TextResult,
+    CapabilityUnavailable, GenerationError, GenerationFailure, GenerationFormat,
+    JsonExhaustionKind, TextGenerationRequest, TextResult,
 };
 use super::images::{PreparedImage, prepare_image_inputs};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationEndpoint};
-use crate::host::{AiHost, HostRequest, HostResponse, HostTimeouts, TransportError};
+use crate::host::{
+    AiHost, GenerationTransportError, HostRequest, HostResponse, HostTimeouts, TransportError,
+};
 use crate::registry::CapabilityBinding;
 
 /// The OpenAI client's connect and read timeouts (local_provider_adapters.py:35-47).
@@ -61,6 +63,36 @@ fn failed(message: &str) -> GenerationFailure {
     GenerationError::Failed(message.to_owned()).into()
 }
 
+fn endpoint_name(binding: &CapabilityBinding) -> Option<&str> {
+    binding
+        .metadata
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| binding.provider.strip_prefix("endpoint:"))
+}
+
+pub(super) fn check_authority(
+    state: &AiState,
+    config: &AiConfigSnapshot,
+    binding: &CapabilityBinding,
+) -> Result<(), GenerationError> {
+    if let Some(name) = endpoint_name(binding)
+        && !state.host().allows_generation(config, name)
+    {
+        return Err(unavailable(name));
+    }
+    Ok(())
+}
+
+fn unavailable(name: &str) -> GenerationError {
+    GenerationError::Unavailable(CapabilityUnavailable {
+        provider: Some(format!("endpoint:{name}")),
+        model: None,
+        reason: Some("Generation endpoint has no active transport grant".into()),
+    })
+}
+
 /// `LocalLLMProvider.generate_text_result` (llm/local.py:195-217) for one endpoint binding.
 pub(super) async fn generate(
     state: &AiState,
@@ -76,13 +108,7 @@ pub(super) async fn generate(
             gobby_runtime::pystr::repr(&binding.provider)
         ))
     };
-    let name = binding
-        .metadata
-        .get("endpoint")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| binding.provider.strip_prefix("endpoint:"))
-        .ok_or_else(init_failure)?;
+    let name = endpoint_name(binding).ok_or_else(init_failure)?;
     let endpoint = config
         .generation_endpoints()
         .remove(name)
@@ -246,9 +272,14 @@ impl EndpointExchange<'_> {
             .await
             .map_err(|error| {
                 let message = match error {
-                    TransportError::Timeout => "Request timed out.",
-                    TransportError::Connect(_) => "Connection error.",
-                    TransportError::Other(_) => "Transport error.",
+                    GenerationTransportError::AuthorityRefused => {
+                        return unavailable(self.name).into();
+                    }
+                    GenerationTransportError::Hop(TransportError::Timeout) => "Request timed out.",
+                    GenerationTransportError::Hop(TransportError::Connect(_)) => {
+                        "Connection error."
+                    }
+                    GenerationTransportError::Hop(TransportError::Other(_)) => "Transport error.",
                 };
                 GenerationFailure::classified(
                     GenerationError::Failed(message.into()),
