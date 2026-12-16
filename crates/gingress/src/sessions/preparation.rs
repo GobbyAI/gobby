@@ -8,9 +8,12 @@ use gobby_workflows::{
     event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pipeline::{DispatchError, ordering::SessionPreparation};
+use crate::pipeline::{
+    DispatchError, compaction::VerifiedPostCompact, ordering::SessionPreparation,
+};
 
 use super::{
     coordinator::{SessionCoordinator, StartupRegistration, register_startup},
@@ -92,6 +95,15 @@ pub trait PreparationOwner: StartupRegistration {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
+
+    fn record_post_compact<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _parent_id: Uuid,
+        _received_at: OffsetDateTime,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn tool_classes<'a>(
         &'a self,
@@ -503,6 +515,31 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 self.coordinator.clear_transcript_rechecks(id);
             }
             self.owner.reconcile(event).await
+        })
+    }
+
+    fn record_post_compact<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        verified: VerifiedPostCompact,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            if !matches!(scope, EpochScope::Local) {
+                return Ok(());
+            }
+            let Some((session, _)) = self
+                .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+                .await?
+            else {
+                return Ok(());
+            };
+            if Uuid::parse_str(&session.row().id).ok() != Some(verified.parent_id) {
+                return Ok(());
+            }
+            self.owner
+                .record_post_compact(event, verified.parent_id, verified.received_at)
+                .await
         })
     }
 

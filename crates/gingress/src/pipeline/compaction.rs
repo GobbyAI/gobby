@@ -39,12 +39,24 @@ pub trait CompactionReader: Send + Sync {
         event: &'a HookEvent,
         query: BoundaryQuery,
     ) -> BoxFut<'a, Result<Option<BoundaryScan>, DispatchError>>;
+
+    /// The parent bound to this reader's successful transcript scan.
+    fn verified_parent_session(&self) -> Option<Uuid> {
+        None
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct CompactionRoute {
     pub held: bool,
     pub replays: Vec<HookEvent>,
+}
+
+/// The original admission time for a held PostCompact whose parent was verified.
+#[derive(Clone, Copy)]
+pub struct VerifiedPostCompact {
+    pub(crate) parent_id: Uuid,
+    pub(crate) received_at: OffsetDateTime,
 }
 
 #[derive(Default)]
@@ -63,7 +75,7 @@ struct CompactionKey {
 struct SessionState {
     pre: Option<HookEvent>,
     start: Option<HookEvent>,
-    post: Option<HookEvent>,
+    post: Option<(HookEvent, OffsetDateTime)>,
     held_since: Option<OffsetDateTime>,
     verified: Option<String>,
     unknown_since: Option<OffsetDateTime>,
@@ -111,7 +123,12 @@ impl CompactionOwnership {
         received_at: OffsetDateTime,
         reader: &'a dyn CompactionReader,
     ) -> BoxFut<'a, Result<CompactionRoute, DispatchError>> {
-        self.route_in_project(event, scope, None, received_at, reader)
+        Box::pin(async move {
+            let (route, _) = self
+                .route_in_project(event, scope, None, received_at, reader)
+                .await?;
+            Ok(route)
+        })
     }
 
     pub(super) fn route_in_project<'a>(
@@ -121,10 +138,10 @@ impl CompactionOwnership {
         project: Option<Uuid>,
         received_at: OffsetDateTime,
         reader: &'a dyn CompactionReader,
-    ) -> BoxFut<'a, Result<CompactionRoute, DispatchError>> {
+    ) -> BoxFut<'a, Result<(CompactionRoute, Option<VerifiedPostCompact>), DispatchError>> {
         Box::pin(async move {
             if !main_claude(event) {
-                return Ok(CompactionRoute::default());
+                return Ok(Default::default());
             }
             let key = CompactionKey {
                 remote_machine: match scope {
@@ -177,25 +194,28 @@ impl CompactionOwnership {
                         .is_some_and(|trigger| trigger.as_str() != Some("auto"))
                 {
                     state.manual_pre_ran = true;
-                    return Ok(CompactionRoute::default());
+                    return Ok(Default::default());
                 }
                 match event.event_type {
                     HookEventType::PreCompact => state.pre = Some(event.clone()),
                     HookEventType::SessionStart => state.start = Some(event.clone()),
-                    HookEventType::PostCompact => state.post = Some(event.clone()),
-                    _ => return Ok(CompactionRoute::default()),
+                    HookEventType::PostCompact => state.post = Some((event.clone(), received_at)),
+                    _ => return Ok(Default::default()),
                 }
                 state.held_since = Some(received_at);
-                return Ok(CompactionRoute {
-                    held: true,
-                    replays: vec![],
-                });
+                return Ok((
+                    CompactionRoute {
+                        held: true,
+                        replays: vec![],
+                    },
+                    None,
+                ));
             }
             let Some(state) = self.sessions.get_mut(&key) else {
-                return Ok(CompactionRoute::default());
+                return Ok(Default::default());
             };
             let Some(held_since) = state.held_since else {
-                return Ok(CompactionRoute::default());
+                return Ok(Default::default());
             };
             let waiting = received_at - held_since < GRACE;
             // A remote path can coincide with a readable hub path. Do not pass
@@ -215,10 +235,22 @@ impl CompactionOwnership {
                         .metadata
                         .insert("_compaction_hold_open".into(), Value::Bool(true));
                 }
-                return Ok(CompactionRoute::default());
+                return Ok(Default::default());
             };
             let pre = state.pre.take().filter(|_| !state.manual_pre_ran);
-            let lifecycle = [pre, state.start.take(), state.post.take()];
+            let post = state.post.take();
+            let verified_post = if scan.fresh
+                && let Some((_, received_at)) = &post
+                && let Some(parent_id) = reader.verified_parent_session()
+            {
+                Some(VerifiedPostCompact {
+                    parent_id,
+                    received_at: *received_at,
+                })
+            } else {
+                None
+            };
+            let lifecycle = [pre, state.start.take(), post.map(|(event, _)| event)];
             state.held_since = None;
             state.manual_pre_ran = false;
             state.unknown_since = None;
@@ -237,10 +269,13 @@ impl CompactionOwnership {
             } else {
                 vec![]
             };
-            Ok(CompactionRoute {
-                held: false,
-                replays,
-            })
+            Ok((
+                CompactionRoute {
+                    held: false,
+                    replays,
+                },
+                verified_post,
+            ))
         })
     }
 }
@@ -267,6 +302,10 @@ impl<'a> SessionTranscriptReader<'a> {
 }
 
 impl CompactionReader for SessionTranscriptReader<'_> {
+    fn verified_parent_session(&self) -> Option<Uuid> {
+        Some(self.row.id)
+    }
+
     fn scan<'a>(
         &'a self,
         event: &'a HookEvent,
