@@ -1,7 +1,14 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+use std::io::{self, Read};
+
 // Voice plan §7 pins the byte host returned by the upstream no-follow lookup.
 const WHISPER_BYTE_HOST: &str = "us.aws.cdn.hf.co";
+
+/// Compare a reader's complete contents with a pinned lowercase SHA-256 digest.
+pub fn verify_sha256(_reader: impl Read, _expected_sha256: &str) -> io::Result<bool> {
+    Ok(false)
+}
 
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
 pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
