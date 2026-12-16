@@ -10,8 +10,13 @@ use gobby_sessions::ports::{WebChatRead, WebChatResume};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::ws_heartbeat::ChatRuntime;
+
 /// The source receives only the candidate batch already selected by Sessions.
 pub type ChatResumeSource = dyn Fn(&[SessionRow]) -> ChatResumeObservations + Send + Sync;
+
+/// Reads the current sandbox policy hash, including configuration reloads.
+pub type CurrentChatPolicy = dyn Fn() -> Arc<str> + Send + Sync;
 
 #[derive(Debug, Default)]
 pub struct ChatResumeObservations {
@@ -36,6 +41,30 @@ pub struct ChatResumeReader {
 }
 
 impl ChatResumeReader {
+    /// Bind the existing ACP owner to the live conversation and policy owners.
+    pub fn with_runtime(
+        runtime: Arc<ChatRuntime>,
+        policy_hash: Arc<CurrentChatPolicy>,
+        observe_acp: Arc<ChatResumeSource>,
+    ) -> Self {
+        Self::new(Some(Arc::new(move |rows| {
+            let mut observations = observe_acp(rows);
+            observations.active_sessions = active_sessions(&runtime, rows);
+            let current_hash = policy_hash();
+            observations.policy_mismatches = rows
+                .iter()
+                .filter(|row| {
+                    row.session_type == "web_chat"
+                        && row.sandbox_policy_hash.as_deref().is_some_and(|stored| {
+                            !stored.is_empty() && stored != current_hash.as_ref()
+                        })
+                })
+                .map(|row| row.id)
+                .collect();
+            observations
+        })))
+    }
+
     /// Without a runtime source, rows are inactive and resumable. Grok web-chat
     /// rows keep the Python fallback ACP block with empty directories and false capabilities.
     pub fn new(observe: Option<Arc<ChatResumeSource>>) -> Self {
@@ -73,6 +102,20 @@ impl WebChatRead for ChatResumeReader {
                 .collect())
         })
     }
+}
+
+fn active_sessions(runtime: &ChatRuntime, rows: &[SessionRow]) -> BTreeSet<Uuid> {
+    let requested: BTreeMap<_, _> = rows.iter().map(|row| (row.id, row.project_id)).collect();
+    runtime
+        .state()
+        .conversations
+        .values()
+        .filter_map(|(live, _)| {
+            let id = Uuid::try_parse(&live.session_id).ok()?;
+            let project = Uuid::try_parse(&live.project_id).ok()?;
+            (requested.get(&id) == Some(&project)).then_some(id)
+        })
+        .collect()
 }
 
 fn acp_block(

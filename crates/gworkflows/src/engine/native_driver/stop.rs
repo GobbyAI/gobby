@@ -20,7 +20,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             let deadline = input.deadline;
-            tokio::time::timeout_at(deadline.into(), self.admitted(input, host))
+            tokio::time::timeout_at(deadline.into(), self.admitted(input, host, None))
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))
         })

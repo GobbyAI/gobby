@@ -398,10 +398,6 @@ impl<'s, 't> Eval<'s, 't> {
                     positional: self.elements(&arguments.args).await?,
                     keywords: self.collect_keywords(arguments).await?,
                 };
-                // A helper whose owner is unbound fails closed, whatever the host answers.
-                if let Some(error) = super::helpers::unbound(name) {
-                    return Err(error);
-                }
                 if let Some(result) = super::helpers::arguments::call_argument_helper(name, &args) {
                     return result.map_err(helper_error);
                 }

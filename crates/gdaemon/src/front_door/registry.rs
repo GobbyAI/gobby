@@ -12,6 +12,7 @@ use gobby_agents::CHECKOUTS;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_chat::CHAT;
 use gobby_codeindex::CodeIndexFamily;
+use gobby_comms::family::COMMS;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{FamilyContext, lifecycle::ActivationEntry};
 use gobby_core::postgres_pool::Pool;
@@ -65,6 +66,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AdminLifecycleFamily,
     &CHAT,
     &CHECKOUTS,
+    &COMMS,
     &CRON,
     &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,

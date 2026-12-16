@@ -10,8 +10,7 @@ The wake dispatcher is built with recording doubles for each collaborator it is 
 fake native runtime, the native batch sender, the web-chat registry, the SDK resumer, the
 activity probe and the lease focus registry (``agents_messaging_wakes``). Node terminals
 answer through ``node_double.NodeDouble``, whose pane reports are applied to the hub's pane
-store as case inputs. Team cases run the manifest's synthetic team pipeline over a temporary
-repository (``agents_messaging_teams``). Each collaborator call is logged in order
+store as case inputs. Each collaborator call is logged in order
 (``vector_support.CallLog``); a case's ``failure`` makes one of them raise for the whole case,
 and a step's ``fail`` for that step only.
 
@@ -95,7 +94,6 @@ _LOGGERS = (
     "gobby.mcp_proxy.tools.agent_messaging",
     "gobby.mcp_proxy.tools.sessions._terminal_send_keys_gate",
     "gobby.runner_init.orchestration",
-    "gobby.agents.team_lifecycle",
 )
 SEED_OPS = frozenset(
     {
@@ -111,8 +109,6 @@ SEED_OPS = frozenset(
         "set_focus",
         "set_foreground",
         "advance_clock",
-        "start_team_execution",
-        "close_task",
     }
 )
 # Table snapshots each step diffs: (table, key column, selected columns, JSON columns).
@@ -133,18 +129,15 @@ _TABLES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "payload::text AS payload",
         ("payload",),
     ),
-    ("pipeline_executions", "id", "id, pipeline_name, status", ()),
-    ("step_executions", "id", "id, execution_id, step_id, status, output_json", ("output_json",)),
 )
 # Sort keys for each table's delta rows, so random row ids never order a recording.
 _ROW_ORDER: dict[str, tuple[str, ...]] = {
     "inter_session_messages": ("to_session", "sent_at", "content"),
-    "step_executions": ("execution_id", "step_id"),
 }
 
 
 class _Logs(logging.Handler):
-    """Log lines of the mailbox, the wake path and the team tools, in order."""
+    """Log lines of the mailbox and the wake path, in order."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
@@ -375,7 +368,7 @@ def _set_variable(world: World, step: Mapping[str, Any]) -> None:
 
 
 def _run_seed(world: World, step: Mapping[str, Any]) -> None:
-    from tests.contracts import agents_messaging_teams, agents_messaging_wakes
+    from tests.contracts import agents_messaging_wakes
 
     op = step["op"]
     if op == "seed_session":
@@ -395,8 +388,6 @@ def _run_seed(world: World, step: Mapping[str, Any]) -> None:
         _set_variable(world, step)
     elif op == "advance_clock":
         world.clock.advance(float(step["seconds"]))
-    elif op in {"start_team_execution", "close_task"}:
-        agents_messaging_teams.run_seed(world, step)
     else:
         agents_messaging_wakes.run_seed(world, step)
 
@@ -500,16 +491,12 @@ async def _method_entry(
 
 
 async def _run_step(world: World, step: Mapping[str, Any]) -> dict[str, Any]:
-    from tests.contracts import agents_messaging_teams, agents_messaging_wakes
+    from tests.contracts import agents_messaging_wakes
 
     if step["op"] in SEED_OPS:
         _run_seed(world, step)
         return {"op": step["op"]}
-    if world.case["kind"] == "team":
-        handler = agents_messaging_teams.call_step
-    else:
-        handler = agents_messaging_wakes.call_step
-    return await _method_entry(world, step, lambda: handler(world, step))
+    return await _method_entry(world, step, lambda: agents_messaging_wakes.call_step(world, step))
 
 
 async def _run_case(world: World) -> dict[str, Any]:

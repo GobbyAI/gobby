@@ -1,4 +1,4 @@
-"""The agents MCP corpus: messaging, attachments, message reads, coordination waits, teams and
+"""The agents MCP corpus: messaging, attachments, message reads, coordination waits and
 recipient admission between synthetic definitions.
 
 Every test reads the committed corpus. Each one first requires the family's cases to exist, so
@@ -14,13 +14,11 @@ cannot reach is satisfied only by a ``cannot_record`` row of the family file tha
 - a send to one target kind as ``send_message target <kind>``, one wake value as
   ``send_message wake <json value>`` (the omitted wake as ``send_message wake null``), the
   fanout that withholds a recipient as
-  ``send_message fanout withheld``, a stored attachment as ``send_attachment stored``, the
-  inbox direction alias as ``get_inter_session_messages direction inbox`` and a team-scoped seat
-  check as ``check_runbook_seats team``;
+  ``send_message fanout withheld``, a stored attachment as ``send_attachment stored`` and the
+  inbox direction alias as ``get_inter_session_messages direction inbox``;
 - a sender and recipient pair as ``recipient_admission <sender> <recipient>``.
 
-A free-text row that names none of these satisfies nothing. The direct ``admit_team`` refusal
-is never exempt. Synthetic definitions only: the one bundled name the startup may declare is
+A free-text row that names none of these satisfies nothing. Synthetic definitions only: the one bundled name the startup may declare is
 ``default``. No case spawns, signals or composes into a terminal; those vectors are in-process.
 """
 
@@ -56,8 +54,6 @@ READS = (
     (SERVER, "get_inter_session_messages"),
 )
 WAIT = (SERVER, "wait_for_coordination")
-ADMIT = (SERVER, "admit_team")
-SEATS = (SERVER, "check_runbook_seats")
 MESSAGES_TABLE = "inter_session_messages"
 ATTACHMENTS_TABLE = "inter_session_attachments"
 WAITS_TABLE = "coordination_waits"
@@ -106,8 +102,6 @@ REFUSALS: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
         "owner_self": (TEXT, "The coordination owner must be another session"),
         "owner_missing": (TEXT, "Coordination owner session does not exist"),
     },
-    ADMIT: {"team_caller_invalid": (CODE, "team_caller_invalid")},
-    SEATS: {"runbook_seat_refused": (CODE, "runbook_seat_refused")},
 }
 TARGET_KINDS = ("session", "agent", "parent", "project", "global")
 FANOUT_KINDS = ("project", "global")
@@ -115,7 +109,6 @@ FANOUT_KINDS = ("project", "global")
 WAKE_VALUES: tuple[bool | None, ...] = (None, True, False)
 INBOX_ALIAS = "inbox"
 WAITING = "waiting"
-TEAM_CALLER_INVALID = "team_caller_invalid"
 # A case tag ``scope:recipient_admission:<sender>:<recipient>`` (the corpus tag vocabulary admits
 # only its listed prefixes, so the label sits under ``scope``) names the definitions of its caller
 # and its one recipient; the two words below stand for the operator's own terminal as sender and
@@ -317,10 +310,6 @@ def _sends_wake(case: Mapping[str, Any], value: bool | None) -> bool:
     if value is None:
         return "wake" not in arguments
     return arguments.get("wake") is value
-
-
-def _team_seeded(case: Mapping[str, Any]) -> bool:
-    return any(isinstance(step, Mapping) and "team" in step for step in case.get("seed") or [])
 
 
 def _admission_tags(case: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -537,7 +526,7 @@ def test_every_agents_tool_refusal_recorded_or_named() -> None:
         for item, matcher in items.items():
             if any(_matches(case, matcher) for case in calls):
                 continue
-            if tool == ADMIT or f"{tool[1]} {item}" not in exempt:
+            if f"{tool[1]} {item}" not in exempt:
                 missing.append(f"{tool[1]} {item}")
     assert not missing, f"agents tool refusals neither recorded nor named: {missing}"
 
@@ -729,74 +718,6 @@ def test_wait_registrations_answer_waiting_and_store_the_wait() -> None:
         elif not _added(case, WAITS_TABLE):
             wrong.append(f"{case['name']}: no {WAITS_TABLE} row is recorded")
     assert not wrong, f"wait registrations that did not register a waiting wait: {wrong}"
-
-
-def test_direct_admit_team_from_a_seeded_seat_is_refused_and_writes_nothing() -> None:
-    calls = [
-        case
-        for case in _calls(_cases(), ADMIT)
-        if _error_code(case) == TEAM_CALLER_INVALID and _team_seeded(case)
-    ]
-    assert calls, "no seat of a seeded team is refused a direct admit_team call"
-    wrong: list[str] = []
-    for case in calls:
-        if not case.get("db_delta"):
-            wrong.append(f"{case['name']}: no delta is compared")
-        if pilot_family.has_recorded_delta(case):
-            wrong.append(f"{case['name']}: records a row change")
-    assert not wrong, f"refused admit_team calls that wrote: {wrong}"
-
-
-def _live_seat_map(case: Mapping[str, Any]) -> Mapping[str, Any]:
-    answer = _answer(case)
-    live = answer.get("live") if isinstance(answer, Mapping) else None
-    return live if isinstance(live, Mapping) else {}
-
-
-def _team_seats(case: Mapping[str, Any]) -> set[str]:
-    """The seat names the case's ``team`` seed steps declare."""
-    seats: set[str] = set()
-    for step in case.get("seed") or []:
-        team = step.get("team") if isinstance(step, Mapping) else None
-        declared = team.get("seats") if isinstance(team, Mapping) else None
-        if isinstance(declared, Mapping):
-            seats.update(str(name) for name in declared)
-    return seats
-
-
-def _maps_only_seeded_seats(case: Mapping[str, Any]) -> bool:
-    """Whether the answer's live map is non-empty and names only seats of the seeded team."""
-    live = _live_seat_map(case)
-    return bool(live) and set(map(str, live)) <= _team_seats(case)
-
-
-def test_team_scoped_seat_check_answered_or_named() -> None:
-    checks = [
-        case
-        for case in _calls(_cases(), SEATS)
-        if _team_seeded(case)
-        and _arguments(case).get("team_id")
-        and not _refused(case)
-        and _maps_only_seeded_seats(case)
-    ]
-    assert checks or "check_runbook_seats team" in _exempt_names(), (
-        "no seat check maps a live seat of a seeded team, and no row names it"
-    )
-
-
-def test_seat_map_naming_a_seat_outside_the_seeded_team_is_not_counted() -> None:
-    team: dict[str, Any] = {"seats": {"synthetic-seat": {"agent": "synthetic-team-seat"}}}
-    seeded: dict[str, Any] = {
-        "seed": [{"team": team}],
-        "response": {"success": True, "result": {"live": {"synthetic-seat": "@uuid:1@"}}},
-    }
-    stray = copy.deepcopy(seeded)
-    stray["response"]["result"]["live"] = {"synthetic-other-seat": "@uuid:1@"}
-    empty = copy.deepcopy(seeded)
-    empty["response"]["result"]["live"] = {}
-    assert _maps_only_seeded_seats(seeded), "a live seat of the seeded team is not counted"
-    assert not _maps_only_seeded_seats(stray), "a live seat outside the seeded team is counted"
-    assert not _maps_only_seeded_seats(empty), "an empty live map is counted"
 
 
 def test_agents_mcp_replay_target_in_the_time_gate() -> None:

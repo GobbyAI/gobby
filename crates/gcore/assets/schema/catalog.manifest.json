@@ -2577,6 +2577,10 @@
       "definition": "timestamp with time zone|timestamptz|NO|now()|NEVER"
     },
     {
+      "name": "merge_resolutions.git_operation",
+      "definition": "jsonb|jsonb|YES||NEVER"
+    },
+    {
       "name": "merge_resolutions.id",
       "definition": "uuid|uuid|NO||NEVER"
     },
