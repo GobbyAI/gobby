@@ -1,5 +1,6 @@
 //! Pinned artifact identities for the local Whisper engine.
 
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
@@ -14,6 +15,11 @@ pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result
     let mut hasher = Sha256::new();
     io::copy(&mut reader, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()) == expected_sha256)
+}
+
+/// Verify an installed artifact and return the same open file at its start.
+pub fn verify_installed_artifact(_file: File, _expected_sha256: &str) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Verify and atomically publish bytes in a trusted destination directory.
