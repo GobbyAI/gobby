@@ -20,14 +20,19 @@ async fn seed_definition(
     pool: &Pool,
     name: &str,
     project: Option<Uuid>,
-    body: &Value,
+    model: &Value,
 ) -> Result<()> {
+    let body = json!({
+        "model": model,
+        "prompts": {"agent": "Synthetic spawn fixture."},
+        "workflows": {"rule_selectors": {}},
+    });
     pool.get()
         .await?
         .execute(
             "INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
              VALUES ($1, $2, $3, true, $4, 'custom')",
-            &[&Uuid::new_v4(), &name, &project, body],
+            &[&Uuid::new_v4(), &name, &project, &body],
         )
         .await?;
     Ok(())
@@ -50,14 +55,8 @@ async fn read(
 fn project_definition_takes_precedence_over_global() -> Result<()> {
     with_db(async |pool| {
         let name = "synthetic-shadow";
-        seed_definition(&pool, name, None, &json!({"model": "global-model"})).await?;
-        seed_definition(
-            &pool,
-            name,
-            Some(PROJECT),
-            &json!({"model": "project-model"}),
-        )
-        .await?;
+        seed_definition(&pool, name, None, &json!("global-model")).await?;
+        seed_definition(&pool, name, Some(PROJECT), &json!("project-model")).await?;
 
         for (project, model) in [(Some(PROJECT), "project-model"), (None, "global-model")] {
             let facts = read(&pool, name, project, None, None).await?;
@@ -81,7 +80,7 @@ fn invalid_definition_is_distinct_from_a_missing_definition() -> Result<()> {
         let missing = read(&pool, name, Some(PROJECT), None, None).await?;
         assert!(matches!(missing.definition, Definition::Missing));
 
-        seed_definition(&pool, name, Some(PROJECT), &json!({"model": {}})).await?;
+        seed_definition(&pool, name, Some(PROJECT), &json!({})).await?;
         let invalid = read(&pool, name, Some(PROJECT), None, None).await?;
         assert!(matches!(invalid.definition, Definition::Invalid));
         Ok(())

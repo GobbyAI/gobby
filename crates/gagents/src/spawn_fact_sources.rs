@@ -3,7 +3,8 @@
 use std::{error::Error, fmt};
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
-use gobby_templates::{Definition, DefinitionReadError};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_templates::{Definition, DefinitionReadError, resolve_definition};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -37,17 +38,38 @@ impl Error for SpawnFactReadError {
     }
 }
 
-/// Keep the definition outcome and each admitted session source separate for the resolver.
+/// Read the effective definition and the raw sources of previously admitted sessions.
+/// The project ID is the target for definition lookup. The caller and parent are independent.
 pub async fn read_spawn_fact_sources(
-    _tx: &Transaction<'_>,
-    _agent_name: &str,
-    _project_id: Option<Uuid>,
-    _caller_session_id: Option<Uuid>,
-    _parent_session_id: Option<Uuid>,
+    tx: &Transaction<'_>,
+    agent_name: &str,
+    project_id: Option<Uuid>,
+    caller_session_id: Option<Uuid>,
+    parent_session_id: Option<Uuid>,
 ) -> Result<SpawnFactSources, SpawnFactReadError> {
+    let definition = resolve_definition(tx, agent_name, project_id)
+        .await
+        .map_err(SpawnFactReadError::Definition)?;
+    let session_ids: Vec<_> = [caller_session_id, parent_session_id]
+        .into_iter()
+        .flatten()
+        .collect();
+    let sessions = if session_ids.is_empty() {
+        Vec::new()
+    } else {
+        session_rows(tx, SessionSelector::SessionIds(&session_ids), RowLock::None)
+            .await
+            .map_err(SpawnFactReadError::Session)?
+    };
+    let source = |session_id| {
+        sessions
+            .iter()
+            .find(|session| Some(session.id) == session_id)
+            .map(|session| session.source.clone())
+    };
     Ok(SpawnFactSources {
-        definition: Definition::Missing,
-        caller_source: None,
-        parent_source: None,
+        definition,
+        caller_source: source(caller_session_id),
+        parent_source: source(parent_session_id),
     })
 }
