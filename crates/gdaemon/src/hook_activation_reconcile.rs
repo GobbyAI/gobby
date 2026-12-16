@@ -148,6 +148,9 @@ pub enum ReconcileReason {
     MachineMismatch,
     /// The hook carried no authenticated machine scope or no project, so nothing is admitted.
     ScopeUnavailable,
+    /// The hook's event is not one the reconcile runs before (session start, before agent or
+    /// before tool), so nothing is admitted.
+    EventNotReconciled,
     /// Identity keys are missing and no activation settled them.
     ActivationIncomplete,
 }
