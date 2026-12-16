@@ -1633,6 +1633,29 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
 }
 
 #[test]
+fn a_claude_node_tool_with_an_existing_session_reaches_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let mut input = hub_tool_call("/srv/node-app");
+    input["machine_id"] = json!(NODE);
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", node()?, input);
+    let binding = binding(&hub, Parts::with(&pass));
+
+    let unbound = run(&binding, &delivery)?;
+    assert_eq!(unbound.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+
+    let bound = run(&binding, &delivery.header(SESSION))?;
+    assert_eq!(bound.map(|outcome| outcome.evaluated), Ok(true));
+    assert_eq!(
+        pass.seen().map(|seen| seen.session_id),
+        Some(Some(uuid(SESSION)?))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
