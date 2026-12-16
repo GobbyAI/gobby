@@ -33,6 +33,8 @@ enum Step {
     Blocking(Mutex<mpsc::Receiver<()>>),
     /// Takes the processing claim, replaces the file with these bytes, and is refused.
     ReplaceRejected(Vec<u8>),
+    /// Takes the processing claim and is refused.
+    ClaimRejected,
 }
 
 struct Gate {
@@ -91,6 +93,10 @@ impl ReplayDispatch for Gate {
                     let staged = path.with_extension("replacement.tmp");
                     fs::write(&staged, bytes).unwrap();
                     fs::rename(staged, path).unwrap();
+                    DispatchOutcome::AuthRejected
+                }
+                Some(Step::ClaimRejected) => {
+                    ledger.claim(envelope_id).await.unwrap();
                     DispatchOutcome::AuthRejected
                 }
             }
@@ -158,7 +164,8 @@ fn eventually(runtime: &tokio::runtime::Runtime, what: &str, done: impl Fn() -> 
     let deadline = Instant::now() + GUARD;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
-        runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+        // The timer is built inside the runtime: `sleep` needs its reactor when created.
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
     }
 }
 
@@ -586,4 +593,24 @@ fn refusal_whose_file_was_replaced_counts_nothing() {
     );
     assert_eq!(fields_after, timed_out(0, &[], &[LOCAL_TWO], (1, 0, 0)));
     assert_eq!(gate.calls(), vec![id]);
+}
+
+/// A refusal whose file moved to quarantine counts once and then releases the dispatcher's
+/// processing claim by envelope id: the file is gone by then, so no file identity could.
+#[test]
+fn quarantined_refusal_releases_its_processing_claim() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("auth-claimed");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let gate = Gate::new(&inbox, [(id.clone(), Step::ClaimRejected)]);
+    let pass = runtime
+        .block_on(drain(&hub, &inbox, &gate).drain_once(HORIZON_MS))
+        .expect("the pass returns its fields");
+    assert_eq!(pass, fields(1, 0, 0, 0));
+    assert!(!path.exists());
+    assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
+    assert_eq!(marker(&runtime, &inbox, &id), None, "the claim is released");
+    assert!(!processed(&runtime, &inbox, &id));
 }
