@@ -8,6 +8,8 @@ use super::detection::{DetectionFile, sync_bundled_detection_manifests};
 use super::mcp_templates::sync_embedded_mcp_templates;
 use super::pipelines::sync_embedded_pipelines;
 use super::prompts::{PromptFile, sync_bundled_prompts};
+use super::rule_store::RegexExtractor;
+use super::rules::RuleScan;
 use super::variables::sync_embedded_variables;
 
 /// A missing directory was not scanned. A present empty slice is a complete scan.
@@ -16,14 +18,28 @@ pub struct StartupFiles<'a> {
     pub agents: Option<&'a [AgentFile<'a>]>,
     pub detection: Option<&'a [DetectionFile<'a>]>,
     pub prompts: Option<&'a [PromptFile<'a>]>,
+    pub rules: Option<RuleScan<'a>>,
 }
 
 /// Publish the bundled template kinds owned by native startup.
 pub async fn sync_startup_content(pool: &Pool, files: StartupFiles<'_>) {
+    sync_provided_content(pool, files).await;
+}
+
+/// Publish provided startup content with the caller's definition extractor.
+pub async fn sync_startup_content_with_extractor(
+    pool: &Pool,
+    files: StartupFiles<'_>,
+    _extract: RegexExtractor,
+) -> Vec<StartupIssue> {
+    sync_provided_content(pool, files).await
+}
+
+async fn sync_provided_content(pool: &Pool, files: StartupFiles<'_>) -> Vec<StartupIssue> {
     let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
     fence
         .scope(publish_content(pool, files, ContentSource::Provided))
-        .await;
+        .await
 }
 
 /// A publication kind can report errors without stopping the remaining kinds.
