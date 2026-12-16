@@ -232,27 +232,44 @@ fn on_stack<T: Send + 'static>(stack: usize, work: impl FnOnce() -> T + Send + '
 const SMALL_STACK: usize = 256 * 1024;
 
 /// The whole pipeline (normalize, parse, admit, evaluate, drop) at the cap and one past it.
-fn assert_bound(shape: fn(usize) -> String, at_cap: serde_json::Value) {
+fn chain_results(
+    shape: fn(usize) -> String,
+) -> (
+    Result<(), ConditionError>,
+    Result<serde_json::Value, ConditionError>,
+    Option<Cause>,
+) {
     on_stack(SMALL_STACK, move || {
-        assert_eq!(validate(&shape(401), &helpers), Ok(()));
-        assert_eq!(run_empty(&shape(400)), Ok(at_cap));
-        assert_eq!(cause(run_empty(&shape(401))), Some(Cause::EvaluationDepth));
-    });
+        (
+            validate(&shape(401), &helpers),
+            run_empty(&shape(400)),
+            cause(run_empty(&shape(401))),
+        )
+    })
 }
 
 #[test]
 fn depth_bound_negation_chain() {
-    assert_bound(|n| format!("{}1", "-".repeat(n)), json!(1));
+    assert_eq!(
+        chain_results(|n| format!("{}1", "-".repeat(n))),
+        (Ok(()), Ok(json!(1)), Some(Cause::EvaluationDepth)),
+    );
 }
 
 #[test]
 fn depth_bound_not_chain() {
-    assert_bound(|n| format!("{}1", "not ".repeat(n)), json!(true));
+    assert_eq!(
+        chain_results(|n| format!("{}1", "not ".repeat(n))),
+        (Ok(()), Ok(json!(true)), Some(Cause::EvaluationDepth)),
+    );
 }
 
 #[test]
 fn depth_bound_sum_chain() {
-    assert_bound(|n| format!("1{}", "+1".repeat(n)), json!(401));
+    assert_eq!(
+        chain_results(|n| format!("1{}", "+1".repeat(n))),
+        (Ok(()), Ok(json!(401)), Some(Cause::EvaluationDepth)),
+    );
 }
 
 /// The heaviest frames per tree level: nested any() over generators. Each wrapper adds two tree
@@ -386,14 +403,19 @@ fn generators_are_lazy_and_restore_bindings() {
     assert_eq!(cause(run_empty("...")), Some(Cause::Value));
 }
 
-#[test]
-fn evaluation_future_is_send_and_condition_is_shared() {
-    fn send<T: Send>(_: &T) {}
+#[tokio::test]
+async fn evaluation_future_is_send_and_condition_is_shared() {
+    fn send<T: Send>(value: T) -> T {
+        value
+    }
     fn shared<T: Send + Sync>() {}
     shared::<Condition>();
     let condition = Condition::prepare("True", &helpers).expect("prepare");
     let mut scope = TestScope::default();
-    send(&condition.evaluate(&mut scope));
+    assert!(matches!(
+        send(condition.evaluate(&mut scope)).await,
+        Ok(Value::Bool(true))
+    ));
 }
 
 #[test]
