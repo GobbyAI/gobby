@@ -3,13 +3,15 @@ use std::path::Path;
 use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
-use super::agents::AgentFile;
+use super::agents::{AgentFile, sync_bundled_agents_with_extractor};
 use super::detection::{DetectionFile, sync_bundled_detection_manifests};
 use super::mcp_templates::sync_embedded_mcp_templates;
 use super::pipelines::sync_embedded_pipelines;
 use super::prompts::{PromptFile, sync_bundled_prompts};
 use super::rule_store::RegexExtractor;
-use super::rules::RuleScan;
+use super::rules::{
+    RuleScan, sync_bundled_rules_with_extractor, sync_embedded_rules_with_extractor,
+};
 use super::variables::sync_embedded_variables;
 
 /// A missing directory was not scanned. A present empty slice is a complete scan.
@@ -23,22 +25,31 @@ pub struct StartupFiles<'a> {
 
 /// Publish the bundled template kinds owned by native startup.
 pub async fn sync_startup_content(pool: &Pool, files: StartupFiles<'_>) {
-    sync_provided_content(pool, files).await;
+    sync_provided_content(pool, files, None).await;
 }
 
 /// Publish provided startup content with the caller's definition extractor.
 pub async fn sync_startup_content_with_extractor(
     pool: &Pool,
     files: StartupFiles<'_>,
-    _extract: RegexExtractor,
+    extract: RegexExtractor,
 ) -> Vec<StartupIssue> {
-    sync_provided_content(pool, files).await
+    sync_provided_content(pool, files, Some(extract)).await
 }
 
-async fn sync_provided_content(pool: &Pool, files: StartupFiles<'_>) -> Vec<StartupIssue> {
+async fn sync_provided_content(
+    pool: &Pool,
+    files: StartupFiles<'_>,
+    extract: Option<RegexExtractor>,
+) -> Vec<StartupIssue> {
     let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
     fence
-        .scope(publish_content(pool, files, ContentSource::Provided))
+        .scope(publish_content(
+            pool,
+            files,
+            ContentSource::Provided,
+            extract,
+        ))
         .await
 }
 
@@ -56,11 +67,30 @@ pub async fn sync_no_worker_startup_content(
     admitted: FenceCapture,
     home: &Path,
 ) -> Vec<StartupIssue> {
+    sync_no_worker_content(pool, admitted, home, None).await
+}
+
+/// Publish embedded content after admission with the caller's definition extractor.
+pub async fn sync_no_worker_startup_content_with_extractor(
+    pool: &Pool,
+    admitted: FenceCapture,
+    home: &Path,
+    extract: RegexExtractor,
+) -> Vec<StartupIssue> {
+    sync_no_worker_content(pool, admitted, home, Some(extract)).await
+}
+
+async fn sync_no_worker_content(
+    pool: &Pool,
+    admitted: FenceCapture,
+    home: &Path,
+    extract: Option<RegexExtractor>,
+) -> Vec<StartupIssue> {
     let shared_root = std::path::absolute(home)
         .ok()
         .map(|home| home.join("embedded").join("shared"));
     admitted
-        .scope(sync_embedded_startup_content(pool, shared_root.as_deref()))
+        .scope(sync_embedded_content(pool, shared_root.as_deref(), extract))
         .await
 }
 
@@ -68,6 +98,23 @@ pub async fn sync_no_worker_startup_content(
 pub async fn sync_embedded_startup_content(
     pool: &Pool,
     shared_root: Option<&Path>,
+) -> Vec<StartupIssue> {
+    sync_embedded_content(pool, shared_root, None).await
+}
+
+/// Publish embedded content with the caller's definition extractor.
+pub async fn sync_embedded_startup_content_with_extractor(
+    pool: &Pool,
+    shared_root: Option<&Path>,
+    extract: RegexExtractor,
+) -> Vec<StartupIssue> {
+    sync_embedded_content(pool, shared_root, Some(extract)).await
+}
+
+async fn sync_embedded_content(
+    pool: &Pool,
+    shared_root: Option<&Path>,
+    extract: Option<RegexExtractor>,
 ) -> Vec<StartupIssue> {
     let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
     let shared_root = shared_root.filter(|path| path.is_absolute());
@@ -90,7 +137,19 @@ pub async fn sync_embedded_startup_content(
             contents: asset_text(bytes),
         })
         .collect();
+    let agents: Vec<_> = if extract.is_some() {
+        BUNDLED
+            .under("workflows/agents")
+            .map(|(key, bytes)| AgentFile {
+                relative_path: Path::new(key),
+                contents: asset_text(bytes),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let files = StartupFiles {
+        agents: (!agents.is_empty()).then_some(agents.as_slice()),
         prompts: (!prompts.is_empty()).then_some(prompts.as_slice()),
         detection: (!detection.is_empty()).then_some(detection.as_slice()),
         ..StartupFiles::default()
@@ -100,6 +159,7 @@ pub async fn sync_embedded_startup_content(
             pool,
             files,
             ContentSource::Embedded(shared_root),
+            extract,
         ))
         .await
 }
@@ -117,6 +177,7 @@ async fn publish_content(
     pool: &Pool,
     files: StartupFiles<'_>,
     source: ContentSource<'_>,
+    extract: Option<RegexExtractor>,
 ) -> Vec<StartupIssue> {
     let mut issues = Vec::new();
     let mut report = |kind, errors: Vec<String>| {
@@ -134,7 +195,31 @@ async fn publish_content(
             vec!["bundled content provenance is unavailable".to_owned()],
         );
     }
-    // Agent and rule publication await their validation owners.
+    if let Some(extract) = extract {
+        if let Some(agents) = files.agents {
+            report(
+                "agents",
+                sync_bundled_agents_with_extractor(pool, agents, extract)
+                    .await
+                    .errors,
+            );
+        }
+        if let Some(rules) = files.rules {
+            report(
+                "rules",
+                sync_bundled_rules_with_extractor(pool, rules, extract)
+                    .await
+                    .errors,
+            );
+        } else if let ContentSource::Embedded(_) = source {
+            report(
+                "rules",
+                sync_embedded_rules_with_extractor(pool, extract)
+                    .await
+                    .errors,
+            );
+        }
+    }
     if let ContentSource::Embedded(_) = source {
         report("pipelines", sync_embedded_pipelines(pool).await.errors);
         report("variables", sync_embedded_variables(pool).await.errors);

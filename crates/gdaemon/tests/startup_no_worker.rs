@@ -560,6 +560,8 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
     let root = FixtureRoot::new(run.url());
     let registries = [
         "prompts",
+        "agent_definitions",
+        "rule_definitions",
         "pipeline_definitions",
         "session_variable_defaults",
         "detection_manifests",
