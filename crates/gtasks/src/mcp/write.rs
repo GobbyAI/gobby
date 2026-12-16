@@ -261,14 +261,20 @@ pub(super) fn claim_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<To
             "escalate_task",
             ESCALATE_TASK_DESCRIPTION,
             ESCALATE_TASK_BRIEF,
-            |_, _, _| async { Ok::<Value, ToolError>(json!({})) },
+            move |pool, context, args: Arguments<EscalateTask>| async move {
+                let call = (args.str("task_id"), args.str("reason"));
+                escalation(pool, current_machine, context, call, Direction::Escalate).await
+            },
         ),
         tool::<DeEscalateTask, _, _>(
             pool,
             "de_escalate_task",
             DE_ESCALATE_TASK_DESCRIPTION,
             DE_ESCALATE_TASK_BRIEF,
-            |_, _, _| async { Ok::<Value, ToolError>(json!({})) },
+            move |pool, context, args: Arguments<DeEscalateTask>| async move {
+                let call = (args.str("task_id"), args.str("reason"));
+                escalation(pool, current_machine, context, call, Direction::DeEscalate).await
+            },
         ),
     ]
 }
@@ -475,6 +481,138 @@ async fn reopen_task(
         }
         Err(WriteError::NotFound(_)) => Ok(json!({"error": format!("Task {reference} not found")})),
         Err(WriteError::Invalid(message)) => Ok(json!({"error": message})),
+        Err(error) => Err(write_failure(error)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    Escalate,
+    DeEscalate,
+}
+
+impl Direction {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Escalate => "escalate_task",
+            Self::DeEscalate => "de_escalate_task",
+        }
+    }
+}
+
+/// Python's `task_error` (`tasks/_errors.py:19-27`).
+fn task_error(error: impl Into<String>, code: &str) -> Value {
+    json!({"success": false, "status": "error", "error": error.into(), "error_code": code})
+}
+
+/// `escalate_task` and `de_escalate_task` (`_lifecycle_status.py:140-345`). The parent-session
+/// notice Python broadcasts after a transition has no native seam yet.
+async fn escalation(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    context: ToolContext,
+    (reference, reason): (Option<&str>, Option<&str>),
+    direction: Direction,
+) -> Result<Value, ToolError> {
+    let tool = direction.tool();
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Ok(task_error(
+            "No session context available. Ensure session_id is set.",
+            "SESSION_REQUIRED",
+        ));
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(format!(
+            "{tool} requires the verified session and project"
+        )));
+    }
+    let caller = Uuid::parse_str(session_id).map_err(raised)?;
+    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let reference = reference.ok_or_else(|| raised("task_id is required"))?;
+    let reason = reason.ok_or_else(|| raised("reason is required"))?;
+    let resolved = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        scope::task_id(&client, &context, reference, Some(project_id)).await?
+    };
+    // Python's `TaskNotFoundError` from a project-scoped reference, else a `ValueError`.
+    let unresolved = |error: String| {
+        let error = match direction {
+            Direction::Escalate => error,
+            Direction::DeEscalate => format!("Invalid task_id: {error}"),
+        };
+        if crate::detail::is_scoped_reference(reference) {
+            task_error(error, "TASK_NOT_FOUND")
+        } else {
+            json!({"error": error})
+        }
+    };
+    let task = match resolved {
+        Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+        Err(error) => return Ok(unresolved(error)),
+    };
+    let escalation = claims::TaskEscalation {
+        project_id: project,
+        task_id: task,
+        caller,
+        reason,
+        current_machine,
+    };
+    let outcome = match direction {
+        Direction::Escalate => claims::escalate_claimed(&pool, &escalation).await,
+        Direction::DeEscalate => claims::de_escalate_claimed(&pool, &escalation).await,
+    };
+    let task_ref = |seq: Option<i32>| seq.map_or_else(|| task.to_string(), |seq| format!("#{seq}"));
+    match outcome {
+        Ok(
+            claims::EscalationOutcome::Applied(claims::ParentNotice::Unavailable)
+            | claims::EscalationOutcome::ClaimReleased,
+        ) => Ok(json!({})),
+        Ok(claims::EscalationOutcome::ClaimConflict { owner, seq }) => Ok(json!({
+            "success": false,
+            "status": "error",
+            "error": format!("Cannot {tool}: task {} is claimed by session '{owner}'.", task_ref(seq)),
+            "error_code": "TASK_CLAIM_CONFLICT",
+            "claimed_by": owner.to_string(),
+            "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+        })),
+        Ok(claims::EscalationOutcome::State { state, seq }) => {
+            // `_state_error` (`_lifecycle_status.py:29-35`).
+            let code = if state == "closed" {
+                "TASK_CLOSED"
+            } else {
+                "TASK_INVALID_STATUS"
+            };
+            Ok(task_error(
+                match direction {
+                    Direction::Escalate if state == "closed" => {
+                        format!("Cannot escalate task in state '{state}'.")
+                    }
+                    Direction::Escalate => {
+                        let task_ref = task_ref(seq);
+                        format!(
+                            "Cannot escalate task {task_ref}: it is already escalated and this \
+                             session does not hold its claim. Use de_escalate_task(task_id=\
+                             \"{task_ref}\", reason=\"<why it can resume>\") to resume it."
+                        )
+                    }
+                    Direction::DeEscalate => {
+                        format!("Task {reference} is not escalated (current state: {state})")
+                    }
+                },
+                code,
+            ))
+        }
+        // A UUID resolves without project scope, and the row lock confines it to the caller's
+        // project, so a task of another project is refused here with the resolver's answer
+        // for a UUID that names no task.
+        Err(WriteError::NotFound(_)) => Ok(unresolved(format!("Task {reference} not found"))),
         Err(error) => Err(write_failure(error)),
     }
 }

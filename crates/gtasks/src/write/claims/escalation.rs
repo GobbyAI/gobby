@@ -1,0 +1,209 @@
+//! Escalation and de-escalation by a verified session through the MCP tools
+//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_status.py:140-345`).
+//!
+//! Python runs the prior owner's release and the session link best-effort after its transition
+//! commits; here they share its transaction, so a failure refuses the whole call.
+
+use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::session_variables::SessionVariableTransfer;
+use uuid::Uuid;
+
+use super::{
+    ClaimedTransition, LinkRefusal, has_link_delegation, holds_claim_grant, insert_session_task,
+    release_locked, release_projection,
+};
+use crate::query::projected_state;
+use crate::write::{WriteError, column, transitions};
+
+/// An escalation or de-escalation of one task by a verified session.
+pub(crate) struct TaskEscalation<'a> {
+    pub project_id: Uuid,
+    pub task_id: Uuid,
+    pub caller: Uuid,
+    pub reason: &'a str,
+    pub current_machine: Uuid,
+}
+
+/// Python tells the parent session of the task's live agent run about the new state with a
+/// WebSocket `task_progress` broadcast (`tasks/_notifications.py:17-74`). No native broadcast
+/// seam exists yet; supplying one is an activation prerequisite.
+pub(crate) enum ParentNotice {
+    Unavailable,
+}
+
+pub(crate) enum EscalationOutcome {
+    /// The transition committed; Python would now notify the parent session.
+    Applied(ParentNotice),
+    /// The owner's claim on an already escalated task was released; the escalation is kept.
+    ClaimReleased,
+    /// Another session holds the claim and the caller has no authority over it.
+    ClaimConflict { owner: Uuid, seq: Option<i32> },
+    /// The task's projected state refuses the transition.
+    State { state: String, seq: Option<i32> },
+}
+
+/// The task row, locked, with what the authority and state checks read.
+struct Locked {
+    owner: Option<Uuid>,
+    seq: Option<i32>,
+    state: String,
+    creator: Option<Uuid>,
+    delegator: Option<Uuid>,
+}
+
+/// Take the transition lock, then the task row, then the rows a release or link references,
+/// all before any grant read's SHARE locks (see [`ClaimedTransition`]).
+async fn lock_task(
+    tx: &Transaction<'_>,
+    escalation: &TaskEscalation<'_>,
+    releases_owner: bool,
+) -> Result<Locked, LinkRefusal> {
+    tx.acquire_lock(&ClaimedTransition).await?;
+    let Some(row) = tx
+        .query_opt(
+            &format!(
+                "SELECT t.claimed_by_session_id, t.seq_num, ({}), t.created_in_session_id,
+                        t.delegated_by_session_id
+                 FROM tasks t WHERE t.id = $1 AND t.project_id = $2 FOR UPDATE OF t",
+                projected_state()
+            ),
+            &[&escalation.task_id, &escalation.project_id],
+        )
+        .await?
+    else {
+        return Err(WriteError::NotFound(escalation.task_id.to_string()).into());
+    };
+    let locked = Locked {
+        owner: column(&row, 0)?,
+        seq: column(&row, 1)?,
+        state: column(&row, 2)?,
+        creator: column(&row, 3)?,
+        delegator: column(&row, 4)?,
+    };
+    let owner = locked.owner.filter(|_| releases_owner);
+    if let Some(owner) = owner {
+        tx.acquire_lock(&SessionVariableTransfer::new([owner]))
+            .await?;
+    }
+    let sessions: Vec<Uuid> = [Some(escalation.caller), locked.owner]
+        .into_iter()
+        .flatten()
+        .collect();
+    tx.query(
+        "SELECT 1 FROM sessions WHERE id = ANY($1) ORDER BY id FOR SHARE",
+        &[&sessions],
+    )
+    .await?;
+    if let Some(owner) = owner {
+        // Python's handoff writers lock this row FOR UPDATE without the transfer lock
+        // (src/gobby/sessions/handoff.py:491, 515, 679, 755, 800).
+        tx.query(
+            "SELECT 1 FROM session_variables WHERE session_id = $1 FOR UPDATE",
+            &[&owner],
+        )
+        .await?;
+    }
+    Ok(locked)
+}
+
+/// `require_claim_authority` (`tasks/_authorization.py:87-136`): the owner, a session in the
+/// task's live delegation, or a local root caller holding the `manage_task_claims` grant.
+async fn require_claim_authority(
+    tx: &Transaction<'_>,
+    escalation: &TaskEscalation<'_>,
+    locked: &Locked,
+) -> Result<(), LinkRefusal> {
+    if let Some(owner) = locked.owner.filter(|owner| *owner != escalation.caller)
+        && !has_link_delegation(tx, escalation.task_id, escalation.caller, owner).await?
+        && !holds_claim_grant(
+            tx,
+            escalation.project_id,
+            escalation.caller,
+            escalation.current_machine,
+        )
+        .await
+    {
+        return Err(LinkRefusal::Claim {
+            owner,
+            seq: locked.seq,
+        });
+    }
+    Ok(())
+}
+
+/// Escalate in Python's order: claim authority, the projected state, then the escalation, the
+/// prior owner's release and the caller's 'escalated' link. An escalated task its owner still
+/// claims has that claim released and keeps its escalation (#23204).
+pub(crate) async fn escalate_claimed(
+    pool: &Pool,
+    escalation: &TaskEscalation<'_>,
+) -> Result<EscalationOutcome, WriteError> {
+    let task_id = escalation.task_id.to_string();
+    finish(
+        pool.transaction(None, async |tx| {
+            let locked = lock_task(tx, escalation, true).await?;
+            require_claim_authority(tx, escalation, &locked).await?;
+            let outcome = match (locked.state.as_str(), locked.owner) {
+                ("closed", _) | ("escalated", None) => {
+                    return Ok(EscalationOutcome::State {
+                        state: locked.state,
+                        seq: locked.seq,
+                    });
+                }
+                ("escalated", owner @ Some(_)) => {
+                    release_locked(tx, &task_id, owner).await?;
+                    EscalationOutcome::ClaimReleased
+                }
+                (_, owner) => {
+                    transitions::escalate_in(tx, &task_id, escalation.reason, None).await?;
+                    if let Some(owner) = owner {
+                        release_projection(tx, owner, &task_id).await?;
+                    }
+                    EscalationOutcome::Applied(ParentNotice::Unavailable)
+                }
+            };
+            insert_session_task(tx, escalation.caller, escalation.task_id, "escalated").await?;
+            Ok(outcome)
+        })
+        .await,
+    )
+}
+
+/// De-escalate in Python's order: claim authority unless the caller created or delegated the
+/// task, the projected state, then the de-escalation and the caller's 'de_escalated' link.
+/// The claim is kept, so no session variables are written.
+pub(crate) async fn de_escalate_claimed(
+    pool: &Pool,
+    escalation: &TaskEscalation<'_>,
+) -> Result<EscalationOutcome, WriteError> {
+    let task_id = escalation.task_id.to_string();
+    finish(
+        pool.transaction(None, async |tx| {
+            let locked = lock_task(tx, escalation, false).await?;
+            if ![locked.creator, locked.delegator].contains(&Some(escalation.caller)) {
+                require_claim_authority(tx, escalation, &locked).await?;
+            }
+            if locked.state != "escalated" {
+                return Ok(EscalationOutcome::State {
+                    state: locked.state,
+                    seq: locked.seq,
+                });
+            }
+            transitions::de_escalate_in(tx, &task_id, escalation.reason).await?;
+            insert_session_task(tx, escalation.caller, escalation.task_id, "de_escalated").await?;
+            Ok(EscalationOutcome::Applied(ParentNotice::Unavailable))
+        })
+        .await,
+    )
+}
+
+/// A claim refusal rolls back before it is answered.
+fn finish(result: Result<EscalationOutcome, LinkRefusal>) -> Result<EscalationOutcome, WriteError> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(LinkRefusal::Claim { owner, seq }) => {
+            Ok(EscalationOutcome::ClaimConflict { owner, seq })
+        }
+        Err(LinkRefusal::Write(error)) => Err(error),
+    }
+}
