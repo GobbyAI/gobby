@@ -28,11 +28,11 @@ artifact reference. Never approve your own implementation or test work when
 independence is selected. Required security approval is a separate attestation
 by an authorized security auditor.
 
-Send the developer and lead the stored attestation ID and findings. Rejected
-independent-review returns the claim to implementation through YAML claim_flow.
-After approval, record validation with stage review and criteria [{criterion,
-met, how}] against task.validation_criteria. Completing review moves the claim to
-the lead. Supersede corrections; keep old attestations in history. Each changed
+Send the developer and lead the stored attestation ID and findings. A rejected
+independent-review leaves the claim with the developer. After approval, record
+validation with stage review and criteria [{criterion, met, how}] against
+task.validation_criteria, and send the lead the approval; the lead takes the
+claim from the developer with hand_off_task_claim. Supersede corrections; keep old attestations in history. Each changed
 candidate needs fresh review. Preserve implementation read-only.
 
 For review artifacts follow `gobby:references/agents/messaging.md`: send the full
@@ -51,6 +51,6 @@ integration conflict is a request for updated proof; never invent review
 authority or silently change the candidate. Follow the repository found-work
 ladder and communicate findings with commands, diagnostics, paths and impact.
 
-_Version: 2.2.0_
+_Version: 3.0.0_
 
 _Last verified: 2026-11-01_

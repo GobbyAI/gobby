@@ -459,8 +459,10 @@ async fn toggle(
         enabled: Some(Some(args.enabled)),
         ..Edit::default()
     };
-    let (row, ()) =
-        definition_store::edit(&tools.pool, &row.id, tools.extract, |_| Ok((edit, ()))).await?;
+    let (row, ()) = definition_store::edit(&tools.pool, &row.id, None, tools.extract, |_| {
+        Ok((edit, ()))
+    })
+    .await?;
     shown(&row)
 }
 

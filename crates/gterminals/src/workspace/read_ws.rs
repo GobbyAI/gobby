@@ -5,13 +5,21 @@ use futures_util::future::{Either, FutureExt, Shared, join_all, select};
 use gobby_core::admission::Caller;
 use gobby_core::family::publisher::PublishRefused;
 use gobby_core::family::websocket::{
-    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    WsConnection, WsConnectionId, WsFrame, WsSchedule, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot};
 
 use super::ws::{WorkspaceOpError, decode_read};
+
+pub(crate) const ATTACH_MESSAGE: &str = "workspace_attach";
+pub(crate) const SNAPSHOT_MESSAGE: &str = "workspace_snapshot";
+
+pub(crate) fn schedule(_: &Value) -> WsSchedule {
+    // Use the workspace operation chain without classifying a read as a mutation.
+    super::ws::schedule(&Value::Null)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceReadSelection {
@@ -143,7 +151,7 @@ impl WorkspaceRead {
                     .await;
             }
         };
-        if request["type"] == "workspace_attach" {
+        if request["type"] == ATTACH_MESSAGE {
             return self.attach(key, connection, request_id.clone()).await;
         }
         let result = self.0.snapshot(&key).await;
@@ -288,7 +296,7 @@ impl ReadKey {
     fn from_request(caller: &Caller, request: &Value) -> Result<Self, WorkspaceOpError> {
         if !matches!(
             request["type"].as_str(),
-            Some("workspace_attach" | "workspace_snapshot")
+            Some(ATTACH_MESSAGE | SNAPSHOT_MESSAGE)
         ) {
             return Err(invalid("Unknown workspace read message"));
         }

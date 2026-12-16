@@ -101,7 +101,7 @@ pub(crate) enum NameSource {
 
 /// Validates a stored body as `AgentDefinitionBody` does and keeps the fields rules read.
 /// The body never reaches an error or a log: it can hold a plaintext credential.
-fn record(
+pub(crate) fn record(
     row: EffectiveAgentDefinition,
     name_source: NameSource,
 ) -> Result<DefinitionRecord, InvalidDefinition> {

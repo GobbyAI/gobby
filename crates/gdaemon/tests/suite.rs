@@ -152,8 +152,14 @@ mod hook_execution;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_node.rs"]
+mod hooks_node;
+
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
+
+#[path = "hooks_replay.rs"]
+mod hooks_replay;
 
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;

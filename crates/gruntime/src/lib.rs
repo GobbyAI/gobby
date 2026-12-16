@@ -1,6 +1,7 @@
 //! The `runtime` route family: `/api/runtime/*` and `/api/config/*`, served by
 //! gdaemon from Python's published state, with Python as the proxy target.
 
+mod activation;
 pub mod active_credentials;
 mod active_reads;
 pub mod capabilities;
@@ -197,6 +198,12 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
         callers: OPERATOR_CALLERS,
         gate: None,
     },
+    NativeRoute {
+        method: Method::PUT,
+        path: activation::PATH,
+        callers: OPERATOR_CALLERS,
+        gate: Some(activation::names_one_segment),
+    },
 ];
 
 /// The document, prompt, secret and preview rows serve the operator: an API key or an unconfined
@@ -251,6 +258,8 @@ pub(crate) struct RuntimeState {
     home: PathBuf,
     context: OnceLock<FamilyContext>,
     config_write_wait: Duration,
+    /// What a generation-endpoint activation probes through.
+    host: probe::Host,
     /// The daemon's project, resolved from the working directory at construction.
     project: Option<String>,
 }
@@ -284,33 +293,42 @@ impl RuntimeFamily {
         home: PathBuf,
         config_write_wait: Duration,
     ) -> Self {
-        let project = std::env::current_dir()
-            .ok()
-            .and_then(|cwd| prompts::daemon_project(&cwd));
-        Self {
-            state: Arc::new(RuntimeState {
-                pool: Some(pool),
-                home,
-                context: OnceLock::new(),
-                config_write_wait,
-                project,
-            }),
-        }
+        let host = probe::Host::process(home.clone());
+        Self::build(Some(pool), home, config_write_wait, host)
+    }
+
+    /// The family over `pool` and `home` whose generation-endpoint activation probes
+    /// through `host`.
+    pub fn with_host(pool: Arc<Pool>, home: PathBuf, host: probe::Host) -> Self {
+        Self::build(Some(pool), home, Self::DEFAULT_CONFIG_WRITE_WAIT, host)
     }
 
     /// The family with no hub pool, Python's handshake without a service
     /// (runtime_handshake.py:188-190, R31): the handshake answers 503
     /// `{"detail":"handshake service unavailable"}`.
     pub fn without_service(home: PathBuf) -> Self {
+        let host = probe::Host::process(home.clone());
+        Self::build(None, home, Self::DEFAULT_CONFIG_WRITE_WAIT, host)
+    }
+
+    /// The daemon project is resolved once, from the process working directory, as
+    /// Python's daemon resolves it at start.
+    fn build(
+        pool: Option<Arc<Pool>>,
+        home: PathBuf,
+        config_write_wait: Duration,
+        host: probe::Host,
+    ) -> Self {
         let project = std::env::current_dir()
             .ok()
             .and_then(|cwd| prompts::daemon_project(&cwd));
         Self {
             state: Arc::new(RuntimeState {
-                pool: None,
+                pool,
                 home,
                 context: OnceLock::new(),
-                config_write_wait: Self::DEFAULT_CONFIG_WRITE_WAIT,
+                config_write_wait,
+                host,
                 project,
             }),
         }
@@ -343,6 +361,7 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::POST, "/api/config/secrets") => on(filter, secret_routes::save),
         (_, "/api/config/secrets/{name}") => on(filter, secret_routes::delete),
         (_, "/api/config/validation-detection/preview") => on(filter, preview::preview),
+        (_, activation::PATH) => on(filter, activation::activate),
         (method, other) => panic!("native route {method} {other} has no handler"),
     }
 }
@@ -435,6 +454,15 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
                 | (&Method::POST, config_documents::IMPORT_PATH) => {
                     return Box::pin(config_documents::check_replacement(
                         &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
+                (&Method::PUT, path) if path_matches(activation::PATH, path) => {
+                    return Box::pin(activation::check_proxied(
+                        &self.state,
+                        parts,
                         request,
                         status,
                         response,

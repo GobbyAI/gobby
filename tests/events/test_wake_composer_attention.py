@@ -6,6 +6,7 @@ import asyncio
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,7 +19,14 @@ from gobby.runner_init.wake_activity import probe_terminal_activity
 from gobby.storage.attention import AttentionStateManager, session_attention_entry_id
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
-from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead, WriteKind
+from gobby.terminals.composer_ledger import (
+    ComposerLedger,
+    LedgerRead,
+    WriteKind,
+    bind_composer_ledger,
+    load_ledger,
+    write_ledger,
+)
 from gobby.terminals.host_events import InputActivityEvent
 from tests.events.test_wake import FakeSession
 from tests.fixtures.isolated_checkout import patch_local_machine_id
@@ -118,6 +126,26 @@ def _park_composer_retries(monkeypatch: pytest.MonkeyPatch) -> None:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(WakeDispatcher, "_composer_retry_wait", park)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [frozenset({"other"}), frozenset({TERMINAL_ID})])
+async def test_idle_wake_after_handover_requires_unchanged_composer(
+    seat: Seat, composer_ledger: ComposerLedger, tmp_path: Path, changed: frozenset[str]
+) -> None:
+    composer_ledger.record_spawn(TERMINAL_ID, HOST_EPOCH)
+    path = tmp_path / "ledger.json"
+    write_ledger(composer_ledger, path)
+    restored = load_ledger(path)
+    bind_composer_ledger(restored)
+    restored.resume_host(HOST_EPOCH, 300, since=0, gap=True, composer_gap=changed, composer_floor=0)
+    result = await seat.dispatcher.dispatch_live_wake(seat.session.id)
+    if TERMINAL_ID in changed:
+        assert result["skipped"] == "composer_unconfirmed"
+        seat.pane_sender.assert_not_awaited()
+    else:
+        assert result["delivered"] is True
+        seat.pane_sender.assert_awaited_once()
 
 
 @pytest.mark.asyncio

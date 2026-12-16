@@ -6,7 +6,7 @@ use std::{error::Error, fmt};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableError, mutate_in};
 use gobby_sessions::variables::{StepInstanceMutation, full_layered_variables};
-use gobby_templates::{AgentDefinitionPin, Definition, DefinitionReadError, resolve_definition};
+use gobby_templates::{AgentDefinitionPin, FencedReadError, read_enabled_agent_definition_fenced};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -44,6 +44,39 @@ pub(crate) struct ExplicitBindingScope<'a> {
     pub cli_source: Option<&'a str>,
 }
 
+pub(crate) struct ActivationSession {
+    project_id: Option<Uuid>,
+    seq_num: Option<i32>,
+    source: String,
+    pub spawned: bool,
+}
+
+impl ActivationSession {
+    pub(crate) fn workspace_location(&self) -> Option<(Uuid, i32)> {
+        self.project_id.zip(self.seq_num)
+    }
+}
+
+pub(crate) async fn lock_activation_session(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<ActivationSession>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT project_id, seq_num, source, agent_run_id, agent_depth
+             FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+            &[&session_id],
+        )
+        .await?;
+    Ok(row.map(|row| ActivationSession {
+        project_id: row.get("project_id"),
+        seq_num: row.get("seq_num"),
+        source: row.get("source"),
+        spawned: row.get::<_, Option<Uuid>>("agent_run_id").is_some()
+            || row.get::<_, Option<i32>>("agent_depth").unwrap_or_default() != 0,
+    }))
+}
+
 /// The state reported after a definition activation attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ActivationOutcome {
@@ -61,7 +94,7 @@ pub enum ActivationOutcome {
 #[derive(Debug)]
 pub enum ActivationError {
     Variables(SessionVariableError),
-    Definition(DefinitionReadError),
+    Definition(FencedReadError),
     DefinitionPin(serde_json::Error),
     Workspace(WorkspaceUnavailable),
     WorkspaceRollback {
@@ -115,6 +148,7 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
     let mut receipt = None;
     let result = pool
         .transaction(Some(&StepInstanceMutation::new(session_id)), async |tx| {
+            let session = lock_activation_session(tx, session_id).await?;
             let mut current = full_layered_variables(tx, session_id).await?;
             current.retain(|key, _| {
                 commit.changes.contains_key(key)
@@ -127,17 +161,8 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
                             | "_persona_name"
                     )
             });
-            let session = tx
-                .query_opt(
-                    "SELECT agent_run_id, agent_depth, project_id, seq_num FROM sessions WHERE id = $1",
-                    &[&session_id],
-                )
-                .await?;
             let spawned = current.get("is_spawned_agent") == Some(&Value::Bool(true))
-                || session.as_ref().is_some_and(|row| {
-                    row.get::<_, Option<Uuid>>("agent_run_id").is_some()
-                        || row.get::<_, Option<i32>>("agent_depth").unwrap_or(0) != 0
-                });
+                || session.as_ref().is_some_and(|session| session.spawned);
             let change = ActivationChange {
                 agent,
                 changes: commit.changes,
@@ -151,17 +176,20 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
                 && matches!(
                     &transition,
                     ActivationTransition::Apply { .. } | ActivationTransition::Unchanged { .. }
-                )
-            {
-                let definition_id = if spawned {
-                    None
-                } else {
-                    verify_explicit_binding(tx, session_id, scope, commit.definition).await?
+                ) {
+                let definition_id = match session.as_ref().filter(|_| !spawned) {
+                    Some(session) => {
+                        verify_explicit_binding(tx, session, scope, commit.definition).await?
+                    }
+                    None => None,
                 };
                 let Some(definition_id) = definition_id else {
                     return Ok(ActivationOutcome::Held {
                         status: "superseded",
-                        current: current.get("_agent_type").and_then(Value::as_str).map(str::to_owned),
+                        current: current
+                            .get("_agent_type")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                     });
                 };
                 Some((scope.project_id, definition_id))
@@ -181,8 +209,13 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
                 }
                 ActivationTransition::Unchanged { current } => {
                     if let Some((project_id, definition_id)) = binding {
-                        upsert_session_definition_binding(tx, session_id, project_id, definition_id)
-                            .await?;
+                        upsert_session_definition_binding(
+                            tx,
+                            session_id,
+                            project_id,
+                            definition_id,
+                        )
+                        .await?;
                     }
                     return Ok(ActivationOutcome::Held {
                         status: "unchanged",
@@ -204,10 +237,9 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
                 .await?;
             }
             if let Some(workspace) = &commit.workspace {
-                let location = session.as_ref().and_then(|row| {
-                    let seq_num = row.get::<_, Option<i32>>("seq_num")?;
-                    Some((row.get::<_, Uuid>("project_id"), seq_num))
-                });
+                let location = session
+                    .as_ref()
+                    .and_then(ActivationSession::workspace_location);
                 receipt = rebind_workspace(
                     tx,
                     session_id,
@@ -241,7 +273,8 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
                     .await?;
             }
             let mut variables = full_layered_variables(tx, session_id).await?;
-            variables.retain(|key, _| matches!(key.as_str(), "_agent_type" | "_active_skill_names"));
+            variables
+                .retain(|key, _| matches!(key.as_str(), "_agent_type" | "_active_skill_names"));
             Ok(ActivationOutcome::Applied {
                 variables,
                 cleared_panes,
@@ -275,42 +308,31 @@ pub(crate) async fn commit_activation_with_binding<B: DefinitionWorkspaceBinding
 /// Recheck the prepared explicit pin under the caller's step mutation lock.
 pub(crate) async fn verify_explicit_binding(
     tx: &Transaction<'_>,
-    session_id: Uuid,
+    session: &ActivationSession,
     scope: ExplicitBindingScope<'_>,
     pin: &AgentDefinitionPin,
 ) -> Result<Option<Uuid>, ActivationError> {
-    let session = tx
-        .query_opt(
-            "SELECT project_id, source, agent_run_id, agent_depth
-             FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
-            &[&session_id],
-        )
-        .await?;
-    let Some(session) = session else {
-        return Ok(None);
-    };
-    let project_id = session.get::<_, Option<Uuid>>("project_id");
-    if project_id != scope.project_id
-        || session.get::<_, Option<Uuid>>("agent_run_id").is_some()
-        || session
-            .get::<_, Option<i32>>("agent_depth")
-            .unwrap_or_default()
-            != 0
-    {
+    if session.project_id != scope.project_id || session.spawned {
         return Ok(None);
     }
-    let definition = match resolve_definition(tx, &pin.identity.name, project_id).await {
-        Ok(Definition::Found(definition)) => definition,
-        Ok(_) | Err(DefinitionReadError::RetiredTerminalBackend) => return Ok(None),
+    let definition = match read_enabled_agent_definition_fenced(
+        tx,
+        &pin.identity.name,
+        session.project_id,
+    )
+    .await
+    {
+        Ok(Some(definition)) => definition,
+        Ok(None) | Err(FencedReadError::Invalid) => return Ok(None),
         Err(error) => return Err(ActivationError::Definition(error)),
     };
-    if definition.identity != pin.identity || !definition.enabled {
+    if definition.identity != pin.identity || definition.hydrated.contains_key("terminal_backend") {
         return Ok(None);
     }
     let source = scope
         .cli_source
         .filter(|source| !source.is_empty())
-        .unwrap_or_else(|| session.get("source"));
+        .unwrap_or(&session.source);
     let body = resolved_body(definition.body.normalized(), Some(source));
     let hash = definition_pin(&body).map_err(ActivationError::DefinitionPin)?;
     if hash != pin.definition_hash {

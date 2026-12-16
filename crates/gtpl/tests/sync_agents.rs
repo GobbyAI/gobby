@@ -408,6 +408,113 @@ step_workflow:
     )
 }
 
+fn assert_sync_name_guard(update: bool) {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let name = "synthetic-tpl-ag-sync-name-guard";
+    let path = format!("workflows/agents/{name}.yaml");
+    if update {
+        let initial = BTreeMap::from([(
+            format!("shared/{path}"),
+            format!(
+                "name: {name}\nprompts: {{agent: initial prompt}}\nworkflows: {{rule_selectors: {{}}}}\n"
+            ),
+        )]);
+        assert_eq!(fixture.sync(&initial)["synced"], 1, "seed the bundled row");
+    }
+    let before = fixture.revisions();
+    let key = format!("agent_definitions:name:{name}");
+    let report = {
+        let mut holder = fixture.client.transaction().expect("begin guard holder");
+        holder
+            .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+            .expect("hold the Python definition-name guard");
+
+        let contents = format!(
+            "name: {name}\nprompts: {{agent: changed prompt}}\nworkflows: {{rule_selectors: {{}}}}\n"
+        );
+        let inputs = [AgentFile {
+            relative_path: Path::new(&path),
+            contents: Ok(&contents),
+        }];
+        let sync = sync_bundled_agents(&fixture.pool, &inputs);
+        tokio::pin!(sync);
+        let early = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let waiting = async {
+                    let mut poll = tokio::time::interval(Duration::from_millis(20));
+                    loop {
+                        poll.tick().await;
+                        let waiting: bool = fixture
+                            .pool
+                            .transaction(None, async |txn| {
+                                let row = txn
+                                    .query_one(
+                                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+                           AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint
+                           AND database = (SELECT oid FROM pg_database
+                                            WHERE datname = current_database()))",
+                                        &[&key],
+                                    )
+                                    .await?;
+                                Ok::<_, gobby_core::postgres_pool::TransactionError>(row.get(0))
+                            })
+                            .await
+                            .expect("read pg_locks");
+                        if waiting {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    result = &mut sync => Some(result),
+                    () = waiting => None,
+                }
+            })
+            .await
+        });
+        holder.commit().expect("release the name guard");
+        let operation = if update { "update" } else { "insert" };
+        let early = early.expect("sync answers or waits for the name guard");
+        if let Some(report) = &early {
+            assert!(report.errors.is_empty(), "sync setup: {:?}", report.errors);
+            assert_eq!(
+                if update {
+                    report.updated
+                } else {
+                    report.synced
+                },
+                1
+            );
+        }
+        assert!(
+            early.is_none(),
+            "sync {operation} returned before the name guard was released"
+        );
+        fixture.runtime.block_on(sync)
+    };
+    assert!(report.errors.is_empty(), "sync: {:?}", report.errors);
+    if update {
+        assert_eq!(report.updated, 1);
+    } else {
+        assert_eq!(report.synced, 1);
+    }
+    assert_eq!(fixture.revisions(), [before[0] + 1, before[1]]);
+}
+
+#[test]
+fn agent_sync_insert_waits_for_the_python_name_guard() {
+    assert_sync_name_guard(false);
+}
+
+#[test]
+fn agent_sync_update_waits_for_the_python_name_guard() {
+    assert_sync_name_guard(true);
+}
+
 #[test]
 fn stale_fence_refuses_agent_parent_child_publication_and_orphan_cleanup() {
     let Some(db) = isolated_database() else {

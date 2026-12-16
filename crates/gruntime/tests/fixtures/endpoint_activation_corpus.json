@@ -1,0 +1,5164 @@
+{
+ "base_env": {
+  "GOBBY_AGENT_API_TOKEN": "synthetic-agent-token",
+  "GOBBY_HOOKS_DISABLED": "0",
+  "GOBBY_PROBE_INHERITED": "from the base environment"
+ },
+ "cases": [
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "There was an error parsing the body"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 400
+   },
+   "name": "body_invalid_utf8",
+   "published": true,
+   "request": {
+    "base64": "eyJleHBlY3RlZF9yZXZpc2lvbiI6IDEsICJtb2RlbCI6ICL/In0="
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_not_json",
+   "published": true,
+   "request": {
+    "text": "expected_revision=1"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_array",
+   "published": true,
+   "request": {
+    "text": "[]"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_missing_model",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"api_key\": null, \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_unknown_member",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": null, \"tool_chat\": true, \"extra\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_revision_boolean",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": true, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": null, \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_protocol_case",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"VLLM\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": null, \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_tool_chat_empty",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": null, \"tool_chat\": \"\"}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "declared": true,
+   "expected": {
+    "body": {
+     "detail": "invalid generation endpoint activation request"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "body_tool_chat_two",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": null, \"tool_chat\": 2}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "null",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "tool_chat_off",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": \"Off\"}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "tool_chat_t",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": \"T\"}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "tool_chat_float_one",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": 1.0}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "null",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "tool_chat_zero",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": 0}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "error": {
+      "code": "runtime_unavailable",
+      "message": "Configuration runtime is not ready",
+      "path": [],
+      "retryable": true
+     }
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 503
+   },
+   "name": "not_published",
+   "published": false,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": {
+      "code": "validation_error",
+      "message": "Generation endpoint API key is required",
+      "path": [
+       "api_key"
+      ]
+     }
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "responses_without_key",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": null, \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://seeded.invalid/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/seeded\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ]
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text"
+     ],
+     "model": "endpoint:corpus/synthetic/k3",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {
+      "tools": "Responses thread start returned modelProvider='gobby_endpoint_k3_test-2x'; expected 'gobby_endpoint_corpus'",
+      "vision": "Codex app-server process terminated"
+     },
+     "probed_json": true,
+     "probed_model": "synthetic/k3",
+     "probed_tools": false,
+     "provider": "codex",
+     "revision": 2
+    },
+    "log": [
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     6,
+     7,
+     8,
+     10
+    ],
+    "notifications": [
+     "2"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 2
+    },
+    "revision": 2,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://endpoint.invalid/v1\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\"]",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "false",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"responses\"",
+      "user",
+      false,
+      2
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "responses_empty_key_uses_stored_key",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 1, \"protocol\": \"openai-compatible\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": \"\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [
+     {
+      "last_message": "GOBBY_K3_TEXT_OK\n",
+      "mode": "exec"
+     },
+     {
+      "last_message": " {\"ok\": true}\n",
+      "mode": "exec"
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/started",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_TOOL_OK ",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-2"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-2",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-2",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/resume",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": [
+             {
+              "text": "GOBBY_K3_CONTEXT_7F3A",
+              "type": "text"
+             }
+            ],
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": "{color}.",
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://seeded.invalid/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/seeded\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ]
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text"
+     ],
+     "model": "endpoint:corpus/synthetic/k3",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {
+      "tools": "Responses thread start returned modelProvider='gobby_endpoint_k3_test-2x'; expected 'gobby_endpoint_corpus'",
+      "vision": "Codex app-server process terminated"
+     },
+     "probed_json": true,
+     "probed_model": "synthetic/k3",
+     "probed_tools": false,
+     "provider": "codex",
+     "revision": 2
+    },
+    "log": [
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     6,
+     7,
+     8,
+     10
+    ],
+    "notifications": [
+     "2"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 2
+    },
+    "revision": 2,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://endpoint.invalid/v1\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\"]",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "false",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"responses\"",
+      "user",
+      false,
+      2
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "responses_absent_key_uses_stored_key",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 1, \"protocol\": \"openai-compatible\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": null, \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [
+     {
+      "last_message": "GOBBY_K3_TEXT_OK\n",
+      "mode": "exec"
+     },
+     {
+      "last_message": " {\"ok\": true}\n",
+      "mode": "exec"
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/started",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_TOOL_OK ",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-2"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-2",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-2",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/resume",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": [
+             {
+              "text": "GOBBY_K3_CONTEXT_7F3A",
+              "type": "text"
+             }
+            ],
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": "{color}.",
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Value error, api_base must not be empty"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "api_base_blank",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"   \", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Value error, api_base must use http/https"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "api_base_not_http",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"ftp://endpoint.invalid/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Value error, model must be set for generation endpoints"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "model_empty",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Value error, wire_api='responses' requires protocol='openai-compatible'"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "responses_other_protocol",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"ollama\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Value error, generation endpoint names must match [a-z0-9][a-z0-9_-]*: 'Bad'"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "name_not_allowed",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "Bad"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "api_base_stripped",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \" {base}/v1 \", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Chat-completions endpoint authentication failed; verify the configured secret"
+    },
+    "log": [
+     0
+    ],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "chat_text_authentication_status",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "error": {
+        "message": "denied"
+       }
+      },
+      "status": 401
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "Generation endpoint API key is unavailable; configure its referenced secret"
+    },
+    "log": [],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "responses_secret_reference_key",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": \"$secret:probe_key\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "detail": "model: auto requires exactly one served vLLM model; found 2: served-a, served-b"
+    },
+    "log": [
+     11
+    ],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "vllm_auto_two_served",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"vllm\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"auto\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": false}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "data": [
+        {
+         "id": "served-a"
+        },
+        {
+         "id": "served-b"
+        }
+       ],
+       "object": "list"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "null",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "tool_chat_false",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": false}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {
+      "json": "Chat-completions JSON probe returned a non-object",
+      "vision": "OpenAI-compatible provider at '{base}/v1' using model 'synthetic-chat' returned blank content"
+     },
+     "probed_json": false,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "null",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "degraded_json_and_vision",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": false}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "[\"ok\"]",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": " ",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://seeded.invalid/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/seeded\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Hn3Wc8Rt5Yb2Jf6P"
+     ]
+    ]
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 2
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "2"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 2
+    },
+    "revision": 2,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      2
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "changed_key_is_written",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 1, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://seeded.invalid/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/seeded\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ]
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 2
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "2"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 2
+    },
+    "revision": 2,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      2
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      2
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "stored_key_is_not_rewritten",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 1, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 1,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "error": {
+      "actual_revision": 1,
+      "code": "revision_conflict",
+      "expected_revision": 0,
+      "message": "Configuration revision is stale",
+      "path": [
+       "expected_revision"
+      ],
+      "retryable": true
+     }
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [],
+    "published_after": null,
+    "revision": 1,
+    "rows": [],
+    "secrets": [],
+    "status": 409
+   },
+   "name": "stale_revision_after_probe",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 9007199254740991,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "error": {
+      "code": "revision_exhausted",
+      "message": "Configuration revision cannot be advanced",
+      "path": [
+       "expected_revision"
+      ],
+      "retryable": false
+     }
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [],
+    "published_after": null,
+    "revision": 9007199254740991,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "revision_exhausted",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 9007199254740991, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "error": {
+      "code": "validation_error",
+      "message": "Secret references are not accepted as plaintext values",
+      "path": [
+       "values",
+       "ai",
+       "generation",
+       "endpoints",
+       "corpus",
+       "api_key"
+      ],
+      "retryable": false
+     }
+    },
+    "log": [
+     12,
+     13,
+     14,
+     15
+    ],
+    "notifications": [],
+    "published_after": null,
+    "revision": 0,
+    "rows": [],
+    "secrets": [],
+    "status": 422
+   },
+   "name": "secret_reference_key_on_chat",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"$secret:probe_key\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "reconcile_failed",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {
+      "ai.generation.endpoints.corpus.api_base": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.api_key": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.input_modalities": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.model": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.probed_json": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.probed_model": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.probed_tools": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.protocol": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.tool_chat": {
+       "revision": 1,
+       "subscriber": "runtime"
+      },
+      "ai.generation.endpoints.corpus.wire_api": {
+       "revision": 1,
+       "subscriber": "runtime"
+      }
+     },
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/synthetic-chat",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true,
+     "provider": "openai-compatible",
+     "revision": 1
+    },
+    "log": [
+     0,
+     1,
+     3,
+     2
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": null,
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic-chat\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "reconcile_failed",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"synthetic-chat\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text"
+     ],
+     "model": "endpoint:corpus/synthetic/k3",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {
+      "tools": "Responses thread start returned modelProvider='gobby_endpoint_k3_test-2x'; expected 'gobby_endpoint_corpus'",
+      "vision": "Codex app-server process terminated"
+     },
+     "probed_json": true,
+     "probed_model": "synthetic/k3",
+     "probed_tools": false,
+     "provider": "codex",
+     "revision": 1
+    },
+    "log": [
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     6,
+     7,
+     8,
+     10
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"https://endpoint.invalid/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"synthetic/k3\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"openai-compatible\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"responses\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "responses_success",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"openai-compatible\", \"wire_api\": \"responses\", \"api_base\": \"https://endpoint.invalid/v1\", \"model\": \"synthetic/k3\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": true}"
+   },
+   "scenario": {
+    "codex": [
+     {
+      "last_message": "GOBBY_K3_TEXT_OK\n",
+      "mode": "exec"
+     },
+     {
+      "last_message": " {\"ok\": true}\n",
+      "mode": "exec"
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/started",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "id": "item-1",
+            "type": "commandExecution"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_TOOL_OK ",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/agentMessage/delta",
+          "params": {
+           "delta": "GOBBY_K3_CONTEXT_7F3A",
+           "threadId": "thread-1",
+           "turnId": "turn-2"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-2",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-2",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/resume",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": [
+             {
+              "text": "GOBBY_K3_CONTEXT_7F3A",
+              "type": "text"
+             }
+            ],
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1"
+         }
+        }
+       },
+       {
+        "after": [
+         {
+          "jsonrpc": "2.0",
+          "method": "item/completed",
+          "params": {
+           "item": {
+            "content": "{color}.",
+            "type": "agentMessage"
+           },
+           "threadId": "thread-1",
+           "turnId": "turn-1"
+          }
+         },
+         {
+          "jsonrpc": "2.0",
+          "method": "turn/completed",
+          "params": {
+           "threadId": "thread-1",
+           "turn": {
+            "id": "turn-1",
+            "status": "completed"
+           }
+          }
+         }
+        ],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "http": []
+   },
+   "segment": "corpus"
+  },
+  {
+   "before": {
+    "revision": 0,
+    "rows": [],
+    "secrets": []
+   },
+   "expected": {
+    "body": {
+     "apply_status": "applied",
+     "changed_keys": [
+      "ai.generation.endpoints.corpus.api_base",
+      "ai.generation.endpoints.corpus.api_key",
+      "ai.generation.endpoints.corpus.input_modalities",
+      "ai.generation.endpoints.corpus.model",
+      "ai.generation.endpoints.corpus.probed_json",
+      "ai.generation.endpoints.corpus.probed_model",
+      "ai.generation.endpoints.corpus.probed_tools",
+      "ai.generation.endpoints.corpus.protocol",
+      "ai.generation.endpoints.corpus.tool_chat",
+      "ai.generation.endpoints.corpus.wire_api"
+     ],
+     "committed": true,
+     "endpoint": "corpus",
+     "failed_live_keys": {},
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "model": "endpoint:corpus/auto",
+     "pending_restart_keys": [],
+     "probe_diagnostics": {},
+     "probed_json": true,
+     "probed_model": "served-a",
+     "probed_tools": null,
+     "provider": "vllm",
+     "revision": 1
+    },
+    "log": [
+     11,
+     16,
+     17,
+     18
+    ],
+    "notifications": [
+     "1"
+    ],
+    "published_after": {
+     "failed_live_keys": {},
+     "pending_restart_keys": [],
+     "revision": 1
+    },
+    "revision": 1,
+    "rows": [
+     [
+      "ai.generation.endpoints.corpus.api_base",
+      "\"{base}/v1\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.api_key",
+      "\"$secret:config_ai_generation_endpoints_corpus_api_key_ac757963\"",
+      "user",
+      true,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.input_modalities",
+      "[\"text\", \"image\"]",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.model",
+      "\"auto\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_json",
+      "true",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_model",
+      "\"served-a\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.probed_tools",
+      "null",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.protocol",
+      "\"vllm\"",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.tool_chat",
+      "false",
+      "user",
+      false,
+      1
+     ],
+     [
+      "ai.generation.endpoints.corpus.wire_api",
+      "\"chat-completions\"",
+      "user",
+      false,
+      1
+     ]
+    ],
+    "secrets": [
+     [
+      "config_ai_generation_endpoints_corpus_api_key_ac757963",
+      "general",
+      "sk-Q7vX2mK9pL4tR8wZ"
+     ]
+    ],
+    "status": 200
+   },
+   "name": "vllm_auto_one_served",
+   "published": true,
+   "request": {
+    "text": "{\"expected_revision\": 0, \"protocol\": \"vllm\", \"wire_api\": \"chat-completions\", \"api_base\": \"{base}/v1\", \"model\": \"auto\", \"api_key\": \"sk-Q7vX2mK9pL4tR8wZ\", \"tool_chat\": false}"
+   },
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "data": [
+        {
+         "id": "served-a"
+        }
+       ],
+       "object": "list"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "segment": "corpus"
+  }
+ ],
+ "log_entries": [
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with exactly GOBBY_K3_TEXT_OK.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant. Respond with valid JSON.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with JSON {\"ok\": true} and nothing else.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "response_format": {
+      "type": "json_object"
+     }
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a vision assistant.",
+       "role": "system"
+      },
+      {
+       "content": [
+        {
+         "image_url": {
+          "url": "<probe image as data URL>"
+         },
+         "type": "image_url"
+        },
+        {
+         "text": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+         "type": "text"
+        }
+       ],
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "Call gobby_probe_tool now.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "tool_choice": {
+      "function": {
+       "name": "gobby_probe_tool"
+      },
+      "type": "function"
+     },
+     "tools": [
+      {
+       "function": {
+        "description": "Report that the tool-call probe succeeded.",
+        "name": "gobby_probe_tool",
+        "parameters": {
+         "additionalProperties": false,
+         "properties": {},
+         "type": "object"
+        }
+       },
+       "type": "function"
+      }
+     ]
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "codex": [
+    "--ask-for-approval",
+    "never",
+    "-c",
+    "model_provider=\"gobby_endpoint_corpus\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.name=\"Corpus\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.base_url=\"https://endpoint.invalid/v1\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.env_key=\"GOBBY_CODEX_ENDPOINT_API_KEY\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.wire_api=\"responses\"",
+    "-c",
+    "shell_environment_policy.exclude=[\"GOBBY_CODEX_ENDPOINT_API_KEY\"]",
+    "-c",
+    "features.shell_snapshot=false",
+    "-c",
+    "model=\"synthetic/k3\"",
+    "exec",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--skip-git-repo-check",
+    "--ignore-rules",
+    "--sandbox",
+    "read-only",
+    "--output-last-message",
+    "last-message.txt",
+    "-"
+   ],
+   "env": {
+    "CARGO_MANIFEST_DIR set": false,
+    "CODEX_HOME": null,
+    "GOBBY_AGENT_API_TOKEN set": false,
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
+    "GOBBY_HOOKS_DISABLED": "1",
+    "GOBBY_PROBE_INHERITED": "from the base environment"
+   },
+   "last message in empty working directory": true,
+   "leads its process group": true,
+   "stdin": "Non-interactive one-shot request: answer directly from the information in this prompt. Do not use tools, run commands, read or write files, or explore the workspace; any tool request will be denied. Do not narrate plans or actions. Reply with only the requested output.\n\nReply with exactly GOBBY_K3_TEXT_OK."
+  },
+  {
+   "codex": [
+    "--ask-for-approval",
+    "never",
+    "-c",
+    "model_provider=\"gobby_endpoint_corpus\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.name=\"Corpus\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.base_url=\"https://endpoint.invalid/v1\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.env_key=\"GOBBY_CODEX_ENDPOINT_API_KEY\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.wire_api=\"responses\"",
+    "-c",
+    "shell_environment_policy.exclude=[\"GOBBY_CODEX_ENDPOINT_API_KEY\"]",
+    "-c",
+    "features.shell_snapshot=false",
+    "-c",
+    "model=\"synthetic/k3\"",
+    "exec",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--skip-git-repo-check",
+    "--ignore-rules",
+    "--sandbox",
+    "read-only",
+    "--output-last-message",
+    "last-message.txt",
+    "-"
+   ],
+   "env": {
+    "CARGO_MANIFEST_DIR set": false,
+    "CODEX_HOME": null,
+    "GOBBY_AGENT_API_TOKEN set": false,
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
+    "GOBBY_HOOKS_DISABLED": "1",
+    "GOBBY_PROBE_INHERITED": "from the base environment"
+   },
+   "last message in empty working directory": true,
+   "leads its process group": true,
+   "stdin": "Non-interactive one-shot request: answer directly from the information in this prompt. Do not use tools, run commands, read or write files, or explore the workspace; any tool request will be denied. Do not narrate plans or actions. Reply with only the requested output.\n\nReply with JSON object {\"ok\": true} and nothing else."
+  },
+  {
+   "codex": [
+    "app-server",
+    "-c",
+    "model_provider=\"gobby_endpoint_corpus\"",
+    "-c",
+    "model=\"synthetic/k3\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.name=\"Corpus\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.base_url=\"https://endpoint.invalid/v1\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.env_key=\"GOBBY_CODEX_ENDPOINT_API_KEY\"",
+    "-c",
+    "model_providers.gobby_endpoint_corpus.wire_api=\"responses\"",
+    "-c",
+    "shell_environment_policy.exclude=[\"GOBBY_CODEX_ENDPOINT_API_KEY\"]",
+    "-c",
+    "features.shell_snapshot=false"
+   ],
+   "env": {
+    "CARGO_MANIFEST_DIR set": false,
+    "CODEX_HOME": "codex-endpoints/corpus",
+    "GOBBY_AGENT_API_TOKEN set": false,
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
+    "GOBBY_HOOKS_DISABLED": "1",
+    "GOBBY_PROBE_INHERITED": "from the base environment"
+   }
+  },
+  {
+   "rpc": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "initialize",
+    "params": {
+     "clientInfo": {
+      "name": "gobby-daemon",
+      "title": "Gobby Daemon",
+      "version": "0.1.0"
+     }
+    }
+   }
+  },
+  {
+   "rpc": {
+    "jsonrpc": "2.0",
+    "method": "initialized",
+    "params": {}
+   }
+  },
+  {
+   "rpc": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "thread/start",
+    "params": {
+     "approvalPolicy": "never",
+     "model": "synthetic/k3",
+     "sandbox": "read-only"
+    }
+   }
+  },
+  {
+   "rpc": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "thread/start",
+    "params": {
+     "approvalPolicy": "never",
+     "ephemeral": true,
+     "model": "synthetic/k3",
+     "sandbox": "read-only"
+    }
+   },
+   "unscripted": "thread/resume"
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": null,
+    "method": "GET",
+    "path": "/v1/models"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer $secret:probe_key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with exactly GOBBY_K3_TEXT_OK.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer $secret:probe_key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant. Respond with valid JSON.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with JSON {\"ok\": true} and nothing else.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "response_format": {
+      "type": "json_object"
+     }
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer $secret:probe_key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "Call gobby_probe_tool now.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "tool_choice": {
+      "function": {
+       "name": "gobby_probe_tool"
+      },
+      "type": "function"
+     },
+     "tools": [
+      {
+       "function": {
+        "description": "Report that the tool-call probe succeeded.",
+        "name": "gobby_probe_tool",
+        "parameters": {
+         "additionalProperties": false,
+         "properties": {},
+         "type": "object"
+        }
+       },
+       "type": "function"
+      }
+     ]
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer $secret:probe_key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a vision assistant.",
+       "role": "system"
+      },
+      {
+       "content": [
+        {
+         "image_url": {
+          "url": "<probe image as data URL>"
+         },
+         "type": "image_url"
+        },
+        {
+         "text": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+         "type": "text"
+        }
+       ],
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with exactly GOBBY_K3_TEXT_OK.",
+       "role": "user"
+      }
+     ],
+     "model": "served-a"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant. Respond with valid JSON.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with JSON {\"ok\": true} and nothing else.",
+       "role": "user"
+      }
+     ],
+     "model": "served-a",
+     "response_format": {
+      "type": "json_object"
+     }
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a vision assistant.",
+       "role": "system"
+      },
+      {
+       "content": [
+        {
+         "image_url": {
+          "url": "<probe image as data URL>"
+         },
+         "type": "image_url"
+        },
+        {
+         "text": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+         "type": "text"
+        }
+       ],
+       "role": "user"
+      }
+     ],
+     "model": "served-a"
+    },
+    "method": "POST",
+    "path": "/v1/chat/completions"
+   }
+  }
+ ]
+}

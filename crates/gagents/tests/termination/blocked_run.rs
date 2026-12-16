@@ -94,11 +94,12 @@ impl RunTerminal for HeldTerminal {
     fn stop<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        deadline: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
         Box::pin(async move {
             self.stopping.notify_one();
             self.go_on.notified().await;
-            self.inner.stop(bound).await
+            self.inner.stop(bound, deadline).await
         })
     }
 }

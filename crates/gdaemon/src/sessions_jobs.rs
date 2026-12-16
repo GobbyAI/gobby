@@ -2,6 +2,7 @@
 //! binds five of them, as one cohort, on a hub or standalone lease whose sessions family is
 //! Native; otherwise Python stays their owner. `expired-session-variables` is never bound:
 //! Python's `expired-session-state` runs that delete with the pending-interaction update.
+//! `transcript-processing` of `session-process` binds the same way, alone.
 
 use std::io;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::expiry::{HandoffCandidate, ReleasedTerminals};
 use gobby_sessions::jobs::{ExpirySettings, ExpiryStep, run_expiry_step};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::processing::{PageCursor, run_processing_cycle};
+use gobby_sessions::processing_host::{ProcessingParts, ProcessingServices};
 use gobby_sessions::status_sink;
 use gobby_terminals::session_links::{HandoffTerminal, released_handoff_sessions};
 use tokio::sync::watch;
@@ -21,6 +24,7 @@ use uuid::Uuid;
 
 use crate::periodic::natives::NativeContext;
 use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, SegmentSpec};
+use crate::sessions_windows::{ALIASES_KEY, AiModelWindows};
 
 /// Each owned step with its segment, in the order the pass runs them. They share one pool
 /// under the lease's write fence, so a replaced lease commits nothing.
@@ -92,18 +96,70 @@ fn pass(
     config: watch::Receiver<ConfigEpoch>,
     sink: StatusSink,
 ) -> io::Result<Arc<Pass>> {
+    Ok(Arc::new(Pass {
+        pool: fenced_pool(context)?,
+        config,
+        home: context.home.to_owned(),
+        sink,
+    }))
+}
+
+/// A pool under the lease's write fence, so a replaced lease commits nothing.
+fn fenced_pool(context: &NativeContext<'_>) -> io::Result<Pool> {
     let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
         .map_err(io::Error::other)?
         .active;
     if context.fence.is_none() {
         pool.revoke_fence();
     }
-    Ok(Arc::new(Pass {
-        pool,
-        config,
-        home: context.home.to_owned(),
-        sink,
-    }))
+    Ok(pool)
+}
+
+/// The `transcript-processing` step of `session-process`. Every write goes through the
+/// lease-fenced pool, and the step keeps the page cursor between its passes.
+pub fn transcript_processing(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let family = context
+        .family
+        .ok_or_else(|| io::Error::other("Sessions family context is unavailable"))?;
+    let pool = Arc::new(fenced_pool(context)?);
+    let epoch = family.config_epoch();
+    let windows = AiModelWindows::new(Arc::clone(&pool), epoch.active_values.get(ALIASES_KEY));
+    let services = ProcessingServices::from_context(
+        family,
+        ProcessingParts {
+            pool,
+            windows: Arc::new(windows),
+            index_cache: context.home.join("cache").join("transcript-indexes"),
+        },
+    );
+    Ok(Arc::new(Processing(Arc::new((
+        services,
+        tokio::sync::Mutex::new(None),
+    )))))
+}
+
+/// The bound step: its collaborators and the cursor its last pass left.
+struct Processing(Arc<(ProcessingServices, tokio::sync::Mutex<Option<PageCursor>>)>);
+
+impl NativeStep for Processing {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let (services, cursor) = &*state;
+            // The cycle moves the cursor session by session, so a cancelled pass keeps its
+            // progress.
+            let mut cursor = cursor.lock().await;
+            let outcome = run_processing_cycle(services, &mut cursor, services.batch_size()).await;
+            NativeOutcome {
+                ok: outcome.is_ok(),
+                error: outcome
+                    .err()
+                    .map(|_| "the pending transcript page could not be read".to_owned()),
+                next_delay: None,
+                count: None,
+            }
+        })
+    }
 }
 
 struct Pass {

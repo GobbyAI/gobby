@@ -10,7 +10,7 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::helpers::sessions::Reads;
 use gobby_workflows::condition::helpers::{call_session_helper, call_task_helper};
-use gobby_workflows::condition::rule_queries::SessionRole;
+use gobby_workflows::condition::rule_queries::{DefinitionRecord, RuleSelection, SessionRole};
 use gobby_workflows::condition::value::Value;
 use gobby_workflows::condition::{Args, HelperError};
 use serde_json::json;
@@ -234,35 +234,182 @@ async fn step_helper_reads_answer_in_the_checks_transaction_and_project() -> Res
     Ok(())
 }
 
+/// A home session whose role names the home project's disabled row.
+const OFF_SESSION: Uuid = Uuid::from_u128(323);
+
+/// Stored definition rows, all synthetic: a global row and the home project's row shadowing it,
+/// a disabled home row, and a row only the other project holds.
+async fn seed_definitions(pool: &Pool) -> Result<()> {
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ('{OFF_SESSION}', '{OFF_SESSION}', '{MACHINE}', 'codex', '{PROJECT}', 3,
+                     'active');
+             INSERT INTO session_variables (session_id, variables) VALUES
+                 ('{OFF_SESSION}', jsonb_build_object('_agent_type', 'fixture-off')),
+                 ('{AWAY_SESSION}', jsonb_build_object('_agent_type', 'fixture-elsewhere'));"
+        ))
+        .await?;
+    let rows: [(Option<Uuid>, &str, bool, &str); 4] = [
+        (
+            None,
+            "fixture-lead",
+            true,
+            r#"{"name": "fixture-lead", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}}}"#,
+        ),
+        (
+            Some(PROJECT),
+            "fixture-lead",
+            true,
+            r#"{"name": "fixture-lead", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}},
+                "capabilities": ["fixture:write"]}"#,
+        ),
+        (
+            Some(PROJECT),
+            "fixture-off",
+            false,
+            r#"{"name": "fixture-off", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}},
+                "capabilities": ["fixture:write"]}"#,
+        ),
+        (
+            Some(OTHER_PROJECT),
+            "fixture-elsewhere",
+            true,
+            r#"{"name": "fixture-elsewhere", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}},
+                "capabilities": ["fixture:write"]}"#,
+        ),
+    ];
+    for (project, name, enabled, body) in rows {
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+                 VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, $4)",
+                &[&project, &name, &body, &enabled],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// A record with the body defaults, the given capabilities and no other field set.
+fn defined(name: &str, enabled: bool, capabilities: &[&str]) -> DefinitionRecord {
+    DefinitionRecord {
+        name: name.to_owned(),
+        enabled,
+        capabilities: capabilities.iter().map(ToString::to_string).collect(),
+        send_message_targets: vec!["parent".to_owned()],
+        rule_selection: RuleSelection {
+            name: name.to_owned(),
+            include: vec!["*".to_owned()],
+            ..RuleSelection::default()
+        },
+        ..DefinitionRecord::default()
+    }
+}
+
+/// The definition reads mirror `session_agent_definition` (`src/gobby/workflows/agent_resolver.py`)
+/// and `AgentDefinitionManager.get_by_name` (`src/gobby/storage/definitions/agents.py`), confined
+/// to the check's verified project, and run in the check's own transaction while the pool's only
+/// other connection is held. `session_has_capability` follows from the session's definition, as
+/// in `agent_resolver.py`.
 #[tokio::test]
-async fn step_helper_reads_refuse_agent_definitions() -> Result<()> {
+async fn step_helper_reads_answer_agent_definitions_in_the_checks_project() -> Result<()> {
     let (_database, pool) = step_reads_database().await?;
+    seed_definitions(&pool).await?;
     let (sessions, _) = step_helper_reads();
+    let _held = pool.get().await?;
     let home = HOME_SESSION.to_string();
+    let away = AWAY_SESSION.to_string();
+    let off = OFF_SESSION.to_string();
+    let home_project = PROJECT.to_string();
+    let other_project = OTHER_PROJECT.to_string();
     pool.transaction(None, async |txn| -> Result<(), TransactionError> {
         let mut session_reads = sessions(txn, PROJECT);
+        // The home project's row shadows the global one.
         assert_eq!(
             session_reads.session_definition(&home).await,
-            Err(HelperError::UnavailableReader)
+            Ok(Some(defined("fixture-lead", true, &["fixture:write"])))
+        );
+        // A session of another project reads nothing, though its role names a stored row.
+        assert_eq!(session_reads.session_definition(&away).await, Ok(None));
+        // A disabled row reads as no definition.
+        assert_eq!(session_reads.session_definition(&off).await, Ok(None));
+        assert_eq!(session_reads.session_definition("ghost").await, Ok(None));
+        assert_eq!(
+            session_reads
+                .session_definition(&Uuid::from_u128(399).to_string())
+                .await,
+            Ok(None)
+        );
+
+        assert_eq!(
+            session_reads
+                .named_definition("fixture-lead", Some(&home_project))
+                .await,
+            Ok(Some(Ok(defined("fixture-lead", true, &["fixture:write"]))))
+        );
+        // Without a project only the global row answers, as `get_by_name` reads it.
+        assert_eq!(
+            session_reads.named_definition("fixture-lead", None).await,
+            Ok(Some(Ok(defined("fixture-lead", true, &[]))))
+        );
+        // A disabled row is still returned by name.
+        assert_eq!(
+            session_reads
+                .named_definition("fixture-off", Some(&home_project))
+                .await,
+            Ok(Some(Ok(defined("fixture-off", false, &["fixture:write"]))))
+        );
+        // Another project is outside the check, whatever it holds.
+        assert_eq!(
+            session_reads
+                .named_definition("fixture-elsewhere", Some(&other_project))
+                .await,
+            Ok(None)
         );
         assert_eq!(
             session_reads
-                .named_definition("fixture-lead", Some(&PROJECT.to_string()))
+                .named_definition("fixture-lead", Some(&other_project))
                 .await,
-            Err(HelperError::UnavailableReader)
+            Ok(None)
         );
-        let mut reads = Reads::new(&mut *session_reads);
         assert_eq!(
-            verdict(
-                call_session_helper(
-                    &mut reads,
-                    "session_has_capability",
-                    &args(&[&home, "fixture:write"]),
-                )
-                .await
-            ),
-            Err(HelperError::UnavailableReader)
+            session_reads
+                .named_definition("fixture-elsewhere", Some(&home_project))
+                .await,
+            Ok(None)
         );
+
+        let mut reads = Reads::new(&mut *session_reads);
+        let capability = |session: &str, capability: &str| args(&[session, capability]);
+        for (session, held, expected) in [
+            (&home, "fixture:write", true),
+            (&home, "fixture:other", false),
+            (&away, "fixture:write", false),
+            (&off, "fixture:write", false),
+        ] {
+            assert_eq!(
+                verdict(
+                    call_session_helper(
+                        &mut reads,
+                        "session_has_capability",
+                        &capability(session, held),
+                    )
+                    .await
+                ),
+                Ok(expected),
+                "{session} {held}"
+            );
+        }
+        drop(reads);
+
+        // No read above failed in SQL, so the transaction is still usable.
+        txn.query_one("SELECT 1", &[]).await?;
         Ok(())
     })
     .await?;
