@@ -352,6 +352,46 @@ fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
 }
 
 #[test]
+fn link_persists_a_merge_with_no_conflicting_held_paths() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, .. } = commits(&fx)?;
+        std::fs::write(fx.checkout.join("src/trunk.rs"), "trunk\n")?;
+        repo.git(&["add", "-A"], None)?;
+        repo.commit("trunk", FEATURE_DATE)?;
+        repo.git(
+            &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+            Some(FEATURE_DATE),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        owner_holds_child(&fx, json!({"src/unrelated.rs": 100.0})).await?;
+        let ctx = fx.tool(Some(session_caller(OWNER, PROJECT)), OWNER);
+        let request = crate::commits::LinkCommitRequest {
+            task_id: "#1",
+            commit_sha: &merge,
+            candidate: false,
+            project_path: None,
+            machine_id: MACHINE,
+        };
+        let result = crate::commits::service::link_task_commit(&fx.pool, &ctx, &request).await?;
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": [&merge], "declared_candidate": null})
+        );
+        let stored: serde_json::Value = fx
+            .client
+            .query_one(
+                "SELECT commits FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(stored, json!([merge]));
+        Ok(())
+    })
+}
+
+#[test]
 fn link_refuses_a_merge_whose_delivered_paths_another_held_task_is_editing() -> Result<()> {
     with_fixture(async |fx| {
         let Commits { repo, .. } = commits(&fx)?;
