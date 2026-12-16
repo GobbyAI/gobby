@@ -73,6 +73,7 @@ mod dormant_assembly;
 mod post_compact;
 mod recorded_receipt;
 mod summary;
+mod typed_stop;
 
 const HUB: Uuid = Uuid::from_u128(201);
 const FOREIGN: Uuid = Uuid::from_u128(202);

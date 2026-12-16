@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::http::request::Parts;
 use axum::http::{Request, Response, StatusCode};
+use gobby_core::admission::scoped_get;
 use gobby_core::files_home::{
     Cancel, Durability, FilesHome, FilesHomeError, Identity, Published, RelPath, Unlinked,
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
+use gobby_core::route_family::ProxiedCheck;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -22,11 +25,122 @@ use super::repository::{self, NewAttachment};
 use super::{DEFAULT_NAME, database, form, is_text, matches_declared, max_file_bytes};
 use super::{mime_type, safe_name, serve_pool, sniffed_type};
 use crate::services::ProjectServices;
-use crate::user_document::{Refused, blocking, reply};
+use crate::user_document::{Refused, blocking, owned_root, reply};
 
 /// How much of a file its type is read from.
 const SAMPLE_BYTES: u64 = 512;
 const CHUNK: usize = 64 * 1024;
+
+pub(crate) async fn check_proxied(
+    services: &ProjectServices,
+    parts: &Parts,
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    use ProxiedCheck::{Mismatch, Skipped, Verified};
+
+    if !status.is_success() {
+        return Skipped;
+    }
+    let (Ok(pool), Ok(root), Some(machine_id)) = (
+        serve_pool(services),
+        owned_root(services.home()).await,
+        services
+            .hub_machine_id()
+            .and_then(|id| Uuid::parse_str(id).ok()),
+    ) else {
+        return Skipped;
+    };
+    let Ok(answer) = serde_json::from_slice::<Value>(response) else {
+        return Mismatch("attachment upload response body".into());
+    };
+    let Some(id) = answer["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return Mismatch("/id".into());
+    };
+    let Ok(proof) = scoped_get(parts, || async {
+        repository::published_upload(&pool, id, machine_id)
+            .await
+            .map(|row| {
+                row.map(|row| {
+                    let project = row.project_id.to_string();
+                    (row, Some(project))
+                })
+            })
+    })
+    .await
+    else {
+        return Skipped;
+    };
+    let proof = proof.into_inner();
+    let Ok(Value::Object(record)) = serde_json::from_str(&proof.record) else {
+        return Skipped;
+    };
+    if status != StatusCode::OK {
+        return Mismatch("attachment upload response status".into());
+    }
+    for (field, value) in &record {
+        let observed = answer.get(field);
+        // A normal upload returns the insertion snapshot. Publication advances updated_at.
+        let insertion_time =
+            field == "updated_at" && same_utc_timestamp(observed, record.get("created_at"));
+        let matches = observed == Some(value)
+            || insertion_time
+            || (matches!(field.as_str(), "created_at" | "updated_at" | "bound_at")
+                && same_utc_timestamp(observed, Some(value)));
+        if !matches {
+            return Mismatch(format!("/{field}"));
+        }
+    }
+    let Some(size) = record.get("size_bytes").and_then(Value::as_u64) else {
+        return Mismatch("/size_bytes".into());
+    };
+    if size > max_file_bytes(&services.config_epoch()) {
+        return Mismatch("attachment exceeds configured limit".into());
+    }
+    if proof.locator
+        != services
+            .attachment_layout()
+            .storage_path(proof.legacy_locator)
+    {
+        return Mismatch("attachment storage locator".into());
+    }
+    blocking(move || {
+        let Ok(files) = super::hold(root.as_deref()) else {
+            return Ok(Skipped);
+        };
+        let Ok(path) = RelPath::new(&proof.locator) else {
+            return Ok(Mismatch("attachment storage locator".into()));
+        };
+        match files.open_read(&path) {
+            Ok(file) if file.len() == size => Ok(Verified),
+            Ok(_) => Ok(Mismatch("stored attachment size".into())),
+            Err(error)
+                if super::is_missing(&error) || matches!(error, FilesHomeError::NotRegular) =>
+            {
+                Ok(Mismatch("stored attachment unavailable".into()))
+            }
+            Err(_) => Ok(Skipped),
+        }
+    })
+    .await
+    .unwrap_or(Skipped)
+}
+
+fn same_utc_timestamp(observed: Option<&Value>, expected: Option<&Value>) -> bool {
+    fn utc_value(value: &Value) -> Option<&str> {
+        let time = value.as_str()?;
+        time.strip_suffix('Z')
+            .or_else(|| time.strip_suffix("+00:00"))
+    }
+
+    observed
+        .and_then(utc_value)
+        .zip(expected.and_then(utc_value))
+        .is_some_and(|(observed, expected)| observed == expected)
+}
 
 /// Answers an admitted upload.
 pub async fn serve(
