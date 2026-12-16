@@ -44,6 +44,7 @@ pub(crate) fn admission(stage: AdmissionState) -> AdmissionHandle {
     }
     if stage == AdmissionState::Open {
         assert!(writer.slot_ok(1, RecoverySlot::PipelineRecovery));
+        assert!(writer.worker_serving(1));
     }
     assert_eq!(handle.snapshot().state, stage);
     handle
