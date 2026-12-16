@@ -71,8 +71,12 @@ impl AgentRunRecovery for PooledAgentRunRecovery {
         session_id: Uuid,
         run_id_hint: Option<Uuid>,
     ) -> BoxFut<'_, AgentRunLookup> {
-        let _ = (&self.pool, machine_id, session_id, run_id_hint);
-        Box::pin(async { AgentRunLookup::Unavailable(LookupFailure::Storage) })
+        Box::pin(gobby_agents::session_port::recover_agent_run(
+            &self.pool,
+            machine_id,
+            session_id,
+            run_id_hint,
+        ))
     }
 }
 
