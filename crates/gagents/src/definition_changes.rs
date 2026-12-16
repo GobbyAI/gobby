@@ -40,6 +40,7 @@ pub struct DefinitionInputs<'a> {
 /// Requested variable changes and resolved rule and skill selections.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DefinitionChanges {
+    pub definition_hash: String,
     pub changes: Map<String, Value>,
     pub active_rules: BTreeSet<String>,
     pub active_skills: Option<BTreeSet<String>>,
@@ -126,10 +127,11 @@ pub fn build_definition_changes(
         keys.insert("step_workflow_complete".into());
     }
     let pin = definition_pin(body).map_err(DefinitionChangesError::Pin)?;
-    changes.insert("_agent_definition_hash".into(), Value::String(pin));
+    changes.insert("_agent_definition_hash".into(), Value::String(pin.clone()));
     changes.insert("_agent_definition_keys".into(), json!(keys));
 
     Ok(DefinitionChanges {
+        definition_hash: pin,
         changes,
         active_rules,
         active_skills,

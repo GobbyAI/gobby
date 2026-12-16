@@ -10,16 +10,16 @@ use gobby_sessions::variables::{
     RESERVED, RESERVED_PREFIXES, StepInstanceMutation, full_layered_variables,
 };
 use gobby_templates::{
-    AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, Definition,
-    DefinitionReadError, FencedReadError, current_session_definition_choices, resolve_definition,
+    AgentDefinitionPin, Definition, DefinitionReadError, FencedReadError,
+    current_session_definition_choices, resolve_definition,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::activation::{
     ActivationCommit, ActivationError, ActivationOutcome, ExplicitBindingScope, WorkspaceChange,
-    commit_activation_with_binding, lock_activation_session, upsert_session_definition_binding,
-    verify_explicit_binding,
+    commit_activation_with_binding, lock_activation_session, read_pin,
+    upsert_session_definition_binding, verify_explicit_binding,
 };
 use crate::activation_reads::{ActivationReadError, read_activation_rows};
 use crate::definition_changes::{
@@ -420,29 +420,6 @@ async fn definition_refusal(
     let mut answer = refusal(code, error);
     answer["choices"] = json!(choices);
     Ok(ApplyDefinitionAnswer::new(answer))
-}
-
-async fn read_pin(
-    tx: &Transaction<'_>,
-    identity: AgentDefinitionIdentity,
-    definition_hash: String,
-) -> Result<AgentDefinitionPin, ApplyDefinitionError> {
-    let row = tx
-        .query_one(
-            "SELECT
-                COALESCE((SELECT revision FROM definition_revisions WHERE domain = 'agents'), 0),
-                COALESCE((SELECT revision FROM definition_revisions WHERE domain = 'agent_step_workflows'), 0)",
-            &[],
-        )
-        .await?;
-    Ok(AgentDefinitionPin {
-        identity,
-        revision: AgentRegistryRevision {
-            agents: row.get(0),
-            agent_step_workflows: row.get(1),
-        },
-        definition_hash,
-    })
 }
 
 async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
