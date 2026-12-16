@@ -13,13 +13,14 @@ use axum::{
     routing::{get, post, put},
 };
 use gobby_core::{
-    config::{EmbeddingConfig, FalkorConfig},
+    config::{EmbeddingConfig, FalkorConfig, QdrantConfig},
     embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError},
     falkor::{GraphClient, Row},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
 };
+use gobby_memory::rebuild_seam::MemoryCollectionRebuild;
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
@@ -33,12 +34,18 @@ use tokio::{
 
 const FIXTURE: &str = include_str!("fixtures/mem2/rebuild_seam.json");
 
-// Exercise the existing no-op contract until the memory implementation is connected.
-struct ExistingSeam;
-impl CollectionRebuildSeam for ExistingSeam {}
-
-fn seam(_fixture: &Fixture, _graph: Option<(&FalkorConfig, &str)>) -> ExistingSeam {
-    ExistingSeam
+fn seam(fixture: &Fixture, graph: Option<(&FalkorConfig, &str)>) -> MemoryCollectionRebuild {
+    let qdrant = QdrantConfig {
+        url: Some(fixture.base.clone()),
+        api_key: None,
+    };
+    let graph = graph.map(|(config, name)| (config.clone(), name.to_owned()));
+    let dimension = fixture.expected["target_dim"]
+        .as_u64()
+        .and_then(|dim| u32::try_from(dim).ok())
+        .expect("target dimension");
+    MemoryCollectionRebuild::new(Arc::clone(&fixture.pool), qdrant, graph, dimension)
+        .expect("construct memory collection seam")
 }
 
 #[derive(Default)]
@@ -540,8 +547,8 @@ async fn entity_stage_promote_discard_recover() {
         .wrong_dimension = true;
     let result: Result<(), EmbeddingGenerationError> = seam.rebuild(target, &config).await;
     assert!(
-        result.is_err(),
-        "wrong-dimension graph staging must refuse the target vector"
+        matches!(result, Err(EmbeddingGenerationError::InvalidSnapshot)),
+        "wrong-dimension graph staging must refuse the target vector: {result:?}"
     );
     assert_eq!(graph.dimensions("allowed"), (json!(2), Value::Null));
     fixture
@@ -550,7 +557,36 @@ async fn entity_stage_promote_discard_recover() {
         .expect("vector fixture lock")
         .wrong_dimension = false;
 
+    graph.seed("global", "00000000-0000-0000-0000-000000000002");
+    graph.query(
+        "MATCH (n:_Entity {entity_key: 'global'}) SET n.is_global = true",
+        &json!({}),
+    );
+
     let connection = fixture.pool.get().await.expect("fence fixture connection");
+    let global_key = "gobby:project-write-fence:v1:global";
+    connection
+        .query(
+            "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+            &[&global_key],
+        )
+        .await
+        .expect("hold global purge gate");
+    assert!(
+        matches!(
+            seam.rebuild(target, &config).await,
+            Err(EmbeddingGenerationError::Unavailable)
+        ),
+        "global graph staging must fail closed when the global purge gate is held"
+    );
+    assert_eq!(graph.dimensions("global"), (json!(2), Value::Null));
+    connection
+        .query(
+            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+            &[&global_key],
+        )
+        .await
+        .expect("release global purge gate");
     let fence_key = format!(
         "gobby:project-write-fence:v1:project:{}",
         fixture.text("fenced_project")
@@ -567,6 +603,7 @@ async fn entity_stage_promote_discard_recover() {
         .expect("stage unfenced graph vectors");
     assert_eq!(graph.dimensions("allowed"), (json!(2), dim.clone()));
     assert_eq!(graph.dimensions("fenced"), (json!(2), Value::Null));
+    assert_eq!(graph.dimensions("global"), (json!(2), dim.clone()));
     fixture
         .state
         .lock()
@@ -623,7 +660,7 @@ async fn entity_stage_promote_discard_recover() {
         );
         seam.promote(&config)
             .await
-            .expect("retry the interrupted promotion");
+            .unwrap_or_else(|error| panic!("retry promotion after step {iteration}: {error:?}"));
         assert_eq!(
             graph.index_dimensions(),
             vec![dim.clone()],
