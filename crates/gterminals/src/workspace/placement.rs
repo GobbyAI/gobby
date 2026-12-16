@@ -4,6 +4,8 @@ use chrono::Utc;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use uuid::Uuid;
 
+use super::{model, repository as layout_repository};
+
 use crate::repository::{self, Backend, State, Terminal};
 
 const KEY_PREFIX: &str = "workspace:";
@@ -25,6 +27,10 @@ pub enum PlacementError {
     Identity,
     #[error("terminal attempt changed during workspace settlement")]
     Changed,
+    #[error("workspace placement pane moved or disappeared")]
+    PaneMoved,
+    #[error("workspace placement layout operation failed")]
+    Layout(#[source] anyhow::Error),
 }
 
 impl PlacementAttempt {
@@ -209,4 +215,122 @@ pub async fn reservation_absent(
 pub struct PlacementRemoval {
     pub workspace_id: Uuid,
     pub change: serde_json::Value,
+}
+
+/// Bind a live owned attempt with the same terminal identity the caller observed.
+pub async fn bind_owned(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> Result<bool, PlacementError> {
+    let Some((_, binding)) = lock_owned_pane(tx, attempt, captured).await? else {
+        return Ok(false);
+    };
+    if captured.state != State::Live
+        || binding.is_some_and(|id| id != attempt.terminal_id)
+        || !matches_attempt(tx, attempt, captured, State::Live).await?
+    {
+        return Ok(false);
+    }
+    if binding.is_some() {
+        return Ok(true);
+    }
+    Ok(tx
+        .execute(
+            "UPDATE workspace_panes SET terminal_id=$1, updated_at=now()
+             WHERE id=$2 AND owns_terminal AND terminal_id IS NULL",
+            &[&attempt.terminal_id, &attempt.pane_id],
+        )
+        .await?
+        == 1)
+}
+
+/// Delete only an unbound owned pane after this exact terminal attempt has a
+/// durable exited outcome. The caller must commit before publishing the delta.
+pub async fn rollback_owned(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> Result<Option<PlacementRemoval>, PlacementError> {
+    let Some((tab, None)) = lock_owned_pane(tx, attempt, captured).await? else {
+        return Ok(None);
+    };
+    if !matches_attempt(tx, attempt, captured, State::Exited).await? {
+        return Ok(None);
+    }
+    let workspace_id = tab.workspace_id;
+    let change = layout_repository::remove_locked_pane(tx, attempt.pane_id, tab)
+        .await
+        .map_err(layout_error)?;
+    Ok(Some(PlacementRemoval {
+        workspace_id,
+        change: serde_json::to_value(change)
+            .map_err(|error| PlacementError::Layout(error.into()))?,
+    }))
+}
+
+async fn lock_owned_pane(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> Result<Option<(model::Tab, Option<Uuid>)>, PlacementError> {
+    let (homes, mut tabs) = layout_repository::lock_pane_tabs(tx, &[attempt.pane_id], &[], None)
+        .await
+        .map_err(layout_error)?;
+    let tab = tabs.remove(&homes[0]).ok_or(PlacementError::PaneMoved)?;
+    let row = tx
+        .query_opt(
+            "SELECT p.terminal_id FROM workspace_panes p
+             JOIN workspace_tabs tab ON tab.id=p.tab_id
+             JOIN workspaces w ON w.id=tab.workspace_id
+             WHERE p.id=$1 AND p.tab_id=$2 AND p.owns_terminal
+             AND w.machine_id=$3 AND tab.project_id=$4 FOR UPDATE OF p",
+            &[
+                &attempt.pane_id,
+                &tab.id,
+                &captured.machine_id,
+                &captured.project_id,
+            ],
+        )
+        .await?;
+    match row {
+        Some(row) => {
+            let binding = row.try_get(0).map_err(TransactionError::from)?;
+            Ok(Some((tab, binding)))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn matches_attempt(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+    state: State,
+) -> Result<bool, PlacementError> {
+    let key = attempt.key();
+    if captured.id != attempt.terminal_id || captured.spawn_key.as_deref() != Some(key.as_str()) {
+        return Ok(false);
+    }
+    let Some(current) = repository::get_for_update(tx, attempt.terminal_id).await? else {
+        return Ok(false);
+    };
+    Ok(current.state == state
+        && current.backend == Backend::Native
+        && current.ownership == captured.ownership
+        && current.machine_id == captured.machine_id
+        && current.project_id == captured.project_id
+        && current.spawn_key == captured.spawn_key
+        && current.attempt_generation == captured.attempt_generation
+        && current.attempt_started_at == captured.attempt_started_at
+        && current.host_epoch == captured.host_epoch
+        && current.locator_key == captured.locator_key
+        && current.locator == captured.locator)
+}
+
+fn layout_error(error: model::Error) -> PlacementError {
+    match error {
+        model::Error::NotFound(_) => PlacementError::PaneMoved,
+        other => PlacementError::Layout(other.into()),
+    }
 }

@@ -855,3 +855,137 @@ async fn rollback_refuses_pending_and_adopted_panes_without_release() -> Result<
     assert_claim_state(&owner, true)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn owned_bind_refuses_claims_from_another_attempt() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    let (locks, _events) = Registry::new(1);
+    for expected in mismatched_claim_pairs() {
+        let owner = SpawnOccupancy::default();
+        owner.initialize(&expected)?;
+        assert!(!bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured).await?);
+        assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+        for claim in expected {
+            assert!(owner.settle(claim)?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn proven_rollback_refuses_claims_from_another_attempt() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    let (locks, _events) = Registry::new(1);
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET state='exited' WHERE id=$1",
+            &[&captured.id],
+        )
+        .await?;
+    for expected in mismatched_claim_pairs() {
+        let owner = SpawnOccupancy::default();
+        owner.initialize(&expected)?;
+        assert!(
+            rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured)
+                .await?
+                .is_none()
+        );
+        assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+        for claim in expected {
+            assert!(owner.settle(claim)?);
+        }
+    }
+    Ok(())
+}
+
+fn mismatched_claim_pairs() -> [[SpawnClaim; 2]; 2] {
+    let [pane, terminal] = claims(ATTEMPT);
+    let foreign_attempt = Uuid::from_u128(25);
+    [
+        [
+            SpawnClaim {
+                attempt_id: foreign_attempt,
+                ..pane
+            },
+            terminal,
+        ],
+        [
+            pane,
+            SpawnClaim {
+                attempt_id: foreign_attempt,
+                ..terminal
+            },
+        ],
+    ]
+}
+
+#[tokio::test]
+async fn rollback_revalidates_attempt_scope_and_binding_before_removal() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let stale = fixture.seed_attempt(State::Live).await?;
+    let owner = marked_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let client = fixture.pool.get().await?;
+    client.execute(
+        "UPDATE terminals SET state='exited',attempt_generation=attempt_generation+1 WHERE id=$1",
+        &[&stale.id],
+    ).await?;
+    assert!(
+        rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &stale)
+            .await?
+            .is_none()
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert_claim_state(&owner, true)?;
+
+    let current = read_attempt(&fixture.pool).await?;
+    let foreign_project = Uuid::from_u128(15);
+    client
+        .execute(
+            "INSERT INTO projects (id,name) VALUES ($1,'Foreign')",
+            &[&foreign_project],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&foreign_project, &TAB],
+        )
+        .await?;
+    assert!(
+        rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &current)
+            .await?
+            .is_none()
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert_claim_state(&owner, true)?;
+
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&PROJECT, &TAB],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_panes SET terminal_id=$1 WHERE id=$2",
+            &[&current.id, &ATTEMPT.pane_id],
+        )
+        .await?;
+    assert!(
+        rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &current)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        pane_binding(&fixture.pool).await?,
+        Some((Some(current.id), true))
+    );
+    assert_claim_state(&owner, true)?;
+    Ok(())
+}
