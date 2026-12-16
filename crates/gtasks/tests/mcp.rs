@@ -1899,3 +1899,156 @@ fn reopen_task_without_a_session_answers_session_required() -> Result<()> {
         Ok(())
     })
 }
+
+const REOPEN_SECOND_OWNER: &str = "d6000000-0000-4000-8000-000000000002";
+const REOPEN_SECOND_CALLER: &str = "d6000000-0000-4000-8000-000000000003";
+const REOPEN_PARENT: &str = "d6000000-0000-4000-8000-000000000004";
+const REOPEN_OTHER_PARENT: &str = "d6000000-0000-4000-8000-000000000005";
+
+/// Two granted reopens by callers with no variables row, of tasks two owners claim, released
+/// together once both wait on a lock. Each grant read holds the variables table SHARE until
+/// commit and each release writes that table, so the reopens must not hold it at once.
+#[test]
+fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- bounded poll for both reopens to wait on a PostgreSQL row lock
+    with_database_url(async |url, mut client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client
+            .batch_execute(&format!(
+                "DELETE FROM session_variables WHERE session_id = '{LINK_CALLER}';
+                 INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+                 VALUES (gen_random_uuid(), '{LINK_PROJECT}', '_agent_type',
+                         '\"claim-link-fixture\"')"
+            ))
+            .await?;
+        for (id, seq) in [(REOPEN_SECOND_OWNER, 3), (REOPEN_SECOND_CALLER, 4)] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                    &[&id, &MACHINE, &LINK_PROJECT, &seq],
+                )
+                .await?;
+        }
+        for (parent, seq, task, reference, owner) in [
+            (REOPEN_PARENT, 3, LINK_TASK, "#1", LINK_OWNER),
+            (
+                REOPEN_OTHER_PARENT,
+                4,
+                LINK_OTHER_TASK,
+                "#2",
+                REOPEN_SECOND_OWNER,
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num, closed_at, closed_reason)
+                     VALUES ($1::text::uuid, $2::text::uuid, 'closed parent', $3, now(), 'done')",
+                    &[&parent, &LINK_PROJECT, &seq],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE tasks SET parent_task_id = $2::text::uuid,
+                                      claimed_by_session_id = $3::text::uuid
+                     WHERE id = $1::text::uuid",
+                    &[&task, &parent, &owner],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                    &[
+                        &owner,
+                        &json!({
+                            "claimed_tasks": {(task): reference},
+                            "task_claimed": true,
+                            "active_task_id": task,
+                        }),
+                    ],
+                )
+                .await?;
+        }
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let reopen = |caller: &'static str, task: &'static str| {
+            registry.call(
+                TASKS,
+                "reopen_task",
+                session_context(caller, LINK_PROJECT),
+                json!({"task_id": task}),
+            )
+        };
+
+        // The gate holds both closed parents until both reopens wait on a lock, then lets
+        // them run on together.
+        let gate = client.transaction().await?;
+        gate.execute(
+            "SELECT 1 FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid) FOR UPDATE",
+            &[&REOPEN_PARENT, &REOPEN_OTHER_PARENT],
+        )
+        .await?;
+        let release = async move {
+            let mut waiting: i64 = 0;
+            for _ in 0..100 {
+                gate.batch_execute("SELECT pg_stat_clear_snapshot()")
+                    .await?;
+                waiting = gate
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND application_name = 'gobby-gdaemon-gtasks-mcp-test'
+                           AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gate.commit().await?;
+            anyhow::Ok(waiting)
+        };
+        let (waiting, first, second) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                release,
+                reopen(LINK_CALLER, "#1"),
+                reopen(REOPEN_SECOND_CALLER, "#2"),
+            )
+        })
+        .await?;
+        assert_eq!(waiting?, 2);
+        assert_eq!(first?, json!({}));
+        assert_eq!(second?, json!({}));
+        for (task, parent) in [
+            (LINK_TASK, REOPEN_PARENT),
+            (LINK_OTHER_TASK, REOPEN_OTHER_PARENT),
+        ] {
+            assert_eq!(task_owner(&client, task).await?, None);
+            let parent_open: bool = client
+                .query_one(
+                    "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid",
+                    &[&parent],
+                )
+                .await?
+                .get(0);
+            assert!(parent_open, "{parent}");
+        }
+        for owner in [LINK_OWNER, REOPEN_SECOND_OWNER] {
+            let variables: Value = client
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                    &[&owner],
+                )
+                .await?
+                .get(0);
+            assert_eq!(variables["claimed_tasks"], json!({}), "{owner}");
+        }
+        Ok(())
+    })
+}
