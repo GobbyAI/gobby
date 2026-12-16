@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::write::WriteError;
 
 pub use listing::compact_page;
+pub use closure::CloseCandidateServices;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
@@ -263,19 +264,23 @@ pub fn observed_files_candidate_fragments(
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.
-pub fn close_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
-    let fragment = |slot, build| Fragment {
-        slot,
-        family: Box::new(Reads {
-            server: TASKS_SERVER,
-            description: TASKS_DESCRIPTION,
-            pool: Arc::clone(&pool),
-            build,
-        }),
-    };
+pub fn close_candidate_fragments(pool: Arc<Pool>, services: CloseCandidateServices) -> Vec<Fragment> {
+    let services = Arc::new(services);
     vec![
-        fragment(Slot::TasksLifecycle, closure::lifecycle),
-        fragment(Slot::TasksAttestations, closure::attestations),
+        Fragment {
+            slot: Slot::TasksLifecycle,
+            family: Box::new(closure::Lifecycle {
+                pool: Arc::clone(&pool),
+                services: Arc::clone(&services),
+            }),
+        },
+        Fragment {
+            slot: Slot::TasksAttestations,
+            family: Box::new(closure::Attestations {
+                pool,
+                policy: Arc::clone(&services.admission),
+            }),
+        },
     ]
 }
 

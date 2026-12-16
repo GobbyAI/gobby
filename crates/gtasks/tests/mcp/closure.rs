@@ -5,12 +5,86 @@ use std::process::Command;
 
 use anyhow::ensure;
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
+use gobby_tasks::admission::{AdmissionPolicy, Declaration, Evidence, PolicyError};
 use gobby_tasks::close::envelope::{
     CloseEnvelope, ForeignClosePaths, prepare_close_envelope_with_ownership,
 };
-use gobby_tasks::mcp::close_candidate_fragments;
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+};
+use gobby_tasks::mcp::{CloseCandidateServices, close_candidate_fragments};
+use sha2::{Digest, Sha256};
 
 use super::*;
+
+struct FixtureEvaluator;
+
+impl ClosureEvaluator for FixtureEvaluator {
+    fn evaluate<'a>(
+        &'a self,
+        snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        Box::pin(async move {
+            let revision = Sha256::digest(serde_json::to_vec(snapshot).expect("fixture snapshot"));
+            Ok(ClosureDecision {
+                allowed: true,
+                blockers: Vec::new(),
+                policy_revision: "fixture-policy".into(),
+                snapshot_revision: revision.iter().map(|byte| format!("{byte:02x}")).collect(),
+            })
+        })
+    }
+}
+
+struct FixtureAdmission;
+
+impl AdmissionPolicy for FixtureAdmission {
+    fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>> {
+        serde_json::from_value(definition.get("capabilities")?.clone()).ok()
+    }
+
+    fn authorship(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+    ) -> Result<(bool, Vec<Declaration>), PolicyError> {
+        Ok((false, Vec::new()))
+    }
+
+    fn evidence_grant(&self, definition: &Value, _kind: &str, _result: &str) -> Result<Value, String> {
+        if definition["task_attestation_writes"] == json!(["*"]) {
+            return Ok(json!({}));
+        }
+        Err("fixture definition has no evidence grant".into())
+    }
+
+    fn shape_refusal(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+        _task: &Value,
+        _evidence: &Evidence<'_>,
+    ) -> Option<String> {
+        None
+    }
+}
+
+fn candidate_services() -> CloseCandidateServices {
+    CloseCandidateServices {
+        machine: MACHINE.parse().expect("fixture machine"),
+        evaluator: Arc::new(FixtureEvaluator),
+        ownership: Arc::new(ForeignPathsFixture),
+        admission: Arc::new(FixtureAdmission),
+        publisher: None,
+    }
+}
+
+fn candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    close_candidate_fragments(pool, candidate_services())
+}
 
 async fn call_close_tool(
     registry: &ToolRegistry,
@@ -39,7 +113,7 @@ fn close_descriptors_are_dormant_and_match_python() -> Result<()> {
         let mut production = read_fragments(Arc::clone(&pool));
         production.extend(write_fragments(Arc::clone(&pool)));
         let active = registry(production)?;
-        let candidate = registry(close_candidate_fragments(pool))?;
+        let candidate = registry(candidate_fragments(pool))?;
         let names = ["close_task", "repair_closed_candidate", "record_attestation"];
         assert_eq!(super::names(&candidate, TASKS), names);
         let listing = recorded_listing(TASKS);
@@ -75,7 +149,7 @@ fn record_attestation_requires_a_writer_and_appends_one_correction() -> Result<(
              WHERE name = 'claim-link-fixture'",
             &[&json!({"task_attestation_writes": ["*"]})],
         ).await?;
-        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        let registry = registry(candidate_fragments(pool(&url)?))?;
         let submission = json!({
             "task_id": LINK_TASK, "kind": "fixture-proof", "result": "verified",
             "summary": "First proof", "idempotency_key": "fixture-first-proof"
@@ -111,7 +185,29 @@ fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> 
             "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
             &[&LINK_CALLER, &LINK_TASK],
         ).await?;
-        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        client.execute(
+            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+             WHERE name = 'claim-link-fixture'",
+            &[&json!({"respect_task_protections": false})],
+        ).await?;
+        let token = "task-mcp-close-test";
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&token],
+            )
+            .await?;
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-gtasks-mcp-close-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(token, 1));
+        let registry = registry(candidate_fragments(Arc::new(pool)))?;
         let preview = call_close_tool(
             &registry, "close_task", LINK_CALLER, json!({"task_id": "#1", "preview": true}),
         ).await?;
@@ -132,6 +228,56 @@ fn close_preview_binds_the_revision_and_a_stale_write_leaves_the_task_open() -> 
             "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid", &[&LINK_TASK],
         ).await?.get(0);
         assert!(open);
+        let fresh = call_close_tool(
+            &registry, "close_task", LINK_CALLER, json!({"task_id": LINK_TASK, "preview": true}),
+        ).await?;
+        let close = call_close_tool(&registry, "close_task", LINK_CALLER, json!({
+            "task_id": LINK_TASK, "expected_closure_revision": fresh["snapshot_revision"]
+        })).await?;
+        assert_eq!(close["closed"], true, "{close}");
+        Ok(())
+    })
+}
+
+struct UnexpectedEvaluation;
+
+impl ClosureEvaluator for UnexpectedEvaluation {
+    fn evaluate<'a>(
+        &'a self,
+        _snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        panic!("scope refusal reached the closure evaluator")
+    }
+}
+
+#[test]
+fn close_scope_refuses_another_claim_before_policy_evaluation() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client.execute(
+            "UPDATE agent_definitions SET definition_json = definition_json || $1::jsonb
+             WHERE name = 'claim-link-fixture'",
+            &[&json!({"task_close_scope": {"own_claim_only": true}})],
+        ).await?;
+        let registry = registry(close_candidate_fragments(
+            pool(&url)?,
+            CloseCandidateServices {
+                evaluator: Arc::new(UnexpectedEvaluation),
+                ..candidate_services()
+            },
+        ))?;
+        for preview in [true, false] {
+            let result = call_close_tool(
+                &registry, "close_task", LINK_CALLER,
+                json!({"task_id": LINK_TASK, "preview": preview}),
+            ).await?;
+            assert_eq!(result["error"], "task_close_scope_forbidden", "{result}");
+            assert_eq!(result["message"], "The definition's task scope requires the caller's own claim.");
+            assert_eq!(result["closed"], false);
+        }
         Ok(())
     })
 }
@@ -198,7 +344,7 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
              VALUES ($1::text::uuid, $2::text::uuid, $3)",
             &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().unwrap()],
         ).await?;
-        let registry = registry(close_candidate_fragments(pool(&url)?))?;
+        let registry = registry(candidate_fragments(pool(&url)?))?;
         let tool = "repair_closed_candidate";
         let mut args = json!({
             "task_id": TASK, "review_id": REVIEW, "expected_closed_commit_sha": base,
@@ -233,6 +379,18 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
              WHERE id = $1::text::uuid",
             &[&REVIEW, &TASK],
         ).await?;
+        client.batch_execute(
+            "CREATE FUNCTION fixture_refuse_repair_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture audit write refused'; END; $$;
+             CREATE TRIGGER fixture_refuse_repair_audit BEFORE INSERT ON task_lifecycle_events
+             FOR EACH ROW EXECUTE FUNCTION fixture_refuse_repair_audit();",
+        ).await?;
+        assert!(call_close_tool(&registry, tool, LINK_CALLER, args.clone()).await.is_err());
+        let marker: String = client.query_one(
+            "SELECT closed_commit_sha FROM tasks WHERE id = $1::text::uuid", &[&TASK],
+        ).await?.get(0);
+        assert_eq!(marker, base);
+        client.batch_execute("DROP TRIGGER fixture_refuse_repair_audit ON task_lifecycle_events").await?;
         let applied = call_close_tool(&registry, tool, LINK_CALLER, args).await?;
         assert_eq!(applied["applied"], true, "{applied}");
         let after: Value = client.query_one(
@@ -288,6 +446,7 @@ fn close_attribution_excludes_foreign_dirt_but_preserves_the_owners_edit() -> Re
             fs::write(checkout.0.join(path), "dirty\n")?;
         }
         let root = checkout.0.to_str().unwrap();
+        let other_checkout = format!("{root}/other");
         client.execute(
             "INSERT INTO project_checkouts (machine_id, project_id, root_path)
              VALUES ($1::text::uuid, $2::text::uuid, $3)",
@@ -298,8 +457,11 @@ fn close_attribution_excludes_foreign_dirt_but_preserves_the_owners_edit() -> Re
             &[&LINK_OWNER, &json!({
                 "task_edited_files": { (LINK_TASK): ["foreign.txt", "mine.txt"] },
                 "task_edited_file_checkouts": { (LINK_TASK): { (root): ["foreign.txt", "mine.txt"] } },
-                "session_dirty_files": ["mine.txt"],
-                "session_dirty_file_checkouts": { (root): ["mine.txt"] }
+                "session_dirty_files": ["mine.txt", "foreign.txt"],
+                "session_dirty_file_checkouts": {
+                    (root): ["mine.txt"],
+                    (other_checkout): ["foreign.txt"]
+                }
             })],
         ).await?;
         let request = CloseEnvelope {
