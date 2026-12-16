@@ -16,9 +16,66 @@ pub use lifecycle::merge_status;
 #[cfg(test)]
 mod tests;
 
+/// Start a deterministic merge for an admitted worktree.
+pub async fn merge_start(
+    pool: &Pool,
+    root: &Path,
+    project_id: uuid::Uuid,
+    worktree_id: uuid::Uuid,
+    source_branch: &str,
+    target_branch: &str,
+    _strategy: &str,
+) -> Value {
+    let Ok(root) = root.canonicalize() else {
+        return json!({"success": false, "error": "Worktree not found or checkout refused"});
+    };
+    let Some(root) = root.to_str() else {
+        return json!({"success": false, "error": "Worktree not found or checkout refused"});
+    };
+    let Ok(client) = pool.get().await else {
+        return json!({"success": false, "error": "Failed to start merge: storage unavailable"});
+    };
+    let result = client.query_opt(
+        "WITH latest AS (\
+             SELECT r.id, r.status, r.tier_used FROM merge_resolutions r \
+             JOIN worktrees w ON w.id = r.worktree_id \
+             WHERE w.project_id = $1 AND w.id = $2 AND w.worktree_path = $3 \
+               AND r.source_branch = $4 AND r.target_branch = $5 \
+             ORDER BY r.created_at DESC, r.updated_at DESC, r.id LIMIT 1\
+         ) \
+         SELECT r.id, r.tier_used, coalesce(jsonb_agg(jsonb_build_object('file', c.file_path) \
+          ORDER BY c.created_at DESC, c.id) FILTER (WHERE c.status IS DISTINCT FROM 'resolved'), '[]') AS conflicts \
+         FROM latest r \
+         JOIN LATERAL (SELECT id, file_path, status, created_at FROM merge_conflicts \
+                        WHERE resolution_id = r.id ORDER BY created_at DESC, id LIMIT 100) c ON true \
+         WHERE r.status = 'pending' GROUP BY r.id, r.tier_used",
+        &[&project_id, &worktree_id, &root, &source_branch, &target_branch],
+    ).await;
+    match result {
+        Ok(Some(row)) => {
+            let id: uuid::Uuid = row.get("id");
+            let tier: Option<String> = row.get("tier_used");
+            let conflicts: Vec<Value> = row
+                .get::<_, Value>("conflicts")
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            json!({"success": false, "resolution_id": id.to_string(), "tier": tier,
+                   "needs_human_review": !conflicts.is_empty(), "conflicts": conflicts,
+                   "resolved_files": [], "reused_resolution": true})
+        }
+        Ok(None) => mutation_unavailable("Merge start unavailable"),
+        Err(_) => json!({"success": false, "error": "Failed to start merge: storage unavailable"}),
+    }
+}
+
 /// Refuse mutation until the Git operation is bound to the resolution.
 pub async fn merge_abort(_pool: &Pool, _root: &Path, _resolution_id: &str) -> Value {
-    json!({"success": false, "error": "Merge abort unavailable"})
+    mutation_unavailable("Merge abort unavailable")
+}
+
+fn mutation_unavailable(error: &str) -> Value {
+    json!({"success": false, "error": error, "error_code": "git_execution_unavailable"})
 }
 
 /// Why a Git verification command could not be run.

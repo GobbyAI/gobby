@@ -1,7 +1,6 @@
 """Thin generic task-evidence transport; policy belongs to selected rules."""
 
 import asyncio
-from dataclasses import asdict
 from typing import Any
 
 from pydantic import ValidationError
@@ -57,8 +56,6 @@ def create_attestation_registry(ctx: RegistryContext) -> InternalToolRegistry:
             "record": recording.record.model_dump(mode="json"),
             "created": recording.created,
         }
-        if recording.claim_flow_stalled is not None:
-            result["claim_flow_stalled"] = asdict(recording.claim_flow_stalled)
         return result
 
     async def listing(task_id: str) -> dict[str, Any]:

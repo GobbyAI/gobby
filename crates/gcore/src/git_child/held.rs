@@ -1,0 +1,78 @@
+use std::env;
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::process::Command;
+
+const FALLBACK_PATHS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+
+/// Run a caller-configured Git command under a deadline in the held directory.
+/// Repository and Git configuration admission belong to the caller.
+pub async fn run_git_in_held_directory(
+    root: &OwnedFd,
+    mut command: Command,
+    timeout: Duration,
+) -> io::Result<Output> {
+    crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
+    let mut child = command
+        .env("PATH", search_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    // Signal the group before dropping the child that owns its unreaped leader.
+    let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let finished = async {
+        let (stdout, stderr) = tokio::try_join!(read(stdout), read(stderr))?;
+        let status = child.wait().await?;
+        io::Result::Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = tokio::time::timeout(timeout, finished)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    group.0 = None;
+    Ok(output)
+}
+
+struct Group(Option<libc::pid_t>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.filter(|&group| group > 0) {
+            // SAFETY: the child was started as its own process group and remains unreaped.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+    }
+}
+
+async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+fn search_path() -> OsString {
+    let current = env::var_os("PATH").unwrap_or_default();
+    let mut directories: Vec<PathBuf> = env::split_paths(&current)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .collect();
+    for fallback in FALLBACK_PATHS.map(PathBuf::from) {
+        if !directories.contains(&fallback) {
+            directories.push(fallback);
+        }
+    }
+    env::join_paths(directories).unwrap_or(current)
+}
