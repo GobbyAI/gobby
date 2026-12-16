@@ -14,7 +14,7 @@ use gobby_agents::turn::{
 use gobby_core::family::websocket::WsFrame;
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -140,11 +140,15 @@ impl Fixture {
     }
 
     fn output(&self, text: &str) {
-        self.observer.output_frame(
-            self.terminal,
+        self.frame(
             self.attachment,
-            &WsFrame::Text(json!({"type": "terminal_output", "data": text}).to_string()),
+            json!({"type": "terminal_output", "data": text}),
         );
+    }
+
+    fn frame(&self, attachment: Uuid, value: Value) {
+        self.observer
+            .output_frame(self.terminal, attachment, &WsFrame::Text(value.to_string()));
     }
 
     async fn poll_worker(&mut self) {
@@ -205,7 +209,31 @@ async fn indeterminate_escape_accepts_split_ansi_confirmation_only() {
     fixture.output("Interrupted · Review the artifact?\n");
     fixture.poll_worker().await;
     fixture.assert_open();
+    let other_attachment = Uuid::new_v4();
+    fixture.output("Interrupted · ");
+    fixture.frame(
+        other_attachment,
+        json!({
+            "type": "terminal_output", "data": "What should Antigravity CLI do instead?"
+        }),
+    );
+    fixture.poll_worker().await;
+    fixture.assert_open();
+    fixture.frame(
+        fixture.attachment,
+        json!({
+            "type": "terminal_ws_fragment", "event": "terminal_output", "message_seq": 6,
+            "fragment_index": 0, "more": true, "encoding": "utf8-b64", "payload": "eA=="
+        }),
+    );
+    fixture.output("What should Antigravity CLI do instead?\n");
+    fixture.poll_worker().await;
+    fixture.assert_open();
     fixture.output("\u{1b}[32m⎿  Interrup");
+    fixture.frame(
+        other_attachment,
+        json!({"type": "terminal_output", "data": "unrelated copy"}),
+    );
     fixture.output("ted\u{1b}[0m : What should Antigravity CLI do instead?");
     fixture.assert_ended(3, "turn-a").await;
 }
@@ -222,7 +250,13 @@ async fn refused_and_intervening_input_cannot_confirm_an_interrupt() {
     );
     fixture.output(CONFIRMATION);
     fixture.interrupt(2);
-    fixture.write(3, "new input", OperatorWriteOutcome::Delivered);
+    fixture.observer.admitted_write(
+        fixture.terminal,
+        Uuid::new_v4(),
+        3,
+        "new input",
+        &OperatorWriteOutcome::Delivered,
+    );
     fixture.output(CONFIRMATION);
     fixture.poll_worker().await;
     fixture.assert_open();
