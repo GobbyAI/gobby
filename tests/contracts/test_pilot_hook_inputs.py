@@ -204,7 +204,13 @@ def test_startup_notice_wait_returns_once_the_notice_is_logged(tmp_path: Path) -
     log_file.write_text("INFO - sessions.daemon_notices - Daemon notice sent: recipients=0\n")
     skipped = tmp_path / "skipped.log"
     skipped.write_text("DEBUG - Skipping daemon notice; session storage unavailable\n")
-    for logged in (log_file, skipped):
+    refused = tmp_path / "refused.log"
+    refused.write_text(
+        'WARNING - lifecycle - Daemon notice refused | notice=Back | error_code=Some("x")\n'
+    )
+    deadline = tmp_path / "deadline.log"
+    deadline.write_text("WARNING - lifecycle - Daemon notice reached its deadline\n")
+    for logged in (log_file, skipped, refused, deadline):
         started = time.monotonic()
         recorder_v3_isolation.await_startup_notice(logged, timeout=5.0)
         waited = time.monotonic() - started

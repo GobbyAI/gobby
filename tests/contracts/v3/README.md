@@ -875,6 +875,19 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   captures only the activities POST, so the OAuth token request and the key-set fetch are not
   recorded evidence. The Rust self-replay sends no seed, so it reads the
   credential name only, as a known credential kind.
+- The `comms_ext_messages_*` cases record the stored message row and its list read for the
+  native port. Three row captures watch all 13 `comms_messages` columns: a Slack send
+  (`row_outbound_sent`), a signed Slack inbound in a thread (`row_inbound_threaded`, with
+  identity, session, thread id and event metadata) and a Telegram send that fails before any
+  provider request (`row_failed`, with its error). The list cases seed rows through the same
+  sends: a failed Telegram send stores a row with no platform message id, so any number of them
+  stay clear of the platform-id index, and a seed declares its 502 in `expected_status`. They
+  record each filter (`channel_id`, `session_id` on a fixed-session principal, `direction`),
+  `limit` with `offset`, a filter with a page, `created_at` descending order, the default limit
+  of 50 over 55 rows, the four query refusals (422) and Python's answer to a `channel_id` that is
+  not a UUID. The channel's rate limiter (burst 5, 30 a minute) spaces the seeded sends, so the
+  default-limit case takes about two minutes. `family_policy/comms_ext.json` lists
+  `GET /api/comms/messages` in its `comms_reads` block.
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 

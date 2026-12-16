@@ -1,0 +1,156 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_order",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus order first"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "body": {
+          "channel_name": "corpus-slack",
+          "content": "corpus order second"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus order third"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus order fourth"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "id": "@uuid:1@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus order fourth",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "System (gobby)"
+        }
+      },
+      {
+        "id": "@uuid:2@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus order third",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "System (gobby)"
+        }
+      },
+      {
+        "id": "@uuid:3@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+        "direction": "outbound",
+        "content": "corpus order second",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": "1700000000.000100",
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "sent",
+        "error": null,
+        "metadata_json": {
+          "platform_destination": "C0CORPUS0001"
+        }
+      },
+      {
+        "id": "@uuid:4@",
+        "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "direction": "outbound",
+        "content": "corpus order first",
+        "created_at": "@mask@",
+        "identity_id": null,
+        "content_type": "text",
+        "platform_message_id": null,
+        "platform_thread_id": null,
+        "session_id": null,
+        "status": "failed",
+        "error": "No platform_destination provided in message metadata for telegram",
+        "metadata_json": {
+          "telegram_sender_label": "System (gobby)"
+        }
+      }
+    ]
+  },
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/1/id": "uuid_ordinal",
+    "/response/body/2/id": "uuid_ordinal",
+    "/response/body/3/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/1/created_at",
+    "/response/body/2/created_at",
+    "/response/body/3/created_at"
+  ]
+}

@@ -1,0 +1,10 @@
+//! Workspace-private communications family: channels, messages and sends.
+//!
+//! The family is dormant by compiled default (Proxy). Under a `front_door.routes` Native
+//! override it answers the message list from the hub pool; every other row stays with Python
+//! until its route lands.
+
+pub mod family;
+mod http;
+pub mod model;
+pub mod store;

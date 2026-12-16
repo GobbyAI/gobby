@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_channel_not_uuid",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f3f5ade96d3aebf73df7545e39afc0354771cdf3"
+  ],
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "channel_id": "not-a-uuid"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "error",
+      "message": "Internal server error",
+      "error_logged": true
+    }
+  },
+  "normalizers": {},
+  "mask": []
+}

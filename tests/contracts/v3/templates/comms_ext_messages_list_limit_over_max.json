@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_limit_over_max",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "limit": "1001"
+    },
+    "headers": {},
+    "body": null
+  },
+  "normalizers": {},
+  "mask": []
+}

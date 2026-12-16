@@ -67,8 +67,13 @@ AGENT_RUN_HANDSHAKE_ROLE_CLASS = "gobby_agent_"
 PRINCIPAL_GRANT_KIND = "grant_for"
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
-# The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
-STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
+# The daemon's startup notice outcomes; one of them ends startup. The Python worker logs sent,
+# failed, exceeded or skipped (sessions/daemon_notices.py). A Rust-mode gdaemon sends BACK itself
+# and logs only refused or reached its deadline (agent_tools/daemon_notices.rs); an empty run
+# database has no recipients, so its BACK is refused.
+STARTUP_NOTICE_LOGGED = re.compile(
+    r"Daemon notice (sent|failed|exceeded|refused|reached its deadline)|Skipping daemon notice"
+)
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
 # The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
