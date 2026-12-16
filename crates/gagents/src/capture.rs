@@ -313,7 +313,9 @@ pub(crate) async fn stop_recorded(
 /// stay inside [`STOP_CEILING`]: the row lock waits only until the time the host needs is
 /// all that is left, the stop is not dispatched after that, the host's answer is awaited
 /// within the ceiling less [`RELEASE_MARGIN`], and past the ceiling the transaction is
-/// dropped: its driver queues the rollback, or mid-commit the pool discards its connection.
+/// dropped. The ceiling bounds this call's wait. The release reaches the server afterwards,
+/// asynchronously: the dropped transaction's driver queues its rollback, or mid-commit the
+/// pool discards the connection.
 async fn fenced_stop(
     pool: &Pool,
     terminal: &dyn RunTerminal,

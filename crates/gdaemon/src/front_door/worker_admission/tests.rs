@@ -354,6 +354,7 @@ async fn worker_admission_requires_one_exact_marker_and_raw_path_in_pending() {
         .insert("x-gobby-hook-replay", "1".parse().unwrap());
     unavailable(proxy::forward(&worker.state, req).await).await;
     assert!(worker.writer.slot_ok(1, RecoverySlot::DeadHandoffResume));
+    assert!(worker.writer.worker_serving(1));
     assert_eq!(
         proxy::forward(&worker.state, request(Method::POST, PATH))
             .await
@@ -378,6 +379,7 @@ async fn admission_snapshot_reset_cancels_wait_and_ignores_late_events() {
         AdmissionState::Sealed { complete: false }
     );
     assert!(!writer.slot_ok(1, RecoverySlot::DeadHandoffResume));
+    assert!(!writer.worker_serving(1));
     let wait = handle.wait_open(1);
     tokio::pin!(wait);
     assert_eq!(futures_util::poll!(&mut wait), Poll::Pending);
@@ -394,6 +396,11 @@ async fn admission_snapshot_reset_cancels_wait_and_ignores_late_events() {
     );
     assert!(!handle.is_open());
     assert!(writer.slot_ok(2, RecoverySlot::WakeReplayOpen));
+    assert_eq!(handle.snapshot().state, AdmissionState::ReadyToServe);
+    assert_eq!(handle.snapshot().report()["state"], "sealed");
+    assert!(!handle.is_open());
+    assert!(!writer.worker_serving(1));
+    assert!(writer.worker_serving(2));
     assert_eq!(handle.snapshot().state, AdmissionState::Open);
     assert!(handle.is_open());
     assert!(handle.wait_open(2).await.is_ok());
@@ -424,6 +431,7 @@ fn open(writer: &AdmissionWriter, generation: u64) {
     writer.bound(generation);
     writer.carry_set(generation, true, None);
     assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+    assert!(writer.worker_serving(generation));
 }
 
 #[test]
@@ -540,7 +548,7 @@ fn incomplete_admission_logs_once_per_generation_with_the_slot_and_count() {
 }
 
 #[tokio::test]
-async fn worker_admission_blocks_dispatch_posts_until_the_first_hold() {
+async fn worker_admission_blocks_dispatch_posts_until_the_worker_serves() {
     let worker = Worker::listen().await;
     let table = super::routes::RouteTable::new(&[], &Default::default(), &worker.state);
     let door = super::FrontDoor::new(worker.state.clone(), table);
@@ -565,9 +573,15 @@ async fn worker_admission_blocks_dispatch_posts_until_the_first_hold() {
         )
         .await;
     }
+    assert!(worker.writer.slot_ok(1, RecoverySlot::DeadHandoffResume));
+    unavailable(
+        door.handle(request(Method::POST, paths[0]), worker.state.target, false)
+            .await,
+    )
+    .await;
     worker.assert_no_connections();
     assert_eq!(worker.writes.load(Ordering::SeqCst), 0);
-    assert!(worker.writer.slot_ok(1, RecoverySlot::DeadHandoffResume));
+    assert!(worker.writer.worker_serving(1));
     assert_eq!(
         door.handle(request(Method::POST, paths[0]), worker.state.target, false)
             .await
@@ -777,7 +791,7 @@ mod recovery_publication {
         assert_eq!(channel.seen[1].1, AdmissionState::Pending);
         assert_eq!(channel.seen[2].1, AdmissionState::Sealed { complete: true });
         assert_eq!(channel.seen[3].1, AdmissionState::Sealed { complete: true });
-        assert_eq!(channel.seen[4].1, AdmissionState::Open);
+        assert_eq!(channel.seen[4].1, AdmissionState::ReadyToServe);
         assert!(
             channel.seen[4]
                 .2
@@ -832,7 +846,7 @@ mod recovery_publication {
             (
                 Script::default(),
                 RunMode::Node,
-                AdmissionState::Open,
+                AdmissionState::ReadyToServe,
                 None,
                 true,
             ),
@@ -965,6 +979,7 @@ async fn periodic_admission_waits_for_open_and_sealed_or_superseded_generations_
             );
         } else {
             assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+            assert!(writer.worker_serving(generation));
             assert!(matches!(
                 requests.recv().await,
                 Some(PeriodicRequest::Schedule { generation: 3, .. })
@@ -1160,6 +1175,7 @@ async fn admission_report_persists_across_resets_and_clears_on_open() {
     worker.writer.bound(3);
     worker.writer.carry_set(3, true, None);
     assert!(worker.writer.slot_ok(3, RecoverySlot::PipelineRecovery));
+    assert!(worker.writer.worker_serving(3));
     let response = door
         .handle(
             request(Method::GET, "/api/health"),

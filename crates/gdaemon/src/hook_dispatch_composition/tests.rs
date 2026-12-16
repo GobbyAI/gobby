@@ -1245,6 +1245,72 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 HookDecision::Allow
             );
             assert_eq!(receipt_state(&pool, exact).await?, committed);
+
+            let key = "enforce_pending_step_transition_notice";
+            let delivered_id = Uuid::from_u128(901);
+            let later_id = Uuid::from_u128(902);
+            let delivered = json!({"id": delivered_id, "text": "Fixture transition"});
+            let later = json!({"id": later_id, "text": "Fixture transition"});
+            let client = pool.get().await?;
+            assert_eq!(
+                client
+                    .execute(
+                        "UPDATE session_variables SET variables = variables || $2::jsonb
+                         WHERE session_id = $1",
+                        &[&LOCAL_SESSION, &json!({(key): [delivered]})],
+                    )
+                    .await?,
+                1
+            );
+            let notice_receipt = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_id": LOCAL_SESSION,
+                    "step_transition_notice_ids": [delivered_id],
+                }),
+            )
+            .await?;
+            let carrier = inbox.path().join(format!("{notice_receipt}.json"));
+            let ack = std::fs::read(&carrier)?;
+            assert_eq!(
+                client
+                    .execute(
+                        "UPDATE session_variables
+                         SET variables = jsonb_set(variables, ARRAY[$2::text],
+                                                   (variables -> $2::text) || $3::jsonb)
+                         WHERE session_id = $1",
+                        &[&LOCAL_SESSION, &key, &json!([later])],
+                    )
+                    .await?,
+                1
+            );
+            drop(client);
+
+            for _ in 0..2 {
+                std::fs::write(&carrier, &ack)?;
+                let mut tool = event(LOCAL_SESSION);
+                tool.event_type = HookEventType::BeforeTool;
+                tool.data.insert("tool_name".into(), json!("Read"));
+                let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+                assert_eq!(response.decision, HookDecision::Allow);
+                assert_eq!(
+                    receipt_state(&pool, notice_receipt).await?.0,
+                    "acknowledged"
+                );
+                let stored: serde_json::Value = pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT variables -> $2::text FROM session_variables WHERE session_id = $1",
+                        &[&LOCAL_SESSION, &key],
+                    )
+                    .await?
+                    .try_get(0)?;
+                assert_eq!(stored, json!([later]));
+            }
             Ok(())
         })
 }

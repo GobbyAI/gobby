@@ -150,6 +150,7 @@ pub(super) async fn bundled_collision(
 pub(super) async fn publish(
     pool: &Pool,
     mut rule: RuleWrite<'_>,
+    extract: RegexExtractor,
 ) -> Result<Publication, PublishError> {
     let body = rule.definition.body.to_string();
     let sources = rule.sources.map(Value::to_string);
@@ -187,7 +188,7 @@ pub(super) async fn publish(
     let tags = Value::Array(std::mem::take(&mut rule.definition.tags)).to_string();
     if let Some(existing) = &existing {
         if rule.override_bundled || existing.managed_by(&rule) {
-            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id), &|_| Vec::new()).await?;
+            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id), &extract).await?;
             let updated = txn
                 .execute(
                     "UPDATE rule_definitions
@@ -227,7 +228,7 @@ pub(super) async fn publish(
     }
 
     // Validate adoption before deleting the custom tombstone.
-    validate_regex_cap_in_pool(txn, &rule, &body, None, &|_| Vec::new()).await?;
+    validate_regex_cap_in_pool(txn, &rule, &body, None, &extract).await?;
     if let Some(existing) = existing {
         txn.execute(
             "DELETE FROM rule_definitions WHERE id = $1::text::uuid",

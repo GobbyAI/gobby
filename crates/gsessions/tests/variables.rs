@@ -191,6 +191,7 @@ fn set_variable_cannot_change_what_tool_checks_trust() -> Result<()> {
             ("subagent_count", json!(0)),
             ("is_spawned_agent", json!(false)),
             ("_enforcement_denial_counts", json!({})),
+            ("enforce_pending_step_transition_notice", json!("fixture")),
         ] {
             let expected = json!({"success": false, "error": format!(
                 "Rule enforced by Gobby: [native-variable-authority]\n\

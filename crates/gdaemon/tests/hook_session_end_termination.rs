@@ -11,7 +11,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::hook_session_end::{
-    SessionEndTermination, terminate_admitted_session_end, terminate_session_end,
+    SessionEndRelease, SessionEndReleases, SessionEndTermination, terminate_admitted_session_end,
+    terminate_session_end,
 };
 use gobby_ingress::{
     pipeline::DispatchError,
@@ -117,15 +118,33 @@ impl ManagedRunOwner for DurableRun {
 }
 
 #[derive(Default)]
-struct Deliveries(Mutex<Vec<CompletionHandoff>>);
+struct SessionEndEffects {
+    completions: Mutex<Vec<CompletionHandoff>>,
+    releases: Mutex<Vec<SessionEndRelease>>,
+    fail_release: Option<SessionEndRelease>,
+}
 
-impl CompletionDelivery for Deliveries {
+impl CompletionDelivery for SessionEndEffects {
     fn deliver_completion(
         &self,
         value: CompletionHandoff,
     ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(value);
+            self.completions.lock().unwrap().push(value);
+            Ok(())
+        })
+    }
+}
+
+impl SessionEndReleases for SessionEndEffects {
+    fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            assert_eq!(self.completions.lock().unwrap().len(), 1);
+            self.releases.lock().unwrap().push(request);
+            anyhow::ensure!(
+                self.fail_release != Some(request),
+                "synthetic owner refusal"
+            );
             Ok(())
         })
     }
@@ -201,7 +220,7 @@ fn seed_runs(database_url: &str) -> anyhow::Result<()> {
 
 async fn end_run(
     database_url: &str,
-    deliveries: &Deliveries,
+    effects: &SessionEndEffects,
     admission: AdmittedSessionEndRun,
 ) -> anyhow::Result<EndedRunOutcome> {
     let pool = Pool::build(
@@ -215,7 +234,7 @@ async fn end_run(
     .with_fence(WriteFence::new(DEPLOYMENT, 1));
     Ok(terminate_admitted_session_end(
         &pool,
-        deliveries,
+        effects,
         Arc::new(|_| {}),
         admission,
         SessionEndTermination {
@@ -226,6 +245,7 @@ async fn end_run(
             sandbox_violations: None,
             held_terminals: &[],
         },
+        effects,
     )
     .await?)
 }
@@ -247,8 +267,8 @@ fn dormant_session_end_refuses_the_replacement_run_after_admission() -> anyhow::
         "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
         &[&REPLACEMENT, &ENDED],
     )?;
-    let deliveries = Deliveries::default();
-    let outcome = runtime.block_on(end_run(database.url(), &deliveries, admission));
+    let effects = SessionEndEffects::default();
+    let outcome = runtime.block_on(end_run(database.url(), &effects, admission));
     let replacement_status: String = client
         .query_one(
             "SELECT status FROM agent_runs WHERE id = $1",
@@ -259,7 +279,8 @@ fn dormant_session_end_refuses_the_replacement_run_after_admission() -> anyhow::
     database.teardown()?;
     assert_eq!(outcome?, EndedRunOutcome::SessionNotBound);
     assert_eq!(replacement_status, "running");
-    assert!(deliveries.0.into_inner().unwrap().is_empty());
+    assert!(effects.completions.into_inner().unwrap().is_empty());
+    assert!(effects.releases.into_inner().unwrap().is_empty());
     Ok(())
 }
 
@@ -275,8 +296,8 @@ fn dormant_session_end_hands_off_the_admitted_queued_run() -> anyhow::Result<()>
     let admission = runtime
         .block_on(admit(ADMITTED))?
         .context("exact admission")?;
-    let deliveries = Deliveries::default();
-    let outcome = runtime.block_on(end_run(database.url(), &deliveries, admission));
+    let effects = SessionEndEffects::default();
+    let outcome = runtime.block_on(end_run(database.url(), &effects, admission));
     database.teardown()?;
     assert_eq!(
         outcome?,
@@ -285,10 +306,59 @@ fn dormant_session_end_hands_off_the_admitted_queued_run() -> anyhow::Result<()>
         }
     );
     assert!(matches!(
-        &deliveries.0.into_inner().unwrap()[..],
+        &effects.completions.into_inner().unwrap()[..],
         [CompletionHandoff::Composed { run_id, result: Some(result), .. }]
             if *run_id == ADMITTED && result.run_id == ADMITTED && result.status == "queued"
     ));
+    assert_eq!(
+        effects.releases.into_inner().unwrap(),
+        [
+            SessionEndRelease::Worktrees { session_id: ENDED },
+            SessionEndRelease::Sandbox { run_id: ADMITTED },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn dormant_session_end_continues_ordered_releases_after_owner_failure() -> anyhow::Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    seed_runs(database.url())?;
+    connect_readwrite_without_grant(database.url())?.execute(
+        "UPDATE agent_runs SET status = 'running' WHERE id = $1",
+        &[&ADMITTED],
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let admission = runtime
+        .block_on(admit(ADMITTED))?
+        .context("exact admission")?;
+    let effects = SessionEndEffects {
+        fail_release: Some(SessionEndRelease::DispatchMutex { run_id: ADMITTED }),
+        ..SessionEndEffects::default()
+    };
+    let outcome = runtime.block_on(end_run(database.url(), &effects, admission));
+    database.teardown()?;
+    assert_eq!(
+        outcome?,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_eq!(
+        effects.releases.into_inner().unwrap(),
+        [
+            SessionEndRelease::Worktrees { session_id: ENDED },
+            SessionEndRelease::RunClone { run_id: ADMITTED },
+            SessionEndRelease::DispatchMutex { run_id: ADMITTED },
+            SessionEndRelease::SpawnLeaseMarker { run_id: ADMITTED },
+            SessionEndRelease::StepInstances { session_id: ENDED },
+            SessionEndRelease::Sandbox { run_id: ADMITTED },
+        ]
+    );
     Ok(())
 }
 

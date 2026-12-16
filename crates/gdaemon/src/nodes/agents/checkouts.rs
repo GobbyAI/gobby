@@ -77,7 +77,7 @@ async fn post(node: &NodeServices, root: &Path, project_id: &str) -> Result<()> 
 
 /// The checkout that owns `cwd`: its root and the project id its marker names. Node workspaces
 /// under the gobby home carry a copied marker but are not checkouts.
-fn checkout_at(home: &Path, cwd: &Path) -> Option<(PathBuf, String)> {
+pub(crate) fn checkout_at(home: &Path, cwd: &Path) -> Option<(PathBuf, String)> {
     let cwd = fs::canonicalize(cwd).ok()?;
     let root = cwd
         .ancestors()
