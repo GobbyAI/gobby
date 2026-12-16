@@ -97,33 +97,18 @@ fn nonzero_exit_is_a_completed_result() -> anyhow::Result<()> {
 #[cfg(unix)]
 #[test]
 fn timeout_kills_and_reaps_the_leader() -> anyhow::Result<()> {
-    use super::run_git_observed;
-    use std::thread;
-    use std::time::Instant;
-
     let repo = init_repo()?;
-    let ready = repo.path().join("git-ready");
+    let leader_pid = repo.path().join("git-leader.pid");
     let args = [
         "-c",
-        "alias.wait-for-test=!touch git-ready; exec sleep 5",
+        "alias.wait-for-test=!printf '%s\\n' \"$PPID\" >git-leader.pid; exec sleep 5",
         "wait-for-test",
     ]
     .map(OsString::from);
-    let timeout = Duration::from_secs(2);
-    let mut leader_pid = None;
-    let mut child_ready = false;
-    let result = run_git_observed(repo.path(), &args, timeout, |pid| {
-        leader_pid = Some(pid);
-        let ready_deadline = Instant::now() + timeout;
-        while !ready.is_file() && Instant::now() < ready_deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        child_ready = ready.is_file();
-    });
+    let result = run_git(repo.path(), &args, None, Duration::from_secs(2));
 
     assert_eq!(result, Err(GitChildError::TimedOut));
-    assert!(child_ready, "fixture must start before the timeout fires");
-    let pid = libc::pid_t::try_from(leader_pid.ok_or_else(|| anyhow::anyhow!("missing Git PID"))?)?;
+    let pid = read_recorded_pid(&leader_pid).ok_or_else(|| anyhow::anyhow!("missing Git PID"))?;
     assert!(pid > 0);
     // SAFETY: Signal 0 queries the exact positive PID without delivering a signal.
     let status = unsafe { libc::kill(pid, 0) };
