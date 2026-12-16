@@ -802,6 +802,9 @@ fn stdio_variable_shortcuts_relay_to_the_same_session_rows() {
     let stdio = gateway.gmcp_stdio();
     let binding = stdio.bound_session_in("synthetic-variable-relay");
     let target = &binding.credential.session_id;
+    // Wait for the backend worker's admission, as the sibling tests do, so the
+    // first SET is not answered 503 "starting".
+    gateway.mcp_session();
     let name = "synthetic_relay_value";
     let read = json!({"session_id": target, "name": name});
     let untrusted_browser_fields = |mut arguments: Value| {
@@ -818,23 +821,23 @@ fn stdio_variable_shortcuts_relay_to_the_same_session_rows() {
         (true, Value::Null, Value::Null),
     ] {
         let write = json!({"session_id": target, "name": name, "value": input});
-        let (written, read_back) = if rust_writer {
-            let written = stdio.call(SET, &untrusted_browser_fields(write), Some(&binding));
-            assert_eq!(gateway.stored_variable(target, name), Some(stored.clone()));
-            (written, stdio.python_call(GET, &read, Some(&binding)))
+        let written = if rust_writer {
+            stdio.call(SET, &untrusted_browser_fields(write), Some(&binding))
         } else {
-            let written = stdio.python_call(SET, &write, Some(&binding));
-            assert_eq!(gateway.stored_variable(target, name), Some(stored.clone()));
-            (
-                written,
-                stdio.call(GET, &untrusted_browser_fields(read.clone()), Some(&binding)),
-            )
+            stdio.python_call(SET, &write, Some(&binding))
         };
+        // The reply first, so a write that did not land says why.
         assert_eq!(
             written["result"]["structuredContent"],
             json!({"success": true, "value": stored, "scope": "session"}),
             "{written}"
         );
+        assert_eq!(gateway.stored_variable(target, name), Some(stored.clone()));
+        let read_back = if rust_writer {
+            stdio.python_call(GET, &read, Some(&binding))
+        } else {
+            stdio.call(GET, &untrusted_browser_fields(read.clone()), Some(&binding))
+        };
         assert_eq!(
             read_back["result"]["structuredContent"],
             json!({"success": true, "session_id": target, "scope": "session",

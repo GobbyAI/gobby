@@ -19,6 +19,7 @@ pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hook_activation_reconcile;
 pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_fact_reads;

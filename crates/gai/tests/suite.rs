@@ -26,6 +26,8 @@ mod registry;
 mod startup;
 #[path = "status.rs"]
 mod status;
+#[path = "tool_chat_styles.rs"]
+mod tool_chat_styles;
 #[path = "tool_runtime.rs"]
 mod tool_runtime;
 #[path = "usage.rs"]

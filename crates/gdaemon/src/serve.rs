@@ -431,6 +431,7 @@ where
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
+        extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,

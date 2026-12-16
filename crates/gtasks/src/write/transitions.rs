@@ -1,7 +1,7 @@
 //! Task escalation, de-escalation and reopen (src/gobby/storage/tasks/_transitions.py:379-456,
 //! src/gobby/storage/tasks/_de_escalation.py:11-31). The HTTP routes stay on Python.
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -20,43 +20,54 @@ pub async fn escalate_task(
     validation_override_reason: Option<&str>,
 ) -> Result<Value, WriteError> {
     pool.transaction(None, async |tx| {
-        let updated = tx
-            .execute(
-                "UPDATE tasks SET claimed_by_session_id = NULL, escalated_at = now(),
-                     escalation_reason = $2, is_escalated = TRUE,
-                     validation_override_reason = COALESCE($3, validation_override_reason),
-                     updated_at = now()
-                 WHERE id = $1::text::uuid AND closed_at IS NULL AND escalated_at IS NULL",
-                &[&task_id, &reason, &validation_override_reason],
-            )
-            .await?;
-        if updated == 0 {
-            // _transitions.py:447-454.
-            let row = tx
-                .query_opt(
-                    "SELECT is_escalated IS TRUE OR escalated_at IS NOT NULL,
-                            closed_at IS NOT NULL
-                     FROM tasks WHERE id = $1::text::uuid",
-                    &[&task_id],
-                )
-                .await?
-                .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-            let escalated: bool = column(&row, 0)?;
-            let closed: bool = column(&row, 1)?;
-            return Err(if escalated {
-                WriteError::AlreadyEscalated(task_id.to_owned())
-            } else if closed {
-                WriteError::Invalid(format!("Cannot escalate task {task_id}: task is closed."))
-            } else {
-                // Python's RuntimeError: a concurrent reopen between the two statements.
-                WriteError::Invalid(format!(
-                    "Task {task_id} escalation failed without a conflicting transition"
-                ))
-            });
-        }
+        escalate_in(tx, task_id, reason, validation_override_reason).await?;
         task_json(tx, task_id).await
     })
     .await
+}
+
+/// [`escalate_task`] inside the caller's transaction.
+pub(crate) async fn escalate_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    reason: &str,
+    validation_override_reason: Option<&str>,
+) -> Result<(), WriteError> {
+    let updated = tx
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL, escalated_at = now(),
+                 escalation_reason = $2, is_escalated = TRUE,
+                 validation_override_reason = COALESCE($3, validation_override_reason),
+                 updated_at = now()
+             WHERE id = $1::text::uuid AND closed_at IS NULL AND escalated_at IS NULL",
+            &[&task_id, &reason, &validation_override_reason],
+        )
+        .await?;
+    if updated > 0 {
+        return Ok(());
+    }
+    // _transitions.py:447-454.
+    let row = tx
+        .query_opt(
+            "SELECT is_escalated IS TRUE OR escalated_at IS NOT NULL,
+                    closed_at IS NOT NULL
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    let escalated: bool = column(&row, 0)?;
+    let closed: bool = column(&row, 1)?;
+    Err(if escalated {
+        WriteError::AlreadyEscalated(task_id.to_owned())
+    } else if closed {
+        WriteError::Invalid(format!("Cannot escalate task {task_id}: task is closed."))
+    } else {
+        // Python's RuntimeError: a concurrent reopen between the two statements.
+        WriteError::Invalid(format!(
+            "Task {task_id} escalation failed without a conflicting transition"
+        ))
+    })
 }
 
 /// Clear an escalation, noting `reason` in the description; the claim is kept.
@@ -66,36 +77,46 @@ pub async fn de_escalate_task(
     reason: &str,
 ) -> Result<Value, WriteError> {
     pool.transaction(None, async |tx| {
-        let row = tx
-            .query_opt(
-                "SELECT description, is_escalated IS TRUE OR escalated_at IS NOT NULL
-                 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
-                &[&task_id],
-            )
-            .await?
-            .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-        let description: Option<String> = column(&row, 0)?;
-        let escalated: bool = column(&row, 1)?;
-        if !escalated {
-            return Err(WriteError::Invalid(format!(
-                "Task {task_id} is not escalated"
-            )));
-        }
-        let note = format!("De-escalated: {reason}");
-        let description = match description.filter(|text| !text.is_empty()) {
-            Some(text) => format!("{text}\n\n{note}"),
-            None => note,
-        };
-        tx.execute(
-            "UPDATE tasks SET description = $2, escalated_at = NULL, escalation_reason = NULL,
-                 is_escalated = FALSE, updated_at = now()
-             WHERE id = $1::text::uuid",
-            &[&task_id, &description],
-        )
-        .await?;
+        de_escalate_in(tx, task_id, reason).await?;
         task_json(tx, task_id).await
     })
     .await
+}
+
+/// [`de_escalate_task`] inside the caller's transaction.
+pub(crate) async fn de_escalate_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    reason: &str,
+) -> Result<(), WriteError> {
+    let row = tx
+        .query_opt(
+            "SELECT description, is_escalated IS TRUE OR escalated_at IS NOT NULL
+             FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    let description: Option<String> = column(&row, 0)?;
+    let escalated: bool = column(&row, 1)?;
+    if !escalated {
+        return Err(WriteError::Invalid(format!(
+            "Task {task_id} is not escalated"
+        )));
+    }
+    let note = format!("De-escalated: {reason}");
+    let description = match description.filter(|text| !text.is_empty()) {
+        Some(text) => format!("{text}\n\n{note}"),
+        None => note,
+    };
+    tx.execute(
+        "UPDATE tasks SET description = $2, escalated_at = NULL, escalation_reason = NULL,
+             is_escalated = FALSE, updated_at = now()
+         WHERE id = $1::text::uuid",
+        &[&task_id, &description],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Reopen a closed, escalated or claimed task and its closed ancestors in one transaction
@@ -106,10 +127,24 @@ pub async fn reopen_task(
     reason: Option<&str>,
 ) -> Result<Value, WriteError> {
     let task = pool
-        .transaction(None, async |tx| {
-            let row = tx
-                .query_opt(
-                    "SELECT seq_num, description,
+        .transaction(None, async |tx| reopen_in(tx, task_id, reason, None).await)
+        .await?;
+    withdraw_memory_reviews(pool, task_id).await;
+    Ok(task)
+}
+
+/// The reopen inside the caller's transaction; the caller withdraws memory reviews after commit.
+/// `closed_ancestors` is a scope [`lock_closed_ancestors`] already locked in this transaction
+/// under the task's row lock; with `None` the walk runs here, once the reopen is admitted.
+pub(super) async fn reopen_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    reason: Option<&str>,
+    closed_ancestors: Option<&[Uuid]>,
+) -> Result<Value, WriteError> {
+    let row = tx
+        .query_opt(
+            "SELECT seq_num, description,
                             closed_at IS NOT NULL
                               OR is_escalated IS TRUE OR escalated_at IS NOT NULL
                               OR claimed_by_session_id IS NOT NULL,
@@ -118,88 +153,100 @@ pub async fn reopen_task(
                               OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = t.id
                                          AND r.status IN ('queued', 'running', 'pending'))
                      FROM tasks t WHERE t.id = $1::text::uuid FOR UPDATE",
-                    &[&task_id],
-                )
-                .await?
-                .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-            let seq: Option<i32> = column(&row, 0)?;
-            let description: Option<String> = column(&row, 1)?;
-            let reopenable: bool = column(&row, 2)?;
-            let active: bool = column(&row, 3)?;
-            let reference = match seq {
-                Some(seq) if seq != 0 => format!("#{seq}"),
-                _ => task_id.to_owned(),
-            };
-            if active {
-                return Err(WriteError::Invalid(format!(
-                    "Task {reference} has an active agent run or dispatch lease; stop it before \
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    let seq: Option<i32> = column(&row, 0)?;
+    let description: Option<String> = column(&row, 1)?;
+    let reopenable: bool = column(&row, 2)?;
+    let active: bool = column(&row, 3)?;
+    let reference = match seq {
+        Some(seq) if seq != 0 => format!("#{seq}"),
+        _ => task_id.to_owned(),
+    };
+    if active {
+        return Err(WriteError::Invalid(format!(
+            "Task {reference} has an active agent run or dispatch lease; stop it before \
                      reopening it."
-                )));
-            }
-            if !reopenable {
-                return Err(WriteError::Invalid(format!(
-                    "Task {reference} is already open"
-                )));
-            }
-            let description = reason.filter(|reason| !reason.is_empty()).map(|reason| {
-                format!(
-                    "{}\n\n[Reopened: {reason}]",
-                    description.unwrap_or_default()
-                )
-            });
-            tx.execute(
-                "UPDATE tasks SET description = COALESCE($2, description),
+        )));
+    }
+    if !reopenable {
+        return Err(WriteError::Invalid(format!(
+            "Task {reference} is already open"
+        )));
+    }
+    let description = reason.filter(|reason| !reason.is_empty()).map(|reason| {
+        format!(
+            "{}\n\n[Reopened: {reason}]",
+            description.unwrap_or_default()
+        )
+    });
+    tx.execute(
+        "UPDATE tasks SET description = COALESCE($2, description),
                      claimed_by_session_id = NULL, closed_reason = NULL, closed_at = NULL,
                      closed_in_session_id = NULL, closed_commit_sha = NULL, escalated_at = NULL,
                      escalation_reason = NULL, is_escalated = FALSE, updated_at = now()
                  WHERE id = $1::text::uuid",
-                &[&task_id, &description],
-            )
-            .await?;
-            // reopen_closed_ancestors_in_txn (_transitions.py:80-123): nearest first,
-            // parents read unlocked, each ancestor locked before its closure clears.
-            let mut parent: Option<Uuid> = column(
-                &tx.query_one(
-                    "SELECT parent_task_id FROM tasks WHERE id = $1::text::uuid",
-                    &[&task_id],
-                )
-                .await?,
-                0,
-            )?;
-            for _ in 0..MAX_ANCESTOR_DEPTH {
-                let Some(ancestor) = parent else { break };
-                let Some(row) = tx
-                    .query_opt(
-                        "SELECT parent_task_id FROM tasks WHERE id = $1",
-                        &[&ancestor],
-                    )
-                    .await?
-                else {
-                    break;
-                };
-                parent = column(&row, 0)?;
-                let closed = tx
-                    .query_opt(
-                        "SELECT 1 FROM tasks WHERE id = $1 AND closed_at IS NOT NULL FOR UPDATE",
-                        &[&ancestor],
-                    )
-                    .await?;
-                if closed.is_some() {
-                    tx.execute(
-                        "UPDATE tasks SET closed_at = NULL, closed_reason = NULL,
-                             closed_in_session_id = NULL, closed_commit_sha = NULL,
-                             updated_at = now()
-                         WHERE id = $1",
-                        &[&ancestor],
-                    )
-                    .await?;
-                }
-            }
-            task_json(tx, task_id).await
-        })
+        &[&task_id, &description],
+    )
+    .await?;
+    let walked;
+    let closed_ancestors = match closed_ancestors {
+        Some(held) => held,
+        None => {
+            walked = lock_closed_ancestors(tx, task_id).await?;
+            &walked
+        }
+    };
+    for ancestor in closed_ancestors {
+        tx.execute(
+            "UPDATE tasks SET closed_at = NULL, closed_reason = NULL,
+                         closed_in_session_id = NULL, closed_commit_sha = NULL,
+                         updated_at = now()
+                     WHERE id = $1",
+            &[&ancestor],
+        )
         .await?;
-    withdraw_memory_reviews(pool, task_id).await;
-    Ok(task)
+    }
+    task_json(tx, task_id).await
+}
+
+/// The task's closed ancestors, nearest first: reopen_closed_ancestors_in_txn's walk
+/// (_transitions.py:80-123). The caller holds the task's row, and every ancestor is locked
+/// FOR UPDATE before its own parent and closure are read, so the chain and the returned scope
+/// cannot change until the transaction ends. Python reads parents unlocked and locks only the
+/// closed ancestors.
+pub(super) async fn lock_closed_ancestors(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<Vec<Uuid>, WriteError> {
+    let mut parent: Option<Uuid> = column(
+        &tx.query_one(
+            "SELECT parent_task_id FROM tasks WHERE id = $1::text::uuid",
+            &[&task_id],
+        )
+        .await?,
+        0,
+    )?;
+    let mut closed = Vec::new();
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ancestor) = parent else { break };
+        let Some(row) = tx
+            .query_opt(
+                "SELECT parent_task_id, closed_at IS NOT NULL FROM tasks WHERE id = $1 FOR UPDATE",
+                &[&ancestor],
+            )
+            .await?
+        else {
+            break;
+        };
+        parent = column(&row, 0)?;
+        if column::<bool>(&row, 1)? {
+            closed.push(ancestor);
+        }
+    }
+    Ok(closed)
 }
 
 /// The keys `withdraw_memory_reviews` declares (src/gobby/workflows/state_manager.py:297-338).
@@ -211,7 +258,7 @@ const MEMORY_REVIEW_KEYS: &[&str] = &[
 
 /// Retire the reopened task's queued memory review on every session, after the reopen
 /// committed. A failure is logged and never undoes the reopen.
-async fn withdraw_memory_reviews(pool: &Pool, task_id: &str) {
+pub(super) async fn withdraw_memory_reviews(pool: &Pool, task_id: &str) {
     let withdrawn = async {
         let probe = json!([{ "task_id": task_id }]);
         let sessions: Vec<Uuid> = pool

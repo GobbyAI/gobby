@@ -11,6 +11,7 @@ use gobby_core::project::{find_project_root, read_project_id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::attachments::namespace::AttachmentNamespace;
 use crate::files_owner::FilesOwner;
 
 /// Handles the Projects family takes from the [`FamilyContext`].
@@ -21,6 +22,7 @@ pub struct ProjectServices {
     hub_machine_id: Option<String>,
     files_owner: Option<Arc<dyn FilesOwner>>,
     working_project: Option<Uuid>,
+    attachment_layout: AttachmentNamespace,
     context: FamilyContext,
 }
 
@@ -31,6 +33,13 @@ impl ProjectServices {
     /// the home; a home without one, or an unconfigured empty home, leaves it unknown, so no
     /// node question is admitted. The working directory's project is read once too.
     pub fn from_context(ctx: &FamilyContext) -> Self {
+        Self::from_context_with_attachment_layout(ctx, AttachmentNamespace::Legacy)
+    }
+
+    pub(crate) fn from_context_with_attachment_layout(
+        ctx: &FamilyContext,
+        attachment_layout: AttachmentNamespace,
+    ) -> Self {
         let home = ctx.home();
         let hub_machine_id = if home.as_os_str().is_empty() {
             None
@@ -48,8 +57,13 @@ impl ProjectServices {
                 .extension::<Arc<dyn FilesOwner>>()
                 .map(|owner| (*owner).clone()),
             working_project: working_project(),
+            attachment_layout,
             context: ctx.clone(),
         }
+    }
+
+    pub(crate) fn attachment_layout(&self) -> AttachmentNamespace {
+        self.attachment_layout
     }
 
     /// The hub's node-admission authority, when the context carries one.

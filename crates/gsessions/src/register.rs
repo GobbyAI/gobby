@@ -27,6 +27,52 @@ use crate::store::{SELECT_SESSIONS, session_row};
 const TERMINAL: &str = "terminal";
 const MAX_PARENT_CHAIN_DEPTH: usize = 1000;
 
+/// Optional metadata supplied by an admitted machine.
+pub struct MachineIngressMetadata<'a> {
+    pub hostname: Option<&'a str>,
+    pub os: Option<&'a str>,
+    pub label: Option<&'a str>,
+    pub tailscale_name: Option<&'a str>,
+}
+
+/// Refresh a known machine while preserving ownership and omitted metadata.
+pub async fn refresh_machine_ingress(
+    pool: &Pool,
+    machine_id: Uuid,
+    metadata: MachineIngressMetadata<'_>,
+) -> Result<(), TransactionError> {
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            "UPDATE machines
+             SET hostname = COALESCE($2, hostname),
+                 os = COALESCE($3, os),
+                 label = COALESCE($4, label),
+                 tailscale_name = COALESCE($5, tailscale_name),
+                 last_seen = CASE
+                     WHEN statement_timestamp() >= last_seen + INTERVAL '5 minutes'
+                     THEN statement_timestamp()
+                     ELSE last_seen
+                 END
+             WHERE id = $1
+               AND (statement_timestamp() >= last_seen + INTERVAL '5 minutes'
+                 OR COALESCE($2, hostname) IS DISTINCT FROM hostname
+                 OR COALESCE($3, os) IS DISTINCT FROM os
+                 OR COALESCE($4, label) IS DISTINCT FROM label
+                 OR COALESCE($5, tailscale_name) IS DISTINCT FROM tailscale_name)",
+            &[
+                &machine_id,
+                &metadata.hostname,
+                &metadata.os,
+                &metadata.label,
+                &metadata.tailscale_name,
+            ],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
 /// The variable that keeps a parked seat's claims for an operator.
 const OPERATOR_CLAIM_HOLD: &str = "operator_claim_hold";
 

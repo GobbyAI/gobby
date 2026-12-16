@@ -5,6 +5,7 @@ mod attachment_view;
 mod cleanup;
 pub mod family;
 mod query;
+pub mod resume_read;
 mod routes;
 pub mod store;
 pub mod sweep;
