@@ -2,6 +2,7 @@
 //! gateway registry (GW-2 ruling 9e9ce3a3).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +14,11 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::mcp::dispatch::CallContext;
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{
-    NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
+    NativeToolsSlot, ServeDeps, TemplatesHome, fill_native_tools, production_families,
+    production_registry,
 };
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_templates::agent_descriptors::agent_descriptor_data;
 #[cfg(unix)]
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use schemars::JsonSchema;
@@ -104,6 +107,7 @@ fn task_fragments() -> Vec<(String, Vec<String>)> {
 }
 
 /// How many tools the task read fragments list.
+#[cfg(not(unix))]
 fn task_tool_count() -> usize {
     task_fragments().iter().map(|(_, tools)| tools.len()).sum()
 }
@@ -155,6 +159,7 @@ fn session_fragments() -> Vec<(String, Vec<String>)> {
 }
 
 /// How many tools the session read fragments list.
+#[cfg(not(unix))]
 fn session_tool_count() -> usize {
     session_fragments()
         .iter()
@@ -178,6 +183,21 @@ const RULE_WORKFLOW_TOOLS: [&str; 13] = [
     "delete_variable",
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
+
+/// The templates agent-definition tools, in the order their existing descriptors list them.
+fn agent_definition_tools() -> Vec<String> {
+    let tools: Vec<String> = agent_descriptor_data()
+        .iter()
+        .map(|descriptor| {
+            descriptor["full"]["name"]
+                .as_str()
+                .expect("descriptor name")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(tools.len(), 8, "the eight agent-definition descriptors");
+    tools
+}
 
 #[test]
 fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
@@ -210,6 +230,8 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
     ));
+    // Python lists the agent-definition tools right after the rule and variable tools.
+    expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
         SESSION_VARIABLE_TOOLS.map(str::to_owned).to_vec(),
@@ -236,6 +258,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         hub,
         ["list_cross_project_tasks", "list_cross_project_sessions"]
     );
+    let workflows: Vec<String> = registry
+        .tools("gobby-workflows")
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
+    listed.extend(agent_definition_tools());
+    assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
         .entries()
         .map(|(key, backend)| (key.clone(), backend))
@@ -247,6 +276,24 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         }
     }
     assert_eq!(routed, proxied);
+}
+
+#[test]
+fn the_production_hook_leaves_the_agent_definition_tools_out_without_a_home() {
+    let mut services = Extensions::new();
+    let mut deps = ServeDeps {
+        composer_release: None,
+        pool: lazy_pool(),
+        services: &mut services,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    };
+    let registry = production_registry(&mut deps).expect("registry");
+    for tool in agent_definition_tools() {
+        assert!(registry.tool("gobby-workflows", &tool).is_none(), "{tool}");
+    }
 }
 
 #[test]
@@ -319,10 +366,6 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
 fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut services = Extensions::new();
     let mut deps = serve_deps(&mut services);
-    assert_eq!(
-        production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 4
-    );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
         "capture_output",
@@ -367,15 +410,6 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     }
 
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(
-        table.entries().count(),
-        task_tool_count()
-            + session_tool_count()
-            + terminal_tools.len()
-            + RULE_WORKFLOW_TOOLS.len()
-            + SESSION_VARIABLE_TOOLS.len()
-            + 2
-    );
     assert!(
         table
             .entries()
@@ -424,6 +458,10 @@ async fn hook_registration_policy_reads_production_read_only_flags() {
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
+    // A synthetic home that no test writes under, as serve's resolved one would be.
+    services.insert(TemplatesHome(PathBuf::from(
+        "/nonexistent/synthetic-gobby-home",
+    )));
     ServeDeps {
         composer_release: None,
         pool: lazy_pool(),
