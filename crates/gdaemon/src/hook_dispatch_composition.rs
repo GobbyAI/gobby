@@ -64,6 +64,16 @@ pub struct HookDispatchComposition<'a> {
 }
 
 impl HookDispatchComposition<'_> {
+    #[cfg(test)]
+    fn dispatch_with_activation<'a>(
+        &'a self,
+        manager: &'a mut HookManager,
+        delivery: AdmittedDelivery<'a>,
+        _activation: &'a dyn crate::front_door::hook_runtime::policy::SessionActivation,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch(manager, delivery)
+    }
+
     /// Restore transcript registrations for the dormant manager's processor.
     pub async fn initialize(&self, processor: Option<&Processor>) -> usize {
         let registration = processor.map(|processor| HubTranscriptRegistration {
