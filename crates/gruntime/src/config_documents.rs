@@ -1,6 +1,6 @@
 //! YAML export and revision-checked replacement of daemon overrides.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -19,6 +19,9 @@ use crate::active_reads::{self, MASKED_SECRET, mask_reference_fields, unflatten}
 use crate::config::{ActiveState, json_response};
 use crate::config_patch::committed_response;
 use crate::config_write::{self, ConfigWrite, ConfigWriteError};
+use crate::endpoint_evidence::{
+    ProbeRequired, Surface, clear_stale, reject_unprobed, reject_unverified,
+};
 use crate::json::{Json, py_eq};
 use crate::pystr::repr;
 use crate::pyyaml::safe_dump;
@@ -57,9 +60,15 @@ enum DocumentError {
     #[error("Configuration document was refused")]
     Invalid { message: String, path: Vec<String> },
     #[error("Generation endpoint changes require the activation route")]
-    ProbeRequired,
+    ProbeRequired(ProbeRequired),
     #[error(transparent)]
     Write(#[from] ConfigWriteError),
+}
+
+impl From<ProbeRequired> for DocumentError {
+    fn from(refusal: ProbeRequired) -> Self {
+        Self::ProbeRequired(refusal)
+    }
 }
 
 impl From<TransactionError> for DocumentError {
@@ -267,10 +276,20 @@ async fn prepare(
         secrets: Vec::new(),
     };
     let mut candidate = Vec::with_capacity(flat.len());
+    // Python's `wire_values`: each key as the request states it, secrets as references.
+    let mut wire = Vec::with_capacity(flat.len());
     for (key, mut value) in flat {
         match document_policy(&key)? {
             ValuePolicy::Reference => {
                 let resolved = prepare_secret(tx, store, &key, &value, stored, &mut patch).await?;
+                let stated = match &value {
+                    Json::Str(text) if text == MASKED_SECRET => {
+                        stored.value(&key).cloned().unwrap_or(Json::Null)
+                    }
+                    Json::Str(text) if text.is_empty() => Json::Null,
+                    other => other.clone(),
+                };
+                wire.push((key.clone(), stated));
                 candidate.push((key, resolved));
                 continue;
             }
@@ -279,25 +298,11 @@ async fn prepare(
             }
             ValuePolicy::Plain => {}
         }
+        wire.push((key.clone(), value.clone()));
         candidate.push((key.clone(), value.clone()));
         patch.values.push((key, value));
     }
-    // A document replacement also removes omitted daemon keys. Keep both explicit and
-    // implicit endpoint mutations fenced until the native evidence checks ship.
-    if patch
-        .secrets
-        .iter()
-        .any(|(key, _)| key.starts_with(ENDPOINT_PREFIX))
-        || patch.values.iter().any(|(key, value)| {
-            key.starts_with(ENDPOINT_PREFIX)
-                && !stored.value(key).is_some_and(|before| py_eq(before, value))
-        })
-        || stored.overrides.iter().any(|(key, _)| {
-            key.starts_with(ENDPOINT_PREFIX) && !patch.values.iter().any(|(named, _)| named == key)
-        })
-    {
-        return Err(DocumentError::ProbeRequired);
-    }
+    guard_endpoints(&mut patch, &mut candidate, &wire, stored)?;
     document_candidate(&candidate).map_err(|error| {
         invalid(
             None,
@@ -305,6 +310,47 @@ async fn prepare(
         )
     })?;
     Ok(patch)
+}
+
+/// `ConfigDocumentService`'s evidence guards, in its order. `wire` is the document as
+/// stated; a namespace replace resets omitted keys and null ones.
+fn guard_endpoints(
+    patch: &mut ConfigPatch,
+    candidate: &mut Vec<(String, Json)>,
+    wire: &[(String, Json)],
+    stored: &StoredConfig,
+) -> Result<(), ProbeRequired> {
+    let changed: Vec<(String, Json)> = wire
+        .iter()
+        .filter(|(key, value)| !stored.value(key).is_some_and(|before| py_eq(before, value)))
+        .cloned()
+        .collect();
+    let omitted: BTreeSet<String> = stored
+        .overrides
+        .iter()
+        .filter(|(key, _)| !wire.iter().any(|(named, _)| named == key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let paths: BTreeMap<String, Vec<String>> = changed
+        .iter()
+        .map(|(key, _)| key)
+        .chain(&omitted)
+        .map(|key| (key.clone(), key.split('.').map(str::to_owned).collect()))
+        .collect();
+    reject_unverified(&changed, &paths, stored, Surface::Document)?;
+    let mut reset = omitted.clone();
+    reset.extend(
+        wire.iter()
+            .filter(|(_, value)| matches!(value, Json::Null))
+            .map(|(key, _)| key.clone()),
+    );
+    for key in clear_stale(&mut patch.values, stored, &reset, &patch.secrets) {
+        match candidate.iter_mut().find(|(name, _)| *name == key) {
+            Some((_, value)) => *value = Json::Null,
+            None => candidate.push((key, Json::Null)),
+        }
+    }
+    reject_unprobed(&changed, &omitted, &paths, stored, Surface::Document)
 }
 
 async fn prepare_secret(
@@ -612,8 +658,8 @@ async fn compare_written(
         {
             return Ok(mismatch());
         }
-        // Missing rows cannot prove a deletion. Endpoint writes also require
-        // evidence available only to the Python owner.
+        // Missing rows cannot prove a deletion. An endpoint write may also clear
+        // stale probe evidence the document never names, which this check does not model.
         if written != keys || keys.iter().any(|key| key.starts_with(ENDPOINT_PREFIX)) {
             return Ok(ProxiedCheck::Skipped);
         }
@@ -713,12 +759,9 @@ fn document_failure(error: DocumentError) -> Response<Body> {
             &message,
             path,
         ),
-        DocumentError::ProbeRequired => error_response(
-            StatusCode::FORBIDDEN,
-            "probe_required",
-            &error.to_string(),
-            vec!["content".into()],
-        ),
+        DocumentError::ProbeRequired(refusal) => {
+            json_response(StatusCode::UNPROCESSABLE_ENTITY, refusal.body())
+        }
         DocumentError::Write(ConfigWriteError::Conflict { expected, actual }) => json_response(
             StatusCode::CONFLICT,
             json!({"error": {

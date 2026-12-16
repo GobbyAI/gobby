@@ -1,0 +1,38 @@
+//! Dormant project verification refresh.
+
+mod candidates;
+mod evidence;
+mod refresh;
+
+use std::io;
+
+use gobby_core::project_metadata::MetadataRefusal;
+use serde_json::Value;
+
+pub use candidates::VerificationCandidate;
+pub use refresh::VerificationRefresh;
+
+/// Optional synthesis response and the policy for accepting it.
+pub enum Synthesis<'a> {
+    Off,
+    Auto {
+        response: Option<&'a Value>,
+        confidence_threshold: f64,
+    },
+    Required {
+        response: &'a Value,
+        confidence_threshold: f64,
+    },
+}
+
+#[derive(Debug)]
+pub enum RefreshError {
+    /// Required synthesis did not supply an acceptable evidenced command.
+    NoAcceptedSynthesis,
+    /// The project marker is absent or its ID or directory binding changed.
+    ProjectChanged,
+    /// The shared guard refused the marker or found unresolved recovery evidence.
+    Metadata(MetadataRefusal),
+    /// The checkout or project marker could not be opened, read or written.
+    Io(io::Error),
+}

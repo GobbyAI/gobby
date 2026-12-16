@@ -5,8 +5,15 @@ use std::sync::Arc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope};
+use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope, SkillsRead};
 use uuid::Uuid;
+
+fn project(scope: ProjectScope) -> Option<Uuid> {
+    match scope {
+        ProjectScope::Unconfined => None,
+        ProjectScope::Confined(project) => Some(project),
+    }
+}
 
 pub struct PoolMemoryRead(pub Arc<Pool>);
 
@@ -17,11 +24,21 @@ impl MemoryRead for PoolMemoryRead {
         scope: ProjectScope,
     ) -> BoxFut<'_, Result<i64, DomainError>> {
         Box::pin(async move {
-            let project = match scope {
-                ProjectScope::Unconfined => None,
-                ProjectScope::Confined(project) => Some(project),
-            };
-            gobby_memory::session_reads::memories_created(&self.0, session_id, project).await
+            gobby_memory::session_reads::memories_created(&self.0, session_id, project(scope)).await
+        })
+    }
+}
+
+pub struct PoolSkillsRead(pub Arc<Pool>);
+
+impl SkillsRead for PoolSkillsRead {
+    fn skills_used(
+        &self,
+        session_id: Uuid,
+        scope: ProjectScope,
+    ) -> BoxFut<'_, Result<i64, DomainError>> {
+        Box::pin(async move {
+            gobby_core::session_skills::skills_used(&self.0, session_id, project(scope)).await
         })
     }
 }

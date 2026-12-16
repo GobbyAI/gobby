@@ -10,6 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::fixture_database::{empty_database as run_database, ready_database};
@@ -20,13 +21,18 @@ use gobby_core::capability_signing_key::{
 };
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{
     BASELINE_CHECKSUM, BASELINE_SQL, BASELINE_VERSION, SchemaIdentityContract, SchemaRunner,
     split_sql_statements,
 };
+use gobby_templates::sync::agents::AgentFile;
+use gobby_templates::sync::rules::{RuleFile, RuleScan};
+use gobby_templates::sync::startup::{StartupFiles, sync_startup_content_with_extractor};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::ports::ephemeral_port;
+use gobby_workflows::condition::regex_specs::cap_patterns;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -529,6 +535,21 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
     assert_no_authority(&root, &run)
 }
 
+fn wait_for_embedded_publication(boot: &mut Boot, root: &FixtureRoot) -> Result<()> {
+    let completed = root.path().join("embedded-publication-complete");
+    let started = Instant::now();
+    while !completed.exists() {
+        assert!(
+            started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
+            "the isolated boot did not finish embedded publication:\n{}",
+            boot.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::remove_file(completed)?;
+    Ok(())
+}
+
 #[test]
 fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
     let Some(run) = ready_database() else {
@@ -539,6 +560,8 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
     let root = FixtureRoot::new(run.url());
     let registries = [
         "prompts",
+        "agent_definitions",
+        "rule_definitions",
         "pipeline_definitions",
         "session_variable_defaults",
         "detection_manifests",
@@ -560,17 +583,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
             command.arg("--publish-embedded-templates");
         });
         assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
-        let completed = root.path().join("embedded-publication-complete");
-        let started = Instant::now();
-        while !completed.exists() {
-            assert!(
-                started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
-                "the isolated boot did not finish embedded publication:\n{}",
-                boot.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        std::fs::remove_file(completed)?;
+        wait_for_embedded_publication(&mut boot, &root)?;
         Ok(boot)
     };
     let mut first = start("templates-first")?;
@@ -596,6 +609,97 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
     assert!(
         second.exited().is_none(),
         "the second boot is still running"
+    );
+    Ok(())
+}
+
+#[test]
+fn native_startup_passes_agent_and_rule_literals_to_the_combined_extractor() -> Result<()> {
+    static SAW: AtomicU8 = AtomicU8::new(0);
+    const AGENT: u8 = 1;
+    const RULE: u8 = 2;
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let pool = Pool::build(
+        run.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-tpl-startup-extractor".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let agents = [AgentFile {
+        relative_path: Path::new("workflows/agents/synth-startup-agent.yaml"),
+        contents: Ok(r#"name: synth-startup-agent
+prompts: {agent: synthetic prompt}
+workflows: {rule_selectors: {}}
+step_workflow:
+  steps:
+    - name: begin
+      transitions:
+        - to: finish
+          when: "write_paths_match(a, b, '^agent$')"
+    - name: finish
+"#),
+    }];
+    let rules = [RuleFile {
+        relative_path: Path::new("startup.yaml"),
+        text: r#"rules:
+  synth-startup-rule:
+    event: before_tool
+    effect:
+      type: block
+      reason: "{{ 'rule' | regex_replace('^rule$', 'ok') }}"
+"#,
+        project_id: None,
+    }];
+    let issues = runtime.block_on(sync_startup_content_with_extractor(
+        &pool,
+        StartupFiles {
+            agents: Some(&agents),
+            rules: Some(RuleScan {
+                files: &rules,
+                tag: "gobby",
+                project_id: None,
+                authoritative: true,
+            }),
+            ..StartupFiles::default()
+        },
+        |text| {
+            let patterns = cap_patterns(text);
+            for pattern in &patterns {
+                match pattern.as_str() {
+                    "^agent$" => SAW.fetch_or(AGENT, Ordering::Relaxed),
+                    "^rule$" => SAW.fetch_or(RULE, Ordering::Relaxed),
+                    _ => continue,
+                };
+            }
+            patterns
+        },
+    ));
+    assert!(issues.is_empty(), "startup issues: {issues:?}");
+    assert_eq!(
+        SAW.load(Ordering::Relaxed),
+        AGENT | RULE,
+        "startup should supply both agent and rule literals to the combined extractor"
+    );
+    assert_eq!(
+        count(
+            &run,
+            "SELECT count(*) FROM agent_definitions WHERE name = 'synth-startup-agent'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &run,
+            "SELECT count(*) FROM rule_definitions WHERE name = 'synth-startup-rule'"
+        )?,
+        1
     );
     Ok(())
 }
@@ -1359,14 +1463,12 @@ mod in_process {
     }
 
     /// Asserts that `door` answers `request` with Python's 404: JSON, no `Retry-After`.
-    async fn assert_not_found(door: &FrontDoor, request: Request<Body>, what: &str) {
+    async fn status_with_not_found_body(
+        door: &FrontDoor,
+        request: Request<Body>,
+        what: &str,
+    ) -> StatusCode {
         let (status, headers, body) = answer(door, request).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "{what} answers 404; it answered {:?}",
-            String::from_utf8_lossy(&body)
-        );
         let body: Value = serde_json::from_slice(&body).expect("a JSON body");
         assert_eq!(body, not_found(), "{what} answers Python's body");
         assert_eq!(
@@ -1378,6 +1480,12 @@ mod in_process {
             headers.get("retry-after").is_none(),
             "{what} carries no Retry-After"
         );
+        status
+    }
+
+    async fn assert_not_found(door: &FrontDoor, request: Request<Body>, what: &str) {
+        let status = status_with_not_found_body(door, request, what).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what} answers 404");
     }
 
     /// Every log record of this process, each its level, target and fields.
@@ -1531,7 +1639,10 @@ mod in_process {
         let (target, dialed) = stub_backend().await;
         let door = door(target, proxy::client_for(StartForm::NoWorker));
 
-        assert_not_found(&door, request(UNDER_PREFIX, false, None), UNDER_PREFIX).await;
+        let status =
+            status_with_not_found_body(&door, request(UNDER_PREFIX, false, None), UNDER_PREFIX)
+                .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{UNDER_PREFIX} answers 404");
         assert_never_dialed(&dialed, Duration::from_millis(200)).await;
     }
 
@@ -1540,7 +1651,8 @@ mod in_process {
         let (target, dialed) = stub_backend().await;
         let door = door(target, proxy::client_for(StartForm::NoWorker));
 
-        assert_not_found(&door, request(UPGRADE, true, None), UPGRADE).await;
+        let status = status_with_not_found_body(&door, request(UPGRADE, true, None), UPGRADE).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{UPGRADE} answers 404");
         assert_never_dialed(&dialed, Duration::from_millis(200)).await;
     }
 
@@ -1550,7 +1662,9 @@ mod in_process {
         let door = door(target, proxy::client_for(StartForm::NoWorker));
 
         for (path, upgrade) in [(UNCLAIMED, false), (UNDER_PREFIX, false), (UPGRADE, true)] {
-            assert_not_found(&door, request(path, upgrade, None), path).await;
+            let status =
+                status_with_not_found_body(&door, request(path, upgrade, None), path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path} answers 404");
         }
         assert_never_dialed(&dialed, Duration::from_millis(200)).await;
     }

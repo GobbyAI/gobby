@@ -2898,6 +2898,7 @@ dependencies = [
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",
+ "gobby-skills",
  "gobby-source",
  "gobby-tasks",
  "gobby-templates",
@@ -3015,6 +3016,7 @@ dependencies = [
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
+ "hdbscan",
  "icu_casemap",
  "log",
  "reqwest",
@@ -3072,9 +3074,12 @@ dependencies = [
  "md-5",
  "rustix",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -3323,6 +3328,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3418,6 +3424,16 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+]
+
+[[package]]
+name = "hdbscan"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "466aa8bfaa22c81efcf67c84e6ad046de13a05c6cc9d41a5094361bff464247a"
+dependencies = [
+ "kdtree",
+ "num-traits",
 ]
 
 [[package]]
@@ -4010,6 +4026,16 @@ dependencies = [
  "hashbrown 0.16.1",
  "portable-atomic",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "kdtree"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f0a0e9f770b65bac9aad00f97a67ab5c5319effed07f6da385da3c2115e47ba"
+dependencies = [
+ "num-traits",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

@@ -151,6 +151,71 @@ pub(super) fn query(graph: &mut GraphClient, cypher: &str, params: &Value) -> Re
     run_cypher(graph, cypher, params, Some(GRAPH_TIMEOUT)).map_err(|_| UNAVAILABLE)
 }
 
+pub(super) fn cluster_vectors(
+    graph: &mut GraphClient,
+    scope: GraphScope,
+) -> Result<Vec<(String, Value)>> {
+    let rows = query(
+        graph,
+        "MATCH (e:_Entity)
+         WHERE e.is_global = true
+            OR (NOT $global AND e.project_id = $project AND e.is_global = false)
+         RETURN e.entity_key AS entity_key, e.embedding AS embedding ORDER BY entity_key",
+        &scope.params(),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|mut row| {
+            let key = row["entity_key"].as_str().filter(|key| !key.is_empty())?;
+            Some((key.to_owned(), row["embedding"].take()))
+        })
+        .collect())
+}
+
+pub(super) fn write_clusters(
+    graph: &mut GraphClient,
+    scope: GraphScope,
+    labels: &BTreeMap<String, Option<usize>>,
+) -> Result<()> {
+    // Match Python's write batch so each query carries at most 500 entity keys.
+    const BATCH: usize = 500;
+    let mut assignments = Vec::new();
+    let mut removals = Vec::new();
+    for (key, label) in labels {
+        match label {
+            Some(id) => assignments.push(json!([key, id])),
+            None => removals.push(key),
+        }
+    }
+    for batch in assignments.chunks(BATCH) {
+        let mut params = scope.params();
+        params["rows"] = json!(batch);
+        query(
+            graph,
+            "UNWIND $rows AS row WITH row
+             MATCH (e:_Entity {entity_key: row[0]})
+             WHERE ($global AND e.is_global = true)
+                OR (NOT $global AND e.project_id = $project AND e.is_global = false)
+             SET e.cluster_id = row[1]",
+            &params,
+        )?;
+    }
+    for batch in removals.chunks(BATCH) {
+        let mut params = scope.params();
+        params["keys"] = json!(batch);
+        query(
+            graph,
+            "UNWIND $keys AS key WITH key
+             MATCH (e:_Entity {entity_key: key})
+             WHERE ($global AND e.is_global = true)
+                OR (NOT $global AND e.project_id = $project AND e.is_global = false)
+             REMOVE e.cluster_id",
+            &params,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) async fn embedding(binding: &EmbeddingServingBinding, name: String) -> Result<Vec<f32>> {
     let mut config = binding.config.clone();
     config.query_prefix = None;

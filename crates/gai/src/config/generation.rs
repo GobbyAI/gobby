@@ -129,6 +129,12 @@ impl AiConfigSnapshot {
         self.secret_value(&key, secrets).await
     }
 
+    /// Whether the snapshot configures a credential for the endpoint, without opening it.
+    pub fn generation_endpoint_has_credential(&self, name: &str) -> bool {
+        let key = format!("ai.generation.endpoints.{name}.api_key");
+        self.literals.contains_key(&key) || self.references.contains_key(&key)
+    }
+
     /// An opaque identity of the named endpoint's API key binding, keyed by `keys` so it
     /// compares only under the same keys. It changes when the literal key, the reference or
     /// its sealed binding changes, and never opens a secret.

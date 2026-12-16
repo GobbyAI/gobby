@@ -32,6 +32,12 @@ mod node_admission;
 #[path = "project_checkouts.rs"]
 mod project_checkouts;
 #[cfg(unix)]
+#[path = "project_purge.rs"]
+mod project_purge;
+#[cfg(unix)]
+#[path = "project_purge_lifecycle.rs"]
+mod project_purge_lifecycle;
+#[cfg(unix)]
 #[path = "project_reads.rs"]
 mod project_reads;
 #[cfg(unix)]
@@ -42,3 +48,6 @@ mod project_recovery;
 mod project_updates;
 #[path = "user_document.rs"]
 mod user_document;
+#[cfg(unix)]
+#[path = "verification_refresh.rs"]
+mod verification_refresh;
