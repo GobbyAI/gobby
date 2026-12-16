@@ -15,8 +15,10 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from gobby.agents.lifecycle_reconciliation import LifecycleReconciliation
+from gobby.agents.spawn_executor import reap_stale_pending_terminals
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.terminals import Terminal, TerminalManager, native_locator_key
+from gobby.storage.workspaces import WorkspaceManager
 from gobby.terminals.host_client import HostCommandError, HostUnavailableError
 from gobby.terminals.host_protocol import HostListRow
 from gobby.terminals.in_doubt import InDoubtRegistry, in_doubt_spawns
@@ -674,6 +676,99 @@ async def test_reaper_skips_a_row_retried_after_its_listing() -> None:
     assert runtime.terminated_host_ids == []
     assert runtime.killed_ids == set()
     assert row.state == "live"
+
+
+def _aged_pending_row(manager: TerminalManager, project_id: str, spawn_key: str) -> Terminal:
+    pending = manager.create_pending(str(uuid.uuid4()), project_id, "native", "gobby", spawn_key)
+    manager.db.execute(
+        "UPDATE terminals SET attempt_started_at = now() - interval '2 minutes' WHERE id = %s",
+        (pending.id,),
+    )
+    row = manager.get(pending.id)
+    assert row is not None
+    return row
+
+
+@pytest.mark.usefixtures("_local_machine_identity")
+@pytest.mark.parametrize("selection", ["database", "suspended", "fresh-ownership"])
+async def test_reaper_leaves_native_workspace_attempt_to_its_owner(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    selection: Literal["database", "suspended", "fresh-ownership"],
+) -> None:
+    workspaces = WorkspaceManager(temp_db)
+    workspace, _ = workspaces.create(require_machine_id(), "placement")
+    pane_id = str(uuid.uuid4())
+    workspaces.create_tab(workspace.id, pane_id=pane_id, project_id=sample_project["id"])
+    # The native launcher reserves an owned, unbound pane before dispatch.
+    temp_db.execute("UPDATE workspace_panes SET owns_terminal = true WHERE id = %s", (pane_id,))
+    reserved_panes = workspaces.list_panes(workspace.id)
+    assert len(reserved_panes) == 1
+    assert reserved_panes[0].owns_terminal
+    assert reserved_panes[0].terminal_id is None
+
+    manager = TerminalManager(temp_db)
+    workspace_key = f"workspace:{pane_id}:{uuid.uuid4()}"
+    row = _aged_pending_row(manager, sample_project["id"], workspace_key)
+    assert manager.list_stale_pending(30.0) == [row]
+    callback = AsyncMock()
+    deadline = 30.0
+    if selection == "suspended":
+        assert in_doubt_spawns.claim(row.id)
+        assert in_doubt_spawns.defer(row.id, callback)
+        in_doubt_spawns.suspend(row)
+        assert in_doubt_spawns.suspended() == (row,)
+        # The suspended path must act independently of the database cutoff.
+        deadline = 3600.0
+        assert manager.list_stale_pending(deadline) == []
+    elif selection == "fresh-ownership":
+        # The older selection misses the durable key. The current row has the
+        # workspace owner even though the generation and start time still match.
+        listed = replace(row, spawn_key=str(uuid.uuid4()))
+        monkeypatch.setattr(manager, "list_stale_pending", lambda _age: [listed])
+
+    runtime = FakeRuntime(backend="native")
+    try:
+        with (
+            patch.object(runtime, "find_host_terminal", wraps=runtime.find_host_terminal) as find,
+            patch.object(
+                manager, "fail_pending_attempt", wraps=manager.fail_pending_attempt
+            ) as fail,
+        ):
+            reaped = await reap_stale_pending_terminals(
+                manager, runtime_registry(runtime), in_doubt_seconds=deadline
+            )
+
+        assert reaped == []
+        assert manager.get(row.id) == row
+        assert workspaces.list_panes(workspace.id) == reserved_panes
+        find.assert_not_awaited()
+        assert runtime.terminated_host_ids == []
+        assert runtime.killed_ids == set()
+        fail.assert_not_called()
+        callback.assert_not_awaited()
+        assert in_doubt_spawns.holds(row.id) is (selection == "suspended")
+    finally:
+        in_doubt_spawns.release(row.id)
+
+
+@pytest.mark.usefixtures("_local_machine_identity")
+async def test_reaper_still_settles_an_aged_python_attempt(
+    temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    manager = TerminalManager(temp_db)
+    row = _aged_pending_row(manager, sample_project["id"], str(uuid.uuid4()))
+    runtime = FakeRuntime(backend="native")
+
+    reaped = await reap_stale_pending_terminals(
+        manager, runtime_registry(runtime), in_doubt_seconds=30.0
+    )
+    assert reaped == [row.id]
+    settled = manager.get(row.id)
+    assert settled is not None
+    assert settled.state == "exited"
+    assert not in_doubt_spawns.holds(row.id)
 
 
 async def test_cancelled_reaper_keeps_the_claim_until_its_kill_settles(
