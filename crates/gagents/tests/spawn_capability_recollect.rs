@@ -1,11 +1,7 @@
-#[path = "../src/spawn_capability_recollect.rs"]
-mod spawn_capability_recollect;
-
 use std::cell::Cell;
 
-pub use gobby_agents::spawn_model_compatibility;
-use spawn_capability_recollect::check_spawn_model_after_recollect;
-use spawn_model_compatibility::SpawnModelIncompatibility;
+use gobby_agents::spawn_capability_recollect::check_spawn_model_after_recollect;
+use gobby_agents::spawn_model_compatibility::SpawnModelIncompatibility;
 
 fn refusal() -> SpawnModelIncompatibility<'static> {
     SpawnModelIncompatibility {
