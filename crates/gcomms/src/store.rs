@@ -39,6 +39,16 @@ pub enum StoreError {
     Direction,
 }
 
+/// The id of the channel named `name`, as Python's `get_channel_by_name` finds it
+/// (`comms_channels_name_key` makes the name unique).
+pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt("SELECT id FROM comms_channels WHERE name = $1", &[&name])
+        .await?;
+    Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
 /// applies only when given, newest first, then the page.
 const LIST_MESSAGES: &str = "\

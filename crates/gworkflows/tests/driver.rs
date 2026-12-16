@@ -991,6 +991,96 @@ async fn replay_block_audit_uses_the_projected_full_pass_step_without_persisting
     );
 }
 
+struct FinalBlockReason(Option<&'static str>);
+
+impl DriverLifecycle for FinalBlockReason {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let mut completed = pass
+                .evaluate(
+                    &[RuleTriggerEvent::BeforeTool],
+                    &context.event.data,
+                    context.variables,
+                    &Map::new(),
+                    PassMode::Full,
+                )
+                .await?;
+            assert_eq!(completed.response.decision, HookDecision::Block);
+            completed.response.reason = self.0.map(str::to_owned);
+            Ok(DriverOutcome {
+                response: completed.response,
+                eager_changes: completed.eager_changes,
+                staged_effects: Default::default(),
+                outcome: completed.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn final_block_audit_names_the_response_without_a_header() {
+    for (reason, extra_name) in [
+        (Some("Rule enforced by Gobby: [fixture-block]"), None),
+        (
+            Some("Rule enforced by Gobby: [fixture-final]"),
+            Some("fixture-final"),
+        ),
+        (Some("Synthetic final decline"), Some("rule-engine-block")),
+        (None, Some("rule-engine-block")),
+    ] {
+        let probe = Arc::new(Probe::default());
+        probe
+            .persisted
+            .lock()
+            .expect("fixture variables")
+            .insert("current_step".into(), json!("fixture-step"));
+        let driver = subject(
+            vec![StoredRule {
+                name: "fixture-block".into(),
+                definition: Some(json!({
+                    "event": "before_tool", "mandatory": true,
+                    "effects": [{"type": "block", "reason": "Synthetic gate declined"}],
+                })),
+                ..note_row()
+            }],
+            probe.clone(),
+            Arc::new(FinalBlockReason(reason)),
+        );
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        hook.event_type = HookEventType::BeforeTool;
+        hook.data.insert("tool_name".into(), json!("Read"));
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(505)),
+                &classes,
+                &mut admission,
+            ))
+            .await
+            .expect("completed final block");
+
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+        assert_eq!(outcome.response.reason.as_deref(), reason);
+        let expected = std::iter::once("fixture-block")
+            .chain(extra_name)
+            .map(|name| (name.to_owned(), "fixture-step".to_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            *probe.block_audit.lock().expect("audit rows"),
+            expected,
+            "audit rows for {reason:?}"
+        );
+    }
+}
+
 /// Asks the lent checkout helpers about a relative path, and answers as a variable.
 struct MatchesWritePath;
 
@@ -1655,6 +1745,7 @@ async fn merge_reconciles_claims_on_session_start_and_turn_end() {
                 vec![ClaimMerge {
                     reconcile,
                     observed_claim_task_id: None,
+                    ..Default::default()
                 }],
             )
         })
@@ -1677,6 +1768,7 @@ async fn merge_carries_the_observed_claim_task_id() {
         vec![ClaimMerge {
             reconcile: false,
             observed_claim_task_id: Some("fixture-claim-task".into()),
+            ..Default::default()
         }]
     );
 }

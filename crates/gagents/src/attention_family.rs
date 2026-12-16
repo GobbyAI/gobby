@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
+use axum::routing::get;
 use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope, Refusal};
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -20,8 +21,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::attention::{AttentionRoster, AttentionState, AttentionStore, RosterEntry, RosterScope};
+use crate::host::AttentionHost;
 
-const ROSTER_PATH: &str = "/api/attention/roster";
+mod updates;
+use updates::{AttentionUpdates, UpdateRoute};
+
+pub const FAMILY_NAME: &str = "attention";
+pub const ROSTER_PATH: &str = "/api/attention/roster";
 const ROSTER_CLAIM: RouteClaim = RouteClaim {
     method: Some(Method::GET),
     path: PathMatch::Exact(ROSTER_PATH),
@@ -30,12 +36,18 @@ const ROSTER_CLAIM: RouteClaim = RouteClaim {
     peer: PeerRule::Any,
     kind: Kind::Any,
 };
-const CLAIMS: &[RouteClaim] = &[ROSTER_CLAIM];
+const CLAIMS: &[RouteClaim] = &[
+    ROSTER_CLAIM,
+    UpdateRoute::Metadata.claim(),
+    UpdateRoute::Seen.claim(),
+    UpdateRoute::Respond.claim(),
+];
 
 /// The dormant attention family uses the shared store and front-door admission.
 pub struct AttentionFamily {
     store: Option<Arc<AttentionStore>>,
     terminal_lease: Option<Arc<TerminalLease>>,
+    updates: AttentionUpdates,
 }
 
 impl AttentionFamily {
@@ -43,6 +55,7 @@ impl AttentionFamily {
         Self {
             store,
             terminal_lease: None,
+            updates: AttentionUpdates::default(),
         }
     }
 
@@ -52,21 +65,37 @@ impl AttentionFamily {
         self
     }
 
-    async fn roster_response(&self, parts: &Parts) -> Response<Body> {
+    /// Supply terminal effects for native attention responses.
+    pub fn with_attention_host(mut self, host: Arc<dyn AttentionHost>) -> Self {
+        self.updates.host = Some(host);
+        self
+    }
+
+    async fn roster_response(
+        store: Option<&AttentionStore>,
+        terminal_lease: Option<&TerminalLease>,
+        parts: &Parts,
+    ) -> Response<Body> {
         let scope = match roster_scope(parts) {
             Ok(scope) => scope,
             Err(refusal) => return refusal.into_response(),
         };
-        let Some(store) = &self.store else {
+        let Some(store) = store else {
             return unavailable();
         };
         match store.roster(scope).await {
-            Ok(roster) => json_response(StatusCode::OK, self.roster_payload(roster).await),
+            Ok(roster) => json_response(
+                StatusCode::OK,
+                Self::roster_payload(roster, terminal_lease).await,
+            ),
             Err(_) => unavailable(),
         }
     }
 
-    async fn roster_payload(&self, roster: AttentionRoster) -> Value {
+    async fn roster_payload(
+        roster: AttentionRoster,
+        terminal_lease: Option<&TerminalLease>,
+    ) -> Value {
         let states: HashMap<_, _> = roster
             .snapshot
             .states
@@ -83,7 +112,7 @@ impl AttentionFamily {
             } else {
                 direct
             };
-            let terminal = match &self.terminal_lease {
+            let terminal = match terminal_lease {
                 Some(lease) => terminal_payload(lease, entry).await,
                 None => None,
             };
@@ -104,7 +133,7 @@ impl AttentionFamily {
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     fn name(&self) -> &'static str {
-        "attention"
+        FAMILY_NAME
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
@@ -112,7 +141,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        let store = self.store.clone();
+        let terminal_lease = self.terminal_lease.clone();
+        Router::new().route(
+            ROSTER_PATH,
+            get(move |request: Request<Body>| {
+                let store = store.clone();
+                let terminal_lease = terminal_lease.clone();
+                async move {
+                    let (parts, _) = request.into_parts();
+                    Self::roster_response(store.as_deref(), terminal_lease.as_deref(), &parts).await
+                }
+            }),
+        )
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
@@ -120,7 +161,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false)
+        CLAIMS
+            .iter()
+            .any(|claim| claim.matches(&parts.method, parts.uri.path(), false))
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -136,7 +179,17 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             if ROSTER_CLAIM.matches(&parts.method, parts.uri.path(), false) {
-                Err(self.roster_response(&parts).await)
+                Err(Self::roster_response(
+                    self.store.as_deref(),
+                    self.terminal_lease.as_deref(),
+                    &parts,
+                )
+                .await)
+            } else if let Some((route, entry)) = UpdateRoute::matched(&parts) {
+                Err(self
+                    .updates
+                    .serve(self.store.as_ref(), route, entry, &parts, body)
+                    .await)
             } else {
                 Ok(Request::from_parts(parts, body))
             }
@@ -149,6 +202,28 @@ impl BrowserScope for AttentionFamily {
         ROSTER_CLAIM
             .matches(method, path, false)
             .then_some(ObjectScope::ProjectSelector)
+    }
+}
+
+/// Normalize independently generated roster values in a comparison copy.
+pub fn normalize_roster_comparison(roster: &mut Value) {
+    if let Some(epoch) = roster.get_mut("epoch").filter(|epoch| epoch.is_string()) {
+        *epoch = Value::String(String::new());
+    }
+    if let Some(seq) = roster.get_mut("seq").filter(|seq| seq.is_u64()) {
+        *seq = Value::from(0);
+    }
+    let Some(entries) = roster.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for entry in entries {
+        if let Some(attention) = entry.get_mut("attention") {
+            for key in ["attention_id", "since", "seen_at"] {
+                if let Some(field) = attention.get_mut(key).filter(|field| field.is_string()) {
+                    *field = Value::String(String::new());
+                }
+            }
+        }
     }
 }
 

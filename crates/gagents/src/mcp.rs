@@ -1,6 +1,7 @@
-//! Typed MCP checkout deletion entry point.
+//! Typed MCP checkout entry point.
 
 use crate::{
+    checkout_attribution, checkout_queries,
     deletion::{self, Kind, Options, Outcome},
     effects::LocalRemovalSurface,
 };
@@ -12,7 +13,43 @@ use gobby_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Delete a recorded checkout belonging to the validated project.
+/// Current session established by the request dispatcher.
+pub struct VerifiedCurrentSession(Uuid);
+
+impl VerifiedCurrentSession {
+    /// Construct from a verified dispatch identity, separate from tool arguments.
+    pub fn from_verified_dispatch(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.0
+    }
+}
+
+/// Call the checkout tool with an identity supplied by verified dispatch.
+pub async fn call_with_session(
+    context: &FamilyContext,
+    project: Uuid,
+    caller: &Caller,
+    session: VerifiedCurrentSession,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    dispatch(
+        context,
+        project,
+        caller,
+        Some(session.id()),
+        server,
+        tool,
+        arguments,
+    )
+    .await
+}
+
+/// Call a checkout tool without an authenticated current session.
 pub async fn call(
     context: &FamilyContext,
     project: Uuid,
@@ -21,6 +58,28 @@ pub async fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
+    dispatch(context, project, caller, None, server, tool, arguments).await
+}
+
+async fn dispatch(
+    context: &FamilyContext,
+    project: Uuid,
+    caller: &Caller,
+    session: Option<Uuid>,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    if let Some(result) =
+        checkout_attribution::mcp(context, project, caller, session, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
+        checkout_queries::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
     let kind = match (server, tool) {
         ("gobby-worktrees", "delete_worktree") => Kind::Worktree,
         ("gobby-clones", "delete_clone") => Kind::Clone,
