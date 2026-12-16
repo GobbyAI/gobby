@@ -778,6 +778,147 @@ async fn oversized_control_request_writes_zero_bytes_and_keeps_the_slot() -> any
 }
 
 #[tokio::test]
+async fn renewed_hold_keeps_operator_fifo_and_reports_queue_age() -> anyhow::Result<()> {
+    use gobby_terminals::hold::{HOLD_TTL, QUEUE_MAX_AGE};
+    use tokio::time::{Instant, sleep_until, timeout};
+
+    let fx = fixture().await?;
+    let terminal_id = fx.terminal;
+    let (_, _, lease) = claim(&fx.leases, terminal_id).await?;
+    let authority = fx.authority();
+    let held = fx
+        .route
+        .handle(
+            &authority,
+            json!({"call": "acquire_action", "terminal_id": terminal_id, "lease": lease}),
+        )
+        .await;
+    assert_eq!(held["status"], "held", "{held}");
+    let hold = &held["hold"];
+    let first_step = held_write(
+        terminal_id,
+        "first-step",
+        step("text", b"agent"),
+        &lease,
+        hold,
+    );
+    assert_eq!(
+        fx.route.handle(&authority, first_step).await["status"],
+        "delivered"
+    );
+
+    let renew = json!({"call": "renew_action", "hold": hold});
+    let reply = fx.route.handle(&authority, renew.clone()).await;
+    assert_eq!(reply["status"], "renewed", "{reply}");
+
+    let mut queued = Vec::new();
+    for (index, (kind, payload)) in [("input", &b"first"[..]), ("paste", &b"second"[..])]
+        .into_iter()
+        .enumerate()
+    {
+        let route = fx.route.clone();
+        let token = authority.clone();
+        let call = write_call(
+            terminal_id,
+            "operator",
+            &format!("queue-{index}"),
+            step(kind, payload),
+            &lease,
+        );
+        queued.push(tokio::spawn(
+            async move { route.handle(&token, call).await },
+        ));
+        wait_for_route("operator waiting behind hold", || {
+            fx.route.queued(terminal_id) == index + 1
+        })
+        .await;
+    }
+    let queue_age_boundary = Instant::now() + QUEUE_MAX_AGE;
+
+    let other = terminal();
+    fx.hub.insert(&other).await?;
+    let (_, _, other_lease) = claim(&fx.leases, other.id).await?;
+    let independent = write_call(
+        other.id,
+        "operator",
+        "independent",
+        step("input", b"other"),
+        &other_lease,
+    );
+    let reply = timeout(HOLD_TTL / 2, fx.route.handle(&authority, independent)).await?;
+    assert_eq!(reply["status"], "delivered");
+
+    while Instant::now() < queue_age_boundary {
+        let reply = fx.route.handle(&authority, renew.clone()).await;
+        assert_eq!(reply["status"], "renewed", "{reply}");
+        sleep_until((Instant::now() + HOLD_TTL / 2).min(queue_age_boundary)).await;
+    }
+    let late = write_call(
+        terminal_id,
+        "operator",
+        "late",
+        step("input", b"late"),
+        &lease,
+    );
+    let refused = fx.route.handle(&authority, late).await;
+    assert_eq!(refusal_code(&refused), "queue_stale", "{refused}");
+    assert_eq!(fx.route.queued(terminal_id), 2);
+    assert_eq!(fx.native.payloads(), ["agent", "other"]);
+
+    let last_step = held_write(
+        terminal_id,
+        "last-step",
+        step("key", b"enter"),
+        &lease,
+        hold,
+    );
+    assert_eq!(
+        fx.route.handle(&authority, last_step).await["status"],
+        "delivered"
+    );
+    let released = fx
+        .route
+        .handle(&authority, json!({"call": "release_action", "hold": hold}))
+        .await;
+    assert_eq!(released["status"], "released", "{released}");
+    for waiter in queued {
+        assert_eq!(timeout(HOLD_TTL, waiter).await??["status"], "delivered");
+    }
+    assert_eq!(
+        fx.native.payloads(),
+        ["agent", "other", "enter", "first", "second"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_refuses_after_terminal_attempt_changes() -> anyhow::Result<()> {
+    let fx = fixture().await?;
+    let (_, _, lease) = claim(&fx.leases, fx.terminal).await?;
+    let authority = fx.authority();
+    let held = fx
+        .route
+        .handle(
+            &authority,
+            json!({"call": "acquire_action", "terminal_id": fx.terminal, "lease": lease}),
+        )
+        .await;
+    assert_eq!(held["status"], "held", "{held}");
+
+    fx.hub.bump_attempt_generation(fx.terminal).await?;
+    let renewed = fx
+        .route
+        .handle(
+            &authority,
+            json!({"call": "renew_action", "hold": held["hold"]}),
+        )
+        .await;
+    assert_eq!(refusal_code(&renewed), "stale_hold", "{renewed}");
+    assert!(fx.native.payloads().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_write_is_admitted_when_an_idle_hold_lapses() -> anyhow::Result<()> {
     let fx = fixture().await?;
     let t = fx.terminal;

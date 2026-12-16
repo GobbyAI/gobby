@@ -18,6 +18,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -425,10 +426,19 @@ impl Coordinator {
                 if latch {
                     self.clear(request.terminal_id, &request.action_key).await?;
                 }
+                // Quarantine can change while the runtime is delivering the write.
                 if request.origin == Origin::Operator
-                    && terminal.automatic_write_quarantined_at.is_some()
+                    && self
+                        .observe_operator_input(request.terminal_id)
+                        .await
+                        .is_err()
                 {
-                    self.observe_operator_input(request.terminal_id).await?;
+                    // Delivery is already proven. A cleanup failure must not invite a retry.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "terminal {}: quarantine release failed after operator delivery",
+                        request.terminal_id
+                    );
                 }
                 Ok(Outcome::Delivered)
             }

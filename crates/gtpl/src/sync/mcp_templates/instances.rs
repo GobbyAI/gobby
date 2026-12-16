@@ -3,12 +3,15 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 
 use fancy_regex::Regex;
-use gobby_core::postgres_pool::{Pool, Savepoint};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, Transaction, TransactionError};
+use gobby_runtime::secret_write::{self, SecretWriteError};
+use gobby_runtime::secrets::SecretStore;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Row, Transaction};
+use uuid::Uuid;
 
 use crate::agent_model::python::{repr, strip};
 use crate::rule_digest::canonical_rule_json;
@@ -210,66 +213,113 @@ async fn adopt_one(
     Ok(None)
 }
 
-pub(super) async fn refresh(pool: &Pool) -> McpTemplateRefreshReport {
+pub(super) async fn refresh(pool: &Pool, store: &SecretStore) -> McpTemplateRefreshReport {
     let mut report = McpTemplateRefreshReport::default();
-    if let Err(error) = refresh_all(pool, &mut report).await {
+    // Every instance write runs under the authority the refresh entered with, so a lease lost
+    // part way refuses the remaining writes instead of rebinding them.
+    let capture = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+    if let Err(error) = capture.scope(refresh_all(pool, store, &mut report)).await {
         report.scan_error = Some(error);
     }
     report
 }
 
-async fn refresh_all(pool: &Pool, report: &mut McpTemplateRefreshReport) -> Result<(), String> {
-    let mut client = pool.get().await.map_err(|error| error.to_string())?;
-    let rows = client
-        .query(
-            "SELECT id::text, template_id::text, project_id::text, name
-         FROM mcp_servers WHERE template_id IS NOT NULL ORDER BY id",
-            &[],
-        )
+/// One instance's failure: its own refusal, or the transaction's.
+enum RefreshFailure {
+    Instance(String),
+    /// The managed slot the instance's `field` needs holds a row another owner marked, which
+    /// refresh leaves untouched.
+    UnownedSecretSlot {
+        field: &'static str,
+    },
+    Transaction(TransactionError),
+}
+
+/// A refresh-path failure with only its SQLSTATE: a server message can quote the values
+/// being written.
+fn redacted(error: TransactionError) -> String {
+    match error {
+        TransactionError::Server(error) => db_error(error),
+        error => error.to_string(),
+    }
+}
+
+impl From<TransactionError> for RefreshFailure {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+impl From<String> for RefreshFailure {
+    fn from(error: String) -> Self {
+        Self::Instance(error)
+    }
+}
+
+async fn refresh_all(
+    pool: &Pool,
+    store: &SecretStore,
+    report: &mut McpTemplateRefreshReport,
+) -> Result<(), String> {
+    let rows = pool
+        .transaction(None, async |transaction| {
+            transaction
+                .query(
+                    "SELECT id::text, template_id::text, project_id::text, name
+                 FROM mcp_servers WHERE template_id IS NOT NULL ORDER BY id",
+                    &[],
+                )
+                .await
+        })
         .await
-        .map_err(db_error)?;
+        .map_err(redacted)?;
     for row in rows {
         let id: &str = row.get(0);
         let template_id: &str = row.get(1);
         let project_id: &str = row.get(2);
         let name: &str = row.get(3);
-        let transaction = client.transaction().await.map_err(db_error)?;
-        let result = refresh_one(&transaction, id, template_id, project_id, name).await;
-        let result = match result {
-            Ok(refreshed) => transaction
-                .commit()
-                .await
-                .map(|()| refreshed)
-                .map_err(db_error),
-            Err(error) => {
-                transaction.rollback().await.map_err(db_error)?;
-                Err(error)
+        let result = pool
+            .transaction(None, async |transaction| {
+                refresh_one(transaction, store, id, template_id, project_id, name).await
+            })
+            .await;
+        let error = match result {
+            Ok(refreshed) => {
+                report.refreshed += usize::from(refreshed);
+                continue;
+            }
+            // A stale authority refuses every later write too: stop before attempting one.
+            Err(RefreshFailure::Transaction(error @ TransactionError::Stale(_))) => {
+                return Err(error.to_string());
+            }
+            Err(RefreshFailure::Transaction(error)) => redacted(error),
+            Err(RefreshFailure::Instance(error)) => error,
+            Err(RefreshFailure::UnownedSecretSlot { field }) => {
+                format!(
+                    "MCP template refresh found another owner's managed secret slot for {field}"
+                )
             }
         };
-        match result {
-            Ok(refreshed) => report.refreshed += usize::from(refreshed),
-            Err(error) => {
-                report.errors.insert(
-                    id.to_owned(),
-                    McpTemplateRefreshError {
-                        name: name.to_owned(),
-                        project_id: project_id.to_owned(),
-                        error,
-                    },
-                );
-            }
-        }
+        report.errors.insert(
+            id.to_owned(),
+            McpTemplateRefreshError {
+                name: name.to_owned(),
+                project_id: project_id.to_owned(),
+                error,
+            },
+        );
     }
     Ok(())
 }
 
 async fn refresh_one(
     transaction: &Transaction<'_>,
+    store: &SecretStore,
     id: &str,
     template_id: &str,
     scope: &str,
     name: &str,
-) -> Result<bool, String> {
+) -> Result<bool, RefreshFailure> {
     let Some(template) = locked_template(transaction, template_id, false).await? else {
         return Ok(false);
     };
@@ -284,13 +334,30 @@ async fn refresh_one(
         return Ok(true);
     }
 
-    reject_managed_secret_changes(transaction, id, scope, name, &instance, &config).await?;
+    let env = protected(
+        transaction,
+        store,
+        scope,
+        name,
+        "env",
+        instance.env.as_ref(),
+        &config.env,
+    )
+    .await?;
+    let headers = protected(
+        transaction,
+        store,
+        scope,
+        name,
+        "headers",
+        instance.headers.as_ref(),
+        &config.headers,
+    )
+    .await?;
+    let json = |mapping: &TextMap| serde_json::json!(mapping).to_string();
     let args = (instance.args.as_ref() != Some(&config.args))
         .then(|| serde_json::json!(config.args).to_string());
-    let env = (instance.env.as_ref() != Some(&config.env))
-        .then(|| serde_json::json!(config.env).to_string());
-    let headers = (instance.headers.as_ref() != Some(&config.headers))
-        .then(|| serde_json::json!(config.headers).to_string());
+    let (new_env, new_headers) = (env.as_ref().map(json), headers.as_ref().map(json));
     transaction.execute(
         "UPDATE mcp_servers SET transport = $2, url = $3, command = $4,
              args = COALESCE($5::text::jsonb, args), env = COALESCE($6::text::jsonb, env),
@@ -298,10 +365,136 @@ async fn refresh_one(
              connect_timeout = CASE WHEN COALESCE(connect_timeout, 30.0) = $8 THEN connect_timeout ELSE $8 END,
              runtime_hook = $9, updated_at = now()
          WHERE id = $1::text::uuid",
-        &[&id, &config.transport, &config.url, &config.command, &args, &env,
-          &headers, &config.connect_timeout, &config.runtime_hook],
-    ).await.map_err(db_error)?;
+        &[&id, &config.transport, &config.url, &config.command, &args, &new_env,
+          &new_headers, &config.connect_timeout, &config.runtime_hook],
+    ).await.map_err(redacted)?;
+    release_replaced_slots(transaction, scope, name, &instance).await?;
     Ok(true)
+}
+
+/// The store's scope for an instance's project: `None` for the global one.
+fn store_scope(scope: &str) -> Result<Option<Uuid>, String> {
+    if scope == GLOBAL_PROJECT_ID {
+        return Ok(None);
+    }
+    Uuid::parse_str(scope)
+        .map(Some)
+        .map_err(|_| "Invalid MCP instance project scope".to_owned())
+}
+
+/// A store failure with no stored or written value.
+fn secret_failure(error: SecretWriteError) -> String {
+    match error {
+        SecretWriteError::Database(error) => redacted(error),
+        error => error.to_string(),
+    }
+}
+
+/// `protect_mcp_mapping` for a changed template-owned mapping: each credential literal moves to
+/// its managed slot and the mapping holds the slot's reference. `None` keeps the stored mapping.
+async fn protected(
+    transaction: &Transaction<'_>,
+    store: &SecretStore,
+    scope: &str,
+    server: &str,
+    field: &'static str,
+    stored: Option<&TextMap>,
+    expanded: &TextMap,
+) -> Result<Option<TextMap>, RefreshFailure> {
+    if stored == Some(expanded) {
+        return Ok(None);
+    }
+    let mut protected = TextMap::new();
+    for (key, value) in expanded {
+        if !credential_literal(key, value) {
+            protected.insert(key.clone(), value.clone());
+            continue;
+        }
+        let (slot, description) = managed_slot(scope, server, field, key);
+        let written = secret_write::set_owned_scoped(
+            transaction,
+            store,
+            &slot,
+            value,
+            "mcp_server",
+            &description,
+            store_scope(scope)?,
+        )
+        .await
+        .map_err(secret_failure)?;
+        if !written {
+            return Err(RefreshFailure::UnownedSecretSlot { field });
+        }
+        protected.insert(key.clone(), format!("{SECRET_REF_PREFIX}{slot}"));
+    }
+    Ok(Some(protected))
+}
+
+/// Whether any config value or MCP env or header string, this instance's rewritten row included,
+/// references `slot`. The database answers with one boolean; no referencing value leaves it.
+async fn slot_referenced(transaction: &Transaction<'_>, slot: &str) -> Result<bool, String> {
+    let row = transaction
+        .query_one(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM config_store c,
+                       LATERAL regexp_matches(c.value, '[$]secret:([A-Za-z_][A-Za-z0-9_]*)', 'g') AS ref(parts)
+                   WHERE lower(ref.parts[1] COLLATE "C") = $1
+               ) OR EXISTS (
+                   SELECT 1 FROM mcp_servers s,
+                       LATERAL jsonb_path_query(jsonb_build_array(s.env, s.headers),
+                           'strict $.** ? (@.type() == "string")') AS item(value),
+                       LATERAL regexp_matches(item.value #>> '{}', '[$]secret:([A-Za-z_][A-Za-z0-9_]*)', 'g') AS ref(parts)
+                   WHERE lower(ref.parts[1] COLLATE "C") = $1
+               )"#,
+            &[&slot],
+        )
+        .await
+        .map_err(redacted)?;
+    Ok(row.get(0))
+}
+
+/// `cleanup_replaced_mcp_secrets` after the instance row is written: delete each managed slot the
+/// stored mappings owned that no persisted row references any more.
+async fn release_replaced_slots(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    server: &str,
+    instance: &Instance,
+) -> Result<(), RefreshFailure> {
+    for (field, stored) in [("env", &instance.env), ("headers", &instance.headers)] {
+        for (key, value) in stored.iter().flatten() {
+            let (slot, description) = managed_slot(scope, server, field, key);
+            if value.strip_prefix(SECRET_REF_PREFIX) != Some(slot.as_str()) {
+                continue;
+            }
+            // Lock the exact same-scope slot only while it carries this instance's ownership
+            // marker, so the marker holds through the deletion. Select no secret payload.
+            let owned = transaction
+                .query_opt(
+                    "SELECT 1 FROM secrets
+                     WHERE name = $1 AND project_id = $2::text::uuid AND description = $3
+                     FOR UPDATE",
+                    &[&slot, &scope, &description],
+                )
+                .await
+                .map_err(redacted)?
+                .is_some();
+            if !owned || slot_referenced(transaction, &slot).await? {
+                continue;
+            }
+            // The lock keeps the marker, so the owned delete removes the row; a false would
+            // mean an absent or re-owned row, which stays as it is.
+            let _released = secret_write::delete_owned_scoped(
+                transaction,
+                &slot,
+                &description,
+                store_scope(scope)?,
+            )
+            .await
+            .map_err(secret_failure)?;
+        }
+    }
+    Ok(())
 }
 
 trait InstanceReads: Sync {
@@ -324,7 +517,7 @@ impl InstanceReads for Transaction<'_> {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, String> {
-        self.query_opt(sql, params).await.map_err(db_error)
+        self.query_opt(sql, params).await.map_err(redacted)
     }
 
     async fn read_rows(
@@ -332,7 +525,7 @@ impl InstanceReads for Transaction<'_> {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, String> {
-        self.query(sql, params).await.map_err(db_error)
+        self.query(sql, params).await.map_err(redacted)
     }
 }
 
@@ -417,53 +610,6 @@ async fn existing_references(
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
-async fn reject_managed_secret_changes(
-    transaction: &Transaction<'_>,
-    id: &str,
-    scope: &str,
-    name: &str,
-    instance: &Instance,
-    config: &Config,
-) -> Result<(), String> {
-    let mappings = [
-        ("env", instance.env.as_ref(), &config.env),
-        ("headers", instance.headers.as_ref(), &config.headers),
-    ];
-    for (field, old, new) in mappings {
-        if old != Some(new)
-            && new
-                .iter()
-                .any(|(key, value)| credential_literal(key, value))
-        {
-            return Err(format!(
-                "MCP template refresh requires managed secret persistence for {field}"
-            ));
-        }
-    }
-    for (field, old, _) in mappings {
-        for (key, value) in old.into_iter().flatten() {
-            let Some(reference) = value.strip_prefix(SECRET_REF_PREFIX) else {
-                continue;
-            };
-            let (slot, description) = managed_slot(scope, name, field, key);
-            if reference != slot
-                || [&config.env, &config.headers]
-                    .iter()
-                    .flat_map(|mapping| mapping.values())
-                    .any(|value| {
-                        references(value).any(|reference| reference.eq_ignore_ascii_case(&slot))
-                    })
-            {
-                continue;
-            }
-            if unused_managed_slot(transaction, id, scope, &slot, &description).await? {
-                return Err("MCP template refresh requires managed secret cleanup".to_owned());
-            }
-        }
-    }
-    Ok(())
-}
-
 fn credential_literal(key: &str, value: &str) -> bool {
     if references(value).next().is_some() {
         return false;
@@ -493,8 +639,9 @@ fn credential_literal(key: &str, value: &str) -> bool {
         previous = token;
     }
     static VALUE_FORM: LazyLock<Regex> = LazyLock::new(|| {
+        // Python's `\s` is Unicode White_Space plus the separators U+001C..U+001F.
         Regex::new(concat!(
-        r"(?i)\A(?:(?:bearer|basic)\s+\S+|sk-(?:proj-)?[A-Za-z0-9_-]{12,}",
+        r"(?i)\A(?:(?:bearer|basic)[\s\x1c-\x1f]+[^\s\x1c-\x1f]+|sk-(?:proj-)?[A-Za-z0-9_-]{12,}",
         r"|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,})\z",
     )).expect("constant credential form pattern")
     });
@@ -544,34 +691,6 @@ fn slot_component(value: &str, fallback: &str) -> String {
         return fallback.to_owned();
     }
     normalized.chars().take(24).collect()
-}
-
-async fn unused_managed_slot(
-    transaction: &Transaction<'_>,
-    id: &str,
-    scope: &str,
-    slot: &str,
-    description: &str,
-) -> Result<bool, String> {
-    // Examine only the exact slot's ownership metadata and boolean reference use.
-    // Never select another row's contents or the managed secret payload.
-    let row = transaction.query_one(
-        r#"SELECT EXISTS (
-               SELECT 1 FROM secrets WHERE name = $3 AND project_id = $2::text::uuid AND description = $4
-           ) AND NOT EXISTS (
-               SELECT 1 FROM config_store c,
-                   LATERAL regexp_matches(c.value, '[$]secret:([A-Za-z_][A-Za-z0-9_]*)', 'g') AS ref(parts)
-               WHERE lower(ref.parts[1] COLLATE "C") = $3
-           ) AND NOT EXISTS (
-               SELECT 1 FROM mcp_servers s,
-                   LATERAL jsonb_path_query(jsonb_build_array(s.env, s.headers),
-                       'strict $.** ? (@.type() == "string")') AS item(value),
-                   LATERAL regexp_matches(item.value #>> '{}', '[$]secret:([A-Za-z_][A-Za-z0-9_]*)', 'g') AS ref(parts)
-               WHERE s.id <> $1::text::uuid AND lower(ref.parts[1] COLLATE "C") = $3
-           )"#,
-        &[&id, &scope, &slot, &description],
-    ).await.map_err(db_error)?;
-    Ok(row.get(0))
 }
 
 fn template_values(raw: Option<&str>) -> Result<TextMap, String> {

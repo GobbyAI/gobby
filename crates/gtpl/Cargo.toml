@@ -11,6 +11,7 @@ description = "Bundled content and definition registries for the Gobby daemon"
 [dependencies]
 gobby-assets = { path = "../gassets" }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
+gobby-runtime = { path = "../gruntime" }
 axum = { version = "0.8", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 fancy-regex = "0.11"

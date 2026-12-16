@@ -135,10 +135,6 @@ impl AgentsRead for ReadFixture {
         })
     }
 
-    fn session_run_parent(&self, _: Uuid) -> Read<'_, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn session_worktrees<'a>(
         &'a self,
         ids: &'a [Uuid],
