@@ -289,14 +289,37 @@ fn ancestry(outcome: GitOutcome) -> Ancestry {
     match outcome {
         GitOutcome::Exited { code: 0, .. } => Ancestry::Ancestor,
         GitOutcome::Exited { code: 1, .. } => Ancestry::NotAncestor,
-        GitOutcome::Exited { code, .. } if code >= 2 => Ancestry::Unresolved(String::new()),
-        _ => Ancestry::Unverified(String::new()),
+        GitOutcome::Exited { code, stderr, .. } if code >= 2 => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            Ancestry::Unresolved(match stderr.trim() {
+                "" => format!("git merge-base exit {code}"),
+                detail => format!("git merge-base exit {code}: {detail}"),
+            })
+        }
+        GitOutcome::Exited { code, .. } => {
+            Ancestry::Unverified(format!("git merge-base killed by signal {}", -code))
+        }
+        GitOutcome::SpawnFailed(failure) => {
+            Ancestry::Unverified(format!("git could not start: {failure}"))
+        }
+        GitOutcome::TimedOut { timeout, .. } => Ancestry::Unverified(format!(
+            "git merge-base timed out after {}s",
+            timeout.as_secs()
+        )),
     }
 }
 
-async fn is_ancestor(git: &DaemonGit, checkout: &Path, base: &str, tip: &str) -> bool {
+async fn probe_ancestry(git: &DaemonGit, checkout: &Path, base: &str, tip: &str) -> Ancestry {
     let args = ["merge-base", "--is-ancestor", "--", base, tip];
-    ancestry(git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await) == Ancestry::Ancestor
+    ancestry(git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await)
+}
+
+/// The refusal for a probe git could not answer; nothing is stored.
+fn unverified(base: &str, tip: &str, cause: &str) -> CommitError {
+    CommitError::Git(format!(
+        "Could not verify that {base} is an ancestor of {tip} ({cause}). Nothing was linked; \
+         retry once git can answer."
+    ))
 }
 
 async fn persist_admitted_link(
@@ -311,10 +334,16 @@ async fn persist_admitted_link(
     let linked = links.iter().any(|link| same_commit(link, sha));
     if declared_candidate {
         for other in links.iter().filter(|link| !same_commit(link, sha)) {
-            if !is_ancestor(git, checkout, other, sha).await {
-                return Err(CommitError::Git(
-                    "Declared candidate must descend from every other linked commit.".into(),
-                ));
+            match probe_ancestry(git, checkout, other, sha).await {
+                Ancestry::Ancestor => {}
+                Ancestry::NotAncestor => {
+                    return Err(CommitError::Git(
+                        "Declared candidate must descend from every other linked commit.".into(),
+                    ));
+                }
+                Ancestry::Unresolved(cause) | Ancestry::Unverified(cause) => {
+                    return Err(unverified(other, sha, &cause));
+                }
             }
         }
         if !linked {
@@ -325,9 +354,15 @@ async fn persist_admitted_link(
             write_commit_links(tx, task_id, &links).await?;
         }
     } else {
+        // A commit git cannot resolve stays "not an ancestor" here, as before; only a probe
+        // git could not answer at all refuses.
         let keep_tip = match links.last() {
-            Some(tip) if !same_commit(tip, sha) && is_ancestor(git, checkout, sha, tip).await => {
-                Some(tip.clone())
+            Some(tip) if !same_commit(tip, sha) => {
+                match probe_ancestry(git, checkout, sha, tip).await {
+                    Ancestry::Ancestor => Some(tip.clone()),
+                    Ancestry::NotAncestor | Ancestry::Unresolved(_) => None,
+                    Ancestry::Unverified(cause) => return Err(unverified(sha, tip, &cause)),
+                }
             }
             _ => None,
         };
