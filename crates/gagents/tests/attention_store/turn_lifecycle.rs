@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::TimeDelta;
 use gobby_agents::turn::{Cursor, TransitionReason, TurnEvidence, begin_turn};
 use gobby_core::json::Json;
 use gobby_sessions::mutate::StatusSink;
@@ -113,11 +114,12 @@ async fn begin_turn_replaces_an_open_turn_without_rewinding_its_start() -> Resul
     let fixture = Fixture::open().await?;
     let pool = fixture_pool(fixture.database.url())?;
     let session = seed_session(&fixture, "paused").await?;
+    let started_at = wall_time(20) + TimeDelta::nanoseconds(123_456_789);
     let previous = json!({
         "other": "preserve",
         "turn_lifecycle": {
             "generation": 7, "turn_state": "open", "provider_turn_key": "old",
-            "started_at": wall_time(20).to_rfc3339(),
+            "started_at": started_at.to_rfc3339(),
             "outstanding_wait_tokens": [{"token": "old-wait", "kind": "tool", "state": "waiting"}]
         }
     });
@@ -135,7 +137,7 @@ async fn begin_turn_replaces_an_open_turn_without_rewinding_its_start() -> Resul
     assert_eq!(lifecycle["generation"], 8);
     assert_eq!(lifecycle["prior_status"], "paused");
     assert_eq!(lifecycle["outstanding_wait_tokens"], json!([]));
-    assert_eq!(lifecycle["started_at"], wall_time(20).to_rfc3339());
+    assert_eq!(lifecycle["started_at"], started_at.to_rfc3339());
     Ok(())
 }
 
@@ -215,10 +217,15 @@ async fn begin_turn_waits_for_a_shared_attention_writer_and_uses_its_generation(
     tokio::pin!(begin);
     let blocked_by_writer = async {
         loop {
-            let blocked: bool = fixture.client.query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                &[],
-            ).await?.try_get(0)?;
+            let blocked: bool = fixture
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                   WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
             if blocked {
                 return Ok::<(), tokio_postgres::Error>(());
             }
