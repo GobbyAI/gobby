@@ -1,12 +1,10 @@
 """Declared string inputs survive CLI parsing and pipeline argument rendering."""
 
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gobby.mcp_proxy.services.argument_validation import check_arguments
-from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.workflows.definitions import MCPStepConfig, PipelineDefinition, PipelineStep
 from gobby.workflows.pipeline.renderer import StepRenderer
 from gobby.workflows.pipeline_executor import PipelineExecutor
@@ -62,26 +60,6 @@ def test_declared_optional_string_and_untyped_values_keep_existing_semantics() -
         "untyped": 3,
         "output": 4,
     }
-
-
-class GuardProxy:
-    """Use the real guard schema and callback, without launching a seat."""
-
-    def __init__(self, registry: InternalToolRegistry) -> None:
-        self.registry = registry
-        self.calls: list[dict[str, Any]] = []
-
-    async def call_tool(
-        self, server: str, tool: str, arguments: dict[str, Any], **kwargs: Any
-    ) -> dict[str, Any]:
-        assert (server, tool) == ("gobby-agents", "check_runbook_seats")
-        schema = self.registry.get_schema(tool)
-        assert schema is not None
-        errors = check_arguments(arguments, schema["inputSchema"])
-        if errors:
-            return {"success": False, "error": str(errors)}
-        self.calls.append(arguments)
-        return cast(dict[str, Any], await self.registry.call(tool, arguments))
 
 
 @pytest.mark.asyncio

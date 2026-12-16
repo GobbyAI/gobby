@@ -159,27 +159,6 @@ async def main_checkout_target(db: HubDatabase, project_id: str) -> tuple[Path, 
     return (main, branch) if branch is not None else None
 
 
-async def task_landing_target(db: HubDatabase, task: Task) -> tuple[Path, str] | None:
-    """Leaves land in their epic's tree; top-level tasks land in the main checkout."""
-    from gobby.agents.team_admission_records import team_binding
-    from gobby.agents.team_lifecycle import task_team
-    from gobby.storage.team_records import EPIC_MODE
-
-    team = await asyncio.to_thread(task_team, db, task.id)
-    epic = None
-    if team and team.parent_team_id:
-        epic = await asyncio.to_thread(team_binding, db, team.parent_team_id)
-        if epic is None:
-            raise LandingGitError("the pod's parent team has no admission binding")
-    elif team and team.mode == EPIC_MODE and team.task_id != task.id:
-        epic = team
-    if epic is not None:
-        if epic.worktree_path is None or await _branch(Path(epic.worktree_path)) != epic.branch:
-            raise LandingGitError("the epic landing worktree is unavailable or changed branch")
-        return Path(epic.worktree_path), epic.branch
-    return await main_checkout_target(db, task.project_id)
-
-
 async def _tip(main: Path, branch: str) -> str:
     return await _git(main, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
 
@@ -639,7 +618,7 @@ async def land_candidate(
         common = Path(await _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         async with db.advisory_lock(MainCheckoutLanding(task.project_id)):
             current_task = LocalTaskManager(db).get_task(task.id)
-            landing_target = await task_landing_target(db, current_task)
+            landing_target = await main_checkout_target(db, current_task.project_id)
             if landing_target is None:
                 return {"landed": False, "error": "main_checkout_detached"}
             main, branch = landing_target

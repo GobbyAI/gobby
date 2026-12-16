@@ -1,6 +1,9 @@
 //! Run Git in an explicit checkout and capture its byte streams.
 
-use crate::child::{Capture, ChildSpec, EnvPolicy, LeaderExit, RunOutcome, RunSpec, run_blocking};
+use crate::child::{
+    Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+    run_blocking,
+};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -52,6 +55,14 @@ pub fn run_git(
                 overlay: Default::default(),
             },
         );
+    run(child, stdin, timeout)
+}
+
+fn run(
+    child: ChildSpec<'_>,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
     let spec = RunSpec {
         child,
         stdin: stdin.map(<[u8]>::to_vec),
@@ -82,6 +93,160 @@ pub fn run_git(
         stdout: capture.stdout,
         stderr: capture.stderr,
     })
+}
+
+/// A public GitHub repository and optional branch or tag, validated for the fixed HTTPS origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubRepository {
+    owner: String,
+    repository: String,
+    reference: Option<String>,
+}
+
+impl GitHubRepository {
+    /// Accepts GitHub-safe owner and repository names and a reference that cannot be read as an
+    /// option or a revision range. Returns `None` for anything else.
+    pub fn new(owner: &str, repository: &str, reference: Option<&str>) -> Option<Self> {
+        let name = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 100
+                && !matches!(value, "." | "..")
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        };
+        let reference_ok = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 200
+                && !value.starts_with('-')
+                && !value.contains("..")
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b'-')
+                })
+        };
+        (name(owner) && name(repository) && reference.is_none_or(reference_ok)).then(|| Self {
+            owner: owner.to_owned(),
+            repository: repository.to_owned(),
+            reference: reference.map(str::to_owned),
+        })
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+
+    fn origin(&self) -> String {
+        format!("https://github.com/{}/{}.git", self.owner, self.repository)
+    }
+}
+
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+#[cfg(windows)]
+const CLONE_ENV_ALLOW: &[&str] = &["PATH", "PATHEXT", "SYSTEMROOT", "TEMP"];
+#[cfg(not(windows))]
+const CLONE_ENV_ALLOW: &[&str] = &["PATH"];
+
+/// Settings pinned on the command line. System, global and ambient repository configuration
+/// are never read, so these and Git's compiled defaults are the clone's whole configuration.
+const CLONE_CONFIG: &[&str] = &[
+    "credential.helper=",
+    "core.askPass=",
+    "core.fsmonitor=false",
+    "http.proxy=",
+    "http.followRedirects=false",
+    "http.sslVerify=true",
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "gc.auto=0",
+    "maintenance.auto=false",
+];
+
+/// Arguments and environment overlay for a shallow GitHub clone into `destination`, whose
+/// parent `stage` is the child's working directory and home. Repository discovery stops
+/// below the stage's parent.
+fn github_clone_command(
+    repository: &GitHubRepository,
+    stage: &Path,
+    destination: &Path,
+) -> (Vec<OsString>, ProviderEnvironment) {
+    let mut args: Vec<OsString> = Vec::new();
+    for setting in CLONE_CONFIG {
+        args.extend(["-c", setting].map(OsString::from));
+    }
+    args.extend(
+        [
+            "clone",
+            "--quiet",
+            "--no-tags",
+            "--single-branch",
+            "--depth=1",
+            "--no-recurse-submodules",
+            "--template=",
+        ]
+        .map(OsString::from),
+    );
+    if let Some(reference) = repository.reference() {
+        args.push(format!("--branch={reference}").into());
+    }
+    args.push("--".into());
+    args.push(repository.origin().into());
+    args.push(destination.as_os_str().to_owned());
+
+    let ceiling = stage.parent().unwrap_or(stage);
+    let overlay = [
+        ("HOME", stage.as_os_str()),
+        ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+        ("GIT_CONFIG_SYSTEM", OsStr::new(NULL_DEVICE)),
+        ("GIT_CONFIG_GLOBAL", OsStr::new(NULL_DEVICE)),
+        ("GIT_CEILING_DIRECTORIES", ceiling.as_os_str()),
+        ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
+        ("GIT_ASKPASS", OsStr::new("")),
+        ("GCM_INTERACTIVE", OsStr::new("never")),
+    ]
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), value.to_owned()))
+    .collect();
+    (args, overlay)
+}
+
+/// Shallow-clone a public GitHub repository into `destination`, a direct child of the
+/// caller's fresh private `stage` directory.
+///
+/// The child's environment holds only `PATH` (plus the Windows process essentials) and the
+/// fixed overlay above, so no ambient configuration, URL rewrite, credential helper, prompt,
+/// proxy, transport or TLS override reaches it. Returned stderr is Git's own text and is not
+/// for display. The deadline ends the wait; nothing here promises that a child left behind
+/// is torn down.
+pub fn clone_github(
+    repository: &GitHubRepository,
+    stage: &Path,
+    destination: &Path,
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
+    if !stage.is_absolute() || destination.parent() != Some(stage) {
+        return Err(GitChildError::SpawnFailed);
+    }
+    let (args, overlay) = github_clone_command(repository, stage, destination);
+    let child = ChildSpec::new("git", stage).args(args).env(
+        std::env::vars_os().collect(),
+        EnvPolicy::Clear {
+            allow: CLONE_ENV_ALLOW,
+            overlay,
+        },
+    );
+    run(child, None, timeout)
 }
 
 fn is_git_variable(name: &OsStr, ignore_ascii_case: bool) -> bool {

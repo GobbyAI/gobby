@@ -68,3 +68,7 @@ path = "tests/rebuild_seam.rs"
 [[test]]
 name = "background"
 path = "tests/background.rs"
+
+[[test]]
+name = "mem2_admission"
+path = "tests/mem2_admission.rs"

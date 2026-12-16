@@ -229,17 +229,20 @@ impl CheckoutRead for ReadFixture {
         &self,
         session: CheckoutSession,
         scope: ProjectScope,
-    ) -> Read<'_, Option<Workspace>> {
+    ) -> Read<'_, Vec<Workspace>> {
         Box::pin(async move {
             self.note_scope(&[session.id], scope);
-            Ok((session.id == SESSION).then(|| Workspace {
-                directory: self.foreign_checkout.clone(),
-                project_id: FOREIGN,
-                base_ref: "HEAD".into(),
-                mode: CheckoutMode::Worktree,
-                base_branch: None,
-                base_tip: None,
-            }))
+            Ok((session.id == SESSION)
+                .then(|| Workspace {
+                    directory: self.foreign_checkout.clone(),
+                    project_id: FOREIGN,
+                    base_ref: "HEAD".into(),
+                    mode: CheckoutMode::Worktree,
+                    base_branch: None,
+                    base_tip: None,
+                })
+                .into_iter()
+                .collect())
         })
     }
 

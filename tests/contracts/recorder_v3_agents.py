@@ -29,12 +29,10 @@ from typing import Any
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.agent_wire import loader
 from tests.contracts.pilot_family import V3_DIR
-from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME
+from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME, STARTUP_NOTICE_LOGGED
 
 FAKE_AGENTS_KEY = "fake_agents"
 SCRIPT_SUFFIX = ".script.json"
-# The daemon log line that follows the back notice of a start (gobby.sessions.daemon_notices).
-BACK_NOTICE_LINE = "Daemon notice sent:"
 BACK_NOTICE_CAP_SECONDS = 120.0
 BACK_NOTICE_POLL_SECONDS = 0.25
 
@@ -97,17 +95,19 @@ def install_family_agents(
 
 
 def await_back_notice(home: Path, *, cap_seconds: float = BACK_NOTICE_CAP_SECONDS) -> None:
-    """Wait until the started daemon has sent its back notice, which its log line marks.
+    """Wait until the started daemon has logged the outcome of its back notice.
 
     A healthy start announces itself to every live session once its subsystems are up, as a
     wake turn. A family whose cases start agent sessions waits for that announcement before its
     first case, so no session a case starts receives it in one recording order and not the
-    other. The line is written whether or not the notice found a recipient.
+    other. The outcome lines are the startup wait's (``STARTUP_NOTICE_LOGGED``). The Python
+    worker logs one whether or not the notice found a recipient. A Rust-mode gdaemon logs only
+    refusals and deadlines, and a run database has no recipients, so its BACK is refused.
     """
     log = home / "logs" / "daemon.log"
     deadline = time.monotonic() + cap_seconds
     while time.monotonic() < deadline:
-        if log.is_file() and BACK_NOTICE_LINE in log.read_text(errors="replace"):
+        if log.is_file() and STARTUP_NOTICE_LOGGED.search(log.read_text(errors="replace")):
             return
         time.sleep(BACK_NOTICE_POLL_SECONDS)
     raise FakeAgentsError(f"the daemon sent no back notice within {cap_seconds}s")

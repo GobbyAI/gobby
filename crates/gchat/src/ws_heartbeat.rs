@@ -13,6 +13,9 @@ use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
 use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
+use crate::ws_decisions::{DecisionHost, decision_claim};
+use crate::ws_observe::{ObserveRuntime, observe_claim};
+use crate::ws_turn::{ActiveTurn, TurnHost, turn_claim};
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -25,6 +28,17 @@ const CLAIMS: &[WsClaim] = &[
     config_claim("set_project"),
     config_claim("set_provider"),
     config_claim("set_worktree"),
+    observe_claim("attach_to_session"),
+    observe_claim("detach_from_session"),
+    observe_claim("continue_in_chat"),
+    observe_claim("send_to_cli_session"),
+    decision_claim("ask_user_response"),
+    decision_claim("tool_approval_response"),
+    decision_claim("plan_approval_response"),
+    turn_claim("chat_message"),
+    turn_claim("stop_chat"),
+    turn_claim("clear_chat"),
+    turn_claim("delete_chat"),
 ];
 
 /// The stored identity and activity of an open web chat conversation.
@@ -38,10 +52,12 @@ pub struct LiveConversation {
 #[derive(Default)]
 pub(crate) struct ChatState {
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
+    pub(crate) continuation_sources: HashMap<String, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
+    pub(crate) active_turns: HashMap<String, ActiveTurn>,
 }
 
 pub(crate) struct ChatBinding {
@@ -54,6 +70,9 @@ pub(crate) struct ChatBinding {
 pub struct ChatRuntime {
     state: Mutex<ChatState>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
+    pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
+    pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
+    pub(crate) observation: ObserveRuntime,
 }
 
 impl ChatRuntime {
@@ -121,6 +140,17 @@ impl WsClaimPort for ChatRuntime {
                     self.refresh_activity(connection, id);
                 }
                 Ok(())
+            } else if let Some(result) = self
+                .handle_observation(connection, message_type, &frame)
+                .await
+            {
+                result
+            } else if let Some(result) =
+                self.handle_decision(connection, message_type, &frame).await
+            {
+                result
+            } else if let Some(result) = self.handle_turn(connection, message_type, &frame).await {
+                result
             } else {
                 self.handle_configuration(connection, message_type, &frame)
                     .await
@@ -157,7 +187,9 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            self.disconnect_turns(connection.id).await;
             self.state().connections.remove(&connection.id);
+            self.observation.disconnect(connection.id);
             Ok(())
         })
     }

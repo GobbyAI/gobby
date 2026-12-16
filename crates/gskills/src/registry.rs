@@ -1,5 +1,7 @@
 //! Skill registry operations: one transaction each, events only after commit.
 
+use std::time::SystemTime;
+
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::presence::Presence;
@@ -12,6 +14,31 @@ use crate::repo::{self, Changes};
 
 /// PostgreSQL `unique_violation`, raised by migration 499's live-name slot.
 const UNIQUE_VIOLATION: &str = "23505";
+
+/// Purge one oldest-first batch of expired soft-deleted skills. Companions
+/// cascade with the owner; name-based session history is independent.
+pub async fn purge_soft_deleted_before(
+    pool: &Pool,
+    cutoff: SystemTime,
+) -> Result<u64, DomainError> {
+    const BATCH_LIMIT: i64 = 500;
+    let deleted = pool
+        .fenced_transaction(None, async |tx| -> Result<_, Failure> {
+            // Lock the selected owners so a concurrent restore cannot be lost.
+            Ok(tx
+                .execute(
+                    "WITH expired AS (
+                         SELECT id FROM skills WHERE deleted_at < $1
+                         ORDER BY deleted_at, id LIMIT $2 FOR UPDATE SKIP LOCKED
+                     )
+                     DELETE FROM skills WHERE id IN (SELECT id FROM expired)",
+                    &[&cutoff, &BATCH_LIMIT],
+                )
+                .await?)
+        })
+        .await?;
+    Ok(deleted)
+}
 
 /// The dormant registry surface used by the storage contract tests.
 pub struct Registry {

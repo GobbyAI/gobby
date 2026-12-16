@@ -99,10 +99,10 @@ async fn execute(
         }
         Err(error) => {
             log::warn!("Knowledge graph rebuild failed: {error}");
-            reservation.finish(None);
+            reservation.fail("Knowledge graph rebuild failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Memory index rebuild failed",
+                "Knowledge graph rebuild failed",
             )
         }
     }

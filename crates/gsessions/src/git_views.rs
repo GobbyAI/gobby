@@ -57,12 +57,14 @@ pub struct CheckoutSession {
 }
 
 pub trait CheckoutRead: Send + Sync {
-    /// Read workspace metadata. Filesystem and Git access belong to the caller after scope checks.
+    /// The isolated checkouts of the session's claimed tasks, in Python's order
+    /// (`servers/session_changes.py:196-222`). Read workspace metadata only: filesystem
+    /// and Git access belong to the caller after scope checks.
     fn isolated_workspace(
         &self,
         session: CheckoutSession,
         scope: ProjectScope,
-    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>>;
+    ) -> BoxFut<'_, Result<Vec<Workspace>, DomainError>>;
 
     fn primary_checkout(
         &self,
@@ -173,12 +175,17 @@ pub async fn resolve_changes_workspace(
     let session = session
         .filter(|session| !hidden(scope, session.project_id))
         .ok_or_else(unavailable)?;
-    if let Ok(Some(isolated)) = owner.isolated_workspace(session, scope).await {
-        if hidden(scope, isolated.project_id) {
-            return Err(unavailable());
-        }
-        if is_dir(&isolated.directory).await {
-            return Ok(isolated);
+    // Python takes the first candidate whose directory exists. Python has no confinement:
+    // here a candidate outside the caller's scope refuses before anything is stat'ed, even
+    // when a later candidate would have been served.
+    if let Ok(candidates) = owner.isolated_workspace(session, scope).await {
+        for isolated in candidates {
+            if hidden(scope, isolated.project_id) {
+                return Err(unavailable());
+            }
+            if is_dir(&isolated.directory).await {
+                return Ok(isolated);
+            }
         }
     }
     let project_id = session.project_id;

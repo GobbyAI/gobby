@@ -12,6 +12,11 @@ pub mod placement;
 pub(crate) mod read_sweep;
 pub(crate) mod read_ws;
 mod repository;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until workspace snapshot composition")
+)]
+mod snapshot;
 pub(crate) mod ws;
 
 #[cfg(test)]
