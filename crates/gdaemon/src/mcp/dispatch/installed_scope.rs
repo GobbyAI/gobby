@@ -87,6 +87,17 @@ async fn evaluate_installed_scope(
     }))
 }
 
+async fn evaluate_with_current_binding(
+    driver: &PassDriver,
+    source: &impl CompiledRuleSource,
+    snapshot: InstalledScopeSnapshot,
+    session: AdmittedScopeSession,
+    call: CanonicalCall,
+    _read_current: impl AsyncFnOnce(AdmittedScopeSession) -> Result<InstalledScopeSnapshot, PolicyError>,
+) -> Result<Option<AdmittedScopeDecision>, PolicyError> {
+    evaluate_installed_scope(driver, source, snapshot, session, call).await
+}
+
 /// Projects the effective installed row already resolved for the admitted session.
 fn project_installed_scope(
     session: AdmittedScopeSession,
@@ -396,6 +407,58 @@ async fn installed_scope_decision_requires_current_admitted_context() {
         evaluate_installed_scope(&driver, &current_source, snapshot(), session, stale_call).await,
         Err(PolicyError::Unavailable),
         "a stale revision must be unavailable"
+    );
+}
+
+#[tokio::test]
+async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("the initial admitted definition is available");
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let source = FixtureRuleSource {
+        project_id: session.project_id,
+        revision,
+        rule_id: Uuid::from_u128(5),
+    };
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-echo".into(),
+        arguments: serde_json::Map::from_iter([("intent".into(), "fixture".into())]),
+    };
+    let rechecked = std::cell::Cell::new(None);
+    let decision = evaluate_with_current_binding(
+        &driver,
+        &source,
+        snapshot,
+        session,
+        call.clone(),
+        async |admitted| {
+            rechecked.set(Some(admitted));
+            let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+            project_installed_scope(admitted, definition, revision, revision)
+        },
+    )
+    .await;
+    assert_eq!(
+        decision,
+        Ok(Some(AdmittedScopeDecision {
+            session,
+            call,
+            decision: ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: source.rule_id,
+                revision,
+            },
+        }))
+    );
+    assert_eq!(
+        rechecked.get(),
+        Some(session),
+        "read the same admitted binding before returning the decision"
     );
 }
 
