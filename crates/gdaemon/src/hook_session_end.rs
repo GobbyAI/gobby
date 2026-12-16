@@ -1,14 +1,23 @@
 //! Dormant binding for the agent run's session-end termination.
 
+use gobby_agents::release::{
+    SandboxRetention, clear_spawn_lease, record_sandbox_retention, release_clone,
+    release_session_worktrees,
+};
 use gobby_agents::runs::{RunReadError, completion::CompletionDelivery};
+use gobby_agents::step_instances::delete_step_instances;
 use gobby_agents::termination::{
     EndedRunAction, EndedRunOutcome, EndedSessionRun, SandboxViolations,
     terminate_ended_session_run,
 };
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::sessions::managed::AdmittedSessionEndRun;
-use gobby_sessions::{mutate::StatusSink, processor::Processor};
+use gobby_ingress::{
+    handlers::session_end::SessionEndStatus, sessions::managed::AdmittedSessionEndRun,
+};
+use gobby_sessions::{mutate::StatusSink, processor::Processor, variables::StepInstanceMutation};
+use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run;
+use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
 /// Unregister the admitted session after SessionEnd reaches its handler.
@@ -63,6 +72,215 @@ pub enum SessionEndRelease {
 /// Dispatches release requests to the owners of their resources.
 pub trait SessionEndReleases: Send + Sync {
     fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>>;
+}
+
+/// Machine and project from the same admitted hook as the session and run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEndScope {
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+}
+
+/// Required SES-3B port for the live SessionEnd status branch.
+pub trait ScopedSessionEndStatus: Send + Sync {
+    fn write(
+        &self,
+        scope: SessionEndScope,
+        session_id: Uuid,
+        status: SessionEndStatus,
+    ) -> BoxFut<'_, anyhow::Result<()>>;
+}
+
+/// The admitted, ended run whose Daemon sandbox can be reaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEndSandboxRequest {
+    pub scope: SessionEndScope,
+    pub session_id: Uuid,
+    pub run_id: Uuid,
+}
+
+pub struct ReapedSessionEndSandbox {
+    pub retained: SandboxRetention,
+    pub violations: Option<SandboxViolations>,
+}
+
+/// Required Daemon port for retention and log counting outside a transaction.
+pub trait SessionEndSandboxReaping: Send + Sync {
+    fn reap(
+        &self,
+        request: SessionEndSandboxRequest,
+    ) -> BoxFut<'_, anyhow::Result<ReapedSessionEndSandbox>>;
+}
+
+/// Dormant composition of the release owners for one admitted SessionEnd.
+pub struct OwnerSessionEndReleases<'a> {
+    pool: &'a Pool,
+    sandbox: &'a dyn SessionEndSandboxReaping,
+    request: SessionEndSandboxRequest,
+}
+
+struct LockedReleaseRun {
+    clone_id: Option<Uuid>,
+}
+
+impl<'a> OwnerSessionEndReleases<'a> {
+    pub fn new(
+        pool: &'a Pool,
+        scope: SessionEndScope,
+        admission: &AdmittedSessionEndRun,
+        sandbox: &'a dyn SessionEndSandboxReaping,
+    ) -> Self {
+        Self {
+            pool,
+            sandbox,
+            request: SessionEndSandboxRequest {
+                scope,
+                session_id: admission.session_id(),
+                run_id: admission.run_id(),
+            },
+        }
+    }
+
+    async fn lock_admitted_run(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<Option<LockedReleaseRun>> {
+        let SessionEndSandboxRequest {
+            scope,
+            session_id,
+            run_id,
+        } = self.request;
+        let Some(run) = tx
+            .query_opt(
+                "SELECT terminal_id, clone_id FROM agent_runs
+                 WHERE id = $1 AND machine_id = $2
+                   AND (child_session_id IS NULL OR child_session_id = $3)
+                   AND status IN ('success', 'error', 'timeout', 'cancelled')
+                 FOR UPDATE",
+                &[&run_id, &scope.machine_id, &session_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Match the run, terminal, session order used by termination.
+        if let Some(terminal_id) = run.try_get::<_, Option<Uuid>>(0)? {
+            get_for_update(tx, terminal_id).await?;
+        }
+        let bound = tx
+            .query_opt(
+                "SELECT id FROM sessions
+                 WHERE id = $1 AND machine_id = $2 AND project_id = $3 AND agent_run_id = $4
+                 FOR UPDATE",
+                &[&session_id, &scope.machine_id, &scope.project_id, &run_id],
+            )
+            .await?
+            .is_some();
+        if !bound {
+            return Ok(None);
+        }
+        Ok(Some(LockedReleaseRun {
+            clone_id: run.try_get(1)?,
+        }))
+    }
+
+    async fn still_admitted(&self) -> anyhow::Result<bool> {
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                Ok(self.lock_admitted_run(tx).await?.is_some())
+            })
+            .await
+    }
+
+    async fn reap_sandbox(&self) -> anyhow::Result<()> {
+        if !self.still_admitted().await? {
+            return Ok(());
+        }
+        let reaped = self.sandbox.reap(self.request).await?;
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                if self.lock_admitted_run(tx).await?.is_some() {
+                    record_sandbox_retention(
+                        tx,
+                        self.request.run_id,
+                        &reaped.retained,
+                        reaped.violations,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+impl SessionEndReleases for OwnerSessionEndReleases<'_> {
+    fn release(&self, release: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let SessionEndSandboxRequest {
+                scope,
+                session_id,
+                run_id,
+            } = self.request;
+            let matches_admission = match release {
+                SessionEndRelease::Worktrees {
+                    session_id: requested,
+                }
+                | SessionEndRelease::StepInstances {
+                    session_id: requested,
+                } => requested == session_id,
+                SessionEndRelease::RunClone { run_id: requested }
+                | SessionEndRelease::DispatchMutex { run_id: requested }
+                | SessionEndRelease::SpawnLeaseMarker { run_id: requested }
+                | SessionEndRelease::Sandbox { run_id: requested } => requested == run_id,
+            };
+            if !matches_admission {
+                return Ok(());
+            }
+            if matches!(release, SessionEndRelease::Sandbox { .. }) {
+                return self.reap_sandbox().await;
+            }
+            if matches!(release, SessionEndRelease::DispatchMutex { .. }) {
+                // The Tasks owner fences the deletion by the exact admitted run.
+                if self.still_admitted().await? {
+                    clear_dispatch_mutex_by_run(self.pool, run_id).await?;
+                }
+                return Ok(());
+            }
+            self.pool
+                .fenced_transaction(None, async |tx| {
+                    if matches!(release, SessionEndRelease::StepInstances { .. }) {
+                        tx.acquire_lock(&StepInstanceMutation::new(session_id))
+                            .await?;
+                    }
+                    let Some(run) = self.lock_admitted_run(tx).await? else {
+                        return Ok(());
+                    };
+                    match release {
+                        SessionEndRelease::Worktrees { .. } => {
+                            release_session_worktrees(tx, scope.machine_id, run_id, session_id)
+                                .await?;
+                        }
+                        SessionEndRelease::RunClone { .. } => {
+                            if let Some(clone_id) = run.clone_id {
+                                release_clone(tx, scope.machine_id, run_id, clone_id, session_id)
+                                    .await?;
+                            }
+                        }
+                        SessionEndRelease::SpawnLeaseMarker { .. } => {
+                            clear_spawn_lease(tx, run_id).await?;
+                        }
+                        SessionEndRelease::StepInstances { .. } => {
+                            delete_step_instances(tx, session_id).await?;
+                        }
+                        SessionEndRelease::DispatchMutex { .. }
+                        | SessionEndRelease::Sandbox { .. } => {}
+                    }
+                    Ok(())
+                })
+                .await
+        })
+    }
 }
 
 /// Settle the admitted run and attempt its post-commit releases in order.
