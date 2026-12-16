@@ -496,6 +496,10 @@ impl DriverLifecycle for NativeLifecycle {
     fn enforces_tools(&self) -> bool {
         true
     }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.observers.tdd_skill()
+    }
 }
 
 /// End the event on an agent or step refusal. `state` already holds the step check's writes, so

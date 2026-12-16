@@ -610,7 +610,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
                 ),
                 observed_claim_task_id: outcome.observed_claim_task_id.clone(),
-                tdd_skill: None,
+                tdd_skill: self.lifecycle.tdd_skill(),
                 inherited_active_task_id: None,
             };
             self.store

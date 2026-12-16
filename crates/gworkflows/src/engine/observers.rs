@@ -50,6 +50,7 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub(crate) use extra_skills::skill_state;
 pub use extra_skills::tdd_skill_from_config;
 pub use hub_reads::HubObserverReads;
 pub use reads::{
@@ -197,5 +198,9 @@ impl Observers for NativeObservers {
                 ObserverResult::Unchanged
             }
         })
+    }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.reads.tdd_skill()
     }
 }
