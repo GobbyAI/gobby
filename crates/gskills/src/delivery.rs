@@ -66,6 +66,7 @@ pub struct Completion<'a> {
 }
 
 /// The owner row and companion files selected together for delivery.
+#[derive(Default)]
 pub struct DeliverySnapshot {
     documents: Vec<DeliveryDocument>,
 }
