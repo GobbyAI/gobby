@@ -30,6 +30,14 @@ pub trait CommitCountRead: Send + Sync {
     ) -> BoxFut<'a, Result<i64, DomainError>>;
 }
 
+/// The configured context windows by model substring, read for each detail request so a
+/// configuration change shows without a restart.
+pub trait ContextOverridesRead: Send + Sync {
+    /// The overrides in configured order: the first match wins, so a map that sorts its
+    /// keys cannot hold them.
+    fn context_window_overrides(&self) -> BoxFut<'_, Result<Vec<(String, i32)>, DomainError>>;
+}
+
 pub struct DetailOwners<'a> {
     pub tasks: &'a dyn TaskRead,
     pub memory: &'a dyn MemoryRead,
@@ -37,6 +45,7 @@ pub struct DetailOwners<'a> {
     pub variable_defaults: &'a dyn VariableDefaultsRead,
     pub variables: &'a dyn SessionVariablesRead,
     pub commits: &'a dyn CommitCountRead,
+    pub overrides: &'a dyn ContextOverridesRead,
 }
 
 /// The shared internal failure, with Python's 500 detail as its message. The cause is
