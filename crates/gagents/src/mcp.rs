@@ -1,7 +1,7 @@
 //! Typed MCP checkout entry point.
 
 use crate::{
-    checkout_queries,
+    checkout_attribution, checkout_queries,
     deletion::{self, Kind, Options, Outcome},
     effects::LocalRemovalSurface,
 };
@@ -32,15 +32,24 @@ pub async fn call_with_session(
     context: &FamilyContext,
     project: Uuid,
     caller: &Caller,
-    _session: VerifiedCurrentSession,
+    session: VerifiedCurrentSession,
     server: &str,
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    call(context, project, caller, server, tool, arguments).await
+    dispatch(
+        context,
+        project,
+        caller,
+        Some(session.id()),
+        server,
+        tool,
+        arguments,
+    )
+    .await
 }
 
-/// Read or delete a recorded checkout belonging to the validated project.
+/// Call a checkout tool without an authenticated current session.
 pub async fn call(
     context: &FamilyContext,
     project: Uuid,
@@ -49,6 +58,23 @@ pub async fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
+    dispatch(context, project, caller, None, server, tool, arguments).await
+}
+
+async fn dispatch(
+    context: &FamilyContext,
+    project: Uuid,
+    caller: &Caller,
+    session: Option<Uuid>,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    if let Some(result) =
+        checkout_attribution::mcp(context, project, caller, session, server, tool, arguments).await
+    {
+        return result;
+    }
     if let Some(result) =
         checkout_queries::mcp(context, project, caller, server, tool, arguments).await
     {
