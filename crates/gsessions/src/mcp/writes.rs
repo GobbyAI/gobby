@@ -19,7 +19,7 @@ use crate::feedback;
 use crate::http::mutations::resolve;
 use crate::model::{SessionRow, session_ref};
 use crate::mutate::{StatusSink, python_error_text};
-use crate::ports::UnboundTerminals;
+use crate::ports::{SessionTerminalsPort, UnboundTerminals};
 use crate::refs::python_uuid;
 use crate::register::{
     MissingTranscript, RegisterError, Registration, machine_ownership_envelope, register_in,
@@ -108,7 +108,11 @@ struct FeedbackArgs {
     observations: Vec<feedback::Observation>,
 }
 
-pub(super) fn tools(pool: &Arc<Pool>, flusher: &Arc<TranscriptFlusher>) -> Vec<ToolDefinition> {
+pub(super) fn tools(
+    pool: &Arc<Pool>,
+    flusher: &Arc<TranscriptFlusher>,
+    _terminals: Option<&SessionTerminalsPort>,
+) -> Vec<ToolDefinition> {
     let (hold_pool, release_pool) = (Arc::clone(pool), Arc::clone(pool));
     let feedback_pool = Arc::clone(pool);
     let register_pool = Arc::clone(pool);

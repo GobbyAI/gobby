@@ -159,6 +159,16 @@ impl ExpiryTerminal for UnboundTerminals<'_> {
     fn clear_trackers(&self, _session_id: Uuid) {}
 }
 
+/// The terminal owner's binding and expiry operations as one value.
+pub trait SessionTerminalPorts: TerminalBinding + ExpiryTerminal {}
+
+impl<T: TerminalBinding + ExpiryTerminal> SessionTerminalPorts for T {}
+
+/// The terminal owner the Sessions routes and tools share. Without one they use
+/// `UnboundTerminals`.
+#[derive(Clone)]
+pub struct SessionTerminalsPort(pub std::sync::Arc<dyn SessionTerminalPorts>);
+
 /// Terminate a session's recorded CLI process, only while its birth identity still
 /// matches the terminal context. Returns whether the request was delivered.
 pub fn terminate_untracked(context: &Map<String, Value>) -> bool {
