@@ -20,7 +20,7 @@ struct TestDb {
     schema: String,
 }
 
-fn pool(url: &str) -> Result<Arc<Pool>> {
+pub(super) fn pool(url: &str) -> Result<Arc<Pool>> {
     Ok(Arc::new(Pool::build(
         url,
         PoolSettings {
@@ -803,13 +803,14 @@ async fn a_lease_published_lost_fails_its_heartbeat_and_keeps_its_session() -> R
 
 /// Forwards PostgreSQL traffic to the test hub and can hold the server's replies, so a lease
 /// query is answered late while the server itself answers at once.
-struct ReplyHold {
-    addr: std::net::SocketAddr,
-    gate: Arc<tokio::sync::RwLock<()>>,
+pub(super) struct ReplyHold {
+    pub(super) addr: std::net::SocketAddr,
+    pub(super) gate: Arc<tokio::sync::RwLock<()>>,
+    pub(super) waiting: Arc<tokio::sync::Notify>,
 }
 
 /// The `127.0.0.1:port` of the test hub `url` names; `database_case` admits only that host.
-fn hub_addr(url: &str) -> Result<String> {
+pub(super) fn hub_addr(url: &str) -> Result<String> {
     let config: tokio_postgres::Config = url.parse()?;
     match config.get_ports() {
         [port] => Ok(format!("127.0.0.1:{port}")),
@@ -817,15 +818,18 @@ fn hub_addr(url: &str) -> Result<String> {
     }
 }
 
-async fn reply_hold(hub: String) -> Result<ReplyHold> {
+pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let gate = Arc::new(tokio::sync::RwLock::new(()));
     let accept_gate = Arc::clone(&gate);
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let accept_waiting = Arc::clone(&waiting);
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let gate = Arc::clone(&accept_gate);
+            let waiting = Arc::clone(&accept_waiting);
             let hub = hub.clone();
             tokio::spawn(async move {
                 let Ok(server) = tokio::net::TcpStream::connect(&hub).await else {
@@ -841,7 +845,13 @@ async fn reply_hold(hub: String) -> Result<ReplyHold> {
                         if read == 0 {
                             return std::io::Result::Ok(());
                         }
-                        let _open = gate.read().await;
+                        let _open = match gate.try_read() {
+                            Ok(open) => open,
+                            Err(_) => {
+                                waiting.notify_one();
+                                gate.read().await
+                            }
+                        };
                         client_write.write_all(&buffer[..read]).await?;
                     }
                 };
@@ -853,7 +863,11 @@ async fn reply_hold(hub: String) -> Result<ReplyHold> {
             });
         }
     });
-    Ok(ReplyHold { addr, gate })
+    Ok(ReplyHold {
+        addr,
+        gate,
+        waiting,
+    })
 }
 
 #[derive(Clone, Default)]

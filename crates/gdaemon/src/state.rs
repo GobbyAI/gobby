@@ -227,7 +227,8 @@ impl RuntimeState {
         // The serve pool writes only inside a lifetime admitted on the lease: until then, and
         // between lifetimes, its guarded transactions are refused before any checkout.
         pool.revoke_fence();
-        let lease = ActiveDaemonLease::new(pool, &machine, &token, bootstrap.mode)?;
+        let lease = ActiveDaemonLease::new(pool, &machine, &token, bootstrap.mode)?
+            .with_heartbeat_timeout(bootstrap.lease_heartbeat_timeout);
         let lease_state = Some(lease.subscribe());
         let lease = Some(Arc::new(NamedLock::new(lease)));
         let mut config = BackendConfig::from_environment(home)?;
