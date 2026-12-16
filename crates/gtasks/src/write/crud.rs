@@ -11,7 +11,7 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use tokio_postgres::types::ToSql;
 
 use super::{WriteError, column};
-use crate::close::CloseRefusal;
+use crate::close::{CloseRefusal, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
@@ -42,26 +42,42 @@ impl std::error::Error for WriteWithCloseError {
     }
 }
 
+/// Update the task, then evaluate the former parent when an open task moves out.
+/// A walk failure leaves the update committed.
 pub async fn update_task_with_close(
     pool: &Pool,
     task_id: &str,
     patch: &TaskPatch,
-    _evaluator: &dyn ClosureEvaluator,
+    evaluator: &dyn ClosureEvaluator,
 ) -> Result<Updated, WriteWithCloseError> {
-    update_task(pool, task_id, patch)
+    let updated = update_task(pool, task_id, patch)
         .await
-        .map_err(WriteWithCloseError::Write)
+        .map_err(WriteWithCloseError::Write)?;
+    if let Some(parent_id) = &updated.closure_intent {
+        close_vacated_parent(pool, parent_id, evaluator)
+            .await
+            .map_err(WriteWithCloseError::AfterCommit)?;
+    }
+    Ok(updated)
 }
 
+/// Delete the task, then evaluate the former parent when an open task was removed.
+/// A walk failure leaves the deletion committed.
 pub async fn delete_task_with_close(
     pool: &Pool,
     task_id: &str,
     mode: DeleteMode,
-    _evaluator: &dyn ClosureEvaluator,
+    evaluator: &dyn ClosureEvaluator,
 ) -> Result<Deleted, WriteWithCloseError> {
-    delete_task(pool, task_id, mode)
+    let deleted = delete_task(pool, task_id, mode)
         .await
-        .map_err(WriteWithCloseError::Write)
+        .map_err(WriteWithCloseError::Write)?;
+    if let Some(parent_id) = &deleted.closure_intent {
+        close_vacated_parent(pool, parent_id, evaluator)
+            .await
+            .map_err(WriteWithCloseError::AfterCommit)?;
+    }
+    Ok(deleted)
 }
 
 /// A typed partial update. `None` leaves a column alone; `Some(None)` writes
