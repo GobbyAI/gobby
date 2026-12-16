@@ -203,3 +203,10 @@ pub async fn reservation_absent(
         .await?;
     Ok(row.is_none())
 }
+
+/// The pane's current workspace and its committed layout removal.
+#[derive(Debug)]
+pub struct PlacementRemoval {
+    pub workspace_id: Uuid,
+    pub change: serde_json::Value,
+}

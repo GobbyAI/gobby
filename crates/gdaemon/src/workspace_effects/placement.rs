@@ -165,6 +165,26 @@ async fn kill_after_guard(
     .await
 }
 
+async fn bind_owned(
+    _pool: &Pool,
+    _locks: &Registry,
+    _owner: &SpawnOccupancy,
+    _attempt: PlacementAttempt,
+    _captured: &Terminal,
+) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
+async fn rollback_owned(
+    _pool: &Pool,
+    _locks: &Registry,
+    _owner: &SpawnOccupancy,
+    _attempt: PlacementAttempt,
+    _captured: &Terminal,
+) -> anyhow::Result<Option<storage::PlacementRemoval>> {
+    Ok(None)
+}
+
 #[cfg(test)]
 #[path = "placement/tests.rs"]
 mod tests;

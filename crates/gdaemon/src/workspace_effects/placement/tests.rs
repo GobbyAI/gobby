@@ -620,3 +620,238 @@ async fn assert_scope_refused(pool: &Pool, locks: &Registry, owner: &SpawnOccupa
     );
     Ok(())
 }
+
+fn marked_owner() -> Result<SpawnOccupancy> {
+    let owner = ready_owner()?;
+    for claim in claims(ATTEMPT) {
+        owner.mark(claim)?;
+    }
+    Ok(owner)
+}
+
+fn assert_claim_state(owner: &SpawnOccupancy, held: bool) -> Result<()> {
+    assert_eq!(
+        owner
+            .workspace_spawns_in_flight(&[ATTEMPT.pane_id])?
+            .contains(&ATTEMPT.pane_id),
+        held,
+    );
+    assert_eq!(
+        owner
+            .terminal_spawns_in_doubt(&[ATTEMPT.terminal_id])?
+            .contains(&ATTEMPT.terminal_id),
+        held,
+    );
+    Ok(())
+}
+
+async fn pane_binding(pool: &Pool) -> Result<Option<(Option<Uuid>, bool)>> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT terminal_id, owns_terminal FROM workspace_panes WHERE id=$1",
+            &[&ATTEMPT.pane_id],
+        )
+        .await?;
+    row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .transpose()
+}
+
+#[tokio::test]
+async fn owned_bind_commits_exact_live_attempt_before_releasing_both_claims() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    let owner = marked_owner()?;
+    let (locks, _events) = Registry::new(1);
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert!(
+        bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured).await?,
+        "exact owned live attempt should bind"
+    );
+    let reader = Fixture::connect(&fixture.db)?;
+    assert_eq!(
+        pane_binding(&reader).await?,
+        Some((Some(captured.id), true))
+    );
+    assert_eq!(read_attempt(&reader).await?, captured);
+    assert_claim_state(&owner, false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn owned_bind_refuses_stale_scope_and_adopted_reservations() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    let owner = marked_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE terminals SET attempt_generation=attempt_generation+1 WHERE id=$1",
+            &[&captured.id],
+        )
+        .await?;
+    assert!(!bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured).await?);
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert_claim_state(&owner, true)?;
+    let replacement = read_attempt(&fixture.pool).await?;
+    let foreign = Uuid::from_u128(13);
+    client
+        .execute(
+            "INSERT INTO projects (id,name) VALUES ($1,'Foreign')",
+            &[&foreign],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&foreign, &TAB],
+        )
+        .await?;
+    assert!(!bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &replacement).await?);
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert_claim_state(&owner, true)?;
+    client
+        .execute(
+            "UPDATE workspace_tabs SET project_id=$1 WHERE id=$2",
+            &[&PROJECT, &TAB],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE workspace_panes SET owns_terminal=false WHERE id=$1",
+            &[&ATTEMPT.pane_id],
+        )
+        .await?;
+    assert!(!bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &replacement).await?);
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, false)));
+    assert_claim_state(&owner, true)?;
+    drop(client);
+    let mut other = pending();
+    other.id = Uuid::from_u128(14);
+    other.spawn_key = Some(other.id.to_string());
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            repository::insert(tx, &other).await?;
+            tx.execute(
+                "UPDATE workspace_panes SET terminal_id=$1,owns_terminal=true WHERE id=$2",
+                &[&other.id, &ATTEMPT.pane_id],
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    assert!(!bind_owned(&fixture.pool, &locks, &owner, ATTEMPT, &replacement).await?);
+    assert_eq!(
+        pane_binding(&fixture.pool).await?,
+        Some((Some(other.id), true))
+    );
+    assert_claim_state(&owner, true)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn proven_rollback_removes_pane_from_current_tab_and_returns_committed_delta() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Live).await?;
+    let owner = marked_owner()?;
+    let (locks, _events) = Registry::new(1);
+    let destination = Uuid::from_u128(21);
+    let destination_tab = Uuid::from_u128(22);
+    let source_sibling = Uuid::from_u128(23);
+    let destination_sibling = Uuid::from_u128(24);
+    let source_layout = json!({"kind": "pane", "pane_id": source_sibling});
+    let remaining_layout = json!({"kind": "pane", "pane_id": destination_sibling});
+    let split = json!({"kind":"split", "axis":"horizontal", "ratio":0.5,
+        "children":[{"kind":"pane", "pane_id":ATTEMPT.pane_id}, remaining_layout.clone()]});
+    fixture.pool.transaction(None, async |tx| {
+        tx.execute("INSERT INTO workspaces (id,machine_id,ref,name) VALUES ($1,$2,2,'Destination')", &[&destination, &MACHINE]).await?;
+        tx.execute("INSERT INTO workspace_tabs (id,workspace_id,ref,project_id,position,layout) VALUES ($1,$2,1,$3,0,$4::text::jsonb)", &[&destination_tab, &destination, &PROJECT, &split.to_string()]).await?;
+        tx.execute("UPDATE workspace_panes SET tab_id=$1 WHERE id=$2", &[&destination_tab, &ATTEMPT.pane_id]).await?;
+        tx.execute("INSERT INTO workspace_panes (id,tab_id,ref,owns_terminal) VALUES ($1,$2,1,false),($3,$4,2,false)", &[&source_sibling, &TAB, &destination_sibling, &destination_tab]).await?;
+        tx.execute("UPDATE workspace_tabs SET layout=$1::text::jsonb WHERE id=$2", &[&source_layout.to_string(), &TAB]).await?;
+        tx.execute("UPDATE workspace_tabs SET focused_pane_id=$1 WHERE id=$2", &[&ATTEMPT.pane_id, &destination_tab]).await?;
+        tx.execute("UPDATE terminals SET state='exited' WHERE id=$1", &[&captured.id]).await?;
+        Ok::<_, anyhow::Error>(())
+    }).await?;
+    let removal = rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured)
+        .await?
+        .context("proven rollback should return a committed removal delta")?;
+    assert_eq!(removal.workspace_id, destination);
+    assert_eq!(
+        removal.change["removed_panes"][0]["id"],
+        json!(ATTEMPT.pane_id)
+    );
+    assert_eq!(removal.change["tabs"][0]["id"], json!(destination_tab));
+    assert_eq!(removal.change["tabs"][0]["layout"], remaining_layout);
+    let reader = Fixture::connect(&fixture.db)?;
+    assert_eq!(pane_binding(&reader).await?, None);
+    let client = reader.get().await?;
+    let destination_row = client
+        .query_one(
+            "SELECT layout::text, focused_pane_id FROM workspace_tabs WHERE id=$1",
+            &[&destination_tab],
+        )
+        .await?;
+    let layout: String = destination_row.try_get(0)?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&layout)?,
+        remaining_layout
+    );
+    assert_eq!(destination_row.try_get::<_, Option<Uuid>>(1)?, None);
+    let old: String = client
+        .query_one(
+            "SELECT layout::text FROM workspace_tabs WHERE id=$1",
+            &[&TAB],
+        )
+        .await?
+        .try_get(0)?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&old)?,
+        source_layout
+    );
+    assert_claim_state(&owner, false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_refuses_pending_and_adopted_panes_without_release() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = fixture.seed_attempt(State::Pending).await?;
+    let owner = marked_owner()?;
+    let (locks, _events) = Registry::new(1);
+    assert!(
+        rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured)
+            .await?
+            .is_none()
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, true)));
+    assert_eq!(read_attempt(&fixture.pool).await?, captured);
+    assert_claim_state(&owner, true)?;
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE terminals SET state='exited' WHERE id=$1",
+                &[&captured.id],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE workspace_panes SET owns_terminal=false WHERE id=$1",
+                &[&ATTEMPT.pane_id],
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    assert!(
+        rollback_owned(&fixture.pool, &locks, &owner, ATTEMPT, &captured)
+            .await?
+            .is_none()
+    );
+    assert_eq!(pane_binding(&fixture.pool).await?, Some((None, false)));
+    assert_claim_state(&owner, true)?;
+    Ok(())
+}
