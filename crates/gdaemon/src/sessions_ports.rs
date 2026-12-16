@@ -165,13 +165,53 @@ impl CommitCountRead for CheckoutCommitCountRead {
 pub struct PoolTerminalPickup(pub Arc<Pool>);
 
 impl TerminalPickupBackfill for PoolTerminalPickup {
+    /// One statement takes the row lock and decides: the admitted machine and project, a
+    /// status other than `expired` or `deleted`, and at least one empty column the pickup
+    /// fills. Only empty columns (NULL or '') change, and `updated_at` moves only with them.
     fn backfill(
         &self,
-        _machine_id: Uuid,
-        _project_id: Uuid,
-        _session_id: Uuid,
-        _pickup: TerminalPickup,
+        machine_id: Uuid,
+        project_id: Uuid,
+        session_id: Uuid,
+        pickup: TerminalPickup,
     ) -> BoxFut<'_, Result<bool, DomainError>> {
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            let TerminalPickup {
+                workflow_name,
+                agent_run_id,
+                original_prompt,
+            } = pickup;
+            self.0
+                .transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE sessions SET
+                            workflow_name = CASE
+                                WHEN COALESCE(workflow_name, '') = '' AND $4::text IS NOT NULL
+                                THEN $4 ELSE workflow_name END,
+                            agent_run_id = COALESCE(agent_run_id, $5),
+                            original_prompt = CASE
+                                WHEN COALESCE(original_prompt, '') = '' AND $6::text IS NOT NULL
+                                THEN $6 ELSE original_prompt END,
+                            updated_at = CURRENT_TIMESTAMP
+                         WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                           AND COALESCE(status, '') NOT IN ('expired', 'deleted')
+                           AND ((COALESCE(workflow_name, '') = '' AND $4::text IS NOT NULL)
+                                OR agent_run_id IS NULL
+                                OR (COALESCE(original_prompt, '') = '' AND $6::text IS NOT NULL))",
+                        &[
+                            &session_id,
+                            &machine_id,
+                            &project_id,
+                            &workflow_name,
+                            &agent_run_id,
+                            &original_prompt,
+                        ],
+                    )
+                    .await
+                })
+                .await
+                .map(|changed| changed > 0)
+                .map_err(DomainError::internal)
+        })
     }
 }
