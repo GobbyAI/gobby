@@ -1,6 +1,6 @@
 //! Database-wide singleton authority, independent of the live serve lifecycle.
 //!
-//! Call `heartbeat` periodically (the lifecycle layer owns scheduling). Every
+//! The lifecycle layer schedules `supervised_heartbeat` periodically. Every
 //! operation is bounded; failure discards the dedicated session and its fence.
 //! Fences must never be cached by consumers beyond the owner's live authority.
 
@@ -14,12 +14,13 @@ pub use named_lock::{NamedGuard, NamedLock};
 use anyhow::{Result, bail};
 use deadpool_postgres::{ClientWrapper, Transaction};
 use futures_util::future::BoxFuture;
+use gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT;
 use gobby_core::postgres_pool::Pool;
 use rand::RngCore;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 pub(crate) const NAMESPACE: &str = "gobby-single-active-daemon-v1";
@@ -126,6 +127,7 @@ pub struct ActiveDaemonLease {
     authority: Option<Authority>,
     state: watch::Sender<LeaseState>,
     lifetime_open: bool,
+    heartbeat_timeout: Duration,
 }
 
 impl ActiveDaemonLease {
@@ -161,7 +163,14 @@ impl ActiveDaemonLease {
             authority: None,
             state,
             lifetime_open: false,
+            heartbeat_timeout: DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         })
+    }
+
+    /// Sets the deadline for a supervised heartbeat's reply.
+    pub fn with_heartbeat_timeout(mut self, timeout: Duration) -> Self {
+        self.heartbeat_timeout = timeout;
+        self
     }
 
     /// Whether a lifetime begun by `begin_lifetime` has not yet been ended by the next one.
@@ -320,6 +329,21 @@ impl ActiveDaemonLease {
     /// fails closed instead of retaining an unverified lease session. A lease published
     /// Lost fails without touching its session.
     pub async fn heartbeat(&mut self) -> Result<()> {
+        self.heartbeat_with_deadline(None).await
+    }
+
+    /// Verifies the same lease session while allowing a slow supervised reply.
+    pub(crate) async fn supervised_heartbeat(
+        &mut self,
+        transition: watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.heartbeat_with_deadline(Some(transition)).await
+    }
+
+    async fn heartbeat_with_deadline(
+        &mut self,
+        transition: Option<watch::Receiver<bool>>,
+    ) -> Result<()> {
         if self.authority.is_some() && *self.state.borrow() == LeaseState::Lost {
             bail!("active-daemon lease was published as lost");
         }
@@ -327,8 +351,22 @@ impl ActiveDaemonLease {
             bail!("active-daemon lease is not held");
         };
         let mut loss = LossOnDrop(Some(self.loss()));
-        let started = std::time::Instant::now();
-        timeout(OPERATION_TIMEOUT, owner.client.simple_query("SELECT 1")).await??;
+        let started = Instant::now();
+        let reply = owner.client.simple_query("SELECT 1");
+        if let Some(mut transition) = transition {
+            let reply = timeout(self.heartbeat_timeout, reply);
+            tokio::pin!(reply);
+            tokio::select! {
+                biased;
+                () = async { drop(transition.wait_for(|transition| *transition).await) } => {
+                    // Finish the same query inside its original answer window.
+                    timeout_at(started + OPERATION_TIMEOUT, &mut reply).await?
+                }
+                answer = &mut reply => answer,
+            }??;
+        } else {
+            timeout_at(started + OPERATION_TIMEOUT, reply).await??;
+        }
         let took = started.elapsed();
         if took > SLOW_HEARTBEAT {
             tracing::warn!(

@@ -21,6 +21,7 @@ use gobby_workflows::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::observer_host::ComposedObserverReads;
 use crate::hook_preparation::HookPreparationOwner;
 
 /// Combines the scoped Sessions owner with the caller's remaining preparation effects.
@@ -30,6 +31,8 @@ pub struct ComposedPreparationOwner<'a> {
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
     activity_pulse: Option<&'a ActivityPulse>,
+    machine_ingress: bool,
+    native_binding_reads: Option<&'a ComposedObserverReads>,
 }
 
 impl<'a> ComposedPreparationOwner<'a> {
@@ -40,6 +43,8 @@ impl<'a> ComposedPreparationOwner<'a> {
             receipt_inbox: None,
             automatic_terminal_repair: None,
             activity_pulse: None,
+            machine_ingress: false,
+            native_binding_reads: None,
         }
     }
 
@@ -57,6 +62,18 @@ impl<'a> ComposedPreparationOwner<'a> {
     /// Bind the daemon's process-local activity handle for this hook composition.
     pub fn with_activity_pulse(mut self, pulse: &'a ActivityPulse) -> Self {
         self.activity_pulse = Some(pulse);
+        self
+    }
+
+    /// Enable existing-machine refresh for admitted hooks in this composition.
+    pub fn with_machine_ingress(mut self) -> Self {
+        self.machine_ingress = true;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_native_binding_reconciliation(mut self, reads: &'a ComposedObserverReads) -> Self {
+        self.native_binding_reads = Some(reads);
         self
     }
 
@@ -120,7 +137,24 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         {
             return Box::pin(self.sessions.record_activity_pulse(scope, session, pulse));
         }
+        if let (
+            PreparationEffect::ReconcileNativeBindings,
+            EpochScope::Local,
+            Some(reads),
+            Some(session),
+        ) = (effect, scope, self.native_binding_reads, session)
+        {
+            return Box::pin(async move {
+                if let Ok(id) = Uuid::parse_str(&session.row().id) {
+                    reads.reconcile_native_bindings(id, event).await;
+                }
+                Ok(None)
+            });
+        }
         match effect {
+            PreparationEffect::MachineIngress if self.machine_ingress => {
+                Box::pin(self.sessions.record_machine_ingress(event, scope))
+            }
             PreparationEffect::BackfillTerminal
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
@@ -176,6 +210,12 @@ pub(crate) use tests::test_processor;
 
 #[cfg(test)]
 mod activity_machine_tests;
+
+#[cfg(test)]
+mod native_bindings_tests;
+
+#[cfg(test)]
+mod native_bindings_rebind_tests;
 
 #[cfg(test)]
 mod tests {

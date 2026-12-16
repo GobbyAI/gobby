@@ -172,6 +172,8 @@ fn recorded_schema(tool: &str) -> Value {
         "get_artifacts" => contract!("tasks_mcp_schema_get_artifacts"),
         "list_attestations" => contract!("tasks_mcp_schema_list_attestations"),
         "reopen_task" => contract!("tasks_mcp_schema_reopen_task"),
+        "escalate_task" => contract!("tasks_mcp_schema_escalate_task"),
+        "de_escalate_task" => contract!("tasks_mcp_schema_de_escalate_task"),
         other => panic!("no recorded schema for {other}"),
     };
     structured(json)["tool"].clone()
@@ -2048,6 +2050,551 @@ fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Res
                 .await?
                 .get(0);
             assert_eq!(variables["claimed_tasks"], json!({}), "{owner}");
+        }
+        Ok(())
+    })
+}
+
+/// A task's escalation flag, its reason and its description.
+async fn escalation(client: &Client, task: &str) -> Result<(bool, Option<String>, Option<String>)> {
+    let row = client
+        .query_one(
+            "SELECT is_escalated IS TRUE OR escalated_at IS NOT NULL, escalation_reason, description
+             FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+async fn session_variables(client: &Client, session: &str) -> Result<Value> {
+    Ok(client
+        .query_one(
+            "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&session],
+        )
+        .await?
+        .get(0))
+}
+
+/// Mark a task escalated as Python's storage does, keeping any claim.
+async fn mark_escalated(client: &Client, task: &str, reason: &str) -> Result<()> {
+    client
+        .execute(
+            "UPDATE tasks SET escalated_at = now(), escalation_reason = $2, is_escalated = TRUE
+             WHERE id = $1::text::uuid",
+            &[&task, &reason],
+        )
+        .await?;
+    Ok(())
+}
+
+fn claim_conflict(action: &str, task_ref: &str, owner: &str) -> Value {
+    json!({
+        "success": false,
+        "status": "error",
+        "error": format!("Cannot {action}: task {task_ref} is claimed by session '{owner}'."),
+        "error_code": "TASK_CLAIM_CONFLICT",
+        "claimed_by": owner,
+        "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.",
+    })
+}
+
+fn link(task: &str, session: &str, action: &str) -> (String, String, String) {
+    (task.to_owned(), session.to_owned(), action.to_owned())
+}
+
+#[test]
+fn escalation_descriptors_match_python_listing() -> Result<()> {
+    let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool("postgresql://test@127.0.0.1:1/test")?,
+        MACHINE.parse()?,
+    ))?;
+    let listing = recorded_listing(TASKS);
+    for name in ["escalate_task", "de_escalate_task"] {
+        let registered = registry.tool(TASKS, name).expect(name);
+        let schema = recorded_schema(name);
+        let listed = listing
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("listed in the recording");
+        assert_eq!(registered.description(), schema["description"], "{name}");
+        assert_eq!(registered.input_schema(), &schema["inputSchema"], "{name}");
+        assert_eq!(
+            registered.brief().map(Value::from),
+            Some(listed["brief"].clone()),
+            "{name}"
+        );
+        assert!(!registered.read_only(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn escalation_tools_replay_pythons_recorded_cases() -> Result<()> {
+    let cases = [
+        seeded!(
+            "tasks_mcp_escalate_task_ok",
+            "bd50356f-8eac-5ff2-ae16-f0011319ebc0"
+        ),
+        seeded!(
+            "tasks_mcp_escalate_task_already_escalated",
+            "40019ddf-48c5-50e9-8bc3-afaf18416571"
+        ),
+        seeded!(
+            "tasks_mcp_de_escalate_task_ok",
+            "70a1da05-eece-5450-84c5-22902a006670"
+        ),
+        seeded!(
+            "tasks_mcp_de_escalate_task_not_escalated",
+            "c2d74763-a9ca-58fb-8be5-849c24a8d7ad"
+        ),
+    ];
+    for case in cases {
+        with_database_url(async |url, client| {
+            seed_machine(&client).await?;
+            replay(&client, &case).await?;
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', 1)",
+                    &[&REOPEN_WRITER, &MACHINE, &case.project],
+                )
+                .await?;
+            let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+                pool(&url)?,
+                MACHINE.parse()?,
+            ))?;
+            call(
+                &registry,
+                &case,
+                session_context(REOPEN_WRITER, case.project),
+            )
+            .await?;
+            let task: String = client
+                .query_one(
+                    "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND seq_num = 1",
+                    &[&case.project],
+                )
+                .await?
+                .get(0);
+            let (expected, links) = match case.name {
+                "tasks_mcp_escalate_task_ok" => (
+                    (true, Some("Synthetic decision needed".to_owned()), None),
+                    vec![link(&task, REOPEN_WRITER, "escalated")],
+                ),
+                "tasks_mcp_escalate_task_already_escalated" => (
+                    (true, Some("Synthetic earlier escalation".to_owned()), None),
+                    vec![],
+                ),
+                "tasks_mcp_de_escalate_task_ok" => (
+                    (
+                        false,
+                        None,
+                        Some("De-escalated: Synthetic decision recorded".to_owned()),
+                    ),
+                    vec![link(&task, REOPEN_WRITER, "de_escalated")],
+                ),
+                _ => ((false, None, None), vec![]),
+            };
+            assert_eq!(escalation(&client, &task).await?, expected, "{}", case.name);
+            assert_eq!(session_task_links(&client).await?, links, "{}", case.name);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn escalate_task_overrides_another_sessions_claim_only_with_authority() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[
+                    &LINK_OWNER,
+                    &json!({
+                        "claimed_tasks": {(LINK_TASK): "#1", (LINK_OTHER_TASK): "#2"},
+                        "task_claimed": true,
+                        "active_task_id": LINK_TASK,
+                    }),
+                ],
+            )
+            .await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let escalate = |caller: &'static str, task: &'static str, reason: &'static str| {
+            registry.call(
+                TASKS,
+                "escalate_task",
+                session_context(caller, LINK_PROJECT),
+                json!({"task_id": task, "reason": reason}),
+            )
+        };
+
+        assert_eq!(
+            escalate(LINK_CALLER, "#1", "blocked").await?,
+            claim_conflict("escalate_task", "#1", LINK_OWNER)
+        );
+        assert_eq!(
+            task_owner(&client, LINK_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+        assert_eq!(escalation(&client, LINK_TASK).await?, (false, None, None));
+        assert_eq!(session_task_links(&client).await?, []);
+
+        // An installed manage_task_claims grant admits the caller: the escalation drops the
+        // owner's claim and releases it from the owner's claimed tasks.
+        seed_link_claim_grant(&client).await?;
+        assert_eq!(escalate(LINK_CALLER, "#1", "blocked").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_TASK).await?, None);
+        assert_eq!(
+            escalation(&client, LINK_TASK).await?,
+            (true, Some("blocked".to_owned()), None)
+        );
+        let owner_variables = session_variables(&client, LINK_OWNER).await?;
+        assert_eq!(
+            owner_variables["claimed_tasks"],
+            json!({(LINK_OTHER_TASK): "#2"})
+        );
+        assert_eq!(owner_variables["task_claimed"], json!(true));
+        assert_eq!(owner_variables["active_task_id"], Value::Null);
+
+        // Escalated and still claimed (#23204): the owner escalating again releases its claim
+        // and keeps the original escalation.
+        mark_escalated(&client, LINK_OTHER_TASK, "first").await?;
+        assert_eq!(escalate(LINK_OWNER, "#2", "second").await?, json!({}));
+        assert_eq!(task_owner(&client, LINK_OTHER_TASK).await?, None);
+        assert_eq!(
+            escalation(&client, LINK_OTHER_TASK).await?,
+            (true, Some("first".to_owned()), None)
+        );
+        let owner_variables = session_variables(&client, LINK_OWNER).await?;
+        assert_eq!(owner_variables["claimed_tasks"], json!({}));
+        assert_eq!(owner_variables["task_claimed"], json!(false));
+        assert_eq!(owner_variables["task_has_commits"], json!(false));
+
+        // A closed task answers TASK_CLOSED.
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, closed_at, closed_reason)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'closed task', 3, now(), 'done')",
+                &[&LINK_PROJECT],
+            )
+            .await?;
+        assert_eq!(
+            escalate(LINK_CALLER, "#3", "late").await?,
+            json!({
+                "success": false,
+                "status": "error",
+                "error": "Cannot escalate task in state 'closed'.",
+                "error_code": "TASK_CLOSED",
+            })
+        );
+
+        // Only the escalating session is linked.
+        assert_eq!(
+            session_task_links(&client).await?,
+            [
+                link(LINK_TASK, LINK_CALLER, "escalated"),
+                link(LINK_OTHER_TASK, LINK_OWNER, "escalated"),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn de_escalate_task_admits_the_creator_and_delegator_and_keeps_the_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        mark_escalated(&client, LINK_TASK, "stuck").await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let de_escalate = |task: &'static str| {
+            registry.call(
+                TASKS,
+                "de_escalate_task",
+                session_context(LINK_CALLER, LINK_PROJECT),
+                json!({"task_id": task, "reason": "resolved"}),
+            )
+        };
+
+        // A stranger to the claim is refused before the state check.
+        assert_eq!(
+            de_escalate("#1").await?,
+            claim_conflict("de_escalate_task", "#1", LINK_OWNER)
+        );
+        assert_eq!(
+            de_escalate("#2").await?,
+            claim_conflict("de_escalate_task", "#2", LINK_OWNER)
+        );
+        assert_eq!(
+            escalation(&client, LINK_TASK).await?,
+            (true, Some("stuck".to_owned()), None)
+        );
+
+        // The task's creator resolves the escalation; the owner keeps the claim.
+        client
+            .execute(
+                "UPDATE tasks SET created_in_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&LINK_TASK, &LINK_CALLER],
+            )
+            .await?;
+        assert_eq!(de_escalate("#1").await?, json!({}));
+        assert_eq!(
+            escalation(&client, LINK_TASK).await?,
+            (false, None, Some("De-escalated: resolved".to_owned()))
+        );
+        assert_eq!(
+            task_owner(&client, LINK_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+
+        // So does its delegator.
+        mark_escalated(&client, LINK_OTHER_TASK, "waiting").await?;
+        client
+            .execute(
+                "UPDATE tasks SET delegated_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&LINK_OTHER_TASK, &LINK_CALLER],
+            )
+            .await?;
+        assert_eq!(de_escalate("#2").await?, json!({}));
+        assert_eq!(
+            task_owner(&client, LINK_OTHER_TASK).await?.as_deref(),
+            Some(LINK_OWNER)
+        );
+
+        // The not-escalated refusal echoes the reference as given.
+        assert_eq!(
+            de_escalate(LINK_OTHER_TASK).await?,
+            json!({
+                "success": false,
+                "status": "error",
+                "error": format!(
+                    "Task {LINK_OTHER_TASK} is not escalated (current state: in_progress)"
+                ),
+                "error_code": "TASK_INVALID_STATUS",
+            })
+        );
+        assert_eq!(
+            session_task_links(&client).await?,
+            [
+                link(LINK_TASK, LINK_CALLER, "de_escalated"),
+                link(LINK_OTHER_TASK, LINK_CALLER, "de_escalated"),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+        let sessionless = ToolContext {
+            project_id: Some(LINK_PROJECT.to_owned()),
+            machine_id: Some(MACHINE.to_owned()),
+            ..Default::default()
+        };
+        for tool in ["escalate_task", "de_escalate_task"] {
+            assert_eq!(
+                registry
+                    .call(
+                        TASKS,
+                        tool,
+                        sessionless.clone(),
+                        json!({"task_id": "#1", "reason": "r"}),
+                    )
+                    .await?,
+                json!({
+                    "success": false,
+                    "status": "error",
+                    "error": "No session context available. Ensure session_id is set.",
+                    "error_code": "SESSION_REQUIRED",
+                }),
+                "{tool}"
+            );
+        }
+        // A project-qualified reference is project-scoped too (#26234), so its refusals are
+        // TaskNotFoundError as well.
+        let foreign = "Task reference 'other#1' does not match scoped project 'guarded-links'";
+        for (tool, reference, error) in [
+            (
+                "escalate_task",
+                "#99",
+                "Task #99 not found in project".to_owned(),
+            ),
+            (
+                "de_escalate_task",
+                "#99",
+                "Invalid task_id: Task #99 not found in project".to_owned(),
+            ),
+            (
+                "escalate_task",
+                "guarded-links#99",
+                "Task guarded-links#99 not found in project".to_owned(),
+            ),
+            ("escalate_task", "other#1", foreign.to_owned()),
+            (
+                "de_escalate_task",
+                "other#1",
+                format!("Invalid task_id: {foreign}"),
+            ),
+        ] {
+            assert_eq!(
+                registry
+                    .call(
+                        TASKS,
+                        tool,
+                        session_context(LINK_CALLER, LINK_PROJECT),
+                        json!({"task_id": reference, "reason": "r"}),
+                    )
+                    .await?,
+                json!({
+                    "success": false,
+                    "status": "error",
+                    "error": error,
+                    "error_code": "TASK_NOT_FOUND",
+                }),
+                "{tool} {reference}"
+            );
+        }
+        assert_eq!(escalation(&client, LINK_TASK).await?, (false, None, None));
+        assert_eq!(session_task_links(&client).await?, []);
+        Ok(())
+    })
+}
+
+/// A granted escalation and a granted reopen by callers with no variables row, of tasks two
+/// owners claim, released together once both wait on a lock. Each grant read holds the
+/// variables table SHARE until commit and each release writes that table, so the two
+/// transitions must not hold it at once.
+#[test]
+fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- bounded poll for both transitions to wait on a PostgreSQL lock
+    with_database_url(async |url, mut client| {
+        seed_guarded_links(&client).await?;
+        seed_link_claim_grant(&client).await?;
+        client
+            .batch_execute(&format!(
+                "DELETE FROM session_variables WHERE session_id = '{LINK_CALLER}';
+                 INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+                 VALUES (gen_random_uuid(), '{LINK_PROJECT}', '_agent_type',
+                         '\"claim-link-fixture\"')"
+            ))
+            .await?;
+        for (id, seq) in [(REOPEN_SECOND_OWNER, 3), (REOPEN_SECOND_CALLER, 4)] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                    &[&id, &MACHINE, &LINK_PROJECT, &seq],
+                )
+                .await?;
+        }
+        for (task, reference, owner) in [
+            (LINK_TASK, "#1", LINK_OWNER),
+            (LINK_OTHER_TASK, "#2", REOPEN_SECOND_OWNER),
+        ] {
+            client
+                .execute(
+                    "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                    &[&task, &owner],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                    &[
+                        &owner,
+                        &json!({
+                            "claimed_tasks": {(task): reference},
+                            "task_claimed": true,
+                            "active_task_id": task,
+                        }),
+                    ],
+                )
+                .await?;
+        }
+        let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+        ))?;
+
+        // The gate holds both task rows until both transitions wait on a lock, then lets them
+        // run on together.
+        let gate = client.transaction().await?;
+        gate.execute(
+            "SELECT 1 FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid) FOR UPDATE",
+            &[&LINK_TASK, &LINK_OTHER_TASK],
+        )
+        .await?;
+        let release = async move {
+            let mut waiting: i64 = 0;
+            for _ in 0..100 {
+                gate.batch_execute("SELECT pg_stat_clear_snapshot()")
+                    .await?;
+                waiting = gate
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND application_name = 'gobby-gdaemon-gtasks-mcp-test'
+                           AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gate.commit().await?;
+            anyhow::Ok(waiting)
+        };
+        let (waiting, reopened, escalated) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                release,
+                registry.call(
+                    TASKS,
+                    "reopen_task",
+                    session_context(LINK_CALLER, LINK_PROJECT),
+                    json!({"task_id": "#1"}),
+                ),
+                registry.call(
+                    TASKS,
+                    "escalate_task",
+                    session_context(REOPEN_SECOND_CALLER, LINK_PROJECT),
+                    json!({"task_id": "#2", "reason": "blocked"}),
+                ),
+            )
+        })
+        .await?;
+        assert_eq!(waiting?, 2);
+        assert_eq!(reopened?, json!({}));
+        assert_eq!(escalated?, json!({}));
+        assert_eq!(task_owner(&client, LINK_TASK).await?, None);
+        assert_eq!(task_owner(&client, LINK_OTHER_TASK).await?, None);
+        assert_eq!(
+            escalation(&client, LINK_OTHER_TASK).await?,
+            (true, Some("blocked".to_owned()), None)
+        );
+        for owner in [LINK_OWNER, REOPEN_SECOND_OWNER] {
+            assert_eq!(
+                session_variables(&client, owner).await?["claimed_tasks"],
+                json!({}),
+                "{owner}"
+            );
         }
         Ok(())
     })

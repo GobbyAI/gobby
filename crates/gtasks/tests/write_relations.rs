@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
 
-use support::{CHILD, ROOT, with_database_url};
+use support::{BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 const FENCE: &str = "task-relations-test";
 const OTHER_COMMENT: &str = "52000000-0000-4000-8000-000000000001";
@@ -70,38 +70,42 @@ fn with_relations(test: impl AsyncFnOnce(Client, Pool, String) -> Result<()>) ->
 struct Publication {
     event: Value,
     frames: Vec<Value>,
+    /// Whether another connection saw the frame's `task.id` row while publishing.
     committed: bool,
 }
 
-struct CommentPublisher {
+/// Records each publication with whether `table` held the frame's `task.id` row, read
+/// from a separate connection, so only committed state is visible.
+struct RecordingPublisher {
     database_url: String,
+    table: &'static str,
     publications: Mutex<Vec<Publication>>,
 }
 
-impl CommentPublisher {
-    fn new(database_url: String) -> Self {
+impl RecordingPublisher {
+    fn new(database_url: String, table: &'static str) -> Self {
         Self {
             database_url,
+            table,
             publications: Mutex::default(),
         }
     }
 }
 
-impl FramePublisher for CommentPublisher {
+impl FramePublisher for RecordingPublisher {
     fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
         let id = filter["task"]["id"].as_str().ok_or(PublishRefused)?;
+        let probe = format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = $1::text::uuid)",
+            self.table
+        );
         // Query on a separate thread because the synchronous publisher runs inside Tokio.
         // Read before returning from publication so a later commit cannot satisfy the check.
         let committed = std::thread::scope(|scope| {
             scope
                 .spawn(|| -> Result<bool> {
                     let mut reader = connect_readwrite_without_grant(&self.database_url)?;
-                    Ok(reader
-                        .query_one(
-                            "SELECT EXISTS(SELECT 1 FROM task_comments WHERE id = $1::text::uuid)",
-                            &[&id],
-                        )?
-                        .get(0))
+                    Ok(reader.query_one(&probe, &[&id])?.get(0))
                 })
                 .join()
         })
@@ -124,7 +128,7 @@ impl FramePublisher for CommentPublisher {
     }
 }
 
-async fn comments_router(pool: Pool, publisher: Arc<CommentPublisher>) -> Result<Router> {
+async fn family_router(pool: Pool, publisher: Arc<RecordingPublisher>) -> Result<Router> {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let context = FamilyContext::new(ContextParts {
         publisher,
@@ -156,6 +160,16 @@ async fn comment_request(
         Some(id) => format!("/api/tasks/{ROOT}/comments/{id}"),
         None => format!("/api/tasks/{ROOT}/comments"),
     };
+    task_request(router, method, &path, body).await
+}
+
+/// One admitted API-key request to the Tasks family; a body that is not JSON is returned as text.
+async fn task_request(
+    router: &mut Router,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> Result<(StatusCode, Value)> {
     let request = Request::builder()
         .method(method)
         .uri(path)
@@ -196,6 +210,84 @@ fn python_http_response(case: &Value, actual: (StatusCode, Value)) -> Result<()>
     Ok(())
 }
 
+/// The dependency routes resolve the blocker as storage `get_task(ref, project_id=
+/// task.project_id)` (tasks_dependency_routes.py:160-185, storage/tasks/_read.py:19-46): a
+/// reference holding a `#` resolves in the task's project and checks its qualifier (#26234),
+/// and a UUID must name a task of that project. Adding answers 400, removing 404.
+#[test]
+fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
+    with_relations(async |_client, pool, url| {
+        let mut router = family_router(
+            pool,
+            Arc::new(RecordingPublisher::new(url, "task_comments")),
+        )
+        .await?;
+        let add = format!("/api/tasks/{ROOT}/dependencies");
+        let unknown = "20000000-0000-0000-0000-0000000000ff";
+        for (blocker, detail) in [
+            (
+                "seed-other#1",
+                "Task reference 'seed-other#1' does not match scoped project 'seed-primary'"
+                    .to_owned(),
+            ),
+            (FOREIGN, format!("Task {FOREIGN} not found in project")),
+            (unknown, format!("Task {unknown} not found in project")),
+            ("seed-primary", "Task seed-primary not found".to_owned()),
+        ] {
+            assert_eq!(
+                task_request(
+                    &mut router,
+                    Method::POST,
+                    &add,
+                    json!({"depends_on": blocker})
+                )
+                .await?,
+                (StatusCode::BAD_REQUEST, json!({"detail": detail})),
+                "{blocker}"
+            );
+        }
+        let (status, edge) = task_request(
+            &mut router,
+            Method::POST,
+            &add,
+            json!({"depends_on": "seed-primary#5"}),
+        )
+        .await?;
+        assert_eq!(
+            (status, &edge["task_id"], &edge["depends_on"]),
+            (StatusCode::CREATED, &json!(ROOT), &json!(BLOCKER)),
+            "{edge}"
+        );
+        assert_eq!(
+            task_request(
+                &mut router,
+                Method::DELETE,
+                &format!("{add}/{FOREIGN}"),
+                Value::Null
+            )
+            .await?,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"detail": format!("Task {FOREIGN} not found in project")}),
+            ),
+        );
+        assert_eq!(
+            task_request(
+                &mut router,
+                Method::DELETE,
+                &format!("{add}/seed-primary%235"),
+                Value::Null
+            )
+            .await?,
+            (
+                StatusCode::OK,
+                json!({"removed": true, "task_id": ROOT, "depends_on": BLOCKER}),
+            ),
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
     with_relations(async |client, pool, url| {
@@ -207,8 +299,8 @@ fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
                 &[&OTHER_COMMENT, &CHILD, &PROTECTED_COMMENT, &ROOT],
             )
             .await?;
-        let publisher = Arc::new(CommentPublisher::new(url));
-        let mut router = comments_router(pool, Arc::clone(&publisher)).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url, "task_comments"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
 
         for (create, delete) in [
             (
@@ -331,6 +423,155 @@ fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
             "expected publication only for comment creation"
         );
         ensure!(observed[0].event["task"]["id"] == id);
+        Ok(())
+    })
+}
+
+async fn task_count(client: &Client) -> Result<i64> {
+    Ok(client
+        .query_one("SELECT count(*) FROM tasks", &[])
+        .await?
+        .get(0))
+}
+
+/// `broadcast_task("task_created" | "task_deleted", ...)` in `routes/tasks.py:326,409`:
+/// one frame per committed create or delete, and none for a refused write.
+#[test]
+fn task_writes_publish_python_frames_only_after_commit() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        let publisher = Arc::new(RecordingPublisher::new(url, "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let before = task_count(&client).await?;
+        let missing = "7f000000-0000-4000-8000-000000000099";
+        for (method, path, body, expected) in [
+            (
+                Method::POST,
+                "/api/tasks".to_owned(),
+                json!({"title": "refused code task", "category": "code", "project_id": PROJECT}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::DELETE,
+                format!("/api/tasks/{ROOT}"),
+                Value::Null,
+                StatusCode::CONFLICT,
+            ),
+            (
+                Method::DELETE,
+                format!("/api/tasks/{BLOCKER}"),
+                Value::Null,
+                StatusCode::CONFLICT,
+            ),
+            (
+                Method::DELETE,
+                format!("/api/tasks/{missing}"),
+                Value::Null,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, answer) = task_request(&mut router, method, &path, body).await?;
+            ensure!(status == expected, "{path} answered {status} {answer}");
+        }
+        ensure!(
+            task_count(&client).await? == before,
+            "a refused write changed tasks"
+        );
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "a refused task write published"
+        );
+
+        let minimal = recording!("tasks_http_create_minimal");
+        let mut body = minimal["request"]["body"].clone();
+        body["project_id"] = json!(PROJECT);
+        let (status, created) = task_request(&mut router, Method::POST, "/api/tasks", body).await?;
+        ensure!(
+            status == StatusCode::CREATED,
+            "create answered {status} {created}"
+        );
+        // `_apply_owner_ref` mutates the returned dict in place, so the body carries it too.
+        ensure!(
+            created.get("owner_session_ref") == Some(&Value::Null),
+            "the 201 body lacks Python's owner_session_ref: {created}"
+        );
+        let id = created["id"]
+            .as_str()
+            .context("created task id")?
+            .to_owned();
+        let (status, deleted) = task_request(
+            &mut router,
+            Method::DELETE,
+            &format!("/api/tasks/{id}"),
+            Value::Null,
+        )
+        .await?;
+        ensure!(status == StatusCode::OK && deleted == json!({"deleted": true, "id": id}));
+
+        let recorded_task = &minimal["side_effects"][0]["recorded"][0]["task"];
+        let keys = |value: &Value| {
+            value.as_object().map(|object| {
+                let mut keys = object.keys().cloned().collect::<Vec<String>>();
+                keys.sort();
+                keys
+            })
+        };
+        let observed = publisher.publications.lock().unwrap();
+        ensure!(
+            observed.len() == 2,
+            "expected task_created then task_deleted, got {}",
+            observed.len()
+        );
+        for (publication, event, task, present) in [
+            (&observed[0], "task_created", created.clone(), true),
+            (
+                &observed[1],
+                "task_deleted",
+                json!({"id": id, "owner_session_ref": null}),
+                false,
+            ),
+        ] {
+            let frame = &publication.event;
+            ensure!(
+                publication.frames == [frame.clone()],
+                "{event} frame differs from its filter"
+            );
+            ensure!(
+                keys(frame)
+                    == Some(vec![
+                        "event".into(),
+                        "task".into(),
+                        "task_id".into(),
+                        "timestamp".into(),
+                        "type".into()
+                    ]),
+                "{event} frame keys: {frame}"
+            );
+            ensure!(
+                frame["type"] == "task_event"
+                    && frame["event"] == event
+                    && frame["task_id"] == id.as_str()
+            );
+            ensure!(
+                frame["task"] == task,
+                "{event} task payload: {}",
+                frame["task"]
+            );
+            ensure!(
+                frame["timestamp"]
+                    .as_str()
+                    .is_some_and(|stamp| stamp.ends_with("+00:00")),
+                "{event} timestamp is not isoformat UTC: {}",
+                frame["timestamp"]
+            );
+            ensure!(
+                publication.committed == present,
+                "{event} published before its commit"
+            );
+        }
+        ensure!(
+            keys(&observed[0].event["task"]) == keys(recorded_task),
+            "task_created payload keys differ from Python's recorded frame"
+        );
         Ok(())
     })
 }
@@ -506,6 +747,7 @@ fn concurrent_declared_replacements_leave_one_complete_set() -> Result<()> {
                     if row.get::<_, i64>(0) == 2 {
                         return Ok::<_, tokio_postgres::Error>(());
                     }
+                    // test-quality: allow SLEEP_IN_TEST -- bounded poll for both writers to wait on a PostgreSQL row lock
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -656,8 +898,8 @@ fn events_follow_commit_only() -> Result<()> {
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION forbid_fixture_comment();",
             )
             .await?;
-        let publisher = Arc::new(CommentPublisher::new(url));
-        let mut router = comments_router(pool, Arc::clone(&publisher)).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url, "task_comments"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
         let mut ids = Vec::new();
         for body in ["first committed comment", "second committed comment"] {
             let (status, inserted) = comment_request(

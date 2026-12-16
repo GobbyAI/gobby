@@ -16,6 +16,7 @@ use crate::lifecycle::{
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
 use gobby_terminals::write_api::TokenLease;
 use rand::RngCore;
 use std::{
@@ -47,6 +48,7 @@ pub(crate) struct BackendChild {
     pub(super) group: Option<i32>,
     /// When the supervisor observed this child spawn successfully.
     pub(super) spawned_at: Instant,
+    pub(super) spawn_started_at: DateTime<Utc>,
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
@@ -180,6 +182,7 @@ impl BackendChild {
         let mut read_ends: Vec<OwnedFd> = vec![OwnedFd::from(reader)];
         read_ends.extend(secret.map(OwnedFd::from));
         read_ends.extend(worker_fds);
+        let spawn_started_at = Utc::now();
         let mut child = spawn_bounded(read_ends, move || command.spawn(), SPAWN_DEADLINE).await?;
         let spawned_at = Instant::now();
         let group = i32::try_from(child.id().context("spawned backend has no PID")?)?;
@@ -223,6 +226,7 @@ impl BackendChild {
             child,
             group: Some(group),
             spawned_at,
+            spawn_started_at,
             _liveness: writer,
             _write_token: write_token,
             stderr,

@@ -1,6 +1,7 @@
 //! The project reads: the two inventories, one project, and its checkout on this machine.
 
 mod checkouts;
+pub(crate) use checkouts::check_proxied as check_checkout_proxied;
 pub mod cwd_marker_checkout;
 #[cfg(unix)]
 mod initialize;
@@ -10,6 +11,7 @@ pub mod purge;
 mod read;
 mod repository;
 mod update;
+pub(crate) use update::check_proxied as check_update_proxied;
 #[cfg(unix)]
 pub mod update_recovery;
 
@@ -143,40 +145,42 @@ pub async fn serve(
     Err(Box::new(reply(StatusCode::OK, &body)))
 }
 
+enum CheckoutMutation {
+    Init,
+    Checkout(Uuid, Option<String>),
+    MissingProject,
+}
+
+fn checkout_mutation(path: &str) -> Option<CheckoutMutation> {
+    if path == INIT {
+        return Some(CheckoutMutation::Init);
+    }
+    let segments: Vec<_> = path.strip_prefix(BELOW)?.split('/').collect();
+    let (id, machine) = match segments.as_slice() {
+        [id, "checkouts"] if !id.is_empty() => (*id, None),
+        [id, "checkouts", machine, "rebind"] if !id.is_empty() && !machine.is_empty() => {
+            (*id, Some((*machine).to_owned()))
+        }
+        _ => return None,
+    };
+    Some(match Uuid::parse_str(id) {
+        Ok(id) => CheckoutMutation::Checkout(id, machine),
+        Err(_) => CheckoutMutation::MissingProject,
+    })
+}
+
 async fn serve_mutation(
     services: Option<&ProjectServices>,
     request: Request<Body>,
 ) -> Result<Request<Body>, Box<Response<Body>>> {
-    enum Mutation {
-        Init,
-        Checkout(Uuid, Option<String>),
-        MissingProject,
-    }
-    let path = request.uri().path();
-    let route = if path == INIT {
-        Mutation::Init
-    } else {
-        let Some(tail) = path.strip_prefix(BELOW) else {
-            return Ok(request);
-        };
-        let segments: Vec<_> = tail.split('/').collect();
-        let (id, machine) = match segments.as_slice() {
-            [id, "checkouts"] if !id.is_empty() => (*id, None),
-            [id, "checkouts", machine, "rebind"] if !id.is_empty() && !machine.is_empty() => {
-                (*id, Some((*machine).to_owned()))
-            }
-            _ => return Ok(request),
-        };
-        match Uuid::parse_str(id) {
-            Ok(id) => Mutation::Checkout(id, machine),
-            Err(_) => Mutation::MissingProject,
-        }
+    let Some(route) = checkout_mutation(request.uri().path()) else {
+        return Ok(request);
     };
     let (parts, body) = request.into_parts();
     let (services, pool) = mutation_access(services, &parts).await?;
     let result = match route {
         #[cfg(not(unix))]
-        Mutation::Init => {
+        CheckoutMutation::Init => {
             return Err(Refused::detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "Project marker writes are unavailable on this platform",
@@ -184,20 +188,20 @@ async fn serve_mutation(
             .into_response());
         }
         #[cfg(unix)]
-        Mutation::Init => {
+        CheckoutMutation::Init => {
             let [root] =
                 read_bounded_fields(&parts.headers, body, ["path"], MUTATION_BODY_LIMIT).await?;
             initialize::initialize(services, pool, &parts, root)
                 .await
                 .map(|payload| (StatusCode::OK, payload))
         }
-        Mutation::Checkout(id, machine) => {
+        CheckoutMutation::Checkout(id, machine) => {
             let [root] =
                 read_bounded_fields(&parts.headers, body, ["root_path"], MUTATION_BODY_LIMIT)
                     .await?;
             checkouts::change_local(services, pool, &parts, id, &root, machine.as_deref()).await
         }
-        Mutation::MissingProject => {
+        CheckoutMutation::MissingProject => {
             read_bounded_fields(&parts.headers, body, ["root_path"], MUTATION_BODY_LIMIT).await?;
             Err(CheckoutMutationError::ProjectNotFound)
         }

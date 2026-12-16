@@ -1,5 +1,6 @@
 //! Dormant Skills registry for gdaemon.
 
+pub mod archive;
 pub mod delivery;
 pub mod family;
 pub mod files;

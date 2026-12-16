@@ -223,16 +223,18 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   worker drain, the pre-release end), so a lock wait holds none of them. Every
   heartbeat error, a lock wait that reaches its bound included, publishes Lost,
   which aborts the running job. While the supervisor waits in one of those selects,
-  a lease that can no longer be verified is published Lost within 12 s of its last
-  verified heartbeat (interval 1 s, lock bound 6 s, operation bound 5 s). A worker
+  a lease that can no longer be verified is published Lost within 37 s of its last
+  verified heartbeat at the default settings (interval 1 s, lock bound 6 s,
+  configurable answer bound 30 s). A worker
   spawn (at most 10 s) is awaited outside them: the heartbeat due after it starts
-  at once, so across a spawn the bound is 21 s (spawn 10 s, lock bound 6 s,
-  operation bound 5 s) plus the intent marker's snapshot read that precedes the
+  at once, so across a spawn the default bound is 46 s (spawn 10 s, lock bound 6 s,
+  answer bound 30 s) plus the intent marker's snapshot read that precedes the
   spawn, which is awaited outside them too and has no bound. So a leased-family job
-  can run 21 s past the last verified heartbeat before it is aborted, and longer by
+  can run 46 s past the last verified heartbeat before it is aborted, and longer by
   however long that one file read takes: nothing bounds it. The supervisor never
-  drops a heartbeat in flight: the lifetime's `Pulse` owns it across select arms,
-  and `run` awaits it before it takes the PID claim or releases. It never
+  drops a heartbeat between select arms: the lifetime's `Pulse` owns it until it
+  settles or teardown reaches its deadline. Transition waits retain the original
+  five-second ceiling measured from query start. It never
   leaves one unpolled either. A heartbeat queued on the lease lock is handed the
   lock unpolled and would then hold it, with its own bounds stopped, until it is
   polled. So every await of the supervised lifetime is a `Pulse` method or a select

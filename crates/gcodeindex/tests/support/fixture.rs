@@ -36,6 +36,10 @@ impl Fixture {
         let mut client = connect_readwrite_without_grant(run.url()).expect("fixture database");
         gobby_core::schema::SchemaRunner::new(&mut client, "public")
             .expect("schema runner")
+            .with_catalog_lock_wait(
+                gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
             .apply()
             .expect("apply schema");
         let home = tempfile::tempdir().expect("fixture home");

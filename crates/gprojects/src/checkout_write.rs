@@ -125,7 +125,7 @@ fn body_read_error() -> WriteRefusal {
     ))
 }
 
-fn parse_object(
+pub(crate) fn parse_object(
     headers: &HeaderMap,
     bytes: &[u8],
 ) -> Result<serde_json::Map<String, Value>, WriteRefusal> {
@@ -153,7 +153,7 @@ fn parse_object(
     }
 }
 
-fn parse_fields<const N: usize>(
+pub(crate) fn parse_fields<const N: usize>(
     headers: &HeaderMap,
     bytes: &[u8],
     names: [&str; N],

@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
+use uuid::Uuid;
 
 use crate::admin_lifecycle::bindings::{
-    WorkerManagedActivation, WorkerNotices, WorkerProtectedRuns, WorkerStartProof,
+    WorkerManagedActivation, WorkerProtectedRuns, WorkerStartProof, mailbox_notices,
 };
 use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
@@ -18,7 +19,7 @@ use crate::admin_lifecycle::native_activation::{
 };
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::agent::HubAgentAuthority;
-use crate::lifecycle::backend::BackendSupervisor;
+use crate::lifecycle::backend::{BackNotices, BackendSupervisor};
 use crate::lifecycle::start_proof::RustStartProof;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -52,11 +53,21 @@ pub(super) fn wire(
         dirs,
         pool,
     );
-    let supervisor = match &ports {
-        Some(ports) => supervisor.with_notices(Arc::clone(&ports.notices)),
-        None => supervisor,
-    };
-    (supervisor, ports)
+    match ports {
+        Some((ports, machine_id)) => (
+            supervisor
+                .with_notices(Arc::clone(&ports.notices))
+                .with_back_notices(BackNotices::Mailbox {
+                    pool: Arc::clone(pool),
+                    machine_id,
+                }),
+            Some(ports),
+        ),
+        None if mode == RunnerMode::Rust => {
+            (supervisor.with_back_notices(BackNotices::Unavailable), None)
+        }
+        None => (supervisor, None),
+    }
 }
 
 /// The ports of a Rust-mode daemon, over the loopback `worker`. Python mode has none, because
@@ -70,7 +81,7 @@ pub(super) fn build(
     worker: SocketAddr,
     Dirs { home, bin }: Dirs<'_>,
     pool: &Arc<Pool>,
-) -> Option<AdminLifecyclePorts> {
+) -> Option<(AdminLifecyclePorts, Uuid)> {
     if mode != RunnerMode::Rust {
         return None;
     }
@@ -84,11 +95,18 @@ pub(super) fn build(
             return None;
         }
     };
+    let mailbox_machine = match machine_id.parse::<Uuid>() {
+        Ok(machine_id) => machine_id,
+        Err(error) => {
+            tracing::warn!(target: "gobby.lifecycle", %error, "gdaemon serve: admin lifecycle notices require a UUID machine ID");
+            return None;
+        }
+    };
     let start_proof: Arc<dyn StartProofPort> = match form {
         StartForm::Worker => Arc::new(WorkerStartProof::new(ops.clone())),
         StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
     };
-    Some(AdminLifecyclePorts {
+    let ports = AdminLifecyclePorts {
         // Dormant until the runtime-signed family owns the signed-request store: every
         // request takes the worker's decision until then (rulings 5c164d9d, 105a24b3).
         managed: Arc::new(NativeManagedActivation::new(
@@ -103,13 +121,14 @@ pub(super) fn build(
         )),
         protected_runs: Arc::new(WorkerProtectedRuns::new(worker, home.to_owned())),
         start_proof,
-        notices: Arc::new(WorkerNotices::new(ops)),
+        notices: Arc::new(mailbox_notices(Arc::clone(pool), mailbox_machine, ops)),
         blockers: Arc::new(PgBlockerCounts::new(Arc::clone(pool))),
         handoff: Arc::new(PgHandoffGuard::new(Arc::clone(pool))),
         stop,
         restart_gate: RestartGate::default(),
         machine_id,
-    })
+    };
+    Some((ports, mailbox_machine))
 }
 
 #[cfg(test)]
@@ -156,6 +175,7 @@ mod tests {
             },
             &lazy_pool(),
         )
+        .map(|(ports, _)| ports)
     }
 
     /// Serve's wiring of a `mode` supervisor in a home with a machine id.

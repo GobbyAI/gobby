@@ -6,6 +6,7 @@
 //! adds one line here, at the position its plan names, in its own commit. No second
 //! composer exists. Rename or reorder a line only together with its owner.
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_core::family::{Extensions, FamilyContext};
@@ -87,6 +88,12 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
     }
 }
 
+/// The daemon's resolved Gobby home, for the templates tool family, whose calls export under
+/// it. Serve inserts it in `ServeDeps::services` before composing. The composer leaves the
+/// family out while the bag holds none; it never supplies a home of its own.
+#[derive(Clone, Debug)]
+pub struct TemplatesHome(pub PathBuf);
+
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
 pub struct ServeDeps<'a> {
@@ -143,6 +150,13 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    if let Some(home) = deps.services.get::<TemplatesHome>() {
+        families.push(gobby_templates::mcp::family(
+            Arc::clone(&deps.pool),
+            gobby_workflows::condition::regex_specs::cap_patterns,
+            home.0.clone(),
+        ));
+    }
     families.push(gobby_workflows::registry::contribute_session_tools(
         Arc::clone(&deps.pool),
         sessions::definition_capabilities(Arc::clone(&deps.pool)),

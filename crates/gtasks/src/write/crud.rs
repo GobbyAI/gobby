@@ -3,6 +3,7 @@
 //! src/gobby/storage/tasks/_lifecycle.py:403-554).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -10,9 +11,74 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use tokio_postgres::types::ToSql;
 
 use super::{WriteError, column};
+use crate::close::{CloseRefusal, close_vacated_parent};
+use crate::closure::ClosureEvaluator;
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
 const MAX_DEPTH: i32 = 100;
+
+/// A failure of the primary write or of the walk after the write committed.
+#[derive(Debug)]
+pub enum WriteWithCloseError {
+    Write(WriteError),
+    AfterCommit(CloseRefusal),
+}
+
+impl fmt::Display for WriteWithCloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => error.fmt(f),
+            Self::AfterCommit(error) => write!(f, "ancestor close failed after commit: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for WriteWithCloseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Write(error) => Some(error),
+            Self::AfterCommit(error) => Some(error),
+        }
+    }
+}
+
+/// Update the task, then evaluate the former parent when an open task moves out.
+/// A walk failure leaves the update committed.
+pub async fn update_task_with_close(
+    pool: &Pool,
+    task_id: &str,
+    patch: &TaskPatch,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<Updated, WriteWithCloseError> {
+    let updated = update_task(pool, task_id, patch)
+        .await
+        .map_err(WriteWithCloseError::Write)?;
+    if let Some(parent_id) = &updated.closure_intent {
+        close_vacated_parent(pool, parent_id, evaluator)
+            .await
+            .map_err(WriteWithCloseError::AfterCommit)?;
+    }
+    Ok(updated)
+}
+
+/// Delete the task, then evaluate the former parent when an open task was removed.
+/// A walk failure leaves the deletion committed.
+pub async fn delete_task_with_close(
+    pool: &Pool,
+    task_id: &str,
+    mode: DeleteMode,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<Deleted, WriteWithCloseError> {
+    let deleted = delete_task(pool, task_id, mode)
+        .await
+        .map_err(WriteWithCloseError::Write)?;
+    if let Some(parent_id) = &deleted.closure_intent {
+        close_vacated_parent(pool, parent_id, evaluator)
+            .await
+            .map_err(WriteWithCloseError::AfterCommit)?;
+    }
+    Ok(deleted)
+}
 
 /// A typed partial update. `None` leaves a column alone; `Some(None)` writes
 /// NULL where the column allows it. Wire presence is the shared S10 rule's and is

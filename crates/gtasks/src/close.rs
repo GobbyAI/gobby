@@ -5,12 +5,19 @@
 //! Python's contract: `prepare_closure` (`src/gobby/tasks/closure_snapshot.py:138-269`),
 //! `_close_task_in_txn` and `close_eligible_parent_chain`
 //! (`src/gobby/storage/tasks/_close.py:32-220`), and the definition checks of `_evaluate_close`
-//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:92-105`). Every lock the capture
-//! takes is held through evaluation and the write, in one fenced transaction. Git-derived
-//! facts arrive in [`CloseRequest::facts`]; their derivation is a separate surface.
+//! (`src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py:92-105`). Git-derived facts arrive
+//! in [`CloseRequest::facts`]; their derivation is a separate surface.
+//!
+//! No evaluation await holds a transaction, a row or table lock, or a pooled connection. Each
+//! capture runs in a short transaction that ends before its evaluation. Only the close-only
+//! per-task claim ([`inflight`]) is held across the awaits, and it serializes closes of the
+//! task, nothing else. The close commits in one final fenced transaction that relocks and
+//! recaptures every level it writes and compares the recapture with what was evaluated; any
+//! change refuses or ends the walk, as a stale capture always has.
 
 mod capture;
 mod definition;
+mod inflight;
 mod rules;
 
 use std::fmt;
@@ -154,63 +161,293 @@ pub async fn prepare_closure(
 /// Close `request.task_id` under its evaluated decision, then each ancestor left with no open
 /// child whose own evaluation allows it. An ancestor that is missing, blocked or stale stops
 /// the walk open, as in `close_eligible_parent_chain`; so does one whose evaluation failed or
-/// timed out (D41). The leaf's close still commits in those cases. Any other ancestor
-/// refusal, a capture failure (`closure_snapshot_unavailable`) included, rolls the whole
-/// transaction back, the leaf's close with it, as Python's `AttestationError` does.
+/// timed out (D41), and one whose inputs changed during its evaluation. The leaf's close still
+/// commits in those cases. Any other ancestor refusal, a capture failure
+/// (`closure_snapshot_unavailable`) included, refuses the whole close with nothing written, as
+/// Python's `AttestationError` does. A leaf whose inputs changed during its evaluation refuses
+/// `Stale`, and so does a second close of a task whose close is in flight.
+///
+/// Every level is written with one close time: the first transaction to apply the leaf's close
+/// fixes it, so an ancestor's evaluated capture, which embeds the leaf's closed row, matches
+/// its final recapture. When the walk evaluates an ancestor, that time precedes the commit by
+/// those evaluations.
 pub async fn close_task(
     pool: &Pool,
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
-    validate(request)?;
-    pool.fenced_transaction(None, async |tx| {
-        let session = persisted_session(tx, request.session_id.as_deref()).await?;
-        let closed = close_one(tx, request, "explicit", evaluator).await?;
-        let mut closed_ancestors = Vec::new();
-        if closed {
-            let mut parent = parent_of(tx, &request.task_id).await?;
-            while let Some(parent_id) = parent {
-                let ancestor = CloseRequest {
-                    task_id: parent_id.clone(),
-                    session_id: session.clone(),
-                    reason: request.reason.clone(),
-                    facts: Map::new(),
-                    prospective_commits: None,
-                    expected_closure_revision: None,
-                };
-                match close_one(tx, &ancestor, "ancestor", evaluator).await {
-                    Ok(true) => closed_ancestors.push(parent_id.clone()),
-                    Ok(false)
-                    | Err(
-                        CloseRefusal::NotFound(_)
-                        | CloseRefusal::Blocked(_)
-                        | CloseRefusal::Stale(_)
-                        | CloseRefusal::Unevaluated,
-                    ) => break,
-                    Err(other) => return Err(other),
-                }
-                parent = parent_of(tx, &parent_id).await?;
+    let task = validate(request)?;
+    let pool_identity = std::ptr::from_ref(pool).addr();
+    let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
+        return Err(CloseRefusal::Stale(request.task_id.clone()));
+    };
+    let mut facts = request.facts.clone();
+    facts.insert("closure_intent".to_owned(), json!("explicit"));
+    let first = pool
+        .fenced_transaction(None, async |tx| {
+            let session = persisted_session(tx, request.session_id.as_deref()).await?;
+            match is_open(tx, &request.task_id).await? {
+                None => return Err(CloseRefusal::NotFound(request.task_id.clone())),
+                Some(false) => return Ok(None),
+                Some(true) => {}
             }
-        }
+            let capture = capture::Capture {
+                request,
+                facts: &facts,
+                check_protections: true,
+            };
+            let prepared = capture::capture(tx, &capture).await?;
+            let parent = parent_of(tx, &request.task_id).await?;
+            Ok(Some((session, prepared, parent)))
+        })
+        .await?;
+    let Some((session, prepared, parent)) = first else {
+        return Ok(Closed {
+            task_id: request.task_id.clone(),
+            closed_ancestors: Vec::new(),
+        });
+    };
+    let decision = evaluator
+        .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
+        .await
+        .map_err(|error| unevaluated(&request.task_id, "explicit", &error))?;
+    if let Some(expected) = &request.expected_closure_revision
+        && decision.snapshot_revision != *expected
+    {
+        return Err(CloseRefusal::Stale(request.task_id.clone()));
+    }
+    if !decision.allowed {
+        return Err(CloseRefusal::Blocked(decision));
+    }
+    let mut walk = Walk {
+        session,
+        stamp: None,
+        levels: vec![Level {
+            request: request.clone(),
+            facts,
+            explicit: true,
+            prepared,
+        }],
+    };
+    walk.collect_ancestors(pool, parent, &request.reason, evaluator)
+        .await?;
+    pool.fenced_transaction(None, async |tx| {
+        let held = walk.replay(tx).await?;
         Ok(Closed {
             task_id: request.task_id.clone(),
-            closed_ancestors,
+            closed_ancestors: walk.levels[1..held]
+                .iter()
+                .map(|level| level.request.task_id.clone())
+                .collect(),
         })
     })
     .await
 }
 
+/// Applies the implicit close walk after a CRUD mutation has committed.
+pub(crate) async fn close_vacated_parent(
+    pool: &Pool,
+    parent_id: &str,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<(), CloseRefusal> {
+    let mut walk = Walk {
+        session: None,
+        stamp: None,
+        levels: Vec::new(),
+    };
+    walk.collect_ancestors(pool, Some(parent_id.to_owned()), "done", evaluator)
+        .await?;
+    if walk.levels.is_empty() {
+        return Ok(());
+    }
+    pool.fenced_transaction(None, async |tx| {
+        walk.replay(tx).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// One level the close writes: its request and capture inputs, and the capture its evaluation
+/// allowed.
+struct Level {
+    request: CloseRequest,
+    facts: Map<String, Value>,
+    explicit: bool,
+    prepared: PreparedClosure,
+}
+
+impl Level {
+    fn capture(&self) -> capture::Capture<'_> {
+        capture::Capture {
+            request: &self.request,
+            facts: &self.facts,
+            check_protections: self.explicit,
+        }
+    }
+}
+
+/// The evaluated levels, leaf first, the session every level records, and the close time once
+/// a transaction has fixed it.
+struct Walk {
+    session: Option<String>,
+    stamp: Option<String>,
+    levels: Vec<Level>,
+}
+
+impl Walk {
+    async fn collect_ancestors(
+        &mut self,
+        pool: &Pool,
+        mut parent: Option<String>,
+        reason: &str,
+        evaluator: &dyn ClosureEvaluator,
+    ) -> Result<(), CloseRefusal> {
+        while let Some(parent_id) = parent.take() {
+            let ancestor = CloseRequest {
+                task_id: parent_id,
+                session_id: self.session.clone(),
+                reason: reason.to_owned(),
+                facts: Map::new(),
+                prospective_commits: None,
+                expected_closure_revision: None,
+            };
+            let mut facts = Map::new();
+            facts.insert("closure_intent".to_owned(), json!("ancestor"));
+            let Some((prepared, next)) = prospective(pool, self, &ancestor, &facts).await? else {
+                break;
+            };
+            let allowed = match evaluator
+                .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
+                .await
+            {
+                Ok(decision) => decision.allowed,
+                Err(error) => {
+                    unevaluated(&ancestor.task_id, "ancestor", &error);
+                    false
+                }
+            };
+            if !allowed {
+                break;
+            }
+            self.levels.push(Level {
+                request: ancestor,
+                facts,
+                explicit: false,
+                prepared,
+            });
+            parent = next;
+        }
+        Ok(())
+    }
+
+    /// Relocks, recaptures and compares each evaluated level in order, closing each one that
+    /// still matches. A changed leaf refuses `Stale`; a missing, closed or changed ancestor
+    /// ends the walk there. Returns how many levels it closed.
+    async fn replay(&mut self, tx: &Transaction<'_>) -> Result<usize, CloseRefusal> {
+        if let Some(leaf) = self.levels.first().filter(|level| level.explicit)
+            && persisted_session(tx, leaf.request.session_id.as_deref()).await? != self.session
+        {
+            return Err(CloseRefusal::Stale(leaf.request.task_id.clone()));
+        }
+        for (index, level) in self.levels.iter().enumerate() {
+            let task_id = &level.request.task_id;
+            let matches = is_open(tx, task_id).await? == Some(true)
+                && match capture::capture(tx, &level.capture()).await {
+                    Ok(current) => same(&current, &level.prepared),
+                    Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) if !level.explicit => {
+                        false
+                    }
+                    Err(other) => return Err(other),
+                };
+            if !matches {
+                if level.explicit {
+                    return Err(CloseRefusal::Stale(task_id.clone()));
+                }
+                return Ok(index);
+            }
+            write_close(tx, &level.request, &self.session, &mut self.stamp).await?;
+        }
+        Ok(self.levels.len())
+    }
+}
+
+/// How a prospective pass ends: it always rolls back, carrying its answer out as the error.
+enum Pass {
+    /// The ancestor's capture, and its parent.
+    Captured(Box<PreparedClosure>, Option<String>),
+    /// The walk ends here: an evaluated level or the ancestor no longer qualifies.
+    Stop,
+    Refused(CloseRefusal),
+}
+
+impl From<CloseRefusal> for Pass {
+    fn from(refusal: CloseRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<TransactionError> for Pass {
+    fn from(error: TransactionError) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+/// Captures `ancestor` as it would be once the evaluated levels close: a short transaction
+/// replays those closes, captures the ancestor, then rolls everything back. `None` ends the
+/// walk; a capture failure refuses the whole close.
+async fn prospective(
+    pool: &Pool,
+    walk: &mut Walk,
+    ancestor: &CloseRequest,
+    facts: &Map<String, Value>,
+) -> Result<Option<(PreparedClosure, Option<String>)>, CloseRefusal> {
+    let outcome = pool
+        .fenced_transaction(None, async |tx| -> Result<std::convert::Infallible, Pass> {
+            if walk.replay(tx).await? < walk.levels.len()
+                || is_open(tx, &ancestor.task_id).await? != Some(true)
+            {
+                return Err(Pass::Stop);
+            }
+            let capture = capture::Capture {
+                request: ancestor,
+                facts,
+                check_protections: false,
+            };
+            let prepared = match capture::capture(tx, &capture).await {
+                Ok(prepared) => prepared,
+                Err(CloseRefusal::NotFound(_) | CloseRefusal::Stale(_)) => return Err(Pass::Stop),
+                Err(other) => return Err(other.into()),
+            };
+            let parent = parent_of(tx, &ancestor.task_id).await?;
+            Err(Pass::Captured(Box::new(prepared), parent))
+        })
+        .await;
+    match outcome {
+        Ok(never) => match never {},
+        Err(Pass::Captured(prepared, parent)) => Ok(Some((*prepared, parent))),
+        Err(Pass::Stop) => Ok(None),
+        Err(Pass::Refused(refusal)) => Err(refusal),
+    }
+}
+
+/// Whether a recapture equals the evaluated capture, input for input. Compared in memory only:
+/// `agent` can hold a credential.
+fn same(current: &PreparedClosure, evaluated: &PreparedClosure) -> bool {
+    current.snapshot == evaluated.snapshot
+        && current.agent == evaluated.agent
+        && current.rules == evaluated.rules
+}
+
 /// The reason check (`validate_task_close_reason`) and a task id the statements can bind; a
-/// malformed id would otherwise abort the transaction at its first cast.
-fn validate(request: &CloseRequest) -> Result<(), CloseRefusal> {
+/// malformed id would otherwise abort the transaction at its first cast. Returns the canonical
+/// id, so every spelling of one task claims the same key.
+fn validate(request: &CloseRequest) -> Result<uuid::Uuid, CloseRefusal> {
     let reason = &request.reason;
     if reason.trim().is_empty() || reason.chars().count() > MAX_REASON_CHARS {
         return Err(CloseRefusal::InvalidReason);
     }
-    if uuid::Uuid::parse_str(&request.task_id).is_err() {
-        return Err(CloseRefusal::NotFound(request.task_id.clone()));
-    }
-    Ok(())
+    uuid::Uuid::parse_str(&request.task_id)
+        .map_err(|_| CloseRefusal::NotFound(request.task_id.clone()))
 }
 
 /// The generic refusal for an evaluation with no decision. The boundary's cause text can
@@ -226,65 +463,44 @@ fn unevaluated(task_id: &str, intent: &str, error: &ClosureEvaluationError) -> C
     CloseRefusal::Unevaluated
 }
 
-/// `_close_task_in_txn` for one task: `Ok(false)` when it was already closed.
-async fn close_one(
+/// The task row locked for the close: whether it is open, `None` when it does not exist.
+async fn is_open(tx: &Transaction<'_>, task_id: &str) -> Result<Option<bool>, CloseRefusal> {
+    tx.query_opt(
+        "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+        &[&task_id],
+    )
+    .await?
+    .map(|row| row.try_get::<_, bool>(0))
+    .transpose()
+    .map_err(row_error)
+}
+
+/// `_close_task_in_txn`'s write for one locked, open task, at the close time `stamp`; the
+/// first write, when no time is fixed yet, fixes it as its transaction's `now()`.
+async fn write_close(
     tx: &Transaction<'_>,
     request: &CloseRequest,
-    intent: &str,
-    evaluator: &dyn ClosureEvaluator,
-) -> Result<bool, CloseRefusal> {
-    let open = tx
+    session: &Option<String>,
+    stamp: &mut Option<String>,
+) -> Result<(), CloseRefusal> {
+    let closed_at = tx
         .query_opt(
-            "SELECT closed_at IS NULL FROM tasks WHERE id = $1::text::uuid FOR NO KEY UPDATE",
-            &[&request.task_id],
+            "UPDATE tasks
+                SET closed_at = COALESCE($4::text::timestamptz, now()), closed_reason = $2,
+                    closed_in_session_id = $3::text::uuid, closed_commit_sha = NULL,
+                    escalated_at = NULL, escalation_reason = NULL, is_escalated = FALSE,
+                    claimed_by_session_id = NULL,
+                    updated_at = COALESCE($4::text::timestamptz, now())
+              WHERE id = $1::text::uuid AND closed_at IS NULL
+              RETURNING closed_at::text",
+            &[&request.task_id, &request.reason, session, &*stamp],
         )
         .await?
-        .map(|row| row.try_get::<_, bool>(0))
-        .transpose()
+        .ok_or_else(|| CloseRefusal::Stale(request.task_id.clone()))?
+        .try_get::<_, String>(0)
         .map_err(row_error)?;
-    match open {
-        None => return Err(CloseRefusal::NotFound(request.task_id.clone())),
-        Some(false) => return Ok(false),
-        Some(true) => {}
-    }
-    let mut facts = request.facts.clone();
-    facts.insert("closure_intent".to_owned(), json!(intent));
-    let prepared = capture::capture(
-        tx,
-        &capture::Capture {
-            request,
-            facts: &facts,
-            check_protections: intent == "explicit",
-        },
-    )
-    .await?;
-    let decision = evaluator
-        .evaluate(&prepared.snapshot, &prepared.agent, &prepared.rules)
-        .await
-        .map_err(|error| unevaluated(&request.task_id, intent, &error))?;
-    if let Some(expected) = &request.expected_closure_revision
-        && decision.snapshot_revision != *expected
-    {
-        return Err(CloseRefusal::Stale(request.task_id.clone()));
-    }
-    if !decision.allowed {
-        return Err(CloseRefusal::Blocked(decision));
-    }
-    let session = persisted_session(tx, request.session_id.as_deref()).await?;
-    let updated = tx
-        .execute(
-            "UPDATE tasks
-                SET closed_at = now(), closed_reason = $2, closed_in_session_id = $3::text::uuid,
-                    closed_commit_sha = NULL, escalated_at = NULL, escalation_reason = NULL,
-                    is_escalated = FALSE, claimed_by_session_id = NULL, updated_at = now()
-              WHERE id = $1::text::uuid AND closed_at IS NULL",
-            &[&request.task_id, &request.reason, &session],
-        )
-        .await?;
-    if updated == 0 {
-        return Err(CloseRefusal::Stale(request.task_id.clone()));
-    }
-    Ok(true)
+    stamp.get_or_insert(closed_at);
+    Ok(())
 }
 
 /// `_session_exists`: the session id the close records, when it names a stored session.

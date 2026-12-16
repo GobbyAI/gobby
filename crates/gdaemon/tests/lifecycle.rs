@@ -39,6 +39,9 @@ use super::common::fixture_isolation::{BACKEND_COMMAND, isolated_command};
 use super::lease::{LIFETIME_OPEN, hub_lock};
 use super::native_ws_transport::OpenSocket;
 
+#[path = "lifecycle/lease_heartbeat.rs"]
+mod lease_heartbeat;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
@@ -2064,6 +2067,7 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
         daemon_port: 0,
         websocket_port: 0,
         ui_port: 0,
+        lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         front_door: Default::default(),
     }
 }

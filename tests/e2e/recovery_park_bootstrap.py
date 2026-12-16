@@ -122,10 +122,6 @@ DRAIN_TARGETS: dict[str, tuple[str, str]] = {
     "owner_loop_bindings": ("gobby.worker.services", "start_owner_loop_bindings"),
     "start_op": ("gobby.worker.services", "start_web_chat_runtime"),
     "hold_notice": ("gobby.sessions.daemon_notices", "send_hold_notice_if_restarting"),
-    # The DAEMON BACK send inside its op, which gives the frame up at a shutdown request.
-    "back_notice": ("gobby.sessions.daemon_notices", "send_daemon_notice"),
-    # The whole BACK op, so its frame ignores a shutdown request.
-    "notice_op": ("gobby.worker.lifecycle_ops", "restart_notice"),
     "stop_hook_grace": (SHUTDOWN, "_await_critical_stop_hook_grace_window"),
     # The first await after the HTTP admission close.
     "admission_closed": ("gobby.servers.http", "HTTPServer._cleanup_pending_interactions"),
@@ -574,6 +570,34 @@ def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
     return wrap
 
 
+def _park_notice_wake(
+    home: Path, mode: str, release: bool, stop_aware: bool
+) -> Callable[[Any], Any]:
+    """Park the native BACK wake frame with either cooperative or delayed shutdown."""
+    from gobby.worker.gate import current_owner
+    from gobby.worker.lifecycle_ops import _until_shutdown
+
+    def wrap(original: Any) -> Any:
+        async def submit(*args: Any, **kwargs: Any) -> Any:
+            return original(*args, **kwargs)
+
+        parked = _drain_park(home, mode, release)(submit)
+
+        @functools.wraps(original)
+        async def notice_wake(*args: Any, **kwargs: Any) -> Any:
+            pending = parked(*args, **kwargs)
+            if not stop_aware:
+                return await pending
+            reply = await _until_shutdown(current_owner(), pending)
+            if reply.get("aborted") is True:
+                _drain_event(home, "back_wake_aborted")
+            return reply
+
+        return notice_wake
+
+    return wrap
+
+
 def _record_frames(home: Path) -> Callable[[Any], Any]:
     """Append each frame the serve loop reads: its arrival order, command and op, and whether
     the stop began. Once the serve loop has answered it, append an ``answer`` record naming
@@ -760,12 +784,20 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
     if park is None:
         return
     step = park["step"]
-    if step not in DRAIN_TARGETS:
-        raise RuntimeError(f"no drain park target for {step!r}")
     mode = park.get("mode", "block")
     if mode not in DRAIN_MODES:
         raise RuntimeError(f"unknown drain park mode {mode!r}")
-    replace(*DRAIN_TARGETS[step], _drain_park(home, mode, park.get("release") is True))
+    release = park.get("release") is True
+    if step in ("back_notice", "notice_op"):
+        replace(
+            "gobby.worker.mailbox",
+            "submit_notice_wakes",
+            _park_notice_wake(home, mode, release, stop_aware=step == "back_notice"),
+        )
+        return
+    if step not in DRAIN_TARGETS:
+        raise RuntimeError(f"no drain park target for {step!r}")
+    replace(*DRAIN_TARGETS[step], _drain_park(home, mode, release))
 
 
 def replace(module_name: str, qualified_name: str, make: Callable[[Any], Any]) -> None:

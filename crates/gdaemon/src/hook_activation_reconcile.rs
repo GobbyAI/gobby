@@ -105,7 +105,7 @@ pub trait TerminalPickupBackfill: Send + Sync {
     ) -> BoxFut<'_, Result<bool, DomainError>>;
 }
 
-/// A verified session start on the hub's own machine.
+/// A verified hook for an admitted session: its machine is the hook's authenticated scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedSessionStart {
     pub session_id: Uuid,
@@ -148,6 +148,9 @@ pub enum ReconcileReason {
     MachineMismatch,
     /// The hook carried no authenticated machine scope or no project, so nothing is admitted.
     ScopeUnavailable,
+    /// The hook's event is not one the reconcile runs before (session start, before agent or
+    /// before tool), so nothing is admitted.
+    EventNotReconciled,
     /// Identity keys are missing and no activation settled them.
     ActivationIncomplete,
 }
@@ -198,7 +201,8 @@ impl ActivationReconcile {
     /// under the session's step and variable locks with the session row held through the merge.
     ///
     /// A hook with no machine scope or no project is refused before any read: the authenticated
-    /// identity of an unscoped caller is the caller's to supply as a scope.
+    /// identity of an unscoped caller is the caller's to supply as a scope. So is an event the
+    /// reconcile does not run before (hook_manager.py:586, :628).
     pub async fn reconcile_body(
         &self,
         event: &HookEvent,
@@ -206,6 +210,12 @@ impl ActivationReconcile {
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
     ) -> Result<ReconcileOutcome, DriverError> {
+        if !matches!(
+            event.event_type,
+            HookEventType::SessionStart | HookEventType::BeforeAgent | HookEventType::BeforeTool
+        ) {
+            return Ok(refused(ReconcileReason::EventNotReconciled));
+        }
         let (Some(hook_scope), Some(project)) = (hook_scope, project) else {
             return Ok(refused(ReconcileReason::ScopeUnavailable));
         };
@@ -265,22 +275,15 @@ impl ActivationReconcile {
             let needs_activation = !activation_missing.is_empty() || !step_missing.is_empty();
             missing.extend(step_missing);
             if needs_activation {
-                // Agents 1 admits only a verified session start on the hub's own machine.
-                let answer = if hook_scope == EpochScope::Local
-                    && event.event_type == HookEventType::SessionStart
-                {
-                    let start = VerifiedSessionStart {
-                        session_id,
-                        project_id: Some(session.project_id),
-                        machine_id: self.hub_machine,
-                        source: event.source,
-                    };
-                    Some(self.agents.activate(start).await)
-                } else {
-                    None
+                // The owner rechecks the admitted machine, project and source under its lock.
+                let start = VerifiedSessionStart {
+                    session_id,
+                    project_id: Some(session.project_id),
+                    machine_id: scope.machine,
+                    source: event.source,
                 };
-                match answer {
-                    Some(Ok(SessionStartActivation::Applied)) => {
+                match self.agents.activate(start).await {
+                    Ok(SessionStartActivation::Applied) => {
                         settled = true;
                         (session, variables) = match self.admit(scope).await? {
                             Ok(admitted) => admitted,
@@ -291,10 +294,10 @@ impl ActivationReconcile {
                                 .await?,
                         );
                     }
-                    Some(Ok(SessionStartActivation::Unbound)) => settled = true,
-                    // Held, failed or not attempted: retryable, so with identity keys missing
-                    // the body writes no identity fallback and no markers.
-                    Some(Ok(SessionStartActivation::Held) | Err(_)) | None => {
+                    Ok(SessionStartActivation::Unbound) => settled = true,
+                    // Held or failed: retryable, so with identity keys missing the body writes
+                    // no identity fallback and no markers.
+                    Ok(SessionStartActivation::Held) | Err(_) => {
                         if !activation_missing.is_empty() {
                             return self.finish(scope, missing, Repair::Baseline).await;
                         }

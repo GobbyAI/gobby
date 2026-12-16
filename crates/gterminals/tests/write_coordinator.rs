@@ -782,6 +782,150 @@ async fn each_evidence_mutation_path_is_explicit() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn operator_quarantine_release_uses_the_row_at_delivery() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = hub.insert(Backend::Native).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, row).await?;
+    let coordinator = Arc::new(Coordinator::new(
+        hub.pool.clone(),
+        leases,
+        runtimes(&native),
+    ));
+    coordinator
+        .retain_unresolved(row, "unrelated", Origin::Automatic)
+        .await?;
+
+    let (entered, in_flight) = oneshot::channel();
+    let (finish, release) = oneshot::channel();
+    *native.gate.lock().unwrap() = Some(Gate { entered, release });
+    let writer = Arc::clone(&coordinator);
+    let write = tokio::spawn(async move {
+        let input = Step {
+            kind: Kind::Input,
+            payload: "typed".into(),
+            submit: false,
+        };
+        writer
+            .write(operator(row, "operator-input", input, Some(claim)))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), in_flight).await??;
+    coordinator.quarantine(row, "new-quarantine").await?;
+    assert_eq!(
+        hub.quarantine_key(row).await?.as_deref(),
+        Some("new-quarantine")
+    );
+    finish
+        .send(())
+        .expect("the runtime is waiting for delivery");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), write).await???,
+        Outcome::Delivered
+    );
+    assert_eq!(hub.quarantine_key(row).await?, None);
+    assert_eq!(hub.unresolved(row).await?, vec!["unrelated"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_quarantine_survives_unproven_paste() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = hub.insert(Backend::Native).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, row).await?;
+    let coordinator = Coordinator::new(hub.pool.clone(), leases, runtimes(&native));
+    coordinator
+        .retain_unresolved(row, "unrelated", Origin::Automatic)
+        .await?;
+    coordinator.quarantine(row, "wake").await?;
+    let paste = || Step {
+        kind: Kind::Paste,
+        payload: "paste".into(),
+        submit: false,
+    };
+    native.script([
+        Ok(uncertain("lost reply")),
+        Err(failure(Stage::Partial, "partial")),
+        Err(failure(Stage::None, "refused")),
+    ]);
+
+    let uncertain_write = coordinator
+        .write(operator(row, "uncertain", paste(), Some(claim)))
+        .await?;
+    assert!(matches!(uncertain_write, Outcome::Uncertain { .. }));
+    assert_eq!(hub.quarantine_key(row).await?.as_deref(), Some("wake"));
+    assert!(matches!(
+        coordinator
+            .write(operator(row, "partial", paste(), Some(claim)))
+            .await,
+        Err(Refusal::Write(WriteFailure {
+            stage: Stage::Partial,
+            ..
+        }))
+    ));
+    assert_eq!(hub.quarantine_key(row).await?.as_deref(), Some("wake"));
+    assert!(matches!(
+        coordinator
+            .write(operator(row, "refused", paste(), Some(claim)))
+            .await,
+        Err(Refusal::Write(WriteFailure {
+            stage: Stage::None,
+            ..
+        }))
+    ));
+    assert_eq!(hub.quarantine_key(row).await?.as_deref(), Some("wake"));
+    assert_eq!(hub.unresolved(row).await?, vec!["unrelated"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_quarantine_cleanup_failure_preserves_delivered_outcome() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = hub.insert(Backend::Native).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, row).await?;
+    let coordinator = Coordinator::new(hub.pool.clone(), leases, runtimes(&native));
+    coordinator
+        .retain_unresolved(row, "unrelated", Origin::Automatic)
+        .await?;
+    coordinator.quarantine(row, "wake").await?;
+
+    // Reject only the state change that releases this fixture's quarantine.
+    let url = hub.url.clone();
+    let schema = hub.schema.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut admin = gobby_core::postgres::connect_readwrite(&url)?;
+        admin.batch_execute(&format!(
+            "SET statement_timeout = 5000;
+             ALTER TABLE {schema}.terminals ADD CHECK (automatic_write_quarantined_at IS NOT NULL);"
+        ))?;
+        anyhow::Ok(())
+    })
+    .await??;
+
+    let input = Step {
+        kind: Kind::Input,
+        payload: "typed".into(),
+        submit: false,
+    };
+    let outcome = coordinator
+        .write(operator(row, "operator-input", input, Some(claim)))
+        .await?;
+    assert_eq!(outcome, Outcome::Delivered);
+    assert_eq!(native.payloads(), ["typed"]);
+    assert_eq!(hub.quarantine_key(row).await?.as_deref(), Some("wake"));
+    assert_eq!(hub.unresolved(row).await?, vec!["unrelated"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn batch_and_sequence_stop_at_first_uncertain_step() -> anyhow::Result<()> {
     let hub = Hub::new().await?;
     let row = hub.insert(Backend::Native).await?;

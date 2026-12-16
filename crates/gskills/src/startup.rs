@@ -18,7 +18,7 @@ use crate::registry::{Failure, Registry};
 const ENTRY: &str = "SKILL.md";
 const PROJECT_SYNC: &str = "project_sync";
 // Python skills/limits.py: combined selected entry and companion bytes.
-const MAX_SKILL_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_SKILL_TOTAL_BYTES: usize = 10 * 1024 * 1024;
 
 struct Snapshot {
     document: ParsedSkill,
@@ -193,7 +193,7 @@ impl Snapshot {
     }
 }
 
-fn load_companion(path: &str) -> bool {
+pub(crate) fn load_companion(path: &str) -> bool {
     if path.split('/').any(hidden_or_cache) || path.rsplit('/').next() == Some(ENTRY) {
         return false;
     }
