@@ -263,7 +263,6 @@
               "segment": 2,
               "kind": "python",
               "steps": [
-                "closed-team-teardown",
                 "parked-non-task-resume",
                 "reconcile-pending-terminations",
                 "reap-stale-pending",
