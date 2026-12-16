@@ -103,6 +103,15 @@ pub fn metadata_url(request: ArtifactRequest<'_>) -> Option<reqwest::Url> {
     .ok()
 }
 
+/// Validate a pinned metadata redirect before admitting its byte locator.
+pub fn admit_metadata_redirect(
+    _request: ArtifactRequest<'_>,
+    _status: reqwest::StatusCode,
+    _headers: &reqwest::header::HeaderMap,
+) -> Option<reqwest::Url> {
+    None
+}
+
 /// Immutable upstream identity of a Whisper artifact.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PinnedArtifact {
