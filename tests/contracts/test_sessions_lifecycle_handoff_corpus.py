@@ -363,9 +363,12 @@ def _typed(case: dict[str, Any]) -> list[str]:
 def test_post_tool_delivery_types_its_command_once_and_never_a_fresh_session() -> None:
     cases = _handoff_cases()
     delivered = _typed(cases["compact_delivery_post_tool_delivers_with_terminal_calls"])
-    assert delivered.count("/compact") == 1, (
-        f"the delivered compact must type its command exactly once, typed {delivered}"
-    )
+    command, continuation = delivered
+    assert command.startswith("/compact Gobby saved a structured handoff.")
+    assert command.splitlines() == [command]
+    assert "Skip the recap" in command
+    assert continuation.count("get_handoff()") == 1
+    assert "keep other held task work paused" in continuation
     fresh = [
         f"{case_id}: {text}"
         for case_id, case in cases.items()

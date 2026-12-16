@@ -185,6 +185,45 @@ async fn enter_wait_deduplicates_an_existing_token_and_a_seen_request_id() -> Re
     assert!(!repeat.applied);
     assert_eq!(repeat.status.as_deref(), Some("awaiting_approval"));
     assert_eq!(stored_turn(&fixture, session).await?, awaiting);
+
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'active' WHERE id = $1",
+            &[&session],
+        )
+        .await?;
+    let entry = format!("session:{session}");
+    fixture
+        .client
+        .execute(
+            "UPDATE attention_states SET updated_at = '2000-01-01' WHERE entry_id = $1",
+            &[&entry],
+        )
+        .await?;
+    let repaired = enter_wait(
+        &pool,
+        session,
+        WaitKind::Input,
+        "wait",
+        evidence("turn", 23),
+        status_sink(),
+    )
+    .await?;
+    assert!(repaired.applied);
+    assert_eq!(stored_turn(&fixture, session).await?, awaiting);
+    let rewritten: bool = fixture
+        .client
+        .query_one(
+            "SELECT updated_at > '2000-01-01' FROM attention_states WHERE entry_id = $1",
+            &[&entry],
+        )
+        .await?
+        .try_get(0)?;
+    assert!(
+        rewritten,
+        "status repair must persist the stored wait in the same transaction"
+    );
     Ok(())
 }
 

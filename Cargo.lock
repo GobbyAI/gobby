@@ -3194,6 +3194,7 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "gobby-core",
+ "gobby-templates",
  "gobby-test-support",
  "regex",
  "rustix",
