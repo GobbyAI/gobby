@@ -107,6 +107,8 @@ pub fn merge_graph_memories(
 pub enum GraphQueryError {
     Timeout,
     Unavailable,
+    /// The store answered the query with an error.
+    Rejected,
 }
 
 /// Inputs to the scoped entity search and related-memory expansion.
@@ -343,7 +345,9 @@ impl GraphReader {
         let result = self.traverse(request, seeds, query);
         if let Ok(mut breaker) = self.breaker.lock() {
             match &result {
-                Ok(_) | Err(GraphQueryError::Unavailable) => *breaker = TraversalBreaker::default(),
+                Ok(_) | Err(GraphQueryError::Unavailable | GraphQueryError::Rejected) => {
+                    *breaker = TraversalBreaker::default();
+                }
                 Err(GraphQueryError::Timeout) => {
                     breaker.timeouts = breaker.timeouts.saturating_add(1);
                     if breaker.timeouts >= 3 {
@@ -381,7 +385,7 @@ impl GraphReader {
                 json!({"source_keys": sources, "excluded_keys": sources, "limit": limit}),
             ) {
                 Ok(rows) => rows,
-                Err(GraphQueryError::Unavailable) => Vec::new(),
+                Err(GraphQueryError::Unavailable | GraphQueryError::Rejected) => Vec::new(),
                 Err(error) => return Err(error),
             };
             rows.iter()
@@ -610,6 +614,15 @@ pub async fn maintenance_tool_fixture(
     arguments: &Value,
 ) -> Option<Value> {
     maintenance::fixture_tool(context, tool, arguments).await
+}
+
+/// Observe an admitted project reindex result without changing the global tool dispatch.
+#[doc(hidden)]
+pub async fn project_reindex_tool_fixture(
+    context: &gobby_core::family::FamilyContext,
+    project: uuid::Uuid,
+) -> Option<serde_json::Value> {
+    maintenance::fixture_project_reindex(context, project).await
 }
 
 /// Invoke a graph read tool against an isolated fixture context before gateway registration.

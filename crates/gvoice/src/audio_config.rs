@@ -1,11 +1,15 @@
 //! Active configuration and readiness for Voice audio providers.
 
+use std::sync::Arc;
+
+use gobby_core::deployment::deployment_token;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_runtime::config::{ActiveState, active_state};
 use gobby_runtime::secret_write::normalize_and_validate_secret_name;
 use gobby_runtime::secrets::SecretStore;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 #[cfg(test)]
@@ -45,7 +49,7 @@ pub struct CompatibleAudioConfig {
     /// Request timeout in seconds.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: f64,
-    #[serde(default, rename = "api_key", deserialize_with = "secret_reference")]
+    #[serde(skip)]
     secret_name: Option<String>,
 }
 
@@ -109,7 +113,7 @@ impl AudioConfig {
                 .unwrap_or_else(|| "auto".into()),
             whisper_compute_type: setting(values, "voice.whisper_compute_type")?
                 .unwrap_or_else(|| "int8".into()),
-            compatible: setting(values, "voice.openai_compatible_audio")?.unwrap_or_default(),
+            compatible: compatible_settings(values).map_err(|_| AudioConfigError::InvalidConfig)?,
         }))
     }
 
@@ -151,6 +155,57 @@ pub async fn bind_compatible(
     .await
 }
 
+pub(crate) async fn bind_compatible_for_epoch(
+    context: &FamilyContext,
+    epoch: &ConfigEpoch,
+) -> Result<Vec<BoundAudio>, AudioConfigError> {
+    require_revision(epoch.revision, Some(context.config_epoch().revision))?;
+    let pool = context.serve_pool();
+    let endpoints = compatible_settings(&epoch.active_values)?;
+    let secrets = pool.as_ref().map(|pool| {
+        Arc::new(SecretStore::new(
+            Arc::clone(pool),
+            context.home().to_owned(),
+        ))
+    });
+    let bound =
+        resolve_endpoints(endpoints, move |name| machine_secret(secrets.clone(), name)).await?;
+    ensure_epoch_current(context, epoch).await?;
+    Ok(bound)
+}
+
+pub(crate) async fn ensure_epoch_current(
+    context: &FamilyContext,
+    epoch: &ConfigEpoch,
+) -> Result<(), AudioConfigError> {
+    if let Some(pool) = context.serve_pool() {
+        let home = context.home().to_owned();
+        let token = tokio::task::spawn_blocking(move || deployment_token(&home))
+            .await
+            .map_err(|_| AudioConfigError::Unavailable)?;
+        require_revision(epoch.revision, active_revision(&pool, &token).await?)?;
+    }
+    require_revision(epoch.revision, Some(context.config_epoch().revision))
+}
+
+async fn machine_secret(
+    store: Option<Arc<SecretStore>>,
+    name: String,
+) -> Result<Option<String>, AudioConfigError> {
+    let store = store.ok_or(AudioConfigError::CredentialUnavailable)?;
+    store
+        .secret(&name)
+        .await
+        .map_err(|_| AudioConfigError::CredentialUnavailable)
+}
+
+async fn active_revision(pool: &Pool, token: &str) -> Result<Option<i64>, AudioConfigError> {
+    active_state(pool, token)
+        .await
+        .map(|active| active.map(|active| active.revision))
+        .map_err(|_| AudioConfigError::Unavailable)
+}
+
 async fn bind_compatible_from(
     mut read_active: impl AsyncFnMut() -> Result<Option<ActiveState>, AudioConfigError>,
     mut secret: impl AsyncFnMut(&str) -> Result<Option<String>, AudioConfigError>,
@@ -159,25 +214,68 @@ async fn bind_compatible_from(
     let Some(config) = AudioConfig::from_active(&active)? else {
         return Ok(Vec::new());
     };
-    let mut bound = Vec::with_capacity(config.compatible.len());
-    for mut endpoint in config.compatible {
+    let bound =
+        resolve_endpoints(config.compatible, async |name: String| secret(&name).await).await?;
+    require_revision(
+        active.revision,
+        read_active().await?.map(|current| current.revision),
+    )?;
+    Ok(bound)
+}
+
+fn require_revision(expected: i64, current: Option<i64>) -> Result<(), AudioConfigError> {
+    if current != Some(expected) {
+        return Err(AudioConfigError::RevisionChanged);
+    }
+    Ok(())
+}
+
+async fn resolve_endpoints(
+    endpoints: Vec<CompatibleAudioConfig>,
+    mut secret: impl AsyncFnMut(String) -> Result<Option<String>, AudioConfigError>,
+) -> Result<Vec<BoundAudio>, AudioConfigError> {
+    let mut bound = Vec::with_capacity(endpoints.len());
+    for mut endpoint in endpoints {
         let api_key = match endpoint.secret_name.take() {
             Some(name) => Some(
-                secret(&name)
+                secret(name)
                     .await?
+                    .filter(|key| !key.is_empty())
                     .ok_or(AudioConfigError::CredentialUnavailable)?,
             ),
             None => None,
         };
         bound.push(BoundAudio { endpoint, api_key });
     }
-    if read_active()
-        .await?
-        .is_none_or(|current| current.revision != active.revision)
-    {
-        return Err(AudioConfigError::RevisionChanged);
-    }
     Ok(bound)
+}
+
+fn compatible_settings(
+    values: &Map<String, Value>,
+) -> Result<Vec<CompatibleAudioConfig>, AudioConfigError> {
+    let Some(endpoints) = values.get("voice.openai_compatible_audio") else {
+        return Ok(Vec::new());
+    };
+    endpoints
+        .as_array()
+        .ok_or(AudioConfigError::InvalidConfig)?
+        .iter()
+        .map(|value| {
+            let mut endpoint = CompatibleAudioConfig::deserialize(value)
+                .map_err(|_| AudioConfigError::InvalidConfig)?;
+            if let Some(reference) = value
+                .get("api_key")
+                .filter(|reference| !reference.is_null())
+            {
+                endpoint.secret_name = Some(
+                    secret_name(reference)
+                        .ok_or(AudioConfigError::CredentialUnavailable)?
+                        .to_owned(),
+                );
+            }
+            Ok(endpoint)
+        })
+        .collect()
 }
 
 fn setting<T: DeserializeOwned>(
@@ -191,20 +289,13 @@ fn setting<T: DeserializeOwned>(
         .map_err(|_| AudioConfigError::InvalidConfig)
 }
 
-fn secret_reference<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Option::<String>::deserialize(deserializer)?
-        .map(|reference| {
-            let invalid = || serde::de::Error::custom("invalid Voice audio secret reference");
-            let name = reference.strip_prefix("$secret:").ok_or_else(invalid)?;
-            if !name.is_ascii() || name.trim() != name {
-                return Err(invalid());
-            }
-            normalize_and_validate_secret_name(name).map_err(|_| invalid())?;
-            Ok(name.to_owned())
-        })
-        .transpose()
+fn secret_name(reference: &Value) -> Option<&str> {
+    let name = reference.as_str()?.strip_prefix("$secret:")?;
+    if !name.is_ascii() || name.trim() != name {
+        return None;
+    }
+    normalize_and_validate_secret_name(name).ok()?;
+    Some(name)
 }
 
 fn enabled() -> bool {

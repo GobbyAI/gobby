@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_messages_list_by_channel",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/comms/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/comms/messages",
+    "query": {
+      "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "body": {
+          "channel_name": "corpus-slack",
+          "content": "corpus list slack one"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus list telegram one"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/send",
+        "credential": "operator",
+        "expected_status": 502,
+        "body": {
+          "channel_name": "corpus-telegram",
+          "content": "corpus list telegram two"
+        }
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/0/id": "uuid_ordinal",
+    "/response/body/1/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/1/created_at"
+  ]
+}

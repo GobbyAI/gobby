@@ -49,6 +49,8 @@ mod cli_observe;
 mod cli_replay_tests;
 mod cli_sandbox;
 mod cli_send_policy;
+#[cfg(test)]
+mod comms;
 pub(crate) mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
@@ -917,8 +919,8 @@ async fn v2_down_cases_in_process() {
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
     assert_eq!(
         down.len(),
-        17,
-        "the v2 corpus has seventeen backend-down cases"
+        18,
+        "the v2 corpus has eighteen backend-down cases"
     );
     assert_v2_proxy_cases(down).await;
 }
@@ -927,7 +929,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 31, "the v2 corpus has thirty-one cases");
+    assert_eq!(cases.len(), 32, "the v2 corpus has thirty-two cases");
     assert_v2_proxy_cases(&cases).await;
 }
 

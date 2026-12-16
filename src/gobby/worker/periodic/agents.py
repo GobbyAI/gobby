@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 
 from gobby import (
     runner_lifecycle_agents,
-    runner_lifecycle_callbacks,
     runner_lifecycle_reconcile,
 )
 from gobby.worker.periodic.runtime import GroupDef, StepContext, StepDef
@@ -38,9 +37,6 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
 
     async def reclassify() -> None:
         await runner_lifecycle_reconcile._reclassify_reconciliation_pending_runs(runner)
-
-    async def tear_down() -> None:
-        await runner_lifecycle_callbacks._tear_down_closed_teams(runner)
 
     async def resume_non_task() -> None:
         await runner_lifecycle_agents._retry_parked_non_task_resumes(runner)
@@ -85,12 +81,6 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
                 step(
                     "reconciliation-pending-reclassify",
                     reclassify,
-                    error_scope="reconcile-callback",
-                ),
-                step(
-                    "closed-team-teardown",
-                    tear_down,
-                    skip_rest_on_error=False,
                     error_scope="reconcile-callback",
                 ),
                 step(

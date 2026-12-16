@@ -12,7 +12,6 @@ pub fn is_task_helper(name: &str) -> bool {
         name,
         "all_tasks_have_label"
             | "task_has_no_commits"
-            | "task_label_update_allowed"
             | "task_needs_human_review"
             | "task_state_in"
             | "task_type_in"
@@ -35,7 +34,6 @@ pub async fn call_task_helper(
             .map(|task| task.is_some_and(|task| task.projected_state == "escalated")),
         "task_state_in" => task_state_in(queries, args).await,
         "task_type_in" => task_type_in(queries, args).await,
-        "task_label_update_allowed" => task_label_update_allowed(queries, args).await,
         _ => return None,
     };
     Some(result.map(Value::Bool))
@@ -121,44 +119,6 @@ async fn task_type_in(
         }
     }
     Ok(false)
-}
-
-async fn task_label_update_allowed(
-    queries: &mut (impl TaskQueries + ?Sized),
-    args: &Args,
-) -> Result<bool, HelperError> {
-    let [session_id, tool_input] = bind(args, &["session_id", "tool_input"])?;
-    let (Some(session_id), Value::Dict(tool_input)) = (text(&session_id), tool_input) else {
-        return Ok(false);
-    };
-    if session_id.is_empty() {
-        return Ok(false);
-    }
-    let field = |key: &str| tool_input.get(&Value::Str(key.into())).ok().flatten();
-    let (Some(reference @ Value::Str(_)), Some(Value::List(labels))) =
-        (field("task_id"), field("labels"))
-    else {
-        return Ok(false);
-    };
-    if labels.iter().any(|label| text(label).is_none())
-        || tool_input.iter().any(|(key, value)| {
-            !matches!(value, Value::None)
-                && !matches!(
-                    text(key),
-                    Some("task_id" | "labels" | "server_name" | "tool_name")
-                )
-        })
-    {
-        return Ok(false);
-    }
-    match queries
-        .label_update_allowed(session_id, &task_reference(reference)?)
-        .await
-    {
-        Ok(allowed) => Ok(allowed),
-        Err(error @ (HelperError::Deadline | HelperError::Cancelled)) => Err(error),
-        Err(_) => Ok(false),
-    }
 }
 
 fn bind_variadic<'a>(

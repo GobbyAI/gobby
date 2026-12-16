@@ -17,6 +17,8 @@ use tokio::net::TcpListener;
 
 const PROXY_MARKER: &str = "x-skills-fixture-worker";
 
+mod replay;
+
 struct FixtureKey;
 
 impl KeyResolver for FixtureKey {

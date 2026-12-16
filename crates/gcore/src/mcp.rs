@@ -275,6 +275,23 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
+    /// Register a JSON handler with its existing input schema, preserving the published schema.
+    pub fn from_input_schema<F, Fut>(
+        name: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(ToolContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+    {
+        let mut definition = Self::new(name, description, handler);
+        definition.context_in_schema = exposes_context(&input_schema);
+        definition.input_schema = input_schema;
+        definition
+    }
+
     pub fn new<Req, F, Fut>(name: &'static str, description: &'static str, handler: F) -> Self
     where
         Req: DeserializeOwned + JsonSchema + Send + 'static,
@@ -307,6 +324,14 @@ impl ToolDefinition {
 
     pub fn brief(mut self, brief: &'static str) -> Self {
         self.brief = Some(brief);
+        self
+    }
+
+    /// Publish an explicit root title on an object input schema.
+    pub fn input_schema_title(mut self, title: &'static str) -> Self {
+        if let Some(schema) = self.input_schema.as_object_mut() {
+            schema.insert("title".into(), Value::from(title));
+        }
         self
     }
 
