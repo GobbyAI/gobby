@@ -17,16 +17,17 @@ use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
+use crate::closure::{ClosureEvaluator, ClosureEvaluatorPort};
 use crate::{AssignmentNotifierPort, http};
 
 const PREFIX: &str = "/api/tasks";
 
-/// The Tasks family and the serve pool and frame publisher its start hook takes from the
-/// context.
+/// The Tasks family and the services its start hook takes from the context.
 pub struct TasksFamily {
     pool: Mutex<Option<Arc<Pool>>>,
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
     assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
+    closure_evaluator: Mutex<Option<Arc<dyn ClosureEvaluator>>>,
 }
 
 /// The one Tasks family the daemon registers.
@@ -44,6 +45,7 @@ impl TasksFamily {
             pool: Mutex::new(None),
             publisher: Mutex::new(None),
             assignment: Mutex::new(None),
+            closure_evaluator: Mutex::new(None),
         }
     }
 
@@ -56,6 +58,14 @@ impl TasksFamily {
 
     fn assignment(&self) -> Option<Arc<AssignmentNotifierPort>> {
         self.assignment
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The evaluator for the family's close and implicit ancestor writes.
+    pub fn closure_evaluator(&self) -> Option<Arc<dyn ClosureEvaluator>> {
+        self.closure_evaluator
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -163,6 +173,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 ctx.extension::<AssignmentNotifierPort>();
+            *self
+                .closure_evaluator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = ctx
+                .extension::<ClosureEvaluatorPort>()
+                .map(|port| Arc::clone(&port.0));
             Ok(())
         })
     }
