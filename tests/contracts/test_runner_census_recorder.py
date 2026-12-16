@@ -282,6 +282,8 @@ def _write_bootstrap(home: Path, url: str | None) -> None:
         "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test",
         "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test",
         "postgresql://gobby_test:gobby_test@127.0.0.1:60895/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60896/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60897/gobby_test",
     ],
 )
 def test_test_hub_dsn_accepts_loopback_forms(url: str) -> None:
@@ -297,7 +299,7 @@ def test_test_hub_dsn_accepts_loopback_forms(url: str) -> None:
         "postgresql://other/daemon",
         "postgresql://gobby_test:gobby_test@127.0.0.1:5432/gobby_test",
         "postgresql://gobby_test:gobby_test@127.0.0.1:60891/gobby_test",
-        "postgresql://gobby_test:gobby_test@127.0.0.1:60896/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60898/gobby_test",
         "postgresql://gobby_test:gobby_test@db.example.com:60892/gobby_test",
         "postgresql://gobby:gobby_test@127.0.0.1:60892/gobby_test",
         "postgresql://gobby_test:other@127.0.0.1:60892/gobby_test",
