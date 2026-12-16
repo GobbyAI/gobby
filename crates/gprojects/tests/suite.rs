@@ -35,6 +35,9 @@ mod project_checkouts;
 #[path = "project_purge.rs"]
 mod project_purge;
 #[cfg(unix)]
+#[path = "project_purge_lifecycle.rs"]
+mod project_purge_lifecycle;
+#[cfg(unix)]
 #[path = "project_reads.rs"]
 mod project_reads;
 #[cfg(unix)]

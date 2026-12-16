@@ -403,6 +403,13 @@ fn machine_uuid(id: &str) -> Result<Uuid, Refused> {
     Uuid::parse_str(id).map_err(|_| Refused::Internal("the machine id is not a UUID".into()))
 }
 
+fn protected_project_name(name: &str) -> bool {
+    matches!(
+        name,
+        "_orphaned" | "_migrated" | "_personal" | "_global" | "gobby"
+    )
+}
+
 fn machine_refused(code: &str) -> Box<Response<Body>> {
     Box::new(reply(
         StatusCode::FORBIDDEN,

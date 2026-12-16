@@ -137,8 +137,9 @@ async fn seed_terminal(pool: &Pool) {
         .await
         .unwrap()
         .execute(
-            "INSERT INTO terminals (id, backend, ownership, state, machine_id, project_id)
-             VALUES ($1::text::uuid, 'tmux', 'gobby', 'pending', $2::text::uuid, $3::text::uuid)",
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id)
+             VALUES ($1::text::uuid, 'native', 'gobby', 'pending', $1::text,
+                     $2::text::uuid, $3::text::uuid)",
             &[&TERMINAL, &MACHINE, &PROJECT],
         )
         .await
