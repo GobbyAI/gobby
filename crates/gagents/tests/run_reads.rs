@@ -826,7 +826,10 @@ fn second_batch_stays_in_the_first_batch_snapshot() {
         (c, PAGING_PARENT_P, t3),
         (d, PAGING_PARENT_P, t4),
     ]);
-    let second = page_selector(Some((b, t2)));
+    let second = RunCandidates {
+        project: Some(PROJECT_P),
+        ..page_selector(Some((b, t2)))
+    };
     let (rows, selectors, fresh) = fixture_runtime().block_on(async {
         let pool = fixture_pool(fixture.database.url());
         let reader = StoredRuns {
@@ -870,7 +873,11 @@ fn second_batch_stays_in_the_first_batch_snapshot() {
     });
     fixture.database.teardown().expect("remove paged fixture");
     assert_eq!(listed_ids(&rows), [a, b, c, d]);
-    assert_eq!(selectors, [page_selector(None), second]);
+    let first = RunCandidates {
+        project: Some(PROJECT_P),
+        ..page_selector(None)
+    };
+    assert_eq!(selectors, [first, second]);
     assert_eq!(
         fresh.iter().map(|row| row.id).collect::<Vec<_>>(),
         [inserted, d]

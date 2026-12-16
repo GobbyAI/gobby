@@ -1,7 +1,7 @@
 //! Ordinary run metadata projections over rows already selected by the owning reader.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
@@ -128,7 +128,8 @@ pub async fn read_run_summary(
 
 /// Page newest-first run candidates and join session metadata in one snapshot.
 ///
-/// Apply the project filter to each batch and advance from its last unfiltered row.
+/// The candidate query applies the status and parent-project filters before its batch
+/// limit, as Python's list query does (src/gobby/storage/agents/_queries.py:388-397).
 /// Stop at the requested limit or a short batch, then read the retained child statuses.
 pub async fn read_run_list(
     pool: &Pool,
@@ -157,29 +158,18 @@ pub async fn run_list_in(
 ) -> Result<Vec<JoinedRunSummary>, RunReadError> {
     let mut selector = RunCandidates {
         status,
-        project: None,
+        project,
         after: None,
         batch,
     };
     let mut rows = Vec::new();
     loop {
-        let mut page = candidates.run_candidates(tx, &selector).await?;
+        let page = candidates.run_candidates(tx, &selector).await?;
         let exhausted = page.len() < batch.get();
         selector.after = page.last().map(|row| RunCursor {
             created_at: row.created_at,
             id: row.id,
         });
-        if let Some(project) = project {
-            let parents: Vec<Uuid> = page.iter().map(|row| row.parent_session_id).collect();
-            let in_project: HashSet<Uuid> =
-                session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
-                    .await?
-                    .into_iter()
-                    .filter(|session| session.project_id == project)
-                    .map(|session| session.id)
-                    .collect();
-            page.retain(|row| in_project.contains(&row.parent_session_id));
-        }
         rows.extend(page);
         if rows.len() >= limit || exhausted {
             break;
