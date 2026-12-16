@@ -13,8 +13,8 @@ use std::time::SystemTime;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
-use axum::http::{Response, StatusCode};
-use gobby_core::admission::{json_text, py_strip};
+use axum::http::{HeaderMap, Response, StatusCode};
+use gobby_core::admission::py_strip;
 use gobby_core::family::FramePublisher;
 use gobby_core::session_ref::py_isdigit;
 use serde_json::{Map, Value, json};
@@ -22,7 +22,7 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::{
-    Failure, Handles, Reads, admitted_task, answer, confined, connect, id, internal, project,
+    Failure, Handles, Reads, admitted_task, answer, body, confined, connect, id, internal, project,
     reply, zulu_comment,
 };
 use crate::detail::scoped_reference;
@@ -55,7 +55,7 @@ pub(super) async fn create(
 ) -> Response<Body> {
     let pool = &handles.pool;
     let write = async {
-        let mut body = JsonBody::of(&body)?;
+        let mut body = JsonBody::of(&parts.headers, &body)?;
         let title = body.string("title", false);
         let description = body.string("description", true);
         let priority = body.int("priority");
@@ -212,7 +212,7 @@ pub(super) async fn update(
     let pool = &handles.pool;
     let write = async {
         let evaluator = handles.closure.as_deref().ok_or(Failure::Unavailable)?;
-        let mut body = JsonBody::of(&body)?;
+        let mut body = JsonBody::of(&parts.headers, &body)?;
         let extras = body.extras(&UPDATE_FIELDS);
         let set = UPDATE_FIELDS
             .iter()
@@ -326,7 +326,7 @@ pub(super) async fn add_edge(
     body: Bytes,
 ) -> Response<Body> {
     let write = async {
-        let mut body = JsonBody::of(&body)?;
+        let mut body = JsonBody::of(&parts.headers, &body)?;
         let depends_on = body.string("depends_on", false);
         let dep_type = body.dep_type();
         body.finish()?;
@@ -408,7 +408,7 @@ pub(super) async fn create_comment(
     body: Bytes,
 ) -> Response<Body> {
     let write = async {
-        let mut body = JsonBody::of(&body)?;
+        let mut body = JsonBody::of(&parts.headers, &body)?;
         let text = body.string("body", false);
         let author = body.string("author", false);
         // A `str` with a default: absent is "session", null is refused.
@@ -562,43 +562,20 @@ async fn resolve_in(
     }
 }
 
-/// A JSON request body read as FastAPI binds a pydantic model, collecting every
-/// field error. A refusal answers the `Validation` class's 400 with FastAPI's `detail` list
-/// unchanged, where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
+/// A required request body (`body::required`) bound as FastAPI binds a pydantic model,
+/// collecting every field error. A refusal answers the `Validation` class's 400 with FastAPI's
+/// `detail` list unchanged, where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
 struct JsonBody {
     fields: Map<String, Value>,
     errors: Vec<Value>,
 }
 
 impl JsonBody {
-    fn of(bytes: &[u8]) -> Result<Self, Failure> {
-        let invalid =
-            |error: Value| Failure::Detail(StatusCode::BAD_REQUEST, Value::Array(vec![error]));
-        if bytes.is_empty() {
-            return Err(invalid(json!({
-                "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
-            })));
-        }
-        let parsed = json_text(bytes).and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        match parsed {
-            Some(Value::Object(fields)) => Ok(Self {
-                fields,
-                errors: Vec::new(),
-            }),
-            Some(other) => Err(invalid(json!({
-                "type": "model_attributes_type",
-                "loc": ["body"],
-                "msg": "Input should be a valid dictionary or object to extract fields from",
-                "input": other,
-            }))),
-            None => Err(invalid(json!({
-                "type": "json_invalid",
-                "loc": ["body", 0],
-                "msg": "JSON decode error",
-                "input": {},
-                "ctx": {"error": "Expecting value"},
-            }))),
-        }
+    fn of(headers: &HeaderMap, bytes: &[u8]) -> Result<Self, Failure> {
+        Ok(Self {
+            fields: body::required(headers, bytes)?,
+            errors: Vec::new(),
+        })
     }
 
     fn refuse(&mut self, kind: &str, loc: Value, msg: &str, input: &Value, ctx: Option<Value>) {
@@ -821,9 +798,6 @@ impl JsonBody {
         if self.errors.is_empty() {
             return Ok(());
         }
-        Err(Failure::Detail(
-            StatusCode::BAD_REQUEST,
-            Value::Array(self.errors),
-        ))
+        Err(body::invalid(self.errors))
     }
 }
