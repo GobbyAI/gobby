@@ -1,6 +1,7 @@
 //! Pinned artifact identities for the local Whisper engine.
 
 use std::io::{self, Read};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -12,6 +13,15 @@ pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result
     let mut hasher = Sha256::new();
     io::copy(&mut reader, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()) == expected_sha256)
+}
+
+/// Verify and atomically publish bytes at a destination selected by the caller.
+pub fn publish_artifact(
+    _reader: impl Read,
+    _destination: &Path,
+    _expected_sha256: &str,
+) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Admit an absolute byte locator on the approved HTTPS host without making a request.
