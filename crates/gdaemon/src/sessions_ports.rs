@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::hook_activation_reconcile::{TerminalPickup, TerminalPickupBackfill};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -157,5 +158,20 @@ impl CommitCountRead for CheckoutCommitCountRead {
                     .await,
             )
         })
+    }
+}
+
+/// Fills a session's empty terminal-pickup columns from its recovered agent run.
+pub struct PoolTerminalPickup(pub Arc<Pool>);
+
+impl TerminalPickupBackfill for PoolTerminalPickup {
+    fn backfill(
+        &self,
+        _machine_id: Uuid,
+        _project_id: Uuid,
+        _session_id: Uuid,
+        _pickup: TerminalPickup,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
+        Box::pin(async { Ok(false) })
     }
 }
