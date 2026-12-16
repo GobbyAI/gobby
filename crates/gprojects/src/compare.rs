@@ -32,6 +32,10 @@ pub(crate) async fn check_proxied(
         return projects::check_soft_delete_proxied(services, parts, status, response).await;
     }
     if parts.method == Method::POST {
+        if let Some(project) = projects::purge::project_in_path(path) {
+            return projects::purge::check_proxied(services, parts, project, status, response)
+                .await;
+        }
         return projects::check_checkout_proxied(services, parts, request, status, response).await;
     }
     if matches!(parts.method, Method::PUT | Method::PATCH) {
