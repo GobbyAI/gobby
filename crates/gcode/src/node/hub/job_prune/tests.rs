@@ -16,6 +16,10 @@ fn run_database() -> RunDatabase {
     let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
     gobby_core::schema::SchemaRunner::new(&mut conn, "public")
         .expect("schema runner")
+        .with_catalog_lock_wait(
+            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
         .apply()
         .expect("apply schema");
     run
