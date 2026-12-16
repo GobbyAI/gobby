@@ -78,6 +78,14 @@ pub fn dispatch_tool_scope(
     .then_some(ToolScope::Restrict)
 }
 
+#[cfg(test)]
+pub(crate) fn memory_write_policy(
+    _context: &ToolContext,
+    _call: &CanonicalCall,
+) -> Result<gobby_memory::MemoryWritePolicy, PolicyError> {
+    Err(PolicyError::Refused)
+}
+
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
 /// carrier it lent out, and every clone of that carrier, stops authorizing.
 pub(crate) struct BoundDispatch {

@@ -21,7 +21,9 @@ use tokio::sync::{Notify, watch};
 
 use super::*;
 use crate::mcp::cancel::{CallEntry, EntryCall, Upstream};
-use crate::mcp::in_process::{DecisionsFamily, dispatch_tool_scope, shared_dispatch};
+use crate::mcp::in_process::{
+    DecisionsFamily, dispatch_tool_scope, memory_write_policy, shared_dispatch,
+};
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use crate::mcp::runtime::{self, NativeRuntime};
@@ -64,6 +66,7 @@ struct Handled {
     project_id: Option<String>,
     principal: Option<String>,
     tool_scope: Option<ToolScope>,
+    memory_write_restricted: Result<bool, PolicyError>,
 }
 
 #[derive(Default)]
@@ -126,6 +129,8 @@ impl Probe {
             project_id: ctx.project_id.clone(),
             principal: ctx.principal.clone(),
             tool_scope,
+            memory_write_restricted: memory_write_policy(ctx, &carrier_call(tool))
+                .map(|policy| matches!(policy, gobby_memory::MemoryWritePolicy::Restrict)),
         });
         self.carriers
             .lock()
@@ -850,6 +855,7 @@ fn handled(tool: &'static str) -> Handled {
         project_id: Some(DISPATCH_PROJECT.into()),
         principal: Some("operator".into()),
         tool_scope: None,
+        memory_write_restricted: Err(PolicyError::Refused),
     }
 }
 
@@ -895,6 +901,7 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
         project_id: Some(PROJECT.into()),
         principal: None,
         tool_scope: Some(ToolScope::Restrict),
+        memory_write_restricted: Ok(true),
     };
     let carrier = gateway.probe.carrier(0);
     released(&carrier).await;
@@ -909,6 +916,7 @@ async fn the_verified_agent_handler_receives_the_canonical_tool_scope() {
             Handled {
                 tool: "echo",
                 tool_scope: None,
+                memory_write_restricted: Err(PolicyError::Refused),
                 ..expected
             }
         ],
