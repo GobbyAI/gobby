@@ -111,7 +111,7 @@ async def test_close_task_does_not_mutate_worktree_status(
             side_effect=_resolving_git,
         ),
         patch(
-            "gobby.mcp_proxy.tools.tasks._lifecycle_close.task_landing_target",
+            "gobby.mcp_proxy.tools.tasks._lifecycle_close.main_checkout_target",
             return_value=(Path(TEST_REPO_PATH), "0.5.0"),
         ),
         patch(

@@ -320,7 +320,7 @@ mod foreign_staged_commit;
 #[cfg(test)]
 mod ledger_release_tests;
 mod ownership_evidence;
-mod stop_analysis;
+pub(super) mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;
 pub(super) use stop_validation_config::resolve_rule_validation_config;
