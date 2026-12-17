@@ -423,3 +423,86 @@ fn registration_waits_for_the_owner_transaction_then_sees_its_status() -> Result
         Ok(())
     })
 }
+
+#[test]
+fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits
+            .register(request(WaitCondition::Key("move")))
+            .await
+            .expect("wait registers before the waiter moves");
+        let mut owner = pool.get().await?;
+        owner
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        // Establish the owner as the first row in the existing session lock order.
+        owner
+            .execute(
+                "UPDATE sessions SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+                &[&OWNER],
+            )
+            .await?;
+        owner
+            .execute(
+                "UPDATE coordination_waits SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?;
+        let tx = owner.transaction().await?;
+        let owner_backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        tx.query_one(
+            "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+            &[&OWNER],
+        )
+        .await?;
+        let observer = pool.get().await?;
+        let mut refresh = std::pin::pin!(waits.refresh(&wait.id, MACHINE));
+        let move_waiter = async {
+            loop {
+                let blocked: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&owner_backend],
+                    )
+                    .await?
+                    .get(0);
+                if blocked {
+                    break;
+                }
+            }
+            observer
+                .execute(
+                    "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                    &[&FOREIGN, &WAITER],
+                )
+                .await
+        };
+        let moved = tokio::select! {
+            result = &mut refresh => panic!("refresh returned while the owner was locked: {result:?}"),
+            moved = tokio::time::timeout(Duration::from_secs(5), move_waiter) => moved??,
+        };
+        assert_eq!(moved, 1);
+        tx.commit().await?;
+        let result = refresh.await.expect("refresh returns a scoped result");
+        let stored = observer
+            .query_one(
+                "SELECT outcome, completed_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?;
+        assert_eq!(
+            (
+                result.is_none(),
+                stored.get::<_, String>(0).as_str(),
+                stored.get::<_, Option<DateTime<Utc>>>(1)
+            ),
+            (true, "waiting", None),
+        );
+        Ok(())
+    })
+}
