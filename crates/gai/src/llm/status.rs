@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 
 use crate::AiState;
@@ -23,6 +24,23 @@ pub struct VoiceAudioStatus {
     pub whisper: Option<WhisperAudioStatus>,
     pub openai_compatible: Vec<OpenAiAudioStatus>,
 }
+
+/// Supplies the Voice facts needed by the native LLM status route.
+pub trait VoiceStatusSource: Send + Sync {
+    fn status(&self) -> BoxFut<'_, Result<VoiceAudioStatus, VoiceStatusUnavailable>>;
+}
+
+/// The active Voice status could not be read.
+#[derive(Debug)]
+pub struct VoiceStatusUnavailable;
+
+impl std::fmt::Display for VoiceStatusUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Voice status unavailable")
+    }
+}
+
+impl std::error::Error for VoiceStatusUnavailable {}
 
 /// Whisper configuration and resolved availability, with no probe side effects.
 pub struct WhisperAudioStatus {

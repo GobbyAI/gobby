@@ -25,13 +25,14 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
 use bytes::Bytes;
 use gobby_ai::AiFamily;
+use gobby_ai::llm::status::{VoiceAudioStatus, VoiceStatusSource, VoiceStatusUnavailable};
 use gobby_core::admission::grant::{
     BrokerOperation, GrantBearer, GrantRequirement, RequiredCapability, RuntimeGrantCaller,
     capability_matches, claims_row,
 };
 use gobby_core::admission::{self, Admission, AgentClaims, Caller, CallerClass, Refusal};
 use gobby_core::api_key_format;
-use gobby_core::bootstrap::{RouteBackend, RunMode};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::{
     ActivationEntry, StopMode, activate_families, deactivate_families,
 };
@@ -57,18 +58,17 @@ use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::admission::grant::{
-    GrantContext, GrantService, GrantTable, GrantTableError, bearer_matches_grant,
-    identity_headers_match,
+    FamilyGrantService, GrantContext, GrantService, GrantTable, GrantTableError,
+    bearer_matches_grant, identity_headers_match,
 };
 use gobby_daemon::front_door::admission::grant_route::GRANT_ROUTES;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
-use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
+use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::registry::{FAMILIES, selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::ui_serving::UI;
-use gobby_daemon::voice_audio::bind_voice_probe;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -199,12 +199,14 @@ impl Grants {
 }
 
 impl GrantService for Grants {
-    fn context(&self) -> Option<GrantContext> {
-        self.context.then(|| GrantContext {
-            deployment_token: TOKEN.to_owned(),
-            fencing_epoch: EPOCH,
-            signing_secret: SECRET.to_owned(),
-            local_machine_id: Some(LOCAL_MACHINE.to_owned()),
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>> {
+        Box::pin(async {
+            Ok(self.context.then(|| GrantContext {
+                deployment_token: TOKEN.to_owned(),
+                fencing_epoch: EPOCH,
+                signing_secret: SECRET.to_owned(),
+                local_machine_id: Some(LOCAL_MACHINE.to_owned()),
+            }))
         })
     }
 
@@ -648,22 +650,37 @@ fn run_served() -> Outcome {
     served(&format!("grant AgentRun {PROJECT} agent agent_run"))
 }
 
+struct FixtureVoiceStatus;
+
+impl VoiceStatusSource for FixtureVoiceStatus {
+    fn status(&self) -> BoxFut<'_, Result<VoiceAudioStatus, VoiceStatusUnavailable>> {
+        Box::pin(async { Ok(VoiceAudioStatus::default()) })
+    }
+}
+
 #[tokio::test]
 async fn native_ai_rows_check_runtime_grants_before_dispatch() {
-    let home = home();
-    let family: &'static dyn RouteFamily<FrontDoorState> =
-        Box::leak(Box::new(AiFamily::new(catalog_state(json!({}), None))));
-    let families = [family];
-    let mut extensions = ContextExtensions::new();
-    bind_voice_probe(
-        &mut extensions,
-        RunMode::Hub,
-        RouteBackend::Native,
-        home.path(),
-        &[],
-    );
+    let model = "fixture-embedding";
+    let family: &'static dyn RouteFamily<FrontDoorState> = Box::leak(Box::new(
+        AiFamily::new(catalog_state(
+            json!({"ai.embeddings.model": model, "ai.embeddings.dim": 2}),
+            None,
+        ))
+        .with_voice_source(Arc::new(FixtureVoiceStatus)),
+    ));
+    let code_index = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.name() == "code_index")
+        .expect("the code-index family is registered");
+    let families = [family, code_index];
     let grants = GrantTable::build(&families, &surfaces()).expect("AI grant table builds");
-    let context = Arc::new(context(grants, Some(Grants::ready()), extensions));
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(FamilyGrantService {
+        family: "ai",
+        service: Arc::new(Grants::ready()),
+    });
+    let context = Arc::new(context(grants, None, extensions));
     let entries = [ActivationEntry {
         family,
         backend: RouteBackend::Native,
@@ -682,7 +699,10 @@ async fn native_ai_rows_check_runtime_grants_before_dispatch() {
     .expect("fixture auth");
     let mut state = FrontDoorState::new(backend, BackendState::Down, Arc::new(auth));
     state.context = context;
-    let routes = BTreeMap::from([("ai".to_owned(), RouteBackend::Native)]);
+    let routes = BTreeMap::from([
+        ("ai".to_owned(), RouteBackend::Native),
+        ("code_index".to_owned(), RouteBackend::Native),
+    ]);
     let table = RouteTable::new(&families, &routes, &state);
     let door = FrontDoor::new(state, table);
     let peer = LOOPBACK_PEER.parse().expect("fixture peer");
@@ -696,15 +716,55 @@ async fn native_ai_rows_check_runtime_grants_before_dispatch() {
     grant.capabilities.tool_chat = AiCapability::Unavailable {};
     let denied = header(&grant);
 
-    for (method, path) in [
-        (Method::POST, "/api/embeddings"),
-        (Method::GET, "/api/embeddings/status"),
-        (Method::GET, "/api/embeddings/doctor"),
-        (Method::GET, "/api/llm/status"),
-        (Method::POST, "/api/llm/generate"),
-        (Method::POST, "/api/llm/chat/completions"),
+    // Empty POST bodies exercise native validation without contacting any provider.
+    for (method, path, expected_status, field, value) in [
+        (
+            Method::POST,
+            "/api/embeddings",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/detail/0/type",
+            json!("missing"),
+        ),
+        (
+            Method::GET,
+            "/api/embeddings/status",
+            StatusCode::OK,
+            "/model",
+            json!(model),
+        ),
+        (
+            Method::GET,
+            "/api/embeddings/doctor",
+            StatusCode::OK,
+            "/dim",
+            json!(2),
+        ),
+        (
+            Method::GET,
+            "/api/llm/status",
+            StatusCode::OK,
+            "/capabilities/audio_transcribe/available",
+            json!(false),
+        ),
+        (
+            Method::POST,
+            "/api/llm/generate",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/detail/0/type",
+            json!("missing"),
+        ),
+        (
+            Method::POST,
+            "/api/llm/chat/completions",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/detail/0/type",
+            json!("json_invalid"),
+        ),
     ] {
-        for grant in [None, Some(denied.as_str())] {
+        for (grant, code) in [
+            (None, "missing_grant"),
+            (Some(denied.as_str()), "wrong_capability"),
+        ] {
             let mut headers = vec![("authorization", key.as_str())];
             if let Some(grant) = grant {
                 headers = with_grant(grant, headers);
@@ -717,27 +777,50 @@ async fn native_ai_rows_check_runtime_grants_before_dispatch() {
                 StatusCode::UNAUTHORIZED,
                 "{method} {path}"
             );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("small grant refusal");
+            let body: Value = serde_json::from_slice(&body).expect("structured grant refusal");
+            assert_eq!(body["code"], code, "{method} {path}: {body}");
             assert!(
                 take(&forwarded).is_empty(),
                 "refusal forwarded {method} {path}"
             );
         }
 
-        // POST bodies are empty so native validation can respond without provider I/O.
         let headers = with_grant(&accepted, vec![("authorization", key.as_str())]);
         let response = door
             .handle(request(method.clone(), path, &headers), peer, false)
             .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("bounded native AI response");
         assert_eq!(
-            response.headers().get(SERVED_BY_HEADER),
-            Some(&HeaderValue::from_static("gdaemon")),
-            "{method} {path} with a valid grant reaches the native router",
+            status,
+            expected_status,
+            "{method} {path} with a valid grant: {}",
+            String::from_utf8_lossy(&body),
         );
+        let body: Value = serde_json::from_slice(&body).expect("structured native AI response");
+        assert_eq!(body.pointer(field), Some(&value), "{method} {path}: {body}");
         assert!(
             take(&forwarded).is_empty(),
             "native dispatch forwarded {method} {path}"
         );
     }
+
+    let headers = with_grant(&accepted, vec![("authorization", key.as_str())]);
+    let response = door
+        .handle(request(Method::POST, INVALIDATE, &headers), peer, false)
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("small code-index refusal");
+    let body: Value = serde_json::from_slice(&body).expect("structured code-index refusal");
+    assert_eq!(body["code"], "missing_grant");
+    assert!(take(&forwarded).is_empty());
 
     let stopped = deactivate_families(
         &entries,
