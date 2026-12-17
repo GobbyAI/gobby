@@ -463,6 +463,12 @@ fn delegate_task_refuses_in_pythons_order_and_writes_nothing() -> Result<()> {
             refused(REASON_REQUIRED),
         ),
         (
+            "a reason of only Python's extra separators",
+            as_session(FILER),
+            arguments("#1", "#2", "\u{1c}\u{1d}\u{1e}\u{1f}"),
+            refused(REASON_REQUIRED),
+        ),
+        (
             "self-delegation before the task state",
             as_session(FILER),
             arguments("#2", FILER, "mine"),
@@ -517,4 +523,112 @@ fn delegate_task_refuses_in_pythons_order_and_writes_nothing() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// The receiver delegates on after the filer ended only while its own session is live and in
+/// the task's project, as its session row reads inside the delegation's transaction; otherwise
+/// it is refused and nothing is written. Python reads the same row; it checks the filer's own
+/// session for neither.
+#[test]
+fn the_receiver_must_itself_be_live_and_in_the_task_project() -> Result<()> {
+    for (change, value) in [
+        (
+            "UPDATE sessions SET status = $2 WHERE id = $1::text::uuid",
+            "expired",
+        ),
+        (
+            "UPDATE sessions SET project_id = $2::text::uuid WHERE id = $1::text::uuid",
+            DELEGATE_ELSEWHERE,
+        ),
+    ] {
+        with_database_url(async |url, client| {
+            seed_delegation(&client).await?;
+            client
+                .execute(
+                    "UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid",
+                    &[&FILER],
+                )
+                .await?;
+            client.execute(change, &[&RECEIVER, &value]).await?;
+            let before = delegations(&client).await?;
+            let answer = delegate(
+                &claim_registry(&url)?,
+                as_session(RECEIVER),
+                arguments("#4", "#3", "passing it on"),
+            )
+            .await;
+            assert_eq!(answer, refused(NOT_AUTHORIZED), "{value}");
+            assert_eq!(delegations(&client).await?, before, "{value}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A delegation waiting on the task's row lock checks the task and both sessions as committed
+/// when it acquires the lock: a claim or a receiver that ended while it waited refuses it, and
+/// nothing is written.
+#[test]
+fn a_delegation_checks_what_committed_while_it_waited_for_the_task() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- bounded poll for the delegation to wait on a PostgreSQL row lock
+    for (change, subject, expected) in [
+        (
+            "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+            (OPEN_TASK, BYSTANDER),
+            NOT_OPEN,
+        ),
+        (
+            "UPDATE sessions SET status = $2 WHERE id = $1::text::uuid",
+            (RECEIVER, "expired"),
+            NOT_LIVE,
+        ),
+    ] {
+        with_database_url(async |url, mut client| {
+            seed_delegation(&client).await?;
+            let registry = claim_registry(&url)?;
+            let before = delegations(&client).await?;
+            let gate = client.transaction().await?;
+            gate.execute(
+                "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+                &[&OPEN_TASK],
+            )
+            .await?;
+            let release = async move {
+                let mut waiting: i64 = 0;
+                for _ in 0..100 {
+                    gate.batch_execute("SELECT pg_stat_clear_snapshot()")
+                        .await?;
+                    waiting = gate
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity
+                             WHERE datname = current_database()
+                               AND application_name = 'gobby-gdaemon-gtasks-mcp-test'
+                               AND wait_event_type = 'Lock'",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if waiting == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                gate.execute(change, &[&subject.0, &subject.1]).await?;
+                gate.commit().await?;
+                anyhow::Ok(waiting)
+            };
+            let (waiting, answer) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    release,
+                    delegate(&registry, as_session(FILER), arguments("#1", "#2", "race")),
+                )
+            })
+            .await?;
+            assert_eq!(waiting?, 1, "{expected}");
+            assert_eq!(answer, refused(expected), "{expected}");
+            assert_eq!(delegations(&client).await?, before, "{expected}");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
