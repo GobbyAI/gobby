@@ -1,4 +1,5 @@
 mod active_owner_replay;
+mod decision_parity;
 
 use std::{
     collections::HashSet,

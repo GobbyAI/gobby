@@ -119,6 +119,23 @@ fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn hook_3_blocking_webhook_reaches_native_owner_and_renders_block() -> Result<()> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus_file!("cases/edge.json"))?;
+    let case = super::recorded_case(&corpus, "claude-blocking-webhook-denies-tool")?;
+    let (_, _, details) = replay(case, &manifest, false)?;
+    assert!(
+        details.contains("rendered dispatch output (fixture boundaries may contribute) = agree"),
+        "the provider must receive the recorded block response: {details}"
+    );
+    assert!(
+        details.contains("native blocking webhook requests=1"),
+        "a real webhook endpoint must receive the blocking delivery: {details}"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Verdict {
     Match,
