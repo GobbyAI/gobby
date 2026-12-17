@@ -96,11 +96,11 @@ pub(crate) async fn list_check_keys(
     }
 }
 
-fn error(message: &str) -> Value {
+pub(super) fn error(message: &str) -> Value {
     json!({"success": false, "error": message})
 }
 
-fn python_space(character: char) -> bool {
+pub(super) fn python_space(character: char) -> bool {
     character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
 }
 
@@ -235,7 +235,7 @@ impl<'a> ClassRequest<'a> {
         let limit = match arguments.get("limit") {
             None => 3,
             Some(limit) => {
-                bounded_limit(limit).ok_or("limit must be a numeric value between 1 and 5")?
+                bounded_limit(limit, 5).ok_or("limit must be a numeric value between 1 and 5")?
             }
         };
         Ok(Self {
@@ -262,13 +262,13 @@ fn source_kind<'a>(kind: &'a Value, domain: &str) -> Result<&'a str, String> {
     Ok(name)
 }
 
-/// Python's `int(limit)` held between 1 and 5.
-fn bounded_limit(limit: &Value) -> Option<usize> {
+/// Python's `int(limit)` held between 1 and `upper`.
+pub(super) fn bounded_limit(limit: &Value, upper: usize) -> Option<usize> {
     match limit {
-        // Both booleans land on the lower bound.
+        // Python reads `True` as 1 and `False` as 0, so both land on the lower bound.
         Value::Bool(_) => Some(1),
         // The cast drops the fraction, as Python's `int` does.
-        Value::Number(number) => Some(number.as_f64()?.clamp(1.0, 5.0) as usize),
+        Value::Number(number) => Some(number.as_f64()?.clamp(1.0, upper as f64) as usize),
         Value::String(text) => {
             let text = text.trim_matches(python_space);
             let (negative, digits) = match text.strip_prefix('-') {
@@ -282,9 +282,9 @@ fn bounded_limit(limit: &Value) -> Option<usize> {
             let digits = py_int(&digits.replace('_', "")).ok()?;
             Some(match digits.parse::<usize>() {
                 _ if negative => 1,
-                Ok(value) => value.clamp(1, 5),
+                Ok(value) => value.clamp(1, upper),
                 // Only a number too large for usize fails here.
-                Err(_) => 5,
+                Err(_) => upper,
             })
         }
         _ => None,
@@ -311,7 +311,11 @@ pub(crate) async fn recall_by_class(
                 "success": true,
                 "count": lessons.len(),
                 "lessons": lessons.iter().map(Lesson::to_json).collect::<Vec<_>>(),
-                "message": guidance(&lessons),
+                "message": guidance(
+                    lessons
+                        .iter()
+                        .map(|lesson| ("matched lesson class", &lesson.advice))
+                ),
             })
         }
         Err(failure) => {
@@ -400,7 +404,7 @@ async fn class_patterns(
     Ok(patterns)
 }
 
-fn text<'a>(record: &'a Value, field: &str) -> &'a str {
+pub(super) fn text<'a>(record: &'a Value, field: &str) -> &'a str {
     record[field].as_str().unwrap_or_default()
 }
 
@@ -412,7 +416,7 @@ fn tags(record: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn tag_value<'a>(record: &'a Value, prefix: &str) -> &'a str {
+pub(super) fn tag_value<'a>(record: &'a Value, prefix: &str) -> &'a str {
     tags(record)
         .find_map(|tag| tag.strip_prefix(prefix))
         .unwrap_or_default()
@@ -450,36 +454,27 @@ impl Fields {
 }
 
 /// A boundary of Python's `str.splitlines`.
-fn python_line_break(character: char) -> bool {
+pub(super) fn python_line_break(character: char) -> bool {
     matches!(
         character,
         '\n'..='\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
 }
 
-/// One pattern's guidance, read from its newest memory.
-struct Lesson<'a> {
-    pattern: &'a Pattern,
-    pattern_id: String,
-    principle: String,
-    prevention: String,
-    do_text: String,
-    avoid: String,
+/// The guidance one lesson memory carries.
+pub(super) struct Advice {
+    pub(super) pattern_id: String,
+    pub(super) principle: String,
+    pub(super) prevention: String,
+    pub(super) do_text: String,
+    pub(super) avoid: String,
 }
 
-impl<'a> Lesson<'a> {
-    /// `None` when the memory carries no guidance to act on.
-    fn build(pattern: &'a Pattern) -> Option<Self> {
-        let Fields {
-            mut pattern_id,
-            principle,
-            prevention,
-        } = Fields::of(&pattern.newest);
+impl Advice {
+    /// `None` when the memory carries no guidance to act on. The fields are stripped.
+    pub(super) fn new(pattern_id: String, principle: String, prevention: String) -> Option<Self> {
         if principle.is_empty() && prevention.is_empty() {
             return None;
-        }
-        if pattern_id.is_empty() {
-            tag_value(&pattern.newest, "pattern:").clone_into(&mut pattern_id);
         }
         let (mut do_text, avoid) = split_prevention(&prevention);
         if do_text.is_empty() && avoid.is_empty() {
@@ -491,7 +486,6 @@ impl<'a> Lesson<'a> {
             do_text.clone_from(fallback);
         }
         Some(Self {
-            pattern,
             pattern_id,
             principle,
             prevention,
@@ -499,22 +493,44 @@ impl<'a> Lesson<'a> {
             avoid,
         })
     }
+}
+
+/// One pattern's guidance, read from its newest memory.
+struct Lesson<'a> {
+    pattern: &'a Pattern,
+    advice: Advice,
+}
+
+impl<'a> Lesson<'a> {
+    fn build(pattern: &'a Pattern) -> Option<Self> {
+        let Fields {
+            mut pattern_id,
+            principle,
+            prevention,
+        } = Fields::of(&pattern.newest);
+        if pattern_id.is_empty() {
+            tag_value(&pattern.newest, "pattern:").clone_into(&mut pattern_id);
+        }
+        let advice = Advice::new(pattern_id, principle, prevention)?;
+        Some(Self { pattern, advice })
+    }
 
     fn to_json(&self) -> Value {
         let newest = &self.pattern.newest;
+        let advice = &self.advice;
         json!({
             "memory_id": text(newest, "id"),
-            "pattern_id": self.pattern_id,
+            "pattern_id": advice.pattern_id,
             "lesson_domain": tag_value(newest, "lesson-domain:"),
             "lesson_type": tag_value(newest, "lesson-type:"),
             "source_kind": tag_value(newest, "source-kind:"),
             "category": tag_value(newest, "category:"),
             "check_key": tag_value(newest, "check-key:"),
             "occurrence_count": self.pattern.occurrences.len(),
-            "principle": self.principle,
-            "prevention": self.prevention,
-            "do": self.do_text,
-            "avoid": self.avoid,
+            "principle": advice.principle,
+            "prevention": advice.prevention,
+            "do": advice.do_text,
+            "avoid": advice.avoid,
         })
     }
 }
@@ -541,27 +557,27 @@ fn split_prevention(prevention: &str) -> (String, String) {
     (do_text, avoid)
 }
 
-/// The advisory text for the recalled lessons.
-fn guidance(lessons: &[Lesson<'_>]) -> String {
-    if lessons.is_empty() {
-        return String::new();
-    }
+/// The advisory text for the recalled lessons, each under its label.
+pub(super) fn guidance<'a>(lessons: impl IntoIterator<Item = (&'a str, &'a Advice)>) -> String {
     let mut lines = vec!["<review-guidance>".to_owned()];
-    for lesson in lessons {
-        let pattern_id = match lesson.pattern_id.as_str() {
+    for (label, advice) in lessons {
+        let pattern_id = match advice.pattern_id.as_str() {
             "" => "review-lesson",
             pattern_id => pattern_id,
         };
-        lines.push(format!("- matched lesson class [{pattern_id}]"));
-        if !lesson.do_text.is_empty() {
-            lines.push(format!("  Do: {}", one_line(&lesson.do_text)));
+        lines.push(format!("- {label} [{pattern_id}]"));
+        if !advice.do_text.is_empty() {
+            lines.push(format!("  Do: {}", one_line(&advice.do_text)));
         }
-        if !lesson.avoid.is_empty() {
-            lines.push(format!("  Avoid: {}", one_line(&lesson.avoid)));
+        if !advice.avoid.is_empty() {
+            lines.push(format!("  Avoid: {}", one_line(&advice.avoid)));
         }
-        if !lesson.principle.is_empty() && lesson.principle != lesson.do_text {
-            lines.push(format!("  Principle: {}", one_line(&lesson.principle)));
+        if !advice.principle.is_empty() && advice.principle != advice.do_text {
+            lines.push(format!("  Principle: {}", one_line(&advice.principle)));
         }
+    }
+    if lines.len() == 1 {
+        return String::new();
     }
     lines.push("</review-guidance>".to_owned());
     lines.join("\n")
