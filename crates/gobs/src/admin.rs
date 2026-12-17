@@ -1,11 +1,15 @@
 //! The native observability reads: `/api/admin/config`, `/api/admin/stats`,
 //! `/api/admin/tokens/timeseries`, `/api/admin/usage`, `/api/metrics/current`,
-//! `/api/metrics/snapshots`, `/api/traces` and `/api/traces/{trace_id}`.
+//! `/api/metrics/snapshots`, `/api/traces`, `/api/traces/{trace_id}` and
+//! `/api/observations/unmodeled`.
 //!
 //! Project-confined callers see their own rows and rows without a project. Metric reads
-//! return process-wide data for every admitted caller.
+//! return process-wide data for every admitted caller. Unmodeled observations carry no
+//! project, so a confined caller is refused there (coordinator ruling 3a6863d1), where
+//! Python serves every row.
 
 mod metrics;
+mod observations;
 mod query;
 mod stats;
 mod tokens;
@@ -34,6 +38,7 @@ const CURRENT: &str = "/api/metrics/current";
 const SNAPSHOTS: &str = "/api/metrics/snapshots";
 const TRACES: &str = "/api/traces";
 const TRACE: &str = "/api/traces/{}";
+const UNMODELED: &str = "/api/observations/unmodeled";
 
 const fn get(path: PathMatch) -> RouteClaim {
     RouteClaim {
@@ -56,6 +61,7 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
     get(PathMatch::Exact(SNAPSHOTS)),
     get(PathMatch::Exact(TRACES)),
     get(PathMatch::Template(TRACE)),
+    get(PathMatch::Exact(UNMODELED)),
 ];
 
 /// The trace id of a `/api/traces/{trace_id}` path: one non-empty segment.
@@ -64,16 +70,24 @@ fn trace_id(path: &str) -> Option<&str> {
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
-/// Python serves every claimed read to a confined browser, so each one is scoped by the
-/// project selectors the request carries.
+/// A confined browser's claimed reads are scoped by the project selectors the request
+/// carries, except the unmodeled observations, which no project scopes and which it is
+/// refused.
 pub(crate) struct AdminScope;
 
 impl BrowserScope for AdminScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        CLAIMS
+        if !CLAIMS
             .iter()
             .any(|claim| claim.matches(method, path, false))
-            .then_some(ObjectScope::ProjectSelector)
+        {
+            return None;
+        }
+        Some(if path == UNMODELED {
+            ObjectScope::Refuse
+        } else {
+            ObjectScope::ProjectSelector
+        })
     }
 }
 
@@ -123,6 +137,7 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         CURRENT => metrics::current(state.started),
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
+        UNMODELED => observations::unmodeled(state.pool.as_deref(), reach, &pairs).await,
         path => match trace_id(path) {
             Some(id) => traces::detail(state.pool.as_deref(), reach, id).await,
             None => Refusal::not_found().into_response(),
