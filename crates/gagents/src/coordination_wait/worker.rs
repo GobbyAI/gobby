@@ -10,6 +10,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use uuid::Uuid;
 
 use super::{CoordinationWait, CoordinationWaits, WaitOutcome};
+use crate::messaging::Mailbox;
 
 const CHANNEL: &str = "gobby_coordination_wait";
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -20,6 +21,12 @@ pub struct CoordinationDelivery {
     pub waiter: Uuid,
     pub owner: Uuid,
     pub wait: CoordinationWait,
+}
+
+impl CoordinationDelivery {
+    pub async fn deliver(self, _mailbox: &Mailbox, _machine: Uuid) -> bool {
+        false
+    }
 }
 
 /// Run one worker for the trusted local machine until the future is dropped.
