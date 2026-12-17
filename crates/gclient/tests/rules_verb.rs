@@ -125,6 +125,102 @@ async fn unknown_subcommand_matches_recorded_cli() {
     replay("cli_v5a_rules_unknown_subcommand", None).await;
 }
 
+/// Replays a recorded toggle, which must make one write in the working project.
+async fn replay_toggle(case_name: &str, name: &str, enabled: bool, status: u16, reply: Value) {
+    let golden = CliGolden::load(case_name).expect("recorded rules case");
+    let arguments: Vec<&str> = golden.invocation.argv[1..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let target = format!("/api/rules/{name}/toggle?project_id={PROJECT}");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("PUT", &target, status, reply);
+    let output = run_in(&daemon, &arguments).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1, "{case_name}");
+    assert_eq!(requests[0].method, "PUT", "{case_name}");
+    assert_eq!(requests[0].target, target);
+    assert_eq!(requests[0].body, Some(json!({"enabled": enabled})));
+}
+
+#[tokio::test]
+async fn toggles_match_recorded_cli() {
+    for (case_name, name, enabled) in [
+        ("cli_v5a_rules_enable", "cli-v5a-enable-target", true),
+        ("cli_v5a_rules_disable", "cli-v5a-disable-target", false),
+    ] {
+        let reply = json!({"status": "success", "rule": rule()});
+        replay_toggle(case_name, name, enabled, 200, reply).await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_toggles_match_recorded_cli() {
+    for (case_name, enabled) in [
+        ("cli_v5a_rules_enable_unknown", true),
+        ("cli_v5a_rules_disable_unknown", false),
+    ] {
+        let reply = json!({"detail": "Rule 'cli-v5a-absent-rule' not found"});
+        replay_toggle(case_name, "cli-v5a-absent-rule", enabled, 404, reply).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_toggle_prints_the_daemon_reason() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "PUT",
+        &format!("/api/rules/cli-v5a-rule/toggle?project_id={PROJECT}"),
+        403,
+        json!({"detail": "synthetic refusal"}),
+    );
+    assert_eq!(
+        run_in(&daemon, &["disable", "cli-v5a-rule"]).await,
+        OperatorOutput {
+            exit: 1,
+            stdout: String::new(),
+            stderr: "Error toggling rule: HTTP 403: synthetic refusal\n".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_toggle_without_a_daemon_reports_no_success() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let url = format!("http://{}", listener.local_addr().expect("closed port"));
+    drop(listener);
+    let client = OperatorClient::new(&url, Some("operator")).expect("operator client");
+    let arguments = ["enable".to_owned(), "cli-v5a-rule".to_owned()];
+    assert_eq!(
+        run(&arguments, project_dir().path(), &client).await,
+        OperatorOutput {
+            exit: 3,
+            stdout: String::new(),
+            stderr: "daemon request failed\n".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn toggle_help_stays_off_the_network() {
+    for (verb, summary) in [("enable", "Enable a rule."), ("disable", "Disable a rule.")] {
+        let daemon = MockDaemon::start("operator").await;
+        assert_eq!(
+            run_in(&daemon, &[verb, "--help"]).await,
+            OperatorOutput {
+                exit: 0,
+                stdout: format!(
+                    "Usage: gobby rules {verb} [OPTIONS] NAME\n\n  {summary}\n\nOptions:\n  \
+                     --help  Show this message and exit.\n"
+                ),
+                stderr: String::new(),
+            }
+        );
+        assert!(daemon.requests().is_empty(), "{verb}");
+    }
+}
+
 #[tokio::test]
 async fn list_filters_reach_the_route_and_an_empty_list_says_so() {
     for (arguments, target) in [
