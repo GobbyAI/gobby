@@ -8,7 +8,7 @@ pub mod agent_effects;
 pub mod agent_prompt_sweep;
 pub mod agent_spawn_preview;
 mod agent_tools;
-pub use agent_tools::assignment_notifier;
+pub use agent_tools::install_assignment_notifier;
 pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;

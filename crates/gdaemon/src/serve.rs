@@ -536,6 +536,14 @@ where
             ),
         );
         extensions.insert(supervisor.worker_ops());
+        // Dormant: the Tasks family claims POST /api/tasks/{id}/claim only once it is Native.
+        crate::agent_tools::install_assignment_notifier(
+            &mut extensions,
+            &pool,
+            machine_id.as_deref().ok(),
+            #[cfg(unix)]
+            supervisor.worker_ops(),
+        );
         let epoch_source = if bootstrap.front_door.routes.get("ai") == Some(&RouteBackend::Native) {
             ai::install_native(&mut extensions, &pool, home, machine_id.as_deref().ok())?
         } else {
