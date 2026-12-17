@@ -93,6 +93,13 @@ async fn startup_refresh_preserves_instance_fields_and_reports_failed_expansion(
                "command": "should-not-apply", "params": [{"name": "required", "required": true}]}),
     )
     .await?;
+    let (_, unsupported) = seed_instance(
+        &pool,
+        "unsupported-instance",
+        json!({"name": "unsupported-template", "version": 2, "transport": "websocket",
+               "url": "wss://fixture.invalid/mcp"}),
+    )
+    .await?;
 
     let report = reconcile_startup(&pool, &secrets).await;
     let refreshed = get_by_id(&pool, project, valid)
@@ -108,7 +115,7 @@ async fn startup_refresh_preserves_instance_fields_and_reports_failed_expansion(
     assert_eq!(failed.command.as_deref(), Some("prior-command"));
     assert_eq!(report.refreshed, 1);
     assert!(report.scan_error.is_none());
-    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors.len(), 2);
     assert_eq!(
         report
             .errors
@@ -116,5 +123,11 @@ async fn startup_refresh_preserves_instance_fields_and_reports_failed_expansion(
             .map(|e| e.name.as_str()),
         Some("failed-instance")
     );
+    let unsupported = get_by_id(&pool, project, unsupported)
+        .await?
+        .context("unsupported row")?;
+    assert_eq!(unsupported.command.as_deref(), Some("prior-command"));
+    assert_eq!(unsupported.transport, "stdio");
+    assert!(report.errors.contains_key(&unsupported.id.to_string()));
     Ok(())
 }
