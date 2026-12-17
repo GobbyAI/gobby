@@ -91,15 +91,15 @@ async fn reads_rows_with_project_shadowing_and_global_fallback() -> Result<()> {
     assert!(get_by_id(&pool, PROJECT, FOREIGN_ONLY).await?.is_none());
 
     assert_eq!(
-        resolve(&pool, PROJECT, "shared").await?.map(|row| row.id),
+        resolve(&pool, PROJECT, "ShArEd").await?.map(|row| row.id),
         Some(PROJECT_SHARED)
     );
     assert_eq!(
-        resolve(&pool, PROJECT, "alpha").await?.map(|row| row.id),
+        resolve(&pool, PROJECT, "AlPhA").await?.map(|row| row.id),
         Some(GLOBAL_ONLY)
     );
     assert_eq!(
-        resolve(&pool, global, "shared").await?.map(|row| row.id),
+        resolve(&pool, global, "SHARED").await?.map(|row| row.id),
         Some(GLOBAL_SHARED)
     );
     assert!(resolve(&pool, PROJECT, "foreign").await?.is_none());
