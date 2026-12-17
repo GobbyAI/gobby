@@ -14,6 +14,7 @@ pub mod pending_tool_context;
 pub mod pipeline;
 pub mod project;
 pub mod project_checkouts;
+pub mod receipt_delivery;
 mod receipt_retirement;
 pub mod receipt_settlement;
 pub mod receipt_store;
