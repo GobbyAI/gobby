@@ -122,6 +122,7 @@ fn exact_project_variable_write_preserves_global_row_and_project_identity() {
                 &fixture.pool,
                 project,
                 json!({"type":"variable","name":"fixture-variable","value":value}),
+                extract_nothing,
             ))
             .expect("import variable");
     }
@@ -133,6 +134,7 @@ fn exact_project_variable_write_preserves_global_row_and_project_identity() {
             &fixture.pool,
             Some(PROJECT),
             json!({"type":"variable","variable":"fixture-variable","value":false}),
+            extract_nothing,
         ))
         .expect("refresh the project variable in place");
     let after = fixture.variables();
@@ -159,7 +161,9 @@ fn agent_import_uses_installed_project_provenance() {
         .block_on(upsert_landed_agent(
             &fixture.pool,
             Some(PROJECT),
-            json!({"type":"agent","name":"fixture-agent","description":"An imported agent"}),
+            json!({"type":"agent","name":"fixture-agent","description":"An imported agent",
+                   "workflows":{"rule_selectors":{}},"prompts":{"agent":"Fixture agent prompt"}}),
+            extract_nothing,
         ))
         .expect("import typed agent definition");
     let row = fixture
@@ -185,7 +189,9 @@ fn typed_validation_rejects_invalid_agent_and_variable_documents() {
         .block_on(upsert_landed_agent(
             &fixture.pool,
             Some(PROJECT),
-            json!({"type":"agent","name":"fixture-invalid","step_workflow":7}),
+            json!({"type":"agent","name":"fixture-invalid","step_workflow":7,
+                   "workflows":{"rule_selectors":{}},"prompts":{"agent":"Fixture agent prompt"}}),
+            extract_nothing,
         ))
         .expect_err("non-object step workflow is invalid");
     let variable = fixture
@@ -194,9 +200,11 @@ fn typed_validation_rejects_invalid_agent_and_variable_documents() {
             &fixture.pool,
             Some(PROJECT),
             json!({"type":"variable","name":"fixture-variable","description":[]}),
+            extract_nothing,
         ))
         .expect_err("non-string variable description is invalid");
     assert_eq!(agent.class(), DomainErrorClass::Validation);
+    assert!(agent.message().contains("step_workflow"));
     assert_eq!(variable.class(), DomainErrorClass::Validation);
     assert!(fixture.variables().is_empty());
     let agent_count: i64 = fixture
@@ -227,6 +235,7 @@ fn single_document_refuses_a_different_kind_in_global_fallback() {
             &fixture.pool,
             Some(PROJECT),
             json!({"type":"variable","name":"fixture-variable","value":7}),
+            extract_nothing,
         ))
         .expect_err("global fallback belongs to a rule");
     assert!(error.message().contains("fixture-variable"));
@@ -323,6 +332,7 @@ fn global_bundled_template_requires_explicit_override_even_with_a_project_shadow
             &fixture.pool,
             Some(PROJECT),
             import.clone(),
+            extract_nothing,
         ))
         .expect_err("project shadow cannot conceal bundled override requirement");
     assert_eq!(fixture.variables(), before);
@@ -330,7 +340,12 @@ fn global_bundled_template_requires_explicit_override_even_with_a_project_shadow
     import["override"] = json!(true);
     fixture
         .runtime
-        .block_on(upsert_landed_variable(&fixture.pool, Some(PROJECT), import))
+        .block_on(upsert_landed_variable(
+            &fixture.pool,
+            Some(PROJECT),
+            import,
+            extract_nothing,
+        ))
         .expect("explicit bundled override");
     let after = fixture.variables();
     assert_eq!(after[0], before[0]);
@@ -412,4 +427,80 @@ fn empty_project_inventory_with_no_candidates_is_a_noop() {
             0
         );
     });
+}
+
+#[test]
+fn grouped_rule_import_preserves_live_project_rows_without_sync_ownership() {
+    let mut fixture = Fixture::start();
+    fixture.client.execute(
+        "INSERT INTO rule_definitions (id, project_id, name, description, definition_json, source, tags)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-db-only', 'keep this', '{}', 'installed', '[\"db-only\"]')",
+        &[&PROJECT],
+    ).expect("seed a live project rule without sync ownership");
+    let before = fixture.rules();
+    fixture
+        .runtime
+        .block_on(upsert_landed_rule_file(
+            &fixture.pool,
+            Some(PROJECT),
+            json!({"rules":{"fixture-db-only":rule(),"fixture-new":rule()}}),
+            extract_nothing,
+        ))
+        .expect("publish the unclaimed name and leave the DB-only row alone");
+    let after = fixture.rules();
+    assert_eq!(before.len(), 1);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.first(), before.first());
+    assert_eq!(after[1].0, "fixture-new");
+    assert!(
+        after[1]
+            .2
+            .as_deref()
+            .is_some_and(|tags| tags.contains(IMPORT_TAG))
+    );
+}
+
+#[test]
+fn landed_agents_and_variables_enforce_the_configured_regex_cap() {
+    let mut fixture = Fixture::start();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ($1, '3')
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&gobby_core::config::regex_cap::KEY],
+        )
+        .expect("set a short regex cap in the isolated fixture");
+    let outcomes = fixture.runtime.block_on(async {
+        [
+            upsert_landed_agent(
+                &fixture.pool,
+                Some(PROJECT),
+                json!({"type":"agent","name":"fixture-oversize-agent","description":"fixture expression",
+                       "workflows":{"rule_selectors":{}},"prompts":{"agent":"Fixture agent prompt"}}),
+                |text| if text == "fixture expression" { vec!["abcd".to_owned()] } else { Vec::new() },
+            ).await,
+            upsert_landed_variable(
+                &fixture.pool,
+                Some(PROJECT),
+                json!({"type":"variable","name":"fixture-oversize-variable","value":{"regex":"abcd"}}),
+                extract_nothing,
+            ).await,
+        ]
+    });
+    for outcome in outcomes {
+        let error = outcome.expect_err("reject the oversize pattern before writing a row");
+        assert_eq!(error.class(), DomainErrorClass::Validation);
+        assert!(
+            error
+                .message()
+                .contains("regex length 4 exceeds configured cap 3")
+        );
+    }
+    let published: i64 = fixture.client.query_one(
+        "SELECT (SELECT count(*) FROM agent_definitions WHERE name = 'fixture-oversize-agent')
+              + (SELECT count(*) FROM session_variable_defaults WHERE name = 'fixture-oversize-variable')",
+        &[],
+    ).expect("read the rejected names").get(0);
+    assert_eq!(published, 0);
 }
