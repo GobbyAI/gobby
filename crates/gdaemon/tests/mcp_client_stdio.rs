@@ -1,3 +1,5 @@
+//! Plan 1.2.3-1.2.5, at the end: supervision of a server's process group and its stderr log.
+//!
 //! Plan 1.2.1-1.2.2: the environment a stdio server is launched with, against Python's stdio
 //! transport (`src/gobby/mcp_proxy/transports/stdio.py`), its runtime hooks
 //! (`mcp_proxy/bundled.py`), its `${VAR}` rules (`utils/env.py::expand_env_variables`) and the MCP
@@ -11,6 +13,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use gobby_daemon::mcp_client::launch_env::{Host, expand, prepare, runtime_args};
 use gobby_daemon::mcp_client::{
@@ -416,4 +422,205 @@ fn runtime_hooks_match_python_argv() {
     )
     .expect("a prepared launch");
     assert_eq!(prepared.args, strings(&["--executable-path=/x"]));
+}
+
+// Plan 1.2.3-1.2.5: supervision and the server log. The pool runs in an owner harness process
+// (the fixture's `--own-pool`), so a test can kill the owner and give it an isolated
+// `GOBBY_HOME`. Asserts carry no pid and no log text.
+
+/// How long the owner harness gets to connect and start the grandchild; a loaded shared host
+/// needs more than the plan's reap budget.
+#[cfg(unix)]
+const READY_BUDGET: Duration = Duration::from_secs(60);
+/// The plan's budget for the whole server group to be gone.
+#[cfg(unix)]
+const REAP_BUDGET: Duration = Duration::from_secs(10);
+
+/// An owner harness and its record directory and Gobby home. Dropping it SIGKILLs the harness
+/// through its own handle and removes the record directory. That stops the rest: a server exits
+/// when its stdin closes, and the grandchild exits once the directory is gone. The test signals
+/// no recorded pid.
+#[cfg(unix)]
+struct Owner {
+    harness: Option<Child>,
+    dir: TempDir,
+    home: TempDir,
+}
+
+#[cfg(unix)]
+impl Owner {
+    fn start(mode: &str, text: &str) -> Self {
+        let dir = tempfile::tempdir().expect("a record directory");
+        let home = tempfile::tempdir().expect("a Gobby home");
+        let harness = Command::new(FIXTURE)
+            .arg("--own-pool")
+            .arg(dir.path())
+            .arg(mode)
+            .arg(text)
+            .env("GOBBY_HOME", home.path())
+            .env_remove("GDAEMON_MCP_FIXTURE_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the owner harness starts");
+        Self {
+            harness: Some(harness),
+            dir,
+            home,
+        }
+    }
+
+    /// Whether the harness reported its mode done within [`READY_BUDGET`].
+    fn ready(&self) -> bool {
+        within(READY_BUDGET, || self.dir.path().join("ready").exists())
+    }
+
+    /// The server's pid and its grandchild's, as the server recorded them. Only positive pids
+    /// are kept, so a probe never addresses a process group.
+    fn pids(&self) -> Vec<i32> {
+        fs::read_to_string(self.dir.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .filter(|&pid: &i32| pid > 0)
+            .collect()
+    }
+
+    /// SIGKILLs the harness and reaps it.
+    fn kill(&mut self) {
+        if let Some(mut harness) = self.harness.take() {
+            let _ = harness.kill();
+            let _ = harness.wait();
+        }
+    }
+
+    /// Whether the harness exited successfully within [`READY_BUDGET`].
+    fn exited_cleanly(&mut self) -> bool {
+        let Some(harness) = self.harness.as_mut() else {
+            return false;
+        };
+        let mut status = None;
+        within(READY_BUDGET, || {
+            status = harness.try_wait().ok().flatten();
+            status.is_some()
+        });
+        if status.is_some() {
+            self.harness = None;
+        }
+        status.is_some_and(|status| status.success())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Polls `done` every 50 ms until it holds or `budget` passes.
+#[cfg(unix)]
+fn within(budget: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal zero only probes whether the pid exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether every pid is gone within [`REAP_BUDGET`].
+#[cfg(unix)]
+fn all_gone(pids: &[i32]) -> bool {
+    within(REAP_BUDGET, || !pids.iter().any(|&pid| alive(pid)))
+}
+
+/// Plan 1.2.3: SIGKILL of the process that owns the pool leaves no server or grandchild alive
+/// within 10 seconds.
+#[cfg(unix)]
+#[test]
+fn owner_death_reaps_server_group() {
+    let mut owner = Owner::start("hold", "");
+    assert!(
+        owner.ready(),
+        "the owner connected and the server spawned a grandchild"
+    );
+    let pids = owner.pids();
+    assert!(
+        pids.len() == 2,
+        "the server recorded itself and its grandchild"
+    );
+    assert!(
+        pids.iter().all(|&pid| alive(pid)),
+        "the server and grandchild run"
+    );
+
+    owner.kill();
+
+    assert!(
+        all_gone(&pids),
+        "the server and its grandchild are gone within 10 seconds of the owner's death"
+    );
+}
+
+/// Plan 1.2.4: disconnect and idle close terminate the whole group, grandchild included.
+#[cfg(unix)]
+#[test]
+fn disconnect_reaps_grandchildren() {
+    for mode in ["disconnect", "idle"] {
+        let owner = Owner::start(mode, "");
+        assert!(
+            owner.ready(),
+            "the {mode} owner connected and the server spawned a grandchild"
+        );
+        let pids = owner.pids();
+        assert!(
+            pids.len() == 2,
+            "the {mode} server recorded itself and its grandchild"
+        );
+        assert!(
+            all_gone(&pids),
+            "{mode} leaves no server or grandchild alive while the owner lives"
+        );
+    }
+}
+
+/// Plan 1.2.5: server stderr is appended to `<gobby_home>/logs/mcp-servers.log`, which only its
+/// owner can read.
+#[cfg(unix)]
+#[test]
+fn stderr_reaches_server_log() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const MARKER: &str = "gdaemon-mcp-stdio-stderr-marker";
+    let mut owner = Owner::start("stderr", MARKER);
+    assert!(
+        owner.exited_cleanly(),
+        "the owner called the stderr tool and shut its pool down"
+    );
+
+    let log = owner.home.path().join("logs").join("mcp-servers.log");
+    let metadata = fs::metadata(&log);
+    assert!(metadata.is_ok(), "the server log exists under GOBBY_HOME");
+    let mode = metadata.map(|metadata| metadata.permissions().mode() & 0o777);
+    assert!(
+        mode.is_ok_and(|mode| mode == 0o600),
+        "the server log is mode 0600"
+    );
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        text.contains(MARKER),
+        "the server's stderr line is in the log"
+    );
 }
