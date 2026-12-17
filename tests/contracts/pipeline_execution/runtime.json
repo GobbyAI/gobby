@@ -1,0 +1,1546 @@
+{
+  "approval_expiry": {
+    "expired_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-1>",
+        "inputs_json": "{}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-approval",
+        "project_id": "<id-2>",
+        "resume_token": "<approval-5>",
+        "review_json": null,
+        "session_id": "<id-3>",
+        "status": "cancelled",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": 30,
+          "approval_token": "<approval-5>",
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": "Approval timed out",
+          "execution_id": "<id-1>",
+          "id": "<step-row-12>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-3>\"},\"invocation_id\":\"<id-5>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-3>\",\"steps\":{}}",
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "failed",
+          "step_id": "gate"
+        }
+      ]
+    },
+    "run": {
+      "body": {
+        "execution_id": "<id-1>",
+        "message": "Synthetic decision",
+        "status": "waiting_approval",
+        "step_id": "gate",
+        "token": "<approval-5>"
+      },
+      "status_code": 202
+    },
+    "waiting_database": {
+      "execution": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-1>",
+        "inputs_json": "{}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-approval",
+        "project_id": "<id-2>",
+        "resume_token": "<approval-5>",
+        "review_json": null,
+        "session_id": "<id-3>",
+        "status": "waiting_approval",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": 30,
+          "approval_token": "<approval-5>",
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": null,
+          "error": null,
+          "execution_id": "<id-1>",
+          "id": "<step-row-12>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-3>\"},\"invocation_id\":\"<id-5>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-3>\",\"steps\":{}}",
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "waiting_approval",
+          "step_id": "gate"
+        }
+      ]
+    }
+  },
+  "approvals": {
+    "http_approve": {
+      "decided_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-6>",
+          "inputs_json": "{}",
+          "outputs_json": "{}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-3>",
+          "review_json": null,
+          "session_id": "<id-7>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": "<timestamp>",
+            "approved_by": "operator",
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-6>",
+            "id": "<step-row-10>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-7>\"},\"invocation_id\":\"<id-8>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-7>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"approved\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "decision": {
+        "body": {
+          "execution_id": "<id-6>",
+          "pipeline_name": "synthetic-runtime-approval",
+          "status": "completed"
+        },
+        "status_code": 200
+      },
+      "reused_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-6>",
+          "inputs_json": "{}",
+          "outputs_json": "{}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-3>",
+          "review_json": null,
+          "session_id": "<id-7>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": "<timestamp>",
+            "approved_by": "operator",
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-6>",
+            "id": "<step-row-10>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-7>\"},\"invocation_id\":\"<id-8>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-7>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"approved\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "reused_token": {
+        "body": {
+          "detail": "Invalid approval token"
+        },
+        "status_code": 404
+      },
+      "run": {
+        "body": {
+          "execution_id": "<id-6>",
+          "message": "Synthetic decision",
+          "status": "waiting_approval",
+          "step_id": "gate",
+          "token": "<approval-3>"
+        },
+        "status_code": 202
+      },
+      "waiting_database": {
+        "execution": {
+          "completed_at": null,
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-6>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-3>",
+          "review_json": null,
+          "session_id": "<id-7>",
+          "status": "waiting_approval",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": "<approval-3>",
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": null,
+            "error": null,
+            "execution_id": "<id-6>",
+            "id": "<step-row-10>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-7>\"},\"invocation_id\":\"<id-8>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-7>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "waiting_approval",
+            "step_id": "gate"
+          }
+        ]
+      }
+    },
+    "http_reject": {
+      "decided_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-9>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-4>",
+          "review_json": null,
+          "session_id": "<id-10>",
+          "status": "cancelled",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": "Rejected by operator",
+            "execution_id": "<id-9>",
+            "id": "<step-row-11>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-10>\"},\"invocation_id\":\"<id-11>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-10>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "failed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "decision": {
+        "body": {
+          "execution_id": "<id-9>",
+          "pipeline_name": "synthetic-runtime-approval",
+          "status": "cancelled"
+        },
+        "status_code": 200
+      },
+      "reused_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-9>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-4>",
+          "review_json": null,
+          "session_id": "<id-10>",
+          "status": "cancelled",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": "Rejected by operator",
+            "execution_id": "<id-9>",
+            "id": "<step-row-11>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-10>\"},\"invocation_id\":\"<id-11>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-10>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "failed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "reused_token": {
+        "body": {
+          "detail": "Invalid rejection token"
+        },
+        "status_code": 404
+      },
+      "run": {
+        "body": {
+          "execution_id": "<id-9>",
+          "message": "Synthetic decision",
+          "status": "waiting_approval",
+          "step_id": "gate",
+          "token": "<approval-4>"
+        },
+        "status_code": 202
+      },
+      "waiting_database": {
+        "execution": {
+          "completed_at": null,
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-9>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-4>",
+          "review_json": null,
+          "session_id": "<id-10>",
+          "status": "waiting_approval",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": "<approval-4>",
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": null,
+            "error": null,
+            "execution_id": "<id-9>",
+            "id": "<step-row-11>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-10>\"},\"invocation_id\":\"<id-11>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-10>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "waiting_approval",
+            "step_id": "gate"
+          }
+        ]
+      }
+    },
+    "mcp_approve": {
+      "decided_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-12>",
+          "inputs_json": "{}",
+          "outputs_json": "{}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-1>",
+          "review_json": null,
+          "session_id": "<id-13>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": "<timestamp>",
+            "approved_by": "session:<id-14>",
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-12>",
+            "id": "<step-row-8>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-13>\"},\"invocation_id\":\"<id-15>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-13>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"approved\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "decision": {
+        "execution_id": "<id-12>",
+        "status": "completed",
+        "success": true
+      },
+      "reused_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-12>",
+          "inputs_json": "{}",
+          "outputs_json": "{}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-1>",
+          "review_json": null,
+          "session_id": "<id-13>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": "<timestamp>",
+            "approved_by": "session:<id-14>",
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-12>",
+            "id": "<step-row-8>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-13>\"},\"invocation_id\":\"<id-15>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-13>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"approved\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "reused_token": {
+        "error": "Invalid or already used approval token: <approval-1>",
+        "success": false
+      },
+      "run": {
+        "execution_id": "<id-12>",
+        "message": "Pipeline 'synthetic-runtime-approval' started. You will be notified when it completes.",
+        "status": "running",
+        "success": true
+      },
+      "waiting_database": {
+        "execution": {
+          "completed_at": null,
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-12>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-1>",
+          "review_json": null,
+          "session_id": "<id-13>",
+          "status": "waiting_approval",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": "<approval-1>",
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": null,
+            "error": null,
+            "execution_id": "<id-12>",
+            "id": "<step-row-8>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-13>\"},\"invocation_id\":\"<id-15>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-13>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "waiting_approval",
+            "step_id": "gate"
+          }
+        ]
+      }
+    },
+    "mcp_reject": {
+      "decided_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-16>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-2>",
+          "review_json": null,
+          "session_id": "<id-17>",
+          "status": "cancelled",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": "Rejected by session:<id-14>",
+            "execution_id": "<id-16>",
+            "id": "<step-row-9>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-17>\"},\"invocation_id\":\"<id-18>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-17>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "failed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "decision": {
+        "execution_id": "<id-16>",
+        "status": "cancelled",
+        "success": true
+      },
+      "reused_database": {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-16>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-2>",
+          "review_json": null,
+          "session_id": "<id-17>",
+          "status": "cancelled",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": "Rejected by session:<id-14>",
+            "execution_id": "<id-16>",
+            "id": "<step-row-9>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-17>\"},\"invocation_id\":\"<id-18>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-17>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "failed",
+            "step_id": "gate"
+          }
+        ]
+      },
+      "reused_token": {
+        "error": "Invalid or already used approval token: <approval-2>",
+        "success": false
+      },
+      "run": {
+        "execution_id": "<id-16>",
+        "message": "Pipeline 'synthetic-runtime-approval' started. You will be notified when it completes.",
+        "status": "running",
+        "success": true
+      },
+      "waiting_database": {
+        "execution": {
+          "completed_at": null,
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-approval\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":{\"message\":\"Synthetic decision\",\"required\":true,\"timeout_seconds\":30},\"condition\":null,\"exec\":\"synthetic echo approved\",\"id\":\"gate\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-16>",
+          "inputs_json": "{}",
+          "outputs_json": null,
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-approval",
+          "project_id": "<id-2>",
+          "resume_token": "<approval-2>",
+          "review_json": null,
+          "session_id": "<id-17>",
+          "status": "waiting_approval",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": 30,
+            "approval_token": "<approval-2>",
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": null,
+            "error": null,
+            "execution_id": "<id-16>",
+            "id": "<step-row-9>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-17>\"},\"invocation_id\":\"<id-18>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-17>\",\"steps\":{}}",
+            "output_json": null,
+            "started_at": "<timestamp>",
+            "status": "waiting_approval",
+            "step_id": "gate"
+          }
+        ]
+      }
+    }
+  },
+  "control": {
+    "fail_database": {
+      "execution": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "<id-19>",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-control",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-14>",
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": null,
+          "error": null,
+          "execution_id": "<id-19>",
+          "id": "<step-row-13>",
+          "input_json": null,
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "running",
+          "step_id": "synthetic-current"
+        }
+      ]
+    },
+    "fail_reply": {
+      "error": "synthetic guard reply",
+      "success": false
+    },
+    "foreign_cancel": {
+      "error": "Pipeline cancel refused: machine_not_owned",
+      "error_code": "machine_not_owned",
+      "success": false
+    },
+    "foreign_database": {
+      "execution": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "<id-19>",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-control",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-14>",
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": null,
+          "error": null,
+          "execution_id": "<id-19>",
+          "id": "<step-row-13>",
+          "input_json": null,
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "running",
+          "step_id": "synthetic-current"
+        }
+      ]
+    },
+    "owner_cancel": {
+      "execution_id": "<id-19>",
+      "message": "Pipeline 'synthetic-runtime-control' execution <id-19> has been cancelled.",
+      "status": "cancelled",
+      "success": true
+    },
+    "owner_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "<id-19>",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-control",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-14>",
+        "status": "cancelled",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": null,
+          "error": null,
+          "execution_id": "<id-19>",
+          "id": "<step-row-13>",
+          "input_json": null,
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "cancelled",
+          "step_id": "synthetic-current"
+        }
+      ]
+    },
+    "running_database": {
+      "execution": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "<id-19>",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-control",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-14>",
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": null,
+          "error": null,
+          "execution_id": "<id-19>",
+          "id": "<step-row-13>",
+          "input_json": null,
+          "output_json": null,
+          "started_at": "<timestamp>",
+          "status": "running",
+          "step_id": "synthetic-current"
+        }
+      ]
+    }
+  },
+  "cron": {
+    "cron_after": {
+      "id": "<id-20>",
+      "output": "Pipeline dispatched: execution_id=<id-21>",
+      "pipeline_execution_id": "<id-21>",
+      "status": "pending"
+    },
+    "cron_before": {
+      "id": "<id-20>",
+      "pipeline_execution_id": null,
+      "status": "pending"
+    },
+    "linked_database": {
+      "execution": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-21>",
+        "inputs_json": "{\"label\":\"cron-label\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-success",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-22>",
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "steps": []
+    },
+    "worker_reply": {
+      "error": null,
+      "output": "Pipeline dispatched: execution_id=<id-21>",
+      "pipeline_execution_id": "<id-21>",
+      "status": "dispatched"
+    }
+  },
+  "evaluation": {
+    "evaluate_invalid": {
+      "items": [
+        {
+          "code": "WORKFLOW_LOAD_ERROR",
+          "layer": "structure",
+          "level": "error",
+          "message": "Failed to load pipeline 'synthetic-runtime-invalid': 1 validation error for PipelineDefinition\nsteps.0\n  Value error, PipelineStep requires at least one execution type: exec, prompt, invoke_pipeline, mcp, or wait [type=value_error, input_value={'id': 'invalid'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.12/v/value_error"
+        }
+      ],
+      "lifecycle_path": [],
+      "step_trace": [],
+      "valid": false,
+      "variables_declared": [],
+      "workflow_name": "synthetic-runtime-invalid"
+    },
+    "evaluate_valid": {
+      "items": [
+        {
+          "code": "PIPELINE_TYPE",
+          "layer": "structure",
+          "level": "info",
+          "message": "'synthetic-runtime-success' is a pipeline workflow \u2014 step checks skipped"
+        }
+      ],
+      "lifecycle_path": [],
+      "step_trace": [],
+      "valid": true,
+      "variables_declared": [],
+      "workflow_name": "synthetic-runtime-success"
+    },
+    "invalid_data": {
+      "message": "'list' object has no attribute 'items'",
+      "type": "AttributeError"
+    },
+    "pipeline_eval": {
+      "allow": false,
+      "count": 7,
+      "label": "synthetic"
+    }
+  },
+  "history": {
+    "after": [
+      {
+        "execution": null,
+        "steps": []
+      },
+      {
+        "execution": null,
+        "steps": []
+      }
+    ],
+    "before": [
+      {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-23>",
+          "inputs_json": "{\"label\":\"http-label\"}",
+          "outputs_json": "{\"result\":\"http-label\"}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-success",
+          "project_id": "<id-2>",
+          "resume_token": null,
+          "review_json": null,
+          "session_id": "<id-24>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": null,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-23>",
+            "id": "<step-row-3>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"http-label\",\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-24>\"},\"invocation_id\":\"<id-25>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-24>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "produce"
+          },
+          {
+            "approval_timeout_seconds": null,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-23>",
+            "id": "<step-row-4>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"http-label\",\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-24>\"},\"invocation_id\":\"<id-26>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-24>\",\"steps\":{\"produce\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}}}}",
+            "output_json": null,
+            "started_at": null,
+            "status": "skipped",
+            "step_id": "skip"
+          }
+        ]
+      },
+      {
+        "execution": {
+          "completed_at": "<timestamp>",
+          "continuation_prompt": null,
+          "created_at": "<timestamp>",
+          "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+          "id": "<id-27>",
+          "inputs_json": "{\"label\":\"synthetic-label\"}",
+          "outputs_json": "{\"result\":\"synthetic-label\"}",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-success",
+          "project_id": "<id-2>",
+          "resume_token": null,
+          "review_json": null,
+          "session_id": "<id-28>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        "steps": [
+          {
+            "approval_timeout_seconds": null,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-27>",
+            "id": "<step-row-1>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"synthetic-label\",\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-28>\"},\"invocation_id\":\"<id-29>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-28>\",\"steps\":{}}",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"synthetic-label\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "produce"
+          },
+          {
+            "approval_timeout_seconds": null,
+            "approval_token": null,
+            "approved_at": null,
+            "approved_by": null,
+            "completed_at": "<timestamp>",
+            "error": null,
+            "execution_id": "<id-27>",
+            "id": "<step-row-2>",
+            "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"synthetic-label\",\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-28>\"},\"invocation_id\":\"<id-30>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-28>\",\"steps\":{\"produce\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"synthetic-label\"}}}}",
+            "output_json": null,
+            "started_at": null,
+            "status": "skipped",
+            "step_id": "skip"
+          }
+        ]
+      }
+    ],
+    "clear": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": false,
+      "confirmed": true,
+      "deleted_count": 2,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 2,
+      "pipeline_name": "synthetic-runtime-success",
+      "project_id": "<id-2>",
+      "selected_count": 2,
+      "selected_status_counts": {
+        "completed": 2
+      },
+      "status": "cleared",
+      "status_counts": {
+        "completed": 2
+      },
+      "success": true,
+      "terminal_count": 2
+    },
+    "preview": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": true,
+      "confirmed": false,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 2,
+      "pipeline_name": "synthetic-runtime-success",
+      "project_id": "<id-2>",
+      "selected_count": 2,
+      "selected_status_counts": {
+        "completed": 2
+      },
+      "status": "preview",
+      "status_counts": {
+        "completed": 2
+      },
+      "success": true,
+      "terminal_count": 2
+    }
+  },
+  "python_sha": "5e989bbb82c5e7dc4bea84f0f69c4c06e6308ad2",
+  "rendered_commands": [
+    "synthetic echo synthetic-label",
+    "synthetic echo http-label",
+    "synthetic echo before",
+    "synthetic retry",
+    "synthetic retry",
+    "synthetic echo after",
+    "synthetic echo approved",
+    "synthetic echo approved"
+  ],
+  "resume": {
+    "failed_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-resume\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo before\",\"id\":\"before\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":null,\"exec\":\"synthetic retry\",\"id\":\"retry\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo after\",\"id\":\"after\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-31>",
+        "inputs_json": "{}",
+        "outputs_json": "{\"error\":\"Step 'retry' failed with exit code 7: synthetic retry failure\"}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-resume",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-32>",
+        "status": "failed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-31>",
+          "id": "<step-row-5>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-32>\"},\"invocation_id\":\"<id-33>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-32>\",\"steps\":{}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"before\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "before"
+        },
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": "Step 'retry' failed with exit code 7: synthetic retry failure",
+          "execution_id": "<id-31>",
+          "id": "<step-row-6>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-32>\"},\"invocation_id\":\"<id-34>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-32>\",\"steps\":{\"before\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"before\"}}}}",
+          "output_json": "{\"exit_code\":7,\"stderr\":\"synthetic retry failure\",\"stdout\":\"\"}",
+          "started_at": "<timestamp>",
+          "status": "failed",
+          "step_id": "retry"
+        }
+      ]
+    },
+    "resume": {
+      "execution_id": "<id-31>",
+      "message": "Pipeline 'synthetic-runtime-resume' resuming from step 'retry' (1 step(s) reset). You will be notified when it completes.",
+      "reset_from_step": "retry",
+      "status": "resuming",
+      "steps_reset": 1,
+      "success": true
+    },
+    "resumed_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{},\"name\":\"synthetic-runtime-resume\",\"operator_messaging\":false,\"outputs\":{},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo before\",\"id\":\"before\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":null,\"exec\":\"synthetic retry\",\"id\":\"retry\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo after\",\"id\":\"after\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-31>",
+        "inputs_json": "{}",
+        "outputs_json": "{}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-resume",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-32>",
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-31>",
+          "id": "<step-row-5>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-32>\"},\"invocation_id\":\"<id-33>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-32>\",\"steps\":{}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"before\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "before"
+        },
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-31>",
+          "id": "<step-row-6>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-32>\"},\"invocation_id\":\"<id-34>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-32>\",\"steps\":{\"before\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"before\"}}}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"retried\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "retry"
+        },
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-31>",
+          "id": "<step-row-7>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-32>\"},\"invocation_id\":\"<id-35>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-32>\",\"steps\":{\"before\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"before\"}},\"retry\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"retried\"}}}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"after\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "after"
+        }
+      ]
+    },
+    "run": {
+      "execution_id": "<id-31>",
+      "message": "Pipeline 'synthetic-runtime-resume' started. You will be notified when it completes.",
+      "status": "running",
+      "success": true
+    }
+  },
+  "success": {
+    "http_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-23>",
+        "inputs_json": "{\"label\":\"http-label\"}",
+        "outputs_json": "{\"result\":\"http-label\"}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-success",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-24>",
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-23>",
+          "id": "<step-row-3>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"http-label\",\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-24>\"},\"invocation_id\":\"<id-25>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-24>\",\"steps\":{}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "produce"
+        },
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-23>",
+          "id": "<step-row-4>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"http-label\",\"parent_session_id\":\"<id-4>\",\"session_id\":\"<id-24>\"},\"invocation_id\":\"<id-26>\",\"parent_session_id\":\"<id-4>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-24>\",\"steps\":{\"produce\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}}}}",
+          "output_json": null,
+          "started_at": null,
+          "status": "skipped",
+          "step_id": "skip"
+        }
+      ]
+    },
+    "http_detail": {
+      "body": {
+        "completed_at": "<timestamp>",
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-23>",
+        "inputs_json": "{\"label\":\"http-label\"}",
+        "outputs_json": "{\"result\":\"http-label\"}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-success",
+        "project_id": "<id-2>",
+        "status": "completed",
+        "steps": [
+          {
+            "completed_at": "<timestamp>",
+            "error": null,
+            "id": "<step-row-3>",
+            "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}",
+            "started_at": "<timestamp>",
+            "status": "completed",
+            "step_id": "produce"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "error": null,
+            "id": "<step-row-4>",
+            "output_json": null,
+            "started_at": null,
+            "status": "skipped",
+            "step_id": "skip"
+          }
+        ],
+        "updated_at": "<timestamp>"
+      },
+      "status_code": 200
+    },
+    "http_list": {
+      "body": {
+        "executions": [
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+            "id": "<id-23>",
+            "inputs_json": "{\"label\":\"http-label\"}",
+            "outputs_json": "{\"result\":\"http-label\"}",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-runtime-success",
+            "project_id": "<id-2>",
+            "status": "completed",
+            "steps": [
+              {
+                "completed_at": "<timestamp>",
+                "error": null,
+                "id": "<step-row-3>",
+                "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"http-label\"}",
+                "started_at": "<timestamp>",
+                "status": "completed",
+                "step_id": "produce"
+              },
+              {
+                "completed_at": "<timestamp>",
+                "error": null,
+                "id": "<step-row-4>",
+                "output_json": null,
+                "started_at": null,
+                "status": "skipped",
+                "step_id": "skip"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+            "id": "<id-27>",
+            "inputs_json": "{\"label\":\"synthetic-label\"}",
+            "outputs_json": "{\"result\":\"synthetic-label\"}",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-runtime-success",
+            "project_id": "<id-2>",
+            "status": "completed",
+            "steps": [
+              {
+                "completed_at": "<timestamp>",
+                "error": null,
+                "id": "<step-row-1>",
+                "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"synthetic-label\"}",
+                "started_at": "<timestamp>",
+                "status": "completed",
+                "step_id": "produce"
+              },
+              {
+                "completed_at": "<timestamp>",
+                "error": null,
+                "id": "<step-row-2>",
+                "output_json": null,
+                "started_at": null,
+                "status": "skipped",
+                "step_id": "skip"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 2
+        },
+        "total": 2
+      },
+      "status_code": 200
+    },
+    "http_run": {
+      "body": {
+        "execution_id": "<id-23>",
+        "pipeline_name": "synthetic-runtime-success",
+        "status": "completed"
+      },
+      "status_code": 200
+    },
+    "http_search": {
+      "body": {
+        "executions": [
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "id": "<id-23>",
+            "pipeline_name": "synthetic-runtime-success",
+            "project_id": "<id-2>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "id": "<id-27>",
+            "pipeline_name": "synthetic-runtime-success",
+            "project_id": "<id-2>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 20,
+        "offset": 0,
+        "query": "synthetic-runtime-success",
+        "total": 2
+      },
+      "status_code": 200
+    },
+    "mcp_database": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": "{\"deprecated\":false,\"deprecated_reason\":null,\"description\":null,\"enabled\":true,\"expose_as_tool\":false,\"inputs\":{\"label\":{\"default\":\"default-label\",\"type\":\"string\"}},\"name\":\"synthetic-runtime-success\",\"operator_messaging\":false,\"outputs\":{\"result\":\"${{ steps.produce.output.stdout }}\"},\"priority\":100,\"resume_on_restart\":false,\"steps\":[{\"approval\":null,\"condition\":null,\"exec\":\"synthetic echo ${{ inputs.label }}\",\"id\":\"produce\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null},{\"approval\":null,\"condition\":\"inputs.label == 'never'\",\"exec\":\"synthetic must-not-execute\",\"id\":\"skip\",\"input\":null,\"invoke_pipeline\":null,\"mcp\":null,\"prompt\":null,\"timeout_seconds\":null,\"tools\":[],\"wait\":null}],\"strict_inputs\":false,\"tags\":[],\"type\":\"pipeline\",\"version\":\"1.0\",\"webhooks\":null}",
+        "id": "<id-27>",
+        "inputs_json": "{\"label\":\"synthetic-label\"}",
+        "outputs_json": "{\"result\":\"synthetic-label\"}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-runtime-success",
+        "project_id": "<id-2>",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": "<id-28>",
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-27>",
+          "id": "<step-row-1>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"synthetic-label\",\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-28>\"},\"invocation_id\":\"<id-29>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-28>\",\"steps\":{}}",
+          "output_json": "{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"synthetic-label\"}",
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "produce"
+        },
+        {
+          "approval_timeout_seconds": null,
+          "approval_token": null,
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "execution_id": "<id-27>",
+          "id": "<step-row-2>",
+          "input_json": "{\"current_branch\":\"main\",\"inputs\":{\"label\":\"synthetic-label\",\"parent_session_id\":\"<id-14>\",\"session_id\":\"<id-28>\"},\"invocation_id\":\"<id-30>\",\"parent_session_id\":\"<id-14>\",\"project_id\":\"<id-2>\",\"project_path\":null,\"session_id\":\"<id-28>\",\"steps\":{\"produce\":{\"output\":{\"exit_code\":0,\"stderr\":\"\",\"stdout\":\"synthetic-label\"}}}}",
+          "output_json": null,
+          "started_at": null,
+          "status": "skipped",
+          "step_id": "skip"
+        }
+      ]
+    },
+    "mcp_list": {
+      "executions": [
+        {
+          "created_at": "<timestamp>",
+          "has_review": false,
+          "id": "<id-23>",
+          "pipeline_name": "synthetic-runtime-success",
+          "status": "completed",
+          "steps": [
+            {
+              "status": "completed",
+              "step_id": "produce"
+            },
+            {
+              "status": "skipped",
+              "step_id": "skip"
+            }
+          ]
+        },
+        {
+          "created_at": "<timestamp>",
+          "has_review": false,
+          "id": "<id-27>",
+          "pipeline_name": "synthetic-runtime-success",
+          "status": "completed",
+          "steps": [
+            {
+              "status": "completed",
+              "step_id": "produce"
+            },
+            {
+              "status": "skipped",
+              "step_id": "skip"
+            }
+          ]
+        }
+      ],
+      "limit": 50,
+      "offset": 0,
+      "status_summary": {
+        "completed": 2
+      },
+      "success": true,
+      "total": 2
+    },
+    "mcp_run": {
+      "execution_id": "<id-27>",
+      "message": "Pipeline 'synthetic-runtime-success' started. You will be notified when it completes.",
+      "status": "running",
+      "success": true
+    },
+    "mcp_search": {
+      "executions": [
+        {
+          "completed_at": "<timestamp>",
+          "created_at": "<timestamp>",
+          "has_review": false,
+          "id": "<id-23>",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-success",
+          "project_id": "<id-2>",
+          "session_id": "<id-24>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        },
+        {
+          "completed_at": "<timestamp>",
+          "created_at": "<timestamp>",
+          "has_review": false,
+          "id": "<id-27>",
+          "parent_execution_id": null,
+          "pipeline_name": "synthetic-runtime-success",
+          "project_id": "<id-2>",
+          "session_id": "<id-28>",
+          "status": "completed",
+          "updated_at": "<timestamp>"
+        }
+      ],
+      "limit": 20,
+      "offset": 0,
+      "query": "synthetic-runtime-success",
+      "success": true,
+      "total": 2
+    },
+    "mcp_status": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "created_at": "<timestamp>",
+        "id": "<id-27>",
+        "inputs": {
+          "label": "synthetic-label"
+        },
+        "outputs": {
+          "result": "synthetic-label"
+        },
+        "pipeline_name": "synthetic-runtime-success",
+        "project_id": "<id-2>",
+        "review": null,
+        "session_id": "<id-28>",
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "id": "<step-row-1>",
+          "output": {
+            "exit_code": 0,
+            "stderr": "",
+            "stdout": "synthetic-label"
+          },
+          "started_at": "<timestamp>",
+          "status": "completed",
+          "step_id": "produce"
+        },
+        {
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "id": "<step-row-2>",
+          "output": null,
+          "started_at": null,
+          "status": "skipped",
+          "step_id": "skip"
+        }
+      ],
+      "success": true
+    },
+    "mcp_step_status": {
+      "has_workflow": false,
+      "session_id": "<id-14>",
+      "session_variables": {},
+      "success": true
+    }
+  },
+  "version": 1
+}

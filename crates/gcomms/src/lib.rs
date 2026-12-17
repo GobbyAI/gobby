@@ -7,6 +7,11 @@
 pub mod adapter;
 pub mod family;
 mod http;
+pub mod mcp;
 pub mod model;
+pub mod polling;
 mod query;
+pub mod rate_limiter;
+pub mod redaction;
+pub mod runtime;
 pub mod store;

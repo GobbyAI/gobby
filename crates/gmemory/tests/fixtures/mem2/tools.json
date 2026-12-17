@@ -1,0 +1,86 @@
+{
+  "schemas": [
+    {
+      "name": "get_related_memories",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "memory_id": { "type": "string" },
+          "limit": { "type": "integer", "default": 5 },
+          "min_similarity": { "type": "number", "default": 0.0 }
+        },
+        "required": ["memory_id"]
+      }
+    },
+    {
+      "name": "search_knowledge_graph",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "limit": { "type": "integer", "default": 10 }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "recluster_knowledge_graph_entities",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "project_id": { "type": "string" } },
+        "required": []
+      }
+    },
+    {
+      "name": "densify_knowledge_graph_cooccurrence",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "project_id": { "type": "string" } },
+        "required": []
+      }
+    },
+    {
+      "name": "rebuild_crossrefs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" },
+          "limit": { "type": "integer", "default": 500 }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "rebuild_knowledge_graph",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" },
+          "limit": { "type": "integer", "default": 500 }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "reindex_embeddings",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "http_routes": [
+    ["GET", "/api/memories/graph"],
+    ["GET", "/api/memories/graph/counts"],
+    ["GET", "/api/memories/graph/entities"],
+    ["GET", "/api/memories/graph/entities/fixture/neighbors"],
+    ["POST", "/api/memories/crossrefs/rebuild"],
+    ["POST", "/api/memories/embeddings/reindex"],
+    ["POST", "/api/memories/invalidate"],
+    ["POST", "/api/memories/reconcile"],
+    ["POST", "/api/memories/graph/clear"],
+    ["POST", "/api/memories/graph/rebuild"],
+    ["GET", "/api/memories/graph/rebuild/status"]
+  ]
+}

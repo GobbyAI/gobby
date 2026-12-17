@@ -305,7 +305,7 @@ pub type RegexExtractor = fn(&str) -> Vec<String>;
 /// Enforce the regex cap on a definition's body ahead of its write
 /// (`storage/definition_validation.py:12-28`), in the write's own transaction: its regex
 /// fields, and the regexes `extract` reads from its other strings.
-pub(crate) async fn validate_regex_cap(
+pub async fn validate_regex_cap(
     txn: &PoolTransaction<'_>,
     name: &str,
     body: &Value,

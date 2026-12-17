@@ -37,5 +37,18 @@ pub use definition_store::{
     read_named_agent_definition_in,
 };
 
+/// Decode definition YAML into JSON, resolving YAML map merges.
+pub fn decode_definition_yaml(text: &str) -> Result<serde_json::Value, String> {
+    yaml::decode(text)
+}
+
+/// Decode a definition after checking expanded node and UTF-8 string costs.
+pub fn decode_definition_yaml_bounded(
+    text: &str,
+    max_decoded_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    yaml::decode_bounded(text, max_decoded_bytes)
+}
+
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";

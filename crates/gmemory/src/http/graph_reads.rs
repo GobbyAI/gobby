@@ -82,9 +82,7 @@ async fn counts(
             log::warn!("FalkorDB graph counts failed: {failure:?}");
             let detail = match failure {
                 ReadError::Unreachable(_) => "FalkorDB unreachable",
-                ReadError::Failed(_) | ReadError::Backing | ReadError::NotFound => {
-                    "Graph count lookup failed"
-                }
+                ReadError::Failed(_) | ReadError::Backing => "Graph count lookup failed",
             };
             error(StatusCode::INTERNAL_SERVER_ERROR, detail)
         })
@@ -157,7 +155,6 @@ fn graph_store(state: &StoreState) -> Result<(&MemoryStore, GraphRead), (StatusC
 
 fn graph_failure(failure: ReadError, public: &str) -> (StatusCode, Json<Value>) {
     match failure {
-        ReadError::NotFound => error(StatusCode::NOT_FOUND, "Not Found"),
         // The backing lookup already logged its cause.
         ReadError::Backing => error(StatusCode::INTERNAL_SERVER_ERROR, public),
         ReadError::Unreachable(cause) => {

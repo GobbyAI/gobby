@@ -55,6 +55,7 @@ impl SessionRefResolver for Resolver {
         &'a self,
         reference: &'a str,
         project_id: Option<&'a str>,
+        _usage: RefUsage,
     ) -> BoxFut<'a, Result<String, RefResolutionError>> {
         self.0
             .lock()

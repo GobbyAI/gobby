@@ -1,11 +1,10 @@
 //! The preflight client: the policy pass a Native call takes before its dispatch, sent to
-//! the worker's `mcp_tool_policy` op over the worker exchange.
+//! the worker's `mcp_tool_policy` handler over private HTTP in the live gateway.
 //!
 //! The dispatcher owns the pass's one deadline (`CallContext::policy_not_after`). The
-//! client hands that exact instant to the exchange, which writes no frame once it has
-//! passed, and never computes a deadline of its own. Every reply is decoded strictly; an
-//! allow is stamped with the generation of the exchange that carried it, and the call's
-//! authorized scope is built from the context's authority and the op's decided pair.
+//! client sends only before that instant and never computes a separate budget. Every reply
+//! is decoded strictly. An allow carries the worker generation that handled it and the
+//! authorized scope comes from the context's authority and the op's decided pair.
 
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use tokio::time::{Instant, timeout_at};
 use super::authority::{AuthorizedScope, bound_session};
 pub use super::dispatch::PolicyStamp;
 use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::front_door::internal_call::InternalCaller;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
 use crate::lifecycle::worker_handshake::WorkerChannel;
@@ -47,12 +47,22 @@ pub enum Served {
 /// generation is ready, `None` between generations.
 pub struct WorkerHandle<C = WorkerLink> {
     current: watch::Receiver<Option<ExchangeClient<C>>>,
+    policy_http: Option<InternalCaller>,
 }
 
 impl<C> WorkerHandle<C> {
     /// A handle reading the exchange `current` publishes.
     pub fn new(current: watch::Receiver<Option<ExchangeClient<C>>>) -> Self {
-        Self { current }
+        Self {
+            current,
+            policy_http: None,
+        }
+    }
+
+    /// Use the private HTTP route for policy while retaining the worker generation watch.
+    pub fn with_policy_http(mut self, caller: InternalCaller) -> Self {
+        self.policy_http = Some(caller);
+        self
     }
 
     /// The generation of the exchange published now, if any.
@@ -113,7 +123,14 @@ fn put(object: &mut Json, key: &str, value: Option<&str>) {
 impl BeforeRequest {
     /// The op's request object.
     pub fn to_wire(&self) -> Json {
-        let mut wire = identity(&self.call);
+        self.before_wire(identity(&self.call))
+    }
+
+    fn to_policy_wire(&self) -> Json {
+        self.before_wire(json!({}))
+    }
+
+    fn before_wire(&self, mut wire: Json) -> Json {
         wire["phase"] = json!("before");
         wire["caller"] = identity(&self.call);
         put(&mut wire, "session_id", self.session_id.as_deref());
@@ -282,6 +299,58 @@ impl From<PreflightError> for PolicyError {
     }
 }
 
+/// The private HTTP leg shares the worker protocol's request and operation reply bounds.
+const POLICY_REQUEST_MAX: usize = 16 * 1024 * 1024;
+const POLICY_REPLY_MAX: usize = 15 * 1024 * 1024;
+
+async fn invoke_http<C>(
+    worker: &WorkerHandle<C>,
+    caller: &InternalCaller,
+    request: Json,
+    not_after: Instant,
+) -> Result<(Json, u64), PreflightError> {
+    let generation = worker.generation().ok_or(PreflightError::Unavailable)?;
+    let remaining = not_after.saturating_duration_since(Instant::now());
+    let deadline_ms = std::time::SystemTime::now()
+        .checked_add(remaining)
+        .and_then(|deadline| deadline.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|deadline| u64::try_from(deadline.as_millis()).ok())
+        .ok_or(PreflightError::Unavailable)?;
+    let bytes = serde_json::to_vec(&json!({
+        "generation": generation, "deadline_ms": deadline_ms, "request": request,
+    }))
+    .map_err(|_| PreflightError::Refused)?;
+    if bytes.len() > POLICY_REQUEST_MAX {
+        return Err(PreflightError::TooLarge);
+    }
+    let request_bytes = bytes.len();
+    let started = Instant::now();
+    if started >= not_after || !worker.admits(generation) {
+        return Err(PreflightError::Unavailable);
+    }
+    let (reply, reply_bytes) = timeout_at(not_after, async {
+        let response = caller
+            .forward_policy(bytes)
+            .await
+            .map_err(|_| PreflightError::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(PreflightError::Unavailable);
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), POLICY_REPLY_MAX)
+            .await
+            .map_err(|_| PreflightError::Unavailable)?;
+        let reply = serde_json::from_slice(&bytes).map_err(|_| PreflightError::Refused)?;
+        Ok::<_, PreflightError>((reply, bytes.len()))
+    })
+    .await
+    .map_err(|_| PreflightError::Unavailable)??;
+    if !worker.admits(generation) || Instant::now() >= not_after {
+        return Err(PreflightError::Unavailable);
+    }
+    tracing::debug!(generation, request_bytes, reply_bytes, elapsed = ?started.elapsed(), "worker policy pass");
+    Ok((reply, generation))
+}
+
 /// Invokes the op with `request` on the exchange published now, to be written only before
 /// `not_after`. Answers the reply and the generation of the exchange that carried it.
 ///
@@ -356,7 +425,10 @@ pub async fn before<C: WorkerChannel + Send + 'static>(
     request: &BeforeRequest,
     not_after: Instant,
 ) -> Result<(BeforeReply, u64), PreflightError> {
-    let (reply, generation) = invoke(worker, request.to_wire(), not_after).await?;
+    let (reply, generation) = match &worker.policy_http {
+        Some(caller) => invoke_http(worker, caller, request.to_policy_wire(), not_after).await?,
+        None => invoke(worker, request.to_wire(), not_after).await?,
+    };
     let reply = BeforeReply::decode(&reply).ok_or(PreflightError::Refused)?;
     Ok((reply, generation))
 }
@@ -370,9 +442,13 @@ pub async fn after<C: WorkerChannel + Send + 'static>(
     request: &AfterRequest,
 ) -> Result<AfterReply, PreflightError> {
     let not_after = Instant::now() + PREFLIGHT_TIMEOUT;
-    let (reply, _) = timeout_at(not_after, invoke(worker, request.to_wire(), not_after))
-        .await
-        .map_err(|_| PreflightError::Unavailable)??;
+    let wire = request.to_wire();
+    let (reply, _) = match &worker.policy_http {
+        Some(caller) => invoke_http(worker, caller, wire, not_after).await?,
+        None => timeout_at(not_after, invoke(worker, wire, not_after))
+            .await
+            .map_err(|_| PreflightError::Unavailable)??,
+    };
     AfterReply::decode(&reply).ok_or(PreflightError::Refused)
 }
 

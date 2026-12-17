@@ -80,6 +80,7 @@ impl ToolRegistrations for NativeToolsSlot {
 /// very instance every route reads. Serve calls it on the start context, before admission.
 pub fn fill_native_tools(ctx: &FamilyContext) {
     gobby_voice::bind_vocabulary_config(ctx);
+    super::in_process::config::bind_config_tools(ctx);
     if let (Some(slot), Some(tools)) = (
         ctx.extension::<NativeToolsSlot>(),
         ctx.extension::<NativeTools>(),
@@ -136,6 +137,15 @@ fn production_families_with_broker(
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
+    // One terminal owner serves the Sessions routes, through the extensions, and the tools.
+    #[cfg(unix)]
+    {
+        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(
+            crate::session_terminals::SessionTerminals::new(Arc::clone(&deps.pool)),
+        ));
+        deps.services.insert(terminals.clone());
+        tools = tools.with_terminals(terminals);
+    }
     families.push(Box::new(tools));
     #[cfg(unix)]
     families.push(crate::terminal_tools::family(
@@ -167,6 +177,16 @@ fn production_families_with_broker(
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    families.push(Box::new(gobby_comms::mcp::CommsTools::new(Arc::clone(
+        &deps.pool,
+    ))));
+    families.push(super::in_process::config::config_tools(
+        Arc::clone(&deps.pool),
+        deps.services,
+    ));
+    if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
+        families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
+    }
     families
 }
 

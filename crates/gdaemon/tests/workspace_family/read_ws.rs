@@ -97,6 +97,7 @@ impl WorkspaceReadPorts for Fixture {
     fn read(
         &self,
         selection: WorkspaceReadSelection,
+        _confined: bool,
     ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
         Box::pin(async move {
             self.reads.lock().unwrap().push(selection.clone());
@@ -139,6 +140,7 @@ impl WorkspaceReadPorts for Fixture {
     fn subscribe(
         &self,
         connection: WsConnectionId,
+        _sender: &dyn WsSender,
         subscription: WorkspaceSubscription,
     ) -> Result<(), PublishRefused> {
         let mut broker = self.broker.lock().unwrap();
@@ -235,7 +237,9 @@ async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
     assert_eq!(fixture.subscriptions()[&socket.id].workspace_id, "local");
 }
 
-async fn assert_confined_read(kind: &'static str) {
+async fn assert_confined_read(
+    kind: &'static str,
+) -> HashMap<WsConnectionId, WorkspaceSubscription> {
     let fixture = Arc::new(Fixture::default());
     let context = read_context(WorkspaceRead::new(fixture.clone()));
     let handler = context
@@ -291,13 +295,8 @@ async fn assert_confined_read(kind: &'static str) {
             .all(|read| !read.sweep_dead_panes)
     );
     if kind == "workspace_snapshot" {
-        assert!(fixture.subscriptions().is_empty());
-        return;
+        return fixture.subscriptions();
     }
-    assert_eq!(
-        fixture.subscriptions()[&socket.id].project_id.as_deref(),
-        Some(PROJECT)
-    );
     for (workspace, scope, label) in [
         ("local", WorkspaceEventScope::Project(OTHER), "foreign"),
         ("local", WorkspaceEventScope::Ambiguous, "ambiguous"),
@@ -316,16 +315,23 @@ async fn assert_confined_read(kind: &'static str) {
     assert_eq!(next(&mut frames).await["label"], "own");
     assert_eq!(next(&mut frames).await["label"], "global");
     assert!(frames.try_recv().is_err());
+    fixture.subscriptions()
 }
 
 #[tokio::test]
 async fn workspace_confined_attach_refuses_foreign_or_mixed_workspace() {
-    assert_confined_read("workspace_attach").await;
+    let subscriptions = assert_confined_read("workspace_attach").await;
+    assert_eq!(subscriptions.len(), 1);
+    assert_eq!(
+        subscriptions[&WsConnectionId::new(1)].project_id.as_deref(),
+        Some(PROJECT)
+    );
 }
 
 #[tokio::test]
 async fn workspace_confined_snapshot_refuses_foreign_or_mixed_workspace() {
-    assert_confined_read("workspace_snapshot").await;
+    let subscriptions = assert_confined_read("workspace_snapshot").await;
+    assert!(subscriptions.is_empty());
 }
 
 #[tokio::test]

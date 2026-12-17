@@ -1,12 +1,12 @@
 //! Terminal rows bound to CLI sessions, ported from Python's `storage/terminals.py`
-//! (`get_live_for_session` and `bind_session`).
+//! (`get_live_for_session` and `bind_session`), and the expiry fence bind refuses.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::RepositoryError;
+use super::{RepositoryError, Terminal};
 
 /// The session that holds a terminal another session asks to bind.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -60,25 +60,38 @@ pub async fn bound_holder(
     .transpose()
 }
 
-/// Bind `session_id` to the terminal it started in. Returns whether the row was bound.
+/// What [`bind_session`] did to the terminal row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindOutcome {
+    /// The row did not satisfy the bind guards and nothing changed.
+    Refused,
+    /// The row is bound to the session. `cleared_pane` names the pane whose label the
+    /// bind cleared, for the caller to announce after commit.
+    Bound { cleared_pane: Option<Uuid> },
+}
+
+/// Bind `session_id` to the terminal it started in.
 ///
 /// Only a `terminal` session of the row's project binds a pending or live row no agent
 /// run owns, and only while the row is unbound, already its own, or still bound to
 /// `previous`: the holder the caller found no longer owns it. A bound session's other
-/// settled gobby rows are detached in the same transaction. The pane label of a rebound
-/// terminal is not cleared here.
+/// settled gobby rows are detached in the same transaction. A bind that takes the row
+/// from the session it was last bound to clears its pane label in the same transaction.
 pub async fn bind_session(
     tx: &Transaction<'_>,
     terminal_id: Uuid,
     session_id: Uuid,
     project_id: Uuid,
     previous: Option<Uuid>,
-) -> Result<bool, RepositoryError> {
+) -> Result<BindOutcome, RepositoryError> {
     let terminal = terminal_id.to_string();
     let session = session_id.to_string();
     let bound = tx
         .query_opt(
-            "WITH prior AS (SELECT id FROM terminals WHERE id = $1::text::uuid FOR UPDATE)
+            "WITH prior AS (
+                 SELECT id, last_bound_session_id FROM terminals
+                 WHERE id = $1::text::uuid FOR UPDATE
+             )
              UPDATE terminals t
              SET session_id = s.id, last_bound_session_id = s.id, updated_at = now()
              FROM sessions s, prior
@@ -88,7 +101,7 @@ pub async fn bind_session(
                AND t.state IN ('pending', 'live')
                AND s.session_type = 'terminal'
                AND (t.session_id IS NOT DISTINCT FROM $4::text::uuid OR t.session_id = s.id)
-             RETURNING t.id",
+             RETURNING prior.last_bound_session_id",
             &[
                 &terminal,
                 &session,
@@ -97,9 +110,14 @@ pub async fn bind_session(
             ],
         )
         .await?;
-    if bound.is_none() {
-        return Ok(false);
-    }
+    let Some(bound) = bound else {
+        return Ok(BindOutcome::Refused);
+    };
+    let prior: Option<Uuid> = bound.try_get(0).map_err(TransactionError::from)?;
+    let cleared_pane = match prior {
+        Some(prior) if prior != session_id => crate::clear_pane_label(tx, terminal_id).await?,
+        _ => None,
+    };
     tx.execute(
         "UPDATE terminals SET session_id = NULL, updated_at = now()
          WHERE session_id = $1::text::uuid AND id <> $2::text::uuid
@@ -108,5 +126,72 @@ pub async fn bind_session(
         &[&session, &terminal],
     )
     .await?;
-    Ok(true)
+    Ok(BindOutcome::Bound { cleared_pane })
+}
+
+/// The newest orphaned terminal bound to `session_id` that no agent run owns: a row an
+/// earlier expiry fenced, or one Python could not kill. Expiry treats it as tracked, so a
+/// retry refuses it instead of signalling the recorded CLI process.
+pub async fn orphaned_for_session(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, RepositoryError> {
+    tx.query_opt(
+        "SELECT to_jsonb(id)::text FROM terminals
+         WHERE session_id = $1::text::uuid AND state = 'orphaned' AND agent_run_id IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1",
+        &[&session_id.to_string()],
+    )
+    .await?
+    .map(|row| {
+        let encoded: String = row.try_get(0).map_err(TransactionError::from)?;
+        Ok(serde_json::from_str(&encoded)?)
+    })
+    .transpose()
+}
+
+/// Fence a live terminal `session_id` holds for expiry: live becomes orphaned, which every
+/// bind refuses, on the attempt the caller read. True when this row changed.
+pub async fn fence_expiry(
+    tx: &Transaction<'_>,
+    terminal: &Terminal,
+    session_id: Uuid,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state = 'orphaned', updated_at = now()
+             WHERE id = $1::text::uuid AND state = 'live' AND session_id = $2::text::uuid
+               AND agent_run_id IS NULL AND backend = 'native'
+               AND host_epoch IS NOT DISTINCT FROM $3 AND attempt_generation = $4",
+            &[
+                &terminal.id.to_string(),
+                &session_id.to_string(),
+                &terminal.host_epoch,
+                &terminal.attempt_generation,
+            ],
+        )
+        .await?
+        == 1)
+}
+
+/// Settle a fenced terminal exited after its kill was proven: orphaned becomes exited on
+/// the attempt [`fence_expiry`] fenced. False when it was already settled.
+pub async fn settle_fenced_expiry(
+    tx: &Transaction<'_>,
+    terminal: &Terminal,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state = 'exited', updated_at = now()
+             WHERE id = $1::text::uuid AND state = 'orphaned' AND backend = 'native'
+               AND host_epoch IS NOT DISTINCT FROM $2 AND attempt_generation = $3",
+            &[
+                &terminal.id.to_string(),
+                &terminal.host_epoch,
+                &terminal.attempt_generation,
+            ],
+        )
+        .await?
+        == 1)
 }

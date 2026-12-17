@@ -13,12 +13,15 @@
 
 mod current_step;
 mod dirty_facts;
+mod ledger_reconcile;
 mod recovery;
 mod response;
 mod review_facts;
 mod rewrite;
 mod state;
+mod stop_accounting;
 mod stop_analysis;
+mod stop_refusal;
 mod triggers;
 mod unclaimed_work;
 
@@ -30,15 +33,16 @@ use gobby_sessions::step_instances::ActiveStepInstance;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::definitions::RuleTriggerEvent;
+use crate::definitions::{Delivery, RuleTriggerEvent};
 use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
 use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
+use super::mcp_injection_cache::injected;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
-use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, GATE_HEADER, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
@@ -251,6 +255,7 @@ impl NativeLifecycle {
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
         // deadline ends the event before the pass.
+        let mut reconcile_failed = false;
         for kind in triggers::observation_kinds(event.event_type) {
             // observer_terminal_hosting.py:10 pops the key before anything can fail, so it is
             // absent for the rest of the evaluation unless the observer writes it; the pop is
@@ -277,11 +282,21 @@ impl NativeLifecycle {
                 }
                 // Writes made in place before a raise are kept (observer_dispatch.py:71-89;
                 // hooks.py:687-700 persists the post-observer diff).
-                ObserverResult::FailedAfter(delta) => state.absorb(delta),
-                ObserverResult::Unchanged | ObserverResult::Failed => {}
+                ObserverResult::FailedAfter(delta) => {
+                    reconcile_failed |= kind == ObservationKind::ClaimedTasks;
+                    state.absorb(delta);
+                }
+                ObserverResult::Failed => reconcile_failed |= kind == ObservationKind::ClaimedTasks,
+                ObserverResult::Unchanged => {}
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
         }
+        // hooks.py:696-712.
+        if reconcile_failed && event.event_type == HookEventType::Stop {
+            return Ok(stop_refusal::refuse(pass, &data, state));
+        }
+        // hooks.py:714-737 releases clean ledger paths after git activity, before any fact.
+        ledger_reconcile::reconcile(&context, pass, &mut state).await?;
         // hooks.py:774-795 reads and latches before the rule pass and its early returns.
         let unclaimed = unclaimed_work::observe(&context, pass, &mut state).await;
 
@@ -330,6 +345,41 @@ impl NativeLifecycle {
             mcp_calls.extend(recovery::turn_start(&mut state));
         }
 
+        // core.py:697-702.
+        let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
+        facts.extend(review);
+        // core.py:296-304, blocked_tool_recovery.py:269-294: the retry_limit rules run alone,
+        // block effects only, ahead of enforcement. Their block is not an original block, so the
+        // recorded one stays (evaluation.py:385); the refused write settles its mark (493).
+        if before_tool {
+            let gates = pass
+                .retry_limit(&rule_events, &data, &state.vars, &facts)
+                .await?;
+            if !gates.is_empty() {
+                if armed {
+                    recovery::clear_edit_write(&mut state);
+                }
+                let tool_name = match recovery::tool_identity(&data) {
+                    name if name.is_empty() => "-".to_owned(),
+                    name => name,
+                };
+                let (response, result) = response::assemble(
+                    HookResponse::default(),
+                    Outcome::ZeroMatch,
+                    Assembly {
+                        decision: recovery::Override::None,
+                        gates: &gates,
+                        turn_end_event: false,
+                        state: &mut state,
+                        tool_name: &tool_name,
+                        mcp_calls,
+                    },
+                );
+                return Ok(outcome(response, state, result));
+            }
+        }
+
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
             let input = EnforcementInput::new(&context, &data, &state.vars);
@@ -359,16 +409,16 @@ impl NativeLifecycle {
         )
         .await?;
 
-        // core.py:627-669, then evaluation.py:270-291 ahead of the pass (core.py:693-695).
-        let decision = recovery::stop_override(&mut state, turn_end, subagent_stop, &token);
+        // core.py:622-669 records the override and still runs the rule pass.
+        let decision = if before_tool && is_discovery_call(event) {
+            recovery::Override::Allow
+        } else {
+            recovery::stop_override(&mut state, turn_end, subagent_stop, &token)
+        };
         if event.event_type == HookEventType::AfterTool {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702.
-        let mut facts = eval_context::facts(&context);
-        facts.extend(ownership);
-        facts.extend(review);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
@@ -386,6 +436,9 @@ impl NativeLifecycle {
             stop_wait.write_facts(&mut facts);
         }
         unclaimed_work::write_facts(unclaimed, &mut facts);
+        if turn_end && let Some(stop_wait) = &stop_wait {
+            stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
+        }
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
@@ -420,9 +473,13 @@ impl NativeLifecycle {
                 .await?
             {
                 Recheck::Unchanged => {}
-                Recheck::ProxyBlocked(denial) => {
+                Recheck::ProxyBlocked(mut denial) => {
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
+                    let reason = proxy_reason(denial.reason.as_deref());
+                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
+                    denial.reason = Some(reason);
+                    response::scrub_block(&mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -434,6 +491,25 @@ impl NativeLifecycle {
                     }
                     gates = replayed;
                 }
+            }
+        }
+
+        // core.py:641, 750: late results ride only a finally allowed hook with model context.
+        if gates.is_empty()
+            && !matches!(decision, recovery::Override::Block(_))
+            && context.supports_model_context
+            && let Some(port) = pass.inline_mcp()
+        {
+            for late in port.take_late().await {
+                if let Some(name) = &late.call.success_variable {
+                    state.set(name, Value::Bool(true));
+                    if late.call.delivery == Delivery::OnReceipt {
+                        state
+                            .receipt_variables
+                            .insert(name.clone(), Value::Bool(true));
+                    }
+                }
+                response.add_context(injected(port, &late.call, &late.result), false);
             }
         }
 
@@ -456,6 +532,21 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if turn_end {
+            state.set(
+                "_blocked_turn_end_pending",
+                Value::Bool(response.decision == HookDecision::Block),
+            );
+        }
+        // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
+        // list holding one keeps the recorded block.
+        if before_tool
+            && response.decision == HookDecision::Block
+            && !gates.iter().any(|gate| gate.retry_limit)
+        {
+            let reason = response.reason.as_deref().unwrap_or_default();
+            recovery::remember_block(&mut state, &data, None, reason, &gates);
+        }
         if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
             && current_step::can_deliver_notice(&context)
         {
@@ -479,10 +570,46 @@ impl DriverLifecycle for NativeLifecycle {
     fn enforces_tools(&self) -> bool {
         true
     }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.observers.tdd_skill()
+    }
+}
+
+/// Only native catalog tools and qualified Gobby schema/inventory calls survive rule gates.
+fn is_discovery_call(event: &HookEvent) -> bool {
+    let Some(tool) = event.data.get("tool_name").and_then(Value::as_str) else {
+        return false;
+    };
+    if super::agent_tools::is_provider_discovery(tool) {
+        return matches!(
+            (event.source, tool),
+            (SessionSource::Claude, "ToolSearch") | (SessionSource::Grok, "search_tool")
+        );
+    }
+    let Some(target @ ("get_tool_schema" | "list_tools")) = gobby_proxy_suffix(tool) else {
+        return false;
+    };
+    match event.source {
+        SessionSource::Claude | SessionSource::Codex | SessionSource::Droid => true,
+        // Grok's ACP adapter records the selected tool's original name before qualifying
+        // bare aliases. Require the same qualified target at both stages.
+        SessionSource::Grok => event
+            .metadata
+            .get("original_tool_name")
+            .and_then(Value::as_str)
+            .and_then(gobby_proxy_suffix)
+            .is_some_and(|original| original == target),
+        SessionSource::Agy
+        | SessionSource::Git
+        | SessionSource::Pipeline
+        | SessionSource::Unknown => false,
+    }
 }
 
 /// End the event on an agent or step refusal. `state` already holds the step check's writes, so
-/// the runner hears the step that the audit row names (evaluation.py:377).
+/// the runner hears the step that the audit row names (evaluation.py:377). Every refusal is a
+/// BeforeTool block, so it records the recovery state.
 fn refuse(
     denial: EnforcementDenial,
     pass: &mut dyn PassRunner,
@@ -494,7 +621,30 @@ fn refuse(
         recovery::clear_edit_write(&mut state);
     }
     pass.refused(denial.rule_name, data, &state.vars);
+    recovery::remember_block(
+        &mut state,
+        data,
+        Some(denial.rule_name),
+        &denial.reason,
+        &[],
+    );
     outcome(denial.into_response(), state, Outcome::Block)
+}
+
+/// `ensure_block_reason` (blocked_tool_recovery.py:146-170) for the proxy-hook block
+/// (core.py:722-729): the reason stripped as Python's `str.strip` does, which also strips
+/// U+001C..U+001F, or the stage's fallback when nothing is left (evaluation.py:315-323).
+fn proxy_reason(reason: Option<&str>) -> String {
+    let cleaned = reason
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+    if !cleaned.is_empty() {
+        return cleaned.to_owned();
+    }
+    tracing::warn!("proxy-hook block response omitted its reason; using the stage fallback");
+    format!(
+        "{GATE_HEADER}[{PROXY_STAGE}]\nGobby blocked this event without providing a reason. This is a bug."
+    )
 }
 
 fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {

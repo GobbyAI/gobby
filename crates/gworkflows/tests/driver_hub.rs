@@ -1,9 +1,15 @@
+#[path = "driver_hub/base_merge_authority.rs"]
+mod base_merge_authority;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
+#[path = "driver_hub/claim_merge_parity.rs"]
+mod claim_merge_parity;
 #[path = "driver_hub/dirty_facts.rs"]
 mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/ledger_reconcile.rs"]
+mod ledger_reconcile;
 #[path = "support/lifecycle_fixtures.rs"]
 pub mod lifecycle_fixtures;
 #[path = "support/lifecycle_rewrite.rs"]
@@ -26,8 +32,12 @@ mod review_facts;
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
+#[path = "driver_hub/stop_accounting.rs"]
+mod stop_accounting;
 #[path = "driver_hub/stop_analysis.rs"]
 mod stop_analysis;
+#[path = "driver_hub/stop_refusal.rs"]
+mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
 mod support;
@@ -318,6 +328,10 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
             "task_claimed": false,
             "active_task_id": null,
             "task_has_commits": false,
+            "claimed_task_extra_skills": [],
+            "unresolvable_claimed_task_extra_skills": [],
+            "claimed_task_requires_tdd": false,
+            "claimed_task_is_source_work": false,
         })
     );
 }
@@ -415,6 +429,125 @@ fn isolated_workflow_audit_records_only_the_blocking_rule() {
         assert_eq!(rows[0].get::<_, String>(0), "fixture-block");
         assert_eq!(rows[0].get::<_, String>(1), "block");
         assert_eq!(rows[0].get::<_, String>(2), "rule_eval");
+    });
+}
+
+#[test]
+fn isolated_suppression_audit_is_bound_and_best_effort() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(702);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(json!({
+            "event": "turn_end",
+            "mandatory": true,
+            "effects": [{"type": "block", "reason": "Synthetic observation declined"}]
+        })),
+        ..note_row()
+    };
+    let driver = subject_with_store(
+        vec![note_row(), block],
+        Arc::new(Probe::default()),
+        Arc::new(lifecycle_rewrite::subject(
+            lifecycle_rewrite::Seams::default(),
+        )),
+        HubDriverStore::new(&pool),
+    );
+    let id = session.to_string();
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        let variables = json!({
+            "_handoff_turn_end_pending": true,
+            "current_step": "  fixture-step  "
+        });
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP) \
+                 ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                &[&id, &variables.to_string()],
+            )
+            .await
+            .expect("seed trusted handoff variables");
+
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+            .await
+            .expect("completed handoff Stop");
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+
+        let audit = client
+            .query_one(
+                "SELECT result, event_type, rule_id, step, tool_name, condition, reason \
+                 FROM workflow_audit_log WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("exactly one audit row for the suppressed Stop");
+        for (column, expected) in [
+            ("result", "allow"),
+            ("event_type", "rule_eval"),
+            ("rule_id", "pending-handoff-delivery"),
+            ("step", "fixture-step"),
+            ("tool_name", "-"),
+            ("condition", "-"),
+        ] {
+            assert_eq!(audit.get::<_, String>(column), expected, "{column}");
+        }
+        assert_eq!(
+            audit.get::<_, String>("reason"),
+            format!("Suppressed 1 turn_end stop gate(s) for pending handoff delivery (session {session}): fixture-block")
+        );
+
+        client
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE workflow_audit_log ADD CONSTRAINT fixture_reject_allow \
+                 CHECK (result <> 'allow') NOT VALID",
+            )
+            .await
+            .expect("reject future allow inserts in the isolated database");
+        let cleared = client
+            .query_one(
+                "UPDATE session_variables SET variables = variables - 'fixture_seen' \
+                 WHERE session_id = $1::text::uuid RETURNING variables ? 'fixture_seen'",
+                &[&id],
+            )
+            .await
+            .expect("clear the first Stop's effect");
+        assert!(!cleared.get::<_, bool>(0));
+
+        let mut hook = event(SessionSource::Codex);
+        let outcome = driver
+            .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+            .await
+            .expect("completed handoff Stop despite audit failure");
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+        let persisted = client
+            .query_one(
+                "SELECT (variables -> 'fixture_seen')::text FROM session_variables \
+                 WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("read the second Stop's effect");
+        assert_eq!(persisted.get::<_, Option<String>>(0).as_deref(), Some("true"));
+        let count = client
+            .query_one(
+                "SELECT count(*) FROM workflow_audit_log WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("count audit rows after the rejected insert");
+        assert_eq!(count.get::<_, i64>(0), 1);
     });
 }
 
@@ -822,7 +955,7 @@ fn isolated_lifted_block_writes_no_audit_row() {
 }
 
 /// The claim keys task_claim_projection.py:84-95 writes, plus the change-set note; the
-/// extra-skill keys (:96) stay unpinned.
+/// extra-skill keys (:96) are pinned in `claim_merge_parity`.
 const CLAIM_KEYS: [&str; 5] = [
     "fixture_claim_note",
     "claimed_tasks",
@@ -932,8 +1065,8 @@ fn short(id: Uuid) -> String {
 // task_claim_projection.py:29-113 via state_manager.py:563-568: a merge that reconciles or
 // carries an observed claim rewrites the claim keys from the task rows the session owns
 // (claimed by it, not closed): `#seq`, else the id's first 8 characters (:60-62).
-// Unpinned: the UUID order of the row locks (:55), the inherited active task (:77-83) and the
-// extra-skill refresh (:96).
+// Unpinned: the UUID order of the row locks (:55). The inherited active task (:77-83) and the
+// extra-skill refresh (:96) are pinned in `claim_merge_parity`.
 #[test]
 fn isolated_claim_merge_projects_the_owned_claims() {
     let s1 = 132;
@@ -953,6 +1086,7 @@ fn isolated_claim_merge_projects_the_owned_claims() {
     let reconcile = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: None,
+        ..Default::default()
     };
     let note = json!({"fixture_claim_note": "set"});
     let cases = vec![
@@ -983,6 +1117,7 @@ fn isolated_claim_merge_projects_the_owned_claims() {
             claims: ClaimMerge {
                 reconcile: false,
                 observed_claim_task_id: Some(t5.to_string()),
+                ..Default::default()
             },
         },
         ClaimCase {
@@ -1142,6 +1277,7 @@ fn merge_across_a_gap(writes: &[(&str, Uuid)]) -> Option<ClaimGap> {
     let claims = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: Some(observed.to_string()),
+        ..Default::default()
     };
     let gap = fixture_runtime().block_on(async {
         let writer = pool.get().await.expect("fixture writer");
@@ -1313,6 +1449,7 @@ fn isolated_malformed_observed_claim_fails_the_merge() {
     let claims = ClaimMerge {
         reconcile: false,
         observed_claim_task_id: Some("fixture-not-a-uuid".to_owned()),
+        ..Default::default()
     };
     let stored = json!({"fixture_claim_note": "original"});
     let (merged, after) = fixture_runtime().block_on(async {
@@ -1363,6 +1500,7 @@ fn isolated_canceled_merges_are_deadlines() {
     let reconcile = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: None,
+        ..Default::default()
     };
     let owned = task(15).to_string();
     let variable_lock = format!("SELECT pg_advisory_xact_lock(hashtext('{key}'))");

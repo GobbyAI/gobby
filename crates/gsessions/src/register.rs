@@ -328,10 +328,18 @@ pub(crate) async fn register_with_details(
 
 /// Recreate this machine's system session when a child names it and its row is gone. The
 /// daemon's start creates it, so this normally writes nothing.
+///
+/// The machine row is locked first, as a fresh child locks it before it may restore the
+/// same row, so two restores never wait on each other's uncommitted insert out of order.
 async fn restore_system_session(
     tx: &Transaction<'_>,
     machine_id: Uuid,
 ) -> Result<(), TransactionError> {
+    tx.execute(
+        "SELECT 1 FROM machines WHERE id = $1 FOR NO KEY UPDATE",
+        &[&machine_id],
+    )
+    .await?;
     tx.execute(
         "INSERT INTO sessions
              (id, external_id, machine_id, source, project_id, status, agent_depth)

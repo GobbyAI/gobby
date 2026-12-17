@@ -138,8 +138,8 @@ fn patch_and_delete_keep_tree_and_postcommit_intent() -> Result<()> {
         .as_str()
         .expect("recorded task path");
     assert!(
-        !native_claims("PATCH", path)?,
-        "PATCH requires the shared field-presence contract"
+        native_claims("PATCH", path)?,
+        "PATCH {path} fell through to the proxy"
     );
     assert!(
         native_claims("DELETE", path)?,
@@ -545,6 +545,7 @@ fn assert_seam_reparent(origin_closed: bool) -> Result<()> {
         let expected = Updated {
             task_id: CHILD.to_owned(),
             closure_intent: (!origin_closed).then(|| ROOT.to_owned()),
+            targets_not_found: Vec::new(),
         };
         assert!(
             matches!(&result, Ok(updated) if updated == &expected),

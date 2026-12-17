@@ -69,10 +69,17 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_checkouts_attribution.rs"]
+mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
+#[path = "ag4_checkouts_status.rs"]
+mod ag4_checkouts_status;
+#[path = "ag4_checkouts_sync.rs"]
+mod ag4_checkouts_sync;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -149,6 +156,12 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_agent_instructions.rs"]
+mod hook_agent_instructions;
+
+#[path = "hook_deferred_activation.rs"]
+mod hook_deferred_activation;
+
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
@@ -179,11 +192,23 @@ mod hooks_replay;
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
+#[path = "hook_webhook_adapter.rs"]
+mod hook_webhook_adapter;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
 #[cfg(unix)]
+mod sandbox_reaper;
+
+#[cfg(unix)]
+mod session_terminal_expiry;
+
+#[cfg(unix)]
 mod session_terminals;
+
+#[cfg(unix)]
+mod transcript_mirror_ops;
 
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
@@ -232,6 +257,11 @@ mod mcp_caller_sessions;
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
 
+// The pool tests drive the `gdaemon-mcp-fixture` binary, which only this feature builds.
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client.rs"]
+mod mcp_client;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -252,6 +282,7 @@ mod mcp_discovery;
 
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
+mod mem2_dispatch_gateway;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -333,11 +364,22 @@ mod node_command_corpus;
 #[path = "node_command_parity.rs"]
 mod node_command_parity;
 
+#[path = "node_detection_manifests.rs"]
+mod node_detection_manifests;
+
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
+#[path = "node_hub_ingress.rs"]
+mod node_hub_ingress;
+
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
+
+#[path = "node_report_inbox.rs"]
+mod node_report_inbox;
+#[path = "node_reported_panes.rs"]
+mod node_reported_panes;
 
 #[path = "nodes.rs"]
 mod nodes;
@@ -365,6 +407,10 @@ mod pool_budget;
 
 #[path = "project_admission.rs"]
 mod project_admission;
+
+#[cfg(unix)]
+#[path = "project_purge_serve.rs"]
+mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
@@ -409,6 +455,7 @@ mod service_drain;
 mod service_lifecycle;
 
 mod skills_family;
+mod skills_http;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;
@@ -496,3 +543,6 @@ mod ws_golden_proxy;
 
 #[path = "write_fence_scan.rs"]
 mod write_fence_scan;
+
+#[path = "ag4_checkouts_descriptors.rs"]
+mod ag4_checkouts_descriptors;

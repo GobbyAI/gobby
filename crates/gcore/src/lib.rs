@@ -13,6 +13,8 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+#[cfg(all(unix, feature = "child-process"))]
+pub mod git_checkout;
 #[cfg(feature = "child-process")]
 pub mod git_child;
 pub mod process_identity;
@@ -75,6 +77,7 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+pub mod version_pins;
 #[cfg(windows)]
 mod windows_security;
 pub mod workflow_export;

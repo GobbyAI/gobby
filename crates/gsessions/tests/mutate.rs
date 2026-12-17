@@ -32,6 +32,7 @@ const CASCADE_SESSION_COLUMNS: &[(&str, &str)] = &[
     ("loop_progress", "session_id"),
     ("pending_interactions", "session_id"),
     ("plan_review_evidence", "session_id"),
+    ("session_agent_definition_bindings", "session_id"),
     ("session_feedback", "session_id"),
     ("session_handoffs", "session_id"),
     ("session_reported_usage", "session_id"),
@@ -813,8 +814,16 @@ impl ExpiryTerminal for TerminalFixture<'_> {
         })
     }
 
-    fn terminate_tracked(&self, terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+    fn terminate_tracked(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
         Box::pin(async move {
+            assert_eq!(
+                session_id, SESSION,
+                "the expiring session is the expected holder"
+            );
             assert_eq!(terminal_id, DEPENDENT);
             assert_eq!(status_and_marker(self.pool).await.unwrap().0, "active");
             self.actions.lock().unwrap().push("terminate tracked");
@@ -982,6 +991,10 @@ async fn seed_delete_dependents(pool: &Pool) -> Result<()> {
          INSERT INTO plan_review_evidence (evidence_id, project_id, plan_path, plan_hash,
                                            section_manifest, snapshot, round_number, session_id)
          VALUES ('{DEPENDENT}', '{PROJECT}', '/fixture/plan.md', 'fixture', '[]', 'fixture', 1, '{SESSION}');
+         INSERT INTO agent_definitions (id, name, definition_json)
+         VALUES ('{DEPENDENT}', 'synthetic-fixture', '{{}}');
+         INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ('{SESSION}', '{PROJECT}', '{DEPENDENT}');
          INSERT INTO session_feedback (id, session_id, source, kind, evidence, impact, frequency)
          VALUES ('{DEPENDENT}', '{SESSION}', 'fixture', 'bug', 'evidence', 'impact', 'once');
          INSERT INTO session_handoffs (id, session_id, current_state, next_steps_json,

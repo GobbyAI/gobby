@@ -19,9 +19,14 @@ pub enum AdapterError {
     /// The platform refused the channel's credentials or configuration.
     #[error("channel configuration refused: {0}")]
     Config(String),
-    /// The platform could not be reached or answered with a failure.
+    /// The platform answered with a failure that a retry would not cure.
     #[error("platform call failed: {0}")]
     Platform(String),
+    /// The platform could not be reached, timed out, rate limited the call (429) or failed on
+    /// its side (5xx): the failures Python's `_transient_init_failure` retries
+    /// (`src/gobby/communications/lifecycle.py:49-66`).
+    #[error("platform unavailable: {0}")]
+    Transient(String),
     /// The adapter does not offer this operation (Python's `NotImplementedError`).
     #[error("operation not supported by this adapter")]
     Unsupported,
@@ -89,21 +94,35 @@ pub struct OutboundMessage {
 
 /// A platform's adapter. One value serves one configured channel.
 pub trait ChannelAdapter: Send + Sync {
+    /// Whether the platform pushes inbound messages to a webhook (Python's
+    /// `supports_webhooks`).
+    fn supports_webhooks(&self) -> bool;
+
+    /// Whether the daemon can poll the platform for inbound messages (Python's
+    /// `supports_polling`).
+    fn supports_polling(&self) -> bool;
+
     /// Opens the platform connection with the channel's configuration
-    /// (Python's `initialize`).
+    /// (Python's `initialize`). It must finish within a deadline of its own: a deactivation
+    /// or stop waits for a connect in flight.
     fn connect<'a>(
         &'a self,
         config: &'a Map<String, Value>,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()>;
 
-    /// Closes the connection (Python's `shutdown`).
+    /// Closes the connection (Python's `shutdown`). Like `connect`, it must finish within a
+    /// deadline of its own.
     fn disconnect(&self) -> AdapterCall<'_, ()>;
 
     /// Reads inbound messages from a push or a poll. A push whose signature does not verify
     /// is refused with [`AdapterError::Config`] and yields no message.
     fn inbound<'a>(&'a self, delivery: InboundDelivery<'a>)
     -> AdapterCall<'a, Vec<InboundMessage>>;
+
+    /// Confirms to the platform the polled messages the daemon stored, so it does not deliver
+    /// them again (Python's `acknowledge_messages`).
+    fn acknowledge<'a>(&'a self, stored: &'a [InboundMessage]) -> AdapterCall<'a, ()>;
 
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;

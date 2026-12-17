@@ -33,8 +33,10 @@ pub struct CallContext {
     pub cli_internal: bool,
     /// The one instant the policy pass must answer by, set by the dispatcher.
     pub policy_not_after: OnceLock<tokio::time::Instant>,
-    /// What the policy decision was made under, set by the policy.
+    pub(super) request_budget: Option<std::sync::Arc<super::request_budget::RequestBudget>>,
+    /// The Python worker decision, including its generation and prepared ticket.
     pub policy_stamp: OnceLock<PolicyStamp>,
+    native_rewrite_stamp: OnceLock<CanonicalCall>,
     /// The scope an allowing policy pass authorized, set by the policy.
     pub authorized_scope: OnceLock<AuthorizedScope>,
 }
@@ -49,9 +51,42 @@ impl CallContext {
             effect_authority: None,
             cli_internal: false,
             policy_not_after: OnceLock::new(),
+            request_budget: None,
             policy_stamp: OnceLock::new(),
+            native_rewrite_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
         }
+    }
+
+    pub(super) fn policy_deadline(&self, limit: std::time::Duration) -> tokio::time::Instant {
+        let cap = tokio::time::Instant::now() + limit;
+        self.request_budget
+            .as_ref()
+            .and_then(|budget| budget.deadline())
+            .map_or(cap, |deadline| cap.min(deadline))
+    }
+
+    /// The final call authorized by the in-process hook policy.
+    pub fn native_rewrite_stamp(&self) -> Option<&CanonicalCall> {
+        self.native_rewrite_stamp.get()
+    }
+
+    pub(crate) fn authorize_native_rewrite(
+        &self,
+        call: &CanonicalCall,
+        scope: AuthorizedScope,
+    ) -> Result<(), PolicyError> {
+        if self.policy_stamp.get().is_some()
+            || Some(scope.authority()) != self.effect_authority.as_ref()
+        {
+            return Err(PolicyError::Refused);
+        }
+        self.authorized_scope
+            .set(scope)
+            .map_err(|_| PolicyError::Refused)?;
+        self.native_rewrite_stamp
+            .set(call.clone())
+            .map_err(|_| PolicyError::Refused)
     }
 
     /// This context carrying `authority`.
@@ -105,6 +140,11 @@ pub enum PolicyOutcome {
     Allow,
     /// Dispatch nothing and answer this payload.
     Deny(Value),
+    /// Dispatch a complete replacement authorized by the native hook policy.
+    NativeRewrite {
+        call: CanonicalCall,
+        scope: Box<AuthorizedScope>,
+    },
     /// Merge `arguments` shallowly over the call's and resolve the route once more.
     Rewrite {
         server: String,
@@ -369,6 +409,12 @@ pub trait PostDispatch: Send + Sync {
     /// what completion made of it.
     fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
         Box::pin(async move {
+            if let Some(budget) = &input.context.request_budget
+                && input.scope.check_dispatched(&input.dispatched_pair).is_ok()
+            {
+                budget.result_known();
+                super::completion::publish_inline_reply(budget, &input.result, input.form);
+            }
             self.after(input.context, input.fin, &input.result).await;
             input.result
         })

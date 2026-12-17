@@ -1,5 +1,8 @@
 //! Shared queries for the dormant checkout read handlers.
 
+mod detail;
+pub(crate) use detail::qualified;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -33,7 +36,9 @@ enum Read {
 
 fn operation(server: &str, tool: &str) -> Option<(Kind, Read)> {
     Some(match (server, tool) {
+        ("gobby-worktrees", "get_worktree") => (Kind::Worktree, Read::Get),
         ("gobby-worktrees", "list_worktrees") => (Kind::Worktree, Read::List),
+        ("gobby-worktrees", "get_worktree_by_task") => (Kind::Worktree, Read::ByTask),
         ("gobby-worktrees", "get_worktree_stats") => (Kind::Worktree, Read::Stats),
         ("gobby-worktrees", "detect_stale_worktrees") => (Kind::Worktree, Read::Stale),
         ("gobby-clones", "get_clone") => (Kind::Clone, Read::Get),
@@ -519,6 +524,8 @@ async fn mcp_read(
     };
     reader.project(Some(project))?;
     match read {
+        Read::Get if is_worktree => detail::get(&reader, arguments).await,
+        Read::ByTask if is_worktree => detail::by_task(&reader, project, arguments).await,
         Read::Get => {
             let Some(id) = arguments["clone_id"].as_str() else {
                 return Ok(failure("Missing or invalid clone_id"));

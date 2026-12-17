@@ -236,6 +236,21 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "get_attachment".to_owned(),
         ],
     ));
+    expected.push((
+        "gobby-communications".to_owned(),
+        [
+            "get_messages",
+            "link_identity",
+            "list_identities",
+            "unlink_identity",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
+    expected.push((
+        "gobby-config".to_owned(),
+        vec!["patch_config_values".to_owned()],
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -591,4 +606,26 @@ fn composer_position_is_the_listing_order_within_a_server() {
         .map(|tool| tool.name())
         .collect();
     assert_eq!(listed, ["zeta", "alpha", "mid"]);
+}
+
+/// The Sessions routes read the terminal owner from the same bag the gateway fills, so
+/// building the production families binds it for both.
+#[cfg(unix)]
+#[test]
+fn the_production_hook_binds_the_sessions_terminal_owner() {
+    let mut services = Extensions::new();
+    let mut deps = ServeDeps {
+        composer_release: None,
+        pool: lazy_pool(),
+        services: &mut services,
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    };
+    drop(production_families(&mut deps));
+    assert!(
+        services
+            .get::<gobby_sessions::ports::SessionTerminalsPort>()
+            .is_some()
+    );
 }

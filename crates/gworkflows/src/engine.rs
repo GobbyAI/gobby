@@ -27,6 +27,7 @@ pub use facts::reads::{
 mod git_lone_command;
 pub mod hub_enforcement;
 pub mod lifecycle;
+pub mod mcp_injection_cache;
 pub mod native_driver;
 pub use native_driver::RuleHelpers;
 pub mod observers;

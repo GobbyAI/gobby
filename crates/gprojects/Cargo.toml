@@ -20,10 +20,12 @@ workspace = true
 axum = { version = "0.8", default-features = false }
 chrono = "0.4"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
+gobby-workflows = { path = "../gworkflows" }
 futures-util = "0.3"
 log = "0.4"
 # The ETag Python computes, over the modification time and size.
 md-5 = "0.11"
+percent-encoding = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 shlex = "1.3"

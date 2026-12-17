@@ -1,9 +1,12 @@
-//! Hub reads of the communications tables. Python owns every write while it exists (D19).
+//! Hub access to the communications tables. The one native write, an identity's session
+//! link, sets the columns Python's `update_identity_session` sets, so Python reads the row
+//! as its own (D19).
 
 use gobby_core::postgres_pool::{Pool, PoolError};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{CommsMessage, Direction};
+use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction};
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +35,132 @@ impl Default for MessageQuery {
 pub enum StoreError {
     #[error(transparent)]
     Pool(#[from] PoolError),
-    #[error("could not read communications messages")]
+    #[error("could not query the communications tables")]
     Read(#[from] tokio_postgres::Error),
     /// A stored direction outside `comms_messages_direction_check`.
     #[error("a communications message has an unknown direction")]
     Direction,
+}
+
+/// The id of the channel named `name`, as Python's `get_channel_by_name` finds it
+/// (`comms_channels_name_key` makes the name unique).
+pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt("SELECT id FROM comms_channels WHERE name = $1", &[&name])
+        .await?;
+    Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+
+/// The channel named `name`, as Python's `get_channel_by_name` reads it.
+pub async fn channel_by_name(pool: &Pool, name: &str) -> Result<Option<ChannelConfig>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            &format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE name = $1"),
+            &[&name],
+        )
+        .await?;
+    row.as_ref().map(channel).transpose()
+}
+
+/// Every channel, or only the enabled ones, as Python's `list_channels` reads them, in no
+/// stated order: Python's statement has no `ORDER BY`.
+pub async fn list_channels(
+    pool: &Pool,
+    enabled_only: bool,
+) -> Result<Vec<ChannelConfig>, StoreError> {
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {CHANNEL_COLUMNS} FROM comms_channels \
+                 WHERE NOT $1 OR enabled IS TRUE"
+            ),
+            &[&enabled_only],
+        )
+        .await?;
+    rows.iter().map(channel).collect()
+}
+
+fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+    let config: Value = row.try_get("config_json")?;
+    Ok(ChannelConfig {
+        id: row.try_get("id")?,
+        channel_type: row.try_get("channel_type")?,
+        name: row.try_get("name")?,
+        enabled: row.try_get::<_, Option<bool>>("enabled")?.unwrap_or(false),
+        config_json: match config {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        },
+        webhook_secret: row.try_get("webhook_secret")?,
+    })
+}
+
+/// The id of the identity `external_user_id` holds on `channel_id`, as Python's
+/// `get_identity_by_external` finds it.
+pub async fn identity_id_by_external(
+    pool: &Pool,
+    channel_id: Uuid,
+    external_user_id: &str,
+) -> Result<Option<Uuid>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id FROM comms_identities WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &external_user_id],
+        )
+        .await?;
+    Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+/// The identities on `channel_id`, or every identity, in no stated order: Python's
+/// `list_identities` statement has no `ORDER BY`.
+pub async fn list_identities(
+    pool: &Pool,
+    channel_id: Option<Uuid>,
+) -> Result<Vec<CommsIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT id, channel_id, external_user_id, external_username, session_id \
+             FROM comms_identities WHERE ($1::uuid IS NULL OR channel_id = $1)",
+            &[&channel_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(CommsIdentity {
+                id: row.try_get("id")?,
+                channel_id: row.try_get("channel_id")?,
+                external_user_id: row.try_get("external_user_id")?,
+                external_username: row.try_get("external_username")?,
+                session_id: row.try_get("session_id")?,
+            })
+        })
+        .collect()
+}
+
+/// Link the identity `identity_id` to `session_id`, or unlink it with `None`, as Python's
+/// `update_identity_session` does: the row changes only when the link does. `identity_id` is
+/// the caller's text, cast by the server as Python's driver leaves it to.
+pub async fn set_identity_session(
+    pool: &Pool,
+    identity_id: &str,
+    session_id: Option<Uuid>,
+) -> Result<(), StoreError> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE comms_identities SET session_id = $1, updated_at = now() \
+             WHERE id = $2::text::uuid AND session_id IS DISTINCT FROM $1",
+            &[&session_id, &identity_id],
+        )
+        .await?;
+    Ok(())
 }
 
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter

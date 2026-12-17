@@ -8,11 +8,13 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+pub mod promotion;
 
 /// The coherent set's members, in Python's `SET_MEMBERS` order.
 pub const SET_MEMBERS: [&str; 3] = ["gcode", "gdaemon", "ghook"];
@@ -230,33 +232,20 @@ fn probe_member_within(binary: &Path, member: &str, timeout: Duration) -> Result
             timeout.as_secs()
         )
     };
-    let mut child = Command::new(binary)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("failed to launch {member} schema identity probe: {error}"))?;
-    let deadline = Instant::now() + timeout;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let status = match wait_until(&mut child, deadline) {
-        Ok(status) => status,
-        Err(None) => return Err(timed_out()),
-        Err(Some(error)) => {
-            return Err(format!(
-                "{member} schema identity probe wait failed: {error}"
-            ));
+    let mut command = Command::new(binary);
+    command.args(arguments);
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = capture_probe(command, timeout).map_err(|error| match error {
+        ProbeError::Launch(error) => {
+            format!("failed to launch {member} schema identity probe: {error}")
         }
-    };
-    let remaining = || deadline.saturating_duration_since(Instant::now());
-    let (Ok(stdout), Ok(stderr)) = (
-        stdout.recv_timeout(remaining()),
-        stderr.recv_timeout(remaining()),
-    ) else {
-        // The member exited, but a descendant still holds its output open past the bound.
-        return Err(format!("{} waiting for its output to close", timed_out()));
-    };
+        ProbeError::Wait(error) => format!("{member} schema identity probe wait failed: {error}"),
+        ProbeError::TimedOut => timed_out(),
+        ProbeError::OutputTimedOut => format!("{} waiting for its output to close", timed_out()),
+    })?;
     let stdout = String::from_utf8_lossy(&stdout);
     let stderr = String::from_utf8_lossy(&stderr);
     if !status.success() {
@@ -272,6 +261,48 @@ fn probe_member_within(binary: &Path, member: &str, timeout: Duration) -> Result
     let parsed: Value =
         serde_json::from_str(&stdout).map_err(|error| invalid(error.to_string()))?;
     validate_identity(&parsed).map_err(invalid)
+}
+
+enum ProbeError {
+    Launch(io::Error),
+    Wait(io::Error),
+    TimedOut,
+    OutputTimedOut,
+}
+
+fn capture_probe(command: Command, timeout: Duration) -> Result<Output, ProbeError> {
+    capture_probe_with_stdout_limit(command, timeout, OUTPUT_LIMIT)
+}
+
+fn capture_probe_with_stdout_limit(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+) -> Result<Output, ProbeError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ProbeError::Launch)?;
+    let deadline = Instant::now() + timeout;
+    let stdout = drain(child.stdout.take(), stdout_limit);
+    let stderr = drain(child.stderr.take(), OUTPUT_LIMIT);
+    let status = wait_until(&mut child, deadline)
+        .map_err(|error| error.map_or(ProbeError::TimedOut, ProbeError::Wait))?;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let (Ok(stdout), Ok(stderr)) = (
+        stdout.recv_timeout(remaining()),
+        stderr.recv_timeout(remaining()),
+    ) else {
+        // A descendant can keep a pipe open after the direct child exits.
+        return Err(ProbeError::OutputTimedOut);
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Polls `child` until it exits or `deadline` passes. At the deadline, or when the wait
@@ -294,9 +325,9 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Option
     }
 }
 
-/// Reads a pipe to its end on its own thread, keeping the first [`OUTPUT_LIMIT`] bytes and
+/// Reads a pipe to its end on its own thread, keeping the first `limit` bytes and
 /// discarding the rest, so a chatty child never blocks on a full pipe.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+fn drain(pipe: Option<impl Read + Send + 'static>, limit: usize) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -306,11 +337,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => {
-                        let room = OUTPUT_LIMIT.saturating_sub(kept.len());
+                        let room = limit.saturating_sub(kept.len());
                         kept.extend_from_slice(&buffer[..read.min(room)]);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+                    Err(_) => return,
                 }
             }
         }

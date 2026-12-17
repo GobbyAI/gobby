@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,10 +14,12 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from gobby import runner_backend
 from gobby.hooks.events import HookEvent, HookResponse
 from gobby.hub.caller_scope import current_caller
 from gobby.servers.auth_service import AuthService
 from gobby.servers.http import HTTPServer
+from gobby.servers.routes.mcp.endpoints.compat import COMPAT_POLICY_PATH
 from gobby.storage.sessions import SessionManager
 from gobby.utils.local_token import (
     AgentApiTokenClaims,
@@ -38,6 +41,7 @@ from tests.worker.test_mcp_policy import (
     NOTES,
     PROBE,
     PolicyWorld,
+    _after,
     _assert_wrote_nothing,
     _before,
     _redeem,
@@ -46,6 +50,7 @@ from tests.worker.test_mcp_policy import (
 from tests.worker.test_mcp_policy import _empty_ticket_store as _empty_ticket_store
 from tests.worker.test_worker_facade import (
     CREDENTIAL,
+    GENERATION,
     bind,
     initialize_through,
     invoke_bytes,
@@ -153,7 +158,7 @@ def _context_or_none() -> mcp_policy.PolicyContext | None:
         return None
 
 
-async def _invoke(owner: Owner, request: dict[str, Any]) -> dict[str, Any]:
+async def _ready_facade(owner: Owner) -> WorkerFacade:
     async def create() -> Owner:
         for phase in InitPhase:
             async with phase_scope(phase, owner):
@@ -163,9 +168,77 @@ async def _invoke(owner: Owner, request: dict[str, Any]) -> dict[str, Any]:
     facade = WorkerFacade(credential=CREDENTIAL, ops=OPS, create=create)
     await bind(facade)
     await initialize_through(facade, tuple(phase.value for phase in InitPhase))
+    return facade
+
+
+async def _invoke(owner: Owner, request: dict[str, Any]) -> dict[str, Any]:
+    facade = await _ready_facade(owner)
     envelope = await send(facade, invoke_bytes("mcp_tool_policy", {"request": request}))
     result = envelope.get("result")
     return result if isinstance(result, dict) else envelope
+
+
+@pytest.mark.asyncio
+async def test_private_http_policy_checks_proof_generation_and_deadline(
+    owner: Owner, world: PolicyWorld, caller: ManagedCaller, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_backend, "_front_door_secret", SECRET)
+    facade = await _ready_facade(owner)
+    app = owner.http_server.app
+    app.state.worker_mcp_policy = facade.mcp_policy
+    world.handler.before_rule = _set_variable_rule(world)
+    before = _before(
+        NOTES,
+        "note",
+        {"value": "private worker proof"},
+        authority=caller.authority(),
+        session_id=world.spawned_session,
+        project_id=world.project_id,
+    )
+    for field in ("server_name", "tool_name", "arguments"):
+        del before[field]
+    envelope = {
+        "generation": GENERATION,
+        "deadline_ms": time.time_ns() // 1_000_000 + 30_000,
+        "request": before,
+    }
+    headers = {
+        "x-gobby-internal-call": SECRET,
+        "x-gobby-caller-class": "daemon_owned",
+    }
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        no_proof = await client.post(COMPAT_POLICY_PATH, json=envelope)
+        stale = await client.post(
+            COMPAT_POLICY_PATH, headers=headers, json={**envelope, "generation": GENERATION + 1}
+        )
+        expired = await client.post(
+            COMPAT_POLICY_PATH, headers=headers, json={**envelope, "deadline_ms": 0}
+        )
+        assert [no_proof.status_code, stale.status_code, expired.status_code] == [404, 503, 503]
+        assert world.handler.before == []
+
+        admitted = await client.post(COMPAT_POLICY_PATH, headers=headers, json=envelope)
+        assert admitted.status_code == 200, admitted.text
+        reply = admitted.json()
+        assert reply["decision"] == "allow"
+        assert reply["effective_session_id"] == world.spawned_session
+        assert reply["project_id"] == world.project_id
+        after = _after(
+            before["caller"],
+            {field: reply[field] for field in ("server_name", "tool_name", "arguments")},
+            {"echo": "private worker proof"},
+            authority=caller.authority(),
+            session_id=world.spawned_session,
+            project_id=world.project_id,
+        )
+        finished = await client.post(
+            COMPAT_POLICY_PATH, headers=headers, json={**envelope, "request": after}
+        )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["after_ran"] is True
+    assert len(world.handler.before) == 1
+    assert world.variables(world.spawned_session)[PROBE] == "written"
 
 
 def test_context_resolves_from_owner_app_state(owner: Owner, world: PolicyWorld) -> None:
