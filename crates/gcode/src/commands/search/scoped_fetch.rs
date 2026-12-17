@@ -289,7 +289,7 @@ pub fn search_content(
         },
     )?;
     let page = page_content(candidates, options.offset, options.limit, |file_path| {
-        scope::path_exists_in_current_project(ctx, file_path)
+        indexed_paths::present(ctx, file_path)
     });
 
     output::print_empty_diagnostic(

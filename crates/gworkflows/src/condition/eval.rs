@@ -12,10 +12,11 @@ use std::task::{Context, Poll};
 
 use num_bigint::BigInt;
 
+use super::parse::BUILTINS;
 use super::value::{
     self, Builtin, CmpOp, Dict, OpaqueKind, Value, ValueError, ValueErrorKind, truthy,
 };
-use super::{Args, Cause, ConditionError, HelperError, Scope, deterministic};
+use super::{Args, Cause, ConditionError, HelperError, Scope, Vocabulary, deterministic};
 use crate::normalize::python_source::ast::{self, Expr};
 
 /// Stack the evaluator keeps free before polling a child node: one node's own frames, unoptimized,
@@ -43,10 +44,12 @@ fn node<'a, T>(future: impl Future<Output = Result<T, ConditionError>> + Send + 
 
 pub(super) async fn evaluate(
     root: &Expr,
+    builtins: NamedBuiltins,
     scope: &mut (dyn Scope + Send),
 ) -> Result<Value, ConditionError> {
     let mut eval = Eval {
         scope,
+        builtins,
         locals: HashMap::new(),
     };
     Ok(settle(eval.eval(root).await?))
@@ -85,6 +88,34 @@ fn builtin_named(name: &str) -> Option<Builtin> {
         "isinstance" => Builtin::Isinstance,
         _ => return None,
     })
+}
+
+/// The builtins a bare name may resolve to, fixed when the condition is prepared. Python
+/// resolves a name from its context, then from its allowed functions, and otherwise raises
+/// (`safe_evaluator.py:246-263`): every core builtin joins a vocabulary that admits them, and
+/// an exact vocabulary contributes only the builtins it lists.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NamedBuiltins(u16);
+
+impl NamedBuiltins {
+    pub(super) fn of<V: Vocabulary + ?Sized>(functions: &V) -> Self {
+        let every = functions.with_builtins();
+        let mut mask = 0_u16;
+        for (index, name) in BUILTINS.into_iter().enumerate() {
+            if every || functions.admits(name) {
+                mask |= 1 << index;
+            }
+        }
+        Self(mask)
+    }
+
+    fn resolve(self, name: &str) -> Option<Builtin> {
+        let index = BUILTINS.iter().position(|builtin| *builtin == name)?;
+        if self.0 & (1 << index) == 0 {
+            return None;
+        }
+        builtin_named(name)
+    }
 }
 
 /// A node's result: a value, or a generator nobody has pulled from yet.
@@ -140,6 +171,7 @@ fn int_literal(int: &ast::Int) -> Result<Value, ConditionError> {
 
 struct Eval<'s, 't> {
     scope: &'s mut (dyn Scope + Send + 's),
+    builtins: NamedBuiltins,
     /// Comprehension bindings, which shadow scope variables while their loop runs.
     locals: HashMap<&'t str, Value>,
 }
@@ -165,7 +197,7 @@ impl<'s, 't> Eval<'s, 't> {
         if let Some(value) = self.scope.variable(name) {
             return Ok(value);
         }
-        if let Some(builtin) = builtin_named(name) {
+        if let Some(builtin) = self.builtins.resolve(name) {
             return Ok(Value::Builtin(builtin));
         }
         if self.scope.has_function(name) {

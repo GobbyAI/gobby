@@ -1,7 +1,10 @@
 //! Pipeline definitions.
 
+pub mod dry_run;
 pub mod executions;
 pub mod http;
+pub mod mcp;
 pub mod model;
+pub mod render;
 pub mod resolve;
 pub mod store;

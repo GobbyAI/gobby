@@ -7,9 +7,9 @@
 //! resolved context to the held directory. Every file a converted command reads is opened below the
 //! held descriptor, refusing a link on the way and any file that is not regular.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use gobby_core::grant::{self, PrincipalKind};
 
@@ -24,7 +24,26 @@ use crate::config::{ProjectIdentitySource, ProjectIndexScope};
 
 /// The commands that read only through the held checkout. Every other command is refused for a
 /// tool-chat principal until it does.
-const CONVERTED: &[&str] = &["symbol-at", "grep", "symbol", "symbols", "outline"];
+const CONVERTED: &[&str] = &[
+    "symbol-at",
+    "grep",
+    "symbol",
+    "symbols",
+    "outline",
+    "search",
+    "search-symbol",
+    "search-text",
+    "search-content",
+    "tree",
+    "repo-outline",
+    "kinds",
+    "callers",
+    "callees",
+    "usages",
+    "imports",
+    "path",
+    "blast-radius",
+];
 
 /// What a many-file read leaves out when a row cannot be reached through the held checkout.
 const DROPPED_NOTE: &str = "not reachable through the held checkout";
@@ -38,7 +57,8 @@ pub(crate) struct Anchor {
 }
 
 static ANCHOR: OnceLock<Anchor> = OnceLock::new();
-static DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// The indexed paths this process's reads left out. A file several reads offer is dropped once.
+static DROPPED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// The held checkout when this process serves a tool-chat principal.
 pub(crate) fn current() -> Option<&'static Anchor> {
@@ -126,7 +146,7 @@ pub(crate) fn reachable(anchor: &Anchor, paths: impl IntoIterator<Item = String>
         if anchor.reaches(&path) {
             kept.push(path);
         } else {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped().insert(path);
         }
     }
     kept
@@ -143,12 +163,18 @@ pub(crate) fn require(anchor: &Anchor, relative: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The dropped paths. A panic while they were held left the set whole, so a poisoned lock is
+/// recovered rather than refused.
+fn dropped() -> MutexGuard<'static, BTreeSet<String>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Names the rows a many-file read left out, and that the index was served without a refresh.
 pub(crate) fn print_notes(quiet: bool) {
     if current().is_none() {
         return;
     }
-    let dropped = DROPPED.load(Ordering::Relaxed);
+    let dropped = dropped().len();
     if dropped > 0 {
         eprintln!(
             "note: {dropped} file(s) dropped: {DROPPED_NOTE} ({})",
@@ -430,6 +456,19 @@ mod tests {
             panic!("expected the held checkout's overlay scope");
         };
         assert_eq!(parent_project_id, PARENT_ID);
+    }
+
+    #[test]
+    fn a_file_two_reads_offer_is_dropped_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (anchor, _) = held_then_swapped(tmp.path());
+        let path = "src/dropped-once-by-two-reads.rs".to_string();
+
+        assert!(reachable(&anchor, [path.clone()]).is_empty());
+        assert!(reachable(&anchor, [path.clone()]).is_empty());
+
+        let held = dropped();
+        assert_eq!(held.iter().filter(|dropped| **dropped == path).count(), 1);
     }
 
     #[test]

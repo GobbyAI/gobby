@@ -133,13 +133,13 @@ pub(super) fn environment(mode: TemplateMode) -> Environment<'static> {
     env.set_debug(false);
     env.set_auto_escape_callback(|_| AutoEscape::None);
     let mut syntax = SyntaxConfig::builder();
-    if mode == TemplateMode::Rule {
+    if mode != TemplateMode::Prompt {
         syntax.trim_blocks(true).lstrip_blocks(true);
     }
     env.set_syntax(syntax.build().expect("default delimiters are valid"));
     env.set_undefined_behavior(match mode {
         TemplateMode::Rule => UndefinedBehavior::Lenient,
-        TemplateMode::Prompt => UndefinedBehavior::Strict,
+        TemplateMode::Prompt | TemplateMode::StrictWorkflow => UndefinedBehavior::Strict,
     });
     for name in NON_JINJA_FILTERS {
         env.remove_filter(name);
@@ -152,7 +152,9 @@ pub(super) fn environment(mode: TemplateMode) -> Environment<'static> {
     }
     filters::register_jinja_filters(&mut env);
     match mode {
-        TemplateMode::Rule => filters::register_rule_filters(&mut env),
+        TemplateMode::Rule | TemplateMode::StrictWorkflow => {
+            filters::register_rule_filters(&mut env);
+        }
         TemplateMode::Prompt => filters::register_prompt_filters(&mut env),
     }
     env.set_formatter(format_output);

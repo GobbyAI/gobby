@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::commands::{scope, token_budget};
+use crate::commands::{indexed_paths, scope, token_budget};
 use crate::config::Context;
 use crate::db;
 use crate::index::languages;
@@ -332,7 +332,18 @@ pub fn kinds(
     format: Format,
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
-    let kinds = visibility::visible_kinds(&mut conn, ctx)?;
+    let kinds = if crate::config::anchored::current().is_some() {
+        // A held checkout lists only the kinds declared in files it still reaches.
+        let declared = visibility::visible_kind_files(&mut conn, ctx)?;
+        indexed_paths::retain_held(declared, |(_, file_path)| file_path.as_str())
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        visibility::visible_kinds(&mut conn, ctx)?
+    };
     let (total, limit, kinds) = token_budget::window(kinds, offset, limit);
     let meta = token_budget::CollectionPageMeta {
         project_id: &ctx.project_id,
@@ -365,7 +376,9 @@ pub fn tree(
             })
         })
         .collect();
-    let files = filter_tree_files(files, paths)?;
+    let files = indexed_paths::retain_held(filter_tree_files(files, paths)?, |file| {
+        file["file_path"].as_str().unwrap_or_default()
+    });
 
     let groups = tree_groups(&files);
     let (total, limit, groups) = token_budget::window(groups, offset, limit);

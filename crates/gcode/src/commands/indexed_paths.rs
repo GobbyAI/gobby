@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use postgres::Client;
 
 use crate::commands::scope;
-use crate::config::Context;
+use crate::config::{Context, anchored};
 use crate::visibility;
 
 #[cfg(test)]
@@ -28,6 +28,51 @@ pub(super) fn valid_indexed_paths(
         .into_iter()
         .filter(|file_path| scope::path_exists_in_current_project(ctx, file_path))
         .collect()
+}
+
+/// Whether `file_path` is present for this read: through the held checkout's descriptor when
+/// there is one, so its name is never resolved, and in the current project otherwise.
+pub(super) fn present(ctx: &Context, file_path: &str) -> bool {
+    match anchored::current() {
+        Some(anchor) => !anchored::reachable(anchor, [file_path.to_owned()]).is_empty(),
+        None => scope::path_exists_in_current_project(ctx, file_path),
+    }
+}
+
+/// Keeps the rows whose file `reachable` keeps. Each distinct file is offered once, in the order
+/// first seen; a row that names no file has nothing to reach and is kept.
+pub(super) fn retain_reachable<T>(
+    rows: Vec<T>,
+    file_path: impl Fn(&T) -> &str,
+    reachable: impl FnOnce(Vec<String>) -> Vec<String>,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    let offered: Vec<String> = rows
+        .iter()
+        .map(&file_path)
+        .filter(|path| !path.is_empty() && seen.insert(*path))
+        .map(str::to_owned)
+        .collect();
+    if offered.is_empty() {
+        return rows;
+    }
+    let kept: HashSet<String> = reachable(offered).into_iter().collect();
+    rows.into_iter()
+        .filter(|row| {
+            let path = file_path(row);
+            path.is_empty() || kept.contains(path)
+        })
+        .collect()
+}
+
+/// Under a held checkout, keeps the rows whose file it still reaches; any other read keeps all.
+pub(super) fn retain_held<T>(rows: Vec<T>, file_path: impl Fn(&T) -> &str) -> Vec<T> {
+    match anchored::current() {
+        Some(anchor) => {
+            retain_reachable(rows, file_path, |paths| anchored::reachable(anchor, paths))
+        }
+        None => rows,
+    }
 }
 
 /// The subset of `file_paths` that `visibility::indexed_file_exists` accepts for
