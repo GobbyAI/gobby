@@ -118,6 +118,66 @@ fn reconciled_claim_inventory_refuses_uncertain_coverage() {
     assert!(verify(Observation::Accepted(&missing_commit), rows).is_err());
 }
 
+#[test]
+fn reconciled_claim_inventory_distinguishes_prepared_from_undispatched_placement() {
+    let (mut prepared, epochs, _) = claim_inventory_fixture();
+    prepared.state = State::Pending;
+    prepared.host_epoch = None;
+    prepared.locator = None;
+    prepared.locator_key = None;
+    let mut undispatched = prepared.clone();
+    undispatched.id = Uuid::new_v4();
+    undispatched.spawn_key = Some(format!("workspace:{}:{}", Uuid::new_v4(), Uuid::new_v4()));
+    undispatched.process = None;
+    let inventory = inventory(&prepared, "prepared");
+    let mut rows = [prepared, undispatched];
+    let matched = reconcile::match_reconciled_inventory(
+        epochs.machine_id,
+        &epochs,
+        Observation::Accepted(&inventory),
+        &rows,
+    )
+    .expect("the durable restore covers the placement that never reached the host");
+    assert_eq!(matched, [&rows[0]]);
+
+    rows[1].process = rows[0].process.clone();
+    assert!(
+        reconcile::match_reconciled_inventory(
+            epochs.machine_id,
+            &epochs,
+            Observation::Accepted(&inventory),
+            &rows,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn reconciled_claim_inventory_respects_the_persisted_start_time_precision() {
+    let (mut row, epochs, inventory) = claim_inventory_fixture();
+    let verify = |row: &Terminal| {
+        reconcile::match_reconciled_inventory(
+            row.machine_id,
+            &epochs,
+            Observation::Accepted(&inventory),
+            std::slice::from_ref(row),
+        )
+        .is_ok()
+    };
+
+    row.process.as_mut().unwrap()["start_time"] = json!(123);
+    assert!(verify(&row));
+
+    row.process.as_mut().unwrap()["pgid"] = json!(1235);
+    assert!(!verify(&row));
+    row.process.as_mut().unwrap()["pgid"] = json!(1234);
+
+    row.process.as_mut().unwrap()["start_time"] = json!(122);
+    assert!(!verify(&row));
+    row.process.as_mut().unwrap()["start_time"] = json!(123.75);
+    assert!(!verify(&row));
+}
+
 #[tokio::test]
 async fn terminal_row_round_trips_all_runtime_fields() -> anyhow::Result<()> {
     let hub = Hub::new().await?;
