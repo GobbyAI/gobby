@@ -7,7 +7,7 @@ use gobby_workflows::{
     engine::{
         driver::{
             AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
-            PassProject, RuleDriver,
+            PassProject, RuleDriver, SessionBinding,
         },
         pass::Outcome,
         receipt_effects::StagedEffects,
@@ -75,6 +75,11 @@ struct Script {
     recorded_rule: Option<corpus::RecordedRule>,
     has_handler: bool,
     bind_session: bool,
+    /// What the two admission steps hand back, in order.
+    prepared_binding: Option<SessionBinding>,
+    activated_binding: Option<SessionBinding>,
+    /// The binding the activation and the rule pass received, in order.
+    bindings: Mutex<Vec<(Action, Option<SessionBinding>)>>,
     prepare_error: Option<DispatchError>,
     project_error: Option<DispatchError>,
     webhook_response: Option<HookResponse>,
@@ -111,6 +116,9 @@ impl Script {
             recorded_rule: None,
             has_handler: true,
             bind_session: true,
+            prepared_binding: None,
+            activated_binding: None,
+            bindings: Mutex::new(vec![]),
             prepare_error: None,
             project_error: None,
             webhook_response: None,
@@ -227,6 +235,7 @@ impl SessionPreparation for Script {
         scope: EpochScope,
         _: Option<&'a CachedProjectSession>,
         deadline: Instant,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             self.call(Action::Prepare);
@@ -236,6 +245,9 @@ impl SessionPreparation for Script {
             *self.lifecycle.lock().unwrap() = Some(event.lifecycle.clone());
             if let Some(error) = &self.prepare_error {
                 return Err(error.clone());
+            }
+            if let Some(prepared) = &self.prepared_binding {
+                *binding = Some(prepared.clone());
             }
             if self.bind_session && event.event_type != HookEventType::SessionStart {
                 event.metadata.insert(
@@ -250,9 +262,13 @@ impl SessionPreparation for Script {
         &'a self,
         _event: &'a mut HookEvent,
         _scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.call(Action::PostActivation);
+            if let Some(activated) = &self.activated_binding {
+                *binding = Some(activated.clone());
+            }
             Ok(self.post_activation_response.clone())
         })
     }
@@ -287,10 +303,15 @@ impl DeferredMaterialization for Script {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
             self.call(Action::Activate);
+            self.bindings
+                .lock()
+                .unwrap()
+                .push((Action::Activate, binding.cloned()));
             assert_eq!(deadline, self.deadline);
             assert!(
                 !event.metadata.contains_key(STARTUP_STAGED),
@@ -427,6 +448,10 @@ impl RuleDriver for Script {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             self.call(Action::Rule);
+            self.bindings
+                .lock()
+                .unwrap()
+                .push((Action::Rule, input.session_binding.clone()));
             if let Some(error) = self.rule_error {
                 return Err(error);
             }
@@ -2198,4 +2223,68 @@ fn an_ingress_refused_activation_after_staging_keeps_startup_staged_effects_in_t
     assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
     let staged = staged.expect("the refused delivery's receipt was prepared");
     assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+fn fixture_binding(external_id: &str) -> SessionBinding {
+    SessionBinding {
+        session_id: Uuid::from_u128(1),
+        machine_id: Uuid::from_u128(2),
+        project_id: Uuid::from_u128(3),
+        source: "codex".into(),
+        external_id: external_id.into(),
+    }
+}
+
+// The activation gets the row `prepare` verified, and the rule pass only the one that
+// `post_activation` verified again.
+#[test]
+fn dispatch_carries_the_prepared_session_binding() {
+    use Action::*;
+    let (prepared, activated) = (fixture_binding("prepared"), fixture_binding("activated"));
+    for rechecked in [Some(activated), None] {
+        let mut calls = activated_prompt_calls();
+        calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+        let mut script = Script::new(calls);
+        script.activate_deferred = true;
+        script.prepared_binding = Some(prepared.clone());
+        script.activated_binding = rechecked.clone();
+        let mut delivery = event(HookEventType::BeforeAgent);
+        startup_delivery(&script, &mut delivery, true).0.unwrap();
+        script.finished();
+        assert_eq!(
+            script.bindings.into_inner().unwrap(),
+            [(Activate, Some(prepared.clone())), (Rule, rechecked)]
+        );
+    }
+}
+
+// The handler settles the row of a start, so no admission step can vouch for it here.
+#[test]
+fn born_passing_generic_session_start_passes_no_binding() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    script.prepared_binding = Some(fixture_binding("prepared"));
+    script.activated_binding = Some(fixture_binding("activated"));
+    dispatch(&script, &mut event(HookEventType::SessionStart)).unwrap();
+    script.finished();
+    assert_eq!(script.bindings.into_inner().unwrap(), [(Rule, None)]);
 }

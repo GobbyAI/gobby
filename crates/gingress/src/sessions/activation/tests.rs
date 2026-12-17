@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
+use gobby_workflows::engine::driver::SessionBinding;
 use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -108,6 +109,7 @@ impl DeferredMaterialization for Script {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        _binding: Option<&'a SessionBinding>,
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async {
@@ -172,6 +174,7 @@ fn deferred_materialization_trigger_and_continuation_preserve_marker_order() {
         ready(flush_deferred_session_materialization(
             &script,
             &mut event,
+            None,
             Instant::now(),
             &script
         ))
@@ -189,6 +192,7 @@ fn deferred_materialization_trigger_and_continuation_preserve_marker_order() {
         ready(flush_deferred_session_materialization(
             &script,
             &mut event,
+            None,
             Instant::now(),
             &script
         ))
@@ -214,6 +218,7 @@ fn deferred_materialization_early_response_flushes_once_and_preserves_decision()
     let response = ready(flush_deferred_session_materialization(
         &script,
         &mut event,
+        None,
         Instant::now(),
         &script,
     ))
@@ -230,6 +235,7 @@ fn deferred_materialization_early_response_flushes_once_and_preserves_decision()
     let response = ready(flush_deferred_session_materialization(
         &script,
         &mut event,
+        None,
         Instant::now(),
         &script,
     ))
@@ -256,6 +262,7 @@ fn deferred_materialization_non_grok_continuation_does_not_add_marker() {
         ready(flush_deferred_session_materialization(
             &script,
             &mut event,
+            None,
             Instant::now(),
             &script
         ))
@@ -272,7 +279,7 @@ fn deferred_materialization_unavailable_binding_is_not_successful_activation() {
     let binding = UnboundDeferredMaterialization;
     assert!(!ready(binding.has_deferred_help_activation(&event)));
     assert!(matches!(
-        ready(binding.activate(&mut event, Instant::now())),
+        ready(binding.activate(&mut event, None, Instant::now())),
         Err(HandlerError::SeamUnavailable { .. })
     ));
     assert!(event.metadata.is_empty());
@@ -290,6 +297,7 @@ fn deferred_materialization_activation_error_reports_without_flushing() {
     let response = ready(flush_deferred_session_materialization(
         &script,
         &mut event,
+        None,
         Instant::now(),
         &script,
     ))
@@ -316,6 +324,7 @@ fn deferred_materialization_propagates_typed_failures_without_response() {
         ready(flush_deferred_session_materialization(
             &binding,
             &mut event,
+            None,
             Instant::now(),
             &pending
         )),
@@ -334,6 +343,7 @@ fn deferred_materialization_propagates_typed_failures_without_response() {
         ready(flush_deferred_session_materialization(
             &denied,
             &mut event,
+            None,
             Instant::now(),
             &pending
         )),

@@ -48,6 +48,8 @@ pub struct NativeSessionStartResponse<'a> {
     pub received_at: OffsetDateTime,
     pub claim_owner: ClaimOwner<'a>,
     pub active_task: Option<Uuid>,
+    /// The configured TDD skill name, which a claim-cache repair needs for the skill keys.
+    pub tdd_skill: Option<&'a str>,
     pub observers: Option<&'a dyn ResponseObservers>,
 }
 

@@ -1,3 +1,6 @@
+#[path = "tests/claim_cache.rs"]
+mod claim_cache;
+
 use std::{sync::Mutex, time::Duration};
 
 use gobby_core::{
@@ -997,6 +1000,7 @@ fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::R
             received_at: clock,
             claim_owner: ClaimOwner::New("trusted-delivery-owner"),
             active_task: Some(TASK),
+            tdd_skill: None,
             observers: None,
         };
         let mut event = event(HookEventType::SessionStart);
@@ -1081,6 +1085,7 @@ fn precreated_active_task_is_returned_without_rendering_or_writing_context() -> 
             received_at: OffsetDateTime::UNIX_EPOCH,
             claim_owner: ClaimOwner::Unproven,
             active_task: Some(TASK),
+            tdd_skill: None,
             observers: None,
         };
         let event = event(HookEventType::SessionStart);
@@ -1112,7 +1117,7 @@ fn precreated_active_task_is_returned_without_rendering_or_writing_context() -> 
 }
 
 #[test]
-fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Result<()> {
+fn native_adapter_renders_owned_claims_and_repairs_cache() -> anyhow::Result<()> {
     use gobby_core::hook_ledger::{EpochScope, Ledger};
     use native::NativeSessionStartResponse;
     use startup_claim::ClaimOwner;
@@ -1143,7 +1148,7 @@ fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Resu
                 ],
             )
             .await?;
-        let matching = json!({(TASK.to_string()): "#18"});
+        let partial = json!({(TASK.to_string()): "#18"});
         let stale = json!({(TASK.to_string()): "#2", (foreign.to_string()): "#20"});
         let dir = tempfile::tempdir()?;
         let ledger = Ledger::new(dir.path().join("inbox"));
@@ -1156,6 +1161,7 @@ fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Resu
             received_at: OffsetDateTime::UNIX_EPOCH,
             claim_owner: ClaimOwner::New("trusted-delivery-owner"),
             active_task: None,
+            tdd_skill: None,
             observers: None,
         };
         let event = event(HookEventType::SessionStart);
@@ -1169,7 +1175,7 @@ fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Resu
         for (label, cached, renders_second) in [
             ("missing", Value::Null, true),
             ("stale", stale, false),
-            ("matching", matching, false),
+            ("partial", partial, false),
         ] {
             let mut variables = json!({"_agent_context_injected": true, "fixture": 42});
             if !cached.is_null() {
@@ -1203,17 +1209,13 @@ fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Resu
                 .await?
                 .get(0);
             assert_eq!(
-                stored.get("claimed_tasks"),
-                variables.get("claimed_tasks"),
+                stored["claimed_tasks"],
+                json!({(TASK.to_string()): "#18", (second.to_string()): "#19"}),
                 "{label}"
             );
-            assert_eq!(
-                stored.get("task_claimed"),
-                variables.get("task_claimed"),
-                "{label}"
-            );
+            assert_eq!(stored["task_claimed"], true, "{label}");
             assert_eq!(stored["fixture"], 42, "{label}");
-            assert!(stored.get("active_task_id").is_none(), "{label}");
+            assert!(stored["active_task_id"].is_null(), "{label}");
         }
         Ok(())
     })

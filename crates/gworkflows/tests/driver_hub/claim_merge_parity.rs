@@ -14,7 +14,7 @@ use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::driver_cases::{Admission, Probe, event, input, subject_with_store};
+use super::driver_cases::{Admission, Probe, event, input, step_binding, subject_with_store};
 use super::lifecycle_fixtures::{ScriptedObservers, note, subject as lifecycle};
 use super::{fixture_pool, fixture_runtime, migrated_database, seed_step_fixture};
 
@@ -154,6 +154,7 @@ fn reconcile(tdd_skill: Option<&str>) -> ClaimMerge {
     ClaimMerge {
         reconcile: true,
         tdd_skill: tdd_skill.map(str::to_owned),
+        binding: Some(step_binding(SESSION)),
         ..ClaimMerge::default()
     }
 }

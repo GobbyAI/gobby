@@ -1,0 +1,829 @@
+//! The session binding a claim merge rechecks under its locks: the admitted row, in its own
+//! project, or nothing is stored.
+//!
+//! Synthetic sessions, tasks, machines and projects only.
+
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
+use gobby_workflows::engine::driver::{
+    DriverError, DriverOutcome, PassProject, RuleDriver, SessionBinding,
+};
+use gobby_workflows::engine::native_driver::{ClaimMerge, DriverStore, HubDriverStore};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookEventType, SessionSource};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::driver_cases::{
+    Admission, DriverLifecycle, LifecycleContext, ObserveNote, PassRunner, Probe, event, input,
+    note_row, step_binding, subject_with_store,
+};
+use super::{
+    WAITING_FOR_VARIABLES, fixture_pool, fixture_runtime, migrated_database, seed_step_fixture,
+};
+
+const SESSION: Uuid = Uuid::from_u128(42);
+const MACHINE: Uuid = Uuid::from_u128(44);
+const PROJECT: Uuid = Uuid::from_u128(45);
+const REMOTE_MACHINE: Uuid = Uuid::from_u128(47);
+const OTHER_PROJECT: Uuid = Uuid::from_u128(48);
+/// Open and owned, in the session's project.
+const OWNED: Uuid = Uuid::from_u128(0xb1d0_0001 << 96 | 1);
+/// Open and owned, in another project.
+const FOREIGN: Uuid = Uuid::from_u128(0xb1d0_0002 << 96 | 2);
+/// Closed while owned, in the session's project.
+const CLOSED: Uuid = Uuid::from_u128(0xb1d0_0003 << 96 | 3);
+const WAIT: Duration = Duration::from_secs(10);
+
+/// The database's connections: the merge's own, the ones that hold fixture locks, and the ones
+/// that seed, read and watch.
+struct Fixture {
+    subject: Pool,
+    holders: Pool,
+    reads: Pool,
+}
+
+/// A backend waits on a lock the backend `pid` holds.
+fn blocked_by(pid: i32) -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks \
+         WHERE NOT granted AND {pid} = ANY(pg_blocking_pids(pid)))"
+    )
+}
+
+/// The backend `pid` waits on another backend's lock.
+fn is_blocked(pid: i32) -> String {
+    format!("SELECT cardinality(pg_blocking_pids({pid})) > 0")
+}
+
+/// A backend waits on the session's variable lock.
+fn waits_for_variables() -> String {
+    WAITING_FOR_VARIABLES.replace("$1", &format!("'{}'", variable_key()))
+}
+
+fn lock_variables(function: &str) -> String {
+    format!("SELECT {function}(hashtext('{}'))", variable_key())
+}
+
+fn stored_claims() -> Value {
+    json!({"fixture_claim_note": "original"})
+}
+
+/// Seed the session's owned, foreign and closed tasks over `seed_step_fixture`, the second
+/// machine and project, and the stored variables.
+async fn seed(reads: &Pool, stored: &Value) {
+    let values = format!(
+        "INSERT INTO machines (id, hostname, owner_user_id) \
+         SELECT '{REMOTE_MACHINE}', 'binding-remote', owner_user_id FROM machines \
+         WHERE id = '{MACHINE}'; \
+         INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'binding-other'); \
+         INSERT INTO tasks (id, project_id, title, claimed_by_session_id, closed_at, \
+         closed_reason, seq_num) VALUES \
+         ('{OWNED}', '{PROJECT}', 'binding fixture', '{SESSION}', NULL, NULL, 401), \
+         ('{FOREIGN}', '{OTHER_PROJECT}', 'binding fixture', '{SESSION}', NULL, NULL, 402), \
+         ('{CLOSED}', '{PROJECT}', 'binding fixture', '{SESSION}', now(), 'fixture', 403); \
+         INSERT INTO session_variables (session_id, variables, updated_at) \
+         VALUES ('{SESSION}', '{stored}', CURRENT_TIMESTAMP)"
+    );
+    let client = reads.get().await.expect("fixture client");
+    client
+        .batch_execute(&values)
+        .await
+        .expect("seed the binding fixture");
+}
+
+async fn variables(reads: &Pool) -> Value {
+    let client = reads.get().await.expect("fixture client");
+    let text: String = client
+        .query_one(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION.to_string()],
+        )
+        .await
+        .expect("read the stored variables")
+        .get(0);
+    serde_json::from_str(&text).expect("decode the stored variables")
+}
+
+/// The change-set note and the two claim keys a merge projects; absent reads as null.
+fn claim_view(variables: &Value) -> Value {
+    json!({
+        "note": variables["fixture_claim_note"],
+        "claimed": variables["claimed_tasks"],
+        "task_claimed": variables["task_claimed"],
+    })
+}
+
+fn owned_view() -> Value {
+    json!({"note": "set", "claimed": {OWNED.to_string(): "#401"}, "task_claimed": true})
+}
+
+fn note_change() -> Map<String, Value> {
+    Map::from_iter([("fixture_claim_note".to_owned(), json!("set"))])
+}
+
+fn reconcile(binding: Option<SessionBinding>) -> ClaimMerge {
+    ClaimMerge {
+        reconcile: true,
+        binding,
+        ..ClaimMerge::default()
+    }
+}
+
+fn observed(binding: Option<SessionBinding>) -> ClaimMerge {
+    ClaimMerge {
+        observed_claim_task_id: Some(OWNED.to_string()),
+        binding,
+        ..ClaimMerge::default()
+    }
+}
+
+fn variable_key() -> String {
+    advisory_lock_keys(&SessionVariableMutation {
+        session_id: SESSION,
+    })
+    .remove(0)
+}
+
+/// Run `body` over a seeded database.
+fn with_fixture<T>(stored: Value, body: impl AsyncFnOnce(&Fixture) -> T) -> Option<T> {
+    let db = migrated_database()?;
+    seed_step_fixture(db.url(), SESSION);
+    let fixture = Fixture {
+        subject: fixture_pool(db.url()),
+        holders: fixture_pool(db.url()),
+        reads: fixture_pool(db.url()),
+    };
+    Some(fixture_runtime().block_on(async {
+        seed(&fixture.reads, &stored).await;
+        body(&fixture).await
+    }))
+}
+
+/// Merge each case's claims in turn over the stored variables, restoring them between cases.
+async fn merge_each(
+    fixture: &Fixture,
+    cases: Vec<(&'static str, ClaimMerge)>,
+) -> Vec<(&'static str, Result<(), DriverError>, Value)> {
+    let client = fixture.reads.get().await.expect("fixture client");
+    let store = HubDriverStore::new(&fixture.subject);
+    let mut seen = Vec::new();
+    for (label, claims) in cases {
+        client
+            .execute(
+                "UPDATE session_variables SET variables = $2::text::jsonb \
+                 WHERE session_id = $1::text::uuid",
+                &[&SESSION.to_string(), &stored_claims().to_string()],
+            )
+            .await
+            .expect("restore the stored variables");
+        let merged = store.merge(SESSION, &note_change(), &claims).await;
+        seen.push((label, merged, variables(&fixture.reads).await));
+    }
+    seen
+}
+
+fn refused(labels: &[&'static str]) -> Vec<(&'static str, Result<(), DriverError>, Value)> {
+    labels
+        .iter()
+        .map(|label| {
+            let error = Err(DriverError::SessionBindingRefused);
+            (*label, error, stored_claims())
+        })
+        .collect()
+}
+
+#[test]
+fn isolated_claim_merge_refuses_each_mismatched_binding_field() {
+    let admitted = || step_binding(SESSION);
+    let elsewhere = Uuid::from_u128(99);
+    let wrong = [
+        (
+            "machine",
+            SessionBinding {
+                machine_id: REMOTE_MACHINE,
+                ..admitted()
+            },
+        ),
+        (
+            "project",
+            SessionBinding {
+                project_id: OTHER_PROJECT,
+                ..admitted()
+            },
+        ),
+        (
+            "source",
+            SessionBinding {
+                source: "claude".into(),
+                ..admitted()
+            },
+        ),
+        (
+            "external ID",
+            SessionBinding {
+                external_id: "binding-other".into(),
+                ..admitted()
+            },
+        ),
+        (
+            "session",
+            SessionBinding {
+                session_id: elsewhere,
+                ..admitted()
+            },
+        ),
+    ];
+    let labels = wrong.each_ref().map(|(label, _)| *label);
+    for merge in [reconcile, observed] {
+        let cases = wrong
+            .iter()
+            .map(|(label, binding)| (*label, merge(Some(binding.clone()))))
+            .collect();
+        let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+            merge_each(fixture, cases).await
+        }) else {
+            return;
+        };
+        assert_eq!(seen, refused(&labels));
+    }
+}
+
+// Only a merge that projects claims needs a binding; a plain merge writes its change without one.
+#[test]
+fn isolated_claim_merge_refuses_a_missing_binding() {
+    let cases = vec![
+        ("reconcile", reconcile(None)),
+        ("observed claim", observed(None)),
+        ("plain", ClaimMerge::default()),
+    ];
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        merge_each(fixture, cases).await
+    }) else {
+        return;
+    };
+    let mut expected = refused(&["reconcile", "observed claim"]);
+    expected.push(("plain", Ok(()), json!({"fixture_claim_note": "set"})));
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn isolated_claim_merge_leaves_out_tasks_of_another_project() {
+    let stored = json!({
+        "fixture_claim_note": "original",
+        "claimed_tasks": {FOREIGN.to_string(): "#402", CLOSED.to_string(): "#403"},
+        "task_claimed": true,
+        "active_task_id": FOREIGN.to_string(),
+    });
+    let Some(after) = with_fixture(stored, async |fixture| {
+        let claims = reconcile(Some(step_binding(SESSION)));
+        HubDriverStore::new(&fixture.subject)
+            .merge(SESSION, &note_change(), &claims)
+            .await
+            .expect("merge with the admitted binding");
+        variables(&fixture.reads).await
+    }) else {
+        return;
+    };
+    assert_eq!(
+        (claim_view(&after), &after["active_task_id"]),
+        (owned_view(), &Value::Null)
+    );
+}
+
+// The admitted machine is the session row's, which for a remote hook is not the hub's own.
+#[test]
+fn isolated_remote_binding_uses_the_admitted_machine() {
+    let Some((hub, remote, after)) = with_fixture(stored_claims(), async |fixture| {
+        let client = fixture.reads.get().await.expect("fixture client");
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&SESSION.to_string(), &REMOTE_MACHINE.to_string()],
+            )
+            .await
+            .expect("move the session to the remote machine");
+        let store = HubDriverStore::new(&fixture.subject).with_machine_id(MACHINE);
+        let remote = SessionBinding {
+            machine_id: REMOTE_MACHINE,
+            ..step_binding(SESSION)
+        };
+        let on_hub = reconcile(Some(step_binding(SESSION)));
+        let on_remote = reconcile(Some(remote));
+        (
+            store.merge(SESSION, &note_change(), &on_hub).await,
+            store.merge(SESSION, &note_change(), &on_remote).await,
+            variables(&fixture.reads).await,
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        (hub, remote, claim_view(&after)),
+        (
+            Err(DriverError::SessionBindingRefused),
+            Ok(()),
+            owned_view()
+        )
+    );
+}
+
+// `xmin` names the transaction that wrote the row version, so it changes with any write.
+#[test]
+fn isolated_matching_claim_cache_is_not_written() {
+    let stored = json!({"claimed_tasks": {OWNED.to_string(): "#401"}, "task_claimed": true});
+    let Some((before, after, kept)) = with_fixture(stored.clone(), async |fixture| {
+        let client = fixture.reads.get().await.expect("fixture client");
+        let version = async || -> String {
+            client
+                .query_one(
+                    "SELECT xmin::text FROM session_variables WHERE session_id = $1::text::uuid",
+                    &[&SESSION.to_string()],
+                )
+                .await
+                .expect("read the row version")
+                .get(0)
+        };
+        let before = version().await;
+        let claims = reconcile(Some(step_binding(SESSION)));
+        HubDriverStore::new(&fixture.subject)
+            .merge(SESSION, &Map::new(), &claims)
+            .await
+            .expect("reconcile a matching cache");
+        (before, version().await, variables(&fixture.reads).await)
+    }) else {
+        return;
+    };
+    assert_eq!((after, kept), (before, stored));
+}
+
+/// Poll `subject` while `other` runs to its end, keeping the subject's result if it finishes.
+async fn alongside<F: Future, G: Future>(
+    subject: &mut Pin<&mut F>,
+    finished: &mut Option<F::Output>,
+    other: G,
+) -> G::Output {
+    let mut other = pin!(other);
+    loop {
+        tokio::select! {
+            result = subject.as_mut(), if finished.is_none() => *finished = Some(result),
+            output = &mut other => return output,
+        }
+    }
+}
+
+async fn finish<F: Future>(subject: &mut Pin<&mut F>, finished: Option<F::Output>) -> F::Output {
+    match finished {
+        Some(result) => result,
+        None => tokio::time::timeout(WAIT, subject.as_mut())
+            .await
+            .expect("the merge finishes once nothing blocks it"),
+    }
+}
+
+/// Poll a boolean lock query until it answers true; false when it does not within `limit`.
+async fn becomes_true(fixture: &Fixture, sql: &str, limit: Duration) -> bool {
+    let client = fixture.reads.get().await.expect("fixture client");
+    tokio::time::timeout(limit, async {
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            interval.tick().await;
+            let row = client.query_one(sql, &[]).await;
+            if row.expect("observe the fixture locks").get(0) {
+                break;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+const REBIND: &str =
+    "UPDATE sessions SET external_id = 'rebound-fixture' WHERE external_id = 'step-fixture'";
+
+/// Run `subject` until it waits on the session's variable lock, rebind the session row, then let
+/// the subject go on.
+async fn rebound_in_the_gap<F: Future>(fixture: &Fixture, subject: F) -> F::Output {
+    let mut subject = pin!(subject);
+    let mut finished = None;
+    let holder = fixture.holders.get().await.expect("fixture lock holder");
+    holder
+        .batch_execute(&lock_variables("pg_advisory_lock"))
+        .await
+        .expect("hold the variable lock");
+    alongside(&mut subject, &mut finished, async {
+        assert!(
+            becomes_true(fixture, &waits_for_variables(), WAIT).await,
+            "the merge reaches the variable lock"
+        );
+        let rebound = holder.execute(REBIND, &[]).await;
+        assert_eq!(rebound.expect("rebind the session row"), 1);
+        holder
+            .batch_execute(&lock_variables("pg_advisory_unlock"))
+            .await
+            .expect("release the variable lock");
+    })
+    .await;
+    finish(&mut subject, finished).await
+}
+
+#[test]
+fn isolated_claim_merge_rechecks_the_binding_after_the_variable_lock() {
+    let Some((merged, after)) = with_fixture(stored_claims(), async |fixture| {
+        let store = HubDriverStore::new(&fixture.subject);
+        let changes = note_change();
+        let claims = reconcile(Some(step_binding(SESSION)));
+        let merged = rebound_in_the_gap(fixture, store.merge(SESSION, &changes, &claims)).await;
+        (merged, variables(&fixture.reads).await)
+    }) else {
+        return;
+    };
+    assert_eq!(
+        (merged, after),
+        (Err(DriverError::SessionBindingRefused), stored_claims())
+    );
+}
+
+/// What the merge held while it waited, first on the variable lock and then on the session row.
+#[derive(Debug, PartialEq)]
+struct LockOrder {
+    task_locked_before_variables: bool,
+    session_free_before_variables: bool,
+    waits_for_the_session: bool,
+    variables_locked_before_the_session: bool,
+}
+
+#[test]
+fn isolated_claim_merge_locks_tasks_then_variables_then_the_session() {
+    let Some((order, merged)) = with_fixture(stored_claims(), async |fixture| {
+        let store = HubDriverStore::new(&fixture.subject);
+        let changes = note_change();
+        let claims = reconcile(Some(step_binding(SESSION)));
+        let mut merge = pin!(store.merge(SESSION, &changes, &claims));
+        let mut finished = None;
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        let blocker = fixture.holders.get().await.expect("fixture session holder");
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+        let order = alongside(&mut merge, &mut finished, async {
+            assert!(
+                becomes_true(fixture, &waits_for_variables(), WAIT).await,
+                "the merge reaches the variable lock"
+            );
+            let task = blocker
+                .execute(
+                    "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                    &[&OWNED.to_string()],
+                )
+                .await;
+            // A share lock conflicts with this one; a foreign key's key-share lock does not.
+            blocker.batch_execute("BEGIN").await.expect("begin");
+            let session = blocker
+                .execute(
+                    "SELECT 1 FROM sessions WHERE id = $1::text::uuid \
+                     FOR NO KEY UPDATE NOWAIT",
+                    &[&SESSION.to_string()],
+                )
+                .await;
+            holder
+                .batch_execute(&lock_variables("pg_advisory_unlock"))
+                .await
+                .expect("release the variable lock");
+            let pid = blocker
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .expect("read the backend pid")
+                .get::<_, i32>(0);
+            let waits = becomes_true(fixture, &blocked_by(pid), Duration::from_secs(3)).await;
+            let free: bool = holder
+                .query_one(&lock_variables("pg_try_advisory_lock"), &[])
+                .await
+                .expect("probe the variable lock")
+                .get(0);
+            if free {
+                holder
+                    .batch_execute(&lock_variables("pg_advisory_unlock"))
+                    .await
+                    .expect("release the variable lock");
+            }
+            blocker.batch_execute("ROLLBACK").await.expect("roll back");
+            LockOrder {
+                task_locked_before_variables: task.is_err(),
+                session_free_before_variables: session.is_ok(),
+                waits_for_the_session: waits,
+                variables_locked_before_the_session: !free,
+            }
+        })
+        .await;
+        (order, finish(&mut merge, finished).await)
+    }) else {
+        return;
+    };
+    let expected = LockOrder {
+        task_locked_before_variables: true,
+        session_free_before_variables: true,
+        waits_for_the_session: true,
+        variables_locked_before_the_session: true,
+    };
+    assert_eq!((order, merged), (expected, Ok(())));
+}
+
+/// What one merge did around a deadlock that it lost.
+#[derive(Debug, PartialEq)]
+struct Deadlocked {
+    /// The claim view when the other transaction got the merge's task row: unchanged, because
+    /// the merge's first attempt had rolled back.
+    after_the_first_attempt: Value,
+    /// The second attempt waited on that transaction's task row lock.
+    second_attempt_waited: bool,
+    merged: Result<(), DriverError>,
+    stored: Value,
+    /// Committed writes to the session's variables.
+    writes: i64,
+}
+
+/// Make the merge lose a deadlock to a transaction that holds the session row and wants the
+/// task row, then run `before_commit` in that transaction before the second attempt may go on.
+/// The other transaction's own deadlock timer is out of reach, so only the merge can lose.
+fn merge_through_a_deadlock(before_commit: &str) -> Option<Deadlocked> {
+    with_fixture(stored_claims(), async |fixture| {
+        let store = HubDriverStore::new(&fixture.subject);
+        let changes = note_change();
+        let claims = reconcile(Some(step_binding(SESSION)));
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        let blocker = fixture
+            .holders
+            .get()
+            .await
+            .expect("fixture deadlock winner");
+        // A trigger cannot see an attempt that rolled back: its row goes with it.
+        holder
+            .batch_execute(
+                "RESET ROLE; \
+                 CREATE TABLE binding_writes (n bigserial PRIMARY KEY); \
+                 CREATE FUNCTION binding_write() RETURNS trigger LANGUAGE plpgsql \
+                 SECURITY DEFINER AS $$ BEGIN \
+                 INSERT INTO public.binding_writes DEFAULT VALUES; RETURN NULL; END $$; \
+                 CREATE TRIGGER binding_write AFTER INSERT OR UPDATE ON session_variables \
+                 FOR EACH ROW EXECUTE FUNCTION binding_write()",
+            )
+            .await
+            .expect("count the committed writes");
+        // Only the login role may set the deadlock timeout.
+        blocker
+            .batch_execute("RESET ROLE; BEGIN; SET LOCAL deadlock_timeout = '10min'")
+            .await
+            .expect("open the winning transaction");
+        blocker
+            .execute(
+                "SELECT 1 FROM sessions WHERE id = $1::text::uuid FOR UPDATE",
+                &[&SESSION.to_string()],
+            )
+            .await
+            .expect("hold the session row");
+        let blocker_pid = blocker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("read the backend pid")
+            .get::<_, i32>(0);
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+
+        let mut merge = pin!(store.merge(SESSION, &changes, &claims));
+        let mut finished = None;
+        let (after_the_first_attempt, second_attempt_waited) =
+            alongside(&mut merge, &mut finished, async {
+                assert!(
+                    becomes_true(fixture, &waits_for_variables(), WAIT).await,
+                    "the merge reaches the variable lock"
+                );
+                let owned = OWNED.to_string();
+                let mut task_row = pin!(async {
+                    blocker
+                        .execute(
+                            "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+                            &[&owned],
+                        )
+                        .await
+                });
+                let blocked = is_blocked(blocker_pid);
+                tokio::select! {
+                    locked = &mut task_row => panic!("the merge holds no task row: {locked:?}"),
+                    waits = becomes_true(fixture, &blocked, WAIT) => {
+                        assert!(waits, "the other transaction waits on the merge");
+                    }
+                }
+                holder
+                    .batch_execute(&lock_variables("pg_advisory_unlock"))
+                    .await
+                    .expect("release the variable lock");
+                tokio::time::timeout(WAIT, task_row)
+                    .await
+                    .expect("the merge gives up its task row")
+                    .expect("lock the task row");
+                let between = claim_view(&variables(&fixture.reads).await);
+                let waited =
+                    becomes_true(fixture, &blocked_by(blocker_pid), Duration::from_secs(3)).await;
+                blocker
+                    .batch_execute(&format!("{before_commit}; COMMIT"))
+                    .await
+                    .expect("commit the winning transaction");
+                (between, waited)
+            })
+            .await;
+        let merged = finish(&mut merge, finished).await;
+        let writes = holder
+            .query_one("SELECT count(*) FROM binding_writes", &[])
+            .await
+            .expect("count the committed writes")
+            .get(0);
+        Deadlocked {
+            after_the_first_attempt,
+            second_attempt_waited,
+            merged,
+            stored: claim_view(&variables(&fixture.reads).await),
+            writes,
+        }
+    })
+}
+
+#[test]
+fn isolated_claim_merge_retries_once_after_a_deadlock() {
+    let Some(seen) = merge_through_a_deadlock("SELECT 1") else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        Deadlocked {
+            after_the_first_attempt: claim_view(&stored_claims()),
+            second_attempt_waited: true,
+            merged: Ok(()),
+            stored: owned_view(),
+            writes: 1,
+        }
+    );
+}
+
+#[test]
+fn isolated_claim_merge_refuses_a_session_rebound_before_the_retry() {
+    let Some(seen) = merge_through_a_deadlock(REBIND) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        Deadlocked {
+            after_the_first_attempt: claim_view(&stored_claims()),
+            second_attempt_waited: true,
+            merged: Err(DriverError::SessionBindingRefused),
+            stored: claim_view(&stored_claims()),
+            writes: 0,
+        }
+    );
+}
+
+/// The standard note pass, reporting a claim of `OWNED` when `claims` is set.
+struct NotePass {
+    note: ObserveNote,
+    claims: bool,
+}
+
+impl DriverLifecycle for NotePass {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let mut outcome = self.note.run(context, pass).await?;
+            outcome.observed_claim_task_id = self.claims.then(|| OWNED.to_string());
+            Ok(outcome)
+        })
+    }
+}
+
+/// One hub-backed pass that changes `fixture_seen`: the event, and whether it observes a claim.
+#[derive(Clone, Copy)]
+enum Pass {
+    Start,
+    Stop,
+    ObservedClaim,
+}
+
+/// Run one pass under `binding` and `project` and return its eager changes, rebinding the
+/// session row in the gap when `rebind` is set.
+async fn run_pass(
+    fixture: &Fixture,
+    pass: Pass,
+    binding: Option<SessionBinding>,
+    project: PassProject,
+    rebind: bool,
+) -> Result<Map<String, Value>, DriverError> {
+    let probe = Arc::new(Probe::default());
+    let lifecycle = NotePass {
+        note: ObserveNote::standard(probe.clone()),
+        claims: matches!(pass, Pass::ObservedClaim),
+    };
+    let driver = subject_with_store(
+        vec![note_row()],
+        probe,
+        Arc::new(lifecycle),
+        HubDriverStore::new(&fixture.subject),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = match pass {
+        Pass::Start => HookEventType::SessionStart,
+        Pass::Stop => HookEventType::Stop,
+        Pass::ObservedClaim => HookEventType::AfterTool,
+    };
+    let mut admission = Admission(0);
+    let mut delivery = input(&mut hook, Some(SESSION), &classes, &mut admission);
+    delivery.session_binding = binding;
+    delivery.project = project;
+    let evaluated = if rebind {
+        rebound_in_the_gap(fixture, driver.evaluate(delivery)).await
+    } else {
+        driver.evaluate(delivery).await
+    };
+    evaluated.map(|outcome| outcome.eager_changes)
+}
+
+/// The pass answers the scoped error and leaves the variables alone for a missing binding, a
+/// binding to another row, and a row rebound while the merge waits.
+fn assert_refused_pass_stores_nothing(pass: Pass) {
+    let other = SessionBinding {
+        external_id: "binding-other".into(),
+        ..step_binding(SESSION)
+    };
+    let cases = [
+        ("missing", None, false),
+        ("mismatched", Some(other), false),
+        ("rebound", Some(step_binding(SESSION)), true),
+    ];
+    for (label, binding, rebind) in cases {
+        let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+            let project = PassProject::GlobalOnly;
+            let result = run_pass(fixture, pass, binding, project, rebind).await;
+            (result, variables(&fixture.reads).await)
+        }) else {
+            return;
+        };
+        let expected = (Err(DriverError::SessionBindingRefused), stored_claims());
+        assert_eq!(seen, expected, "{label}");
+    }
+}
+
+// The generic pipeline passes a start without a binding, so its claim merge is refused.
+#[test]
+fn isolated_generic_session_start_is_refused_without_a_binding() {
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let project = PassProject::GlobalOnly;
+        let result = run_pass(fixture, Pass::Start, None, project, false).await;
+        (result, variables(&fixture.reads).await)
+    }) else {
+        return;
+    };
+    let expected = (Err(DriverError::SessionBindingRefused), stored_claims());
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn isolated_stop_with_a_refused_binding_stores_no_eager_change() {
+    assert_refused_pass_stores_nothing(Pass::Stop);
+}
+
+#[test]
+fn isolated_observed_claim_with_a_refused_binding_stores_no_eager_change() {
+    assert_refused_pass_stores_nothing(Pass::ObservedClaim);
+}
+
+// The binding names the session row's project; the delivery's project only scopes the rules.
+#[test]
+fn isolated_stop_merges_when_the_delivery_is_in_another_project() {
+    let Some((result, after)) = with_fixture(stored_claims(), async |fixture| {
+        let project = PassProject::Project(OTHER_PROJECT);
+        let binding = Some(step_binding(SESSION));
+        let result = run_pass(fixture, Pass::Stop, binding, project, false).await;
+        (result, variables(&fixture.reads).await)
+    }) else {
+        return;
+    };
+    assert_eq!(
+        result.map(|changes| changes.get("fixture_seen").cloned()),
+        Ok(Some(json!(true)))
+    );
+    assert_eq!(
+        (&after["fixture_seen"], &after["claimed_tasks"]),
+        (&json!(true), &json!({OWNED.to_string(): "#401"}))
+    );
+}

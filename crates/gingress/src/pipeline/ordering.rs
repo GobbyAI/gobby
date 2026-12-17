@@ -8,7 +8,9 @@ use std::{
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     engine::{
-        driver::{AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver},
+        driver::{
+            AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver, SessionBinding,
+        },
         receipt_effects::StagedEffects,
         tool_class::ToolClassPolicy,
     },
@@ -41,17 +43,21 @@ use crate::{
 
 /// The later session-binding pair supplies this ordered preparation port.
 pub trait SessionPreparation: Send + Sync {
+    /// Each admission step sets its own `binding` to the session row it verified, and leaves it
+    /// `None` when it binds none.
     fn prepare<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         cached_session: Option<&'a CachedProjectSession>,
         deadline: Instant,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn post_activation<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn reconcile<'a>(
         &'a self,
@@ -441,7 +447,12 @@ async fn route_unsettled(
         return Ok((HookResponse::default(), None));
     }
     let start = event.event_type == HookEventType::SessionStart;
-    if start && let Some(response) = ports.sessions.prepare(event, scope, None, deadline).await? {
+    if start
+        && let Some(response) = ports
+            .sessions
+            .prepare(event, scope, None, deadline, &mut None)
+            .await?
+    {
         return Ok((response, None));
     }
     let project = match admitted_project {
@@ -458,14 +469,25 @@ async fn route_unsettled(
     if !start {
         if let Some(response) = ports
             .sessions
-            .prepare(event, scope, project.cached_session.as_ref(), deadline)
+            .prepare(
+                event,
+                scope,
+                project.cached_session.as_ref(),
+                deadline,
+                &mut None,
+            )
             .await?
         {
             return Ok((response, None));
         }
-        let activated =
-            flush_deferred_session_materialization(ports.deferred, event, deadline, ports.grok)
-                .await;
+        let activated = flush_deferred_session_materialization(
+            ports.deferred,
+            event,
+            None,
+            deadline,
+            ports.grok,
+        )
+        .await;
         // Take what the pass staged before any activation failure propagates.
         *startup = startup.merge(&take_startup_staged_effects(event)?);
         if let Some(response) = activated.map_err(DispatchError::Handler)? {
@@ -473,7 +495,11 @@ async fn route_unsettled(
             return Ok((response, None));
         }
     }
-    if let Some(response) = ports.sessions.post_activation(event, scope).await? {
+    if let Some(response) = ports
+        .sessions
+        .post_activation(event, scope, &mut None)
+        .await?
+    {
         return Ok((response, None));
     }
     if !ports.handlers.has_handler(event.event_type) {
@@ -689,6 +715,7 @@ async fn evaluate_rules(
             event,
             supports_model_context: false,
             session_id,
+            session_binding: None,
             project,
             checkout_origin,
             tool_classes: &tool_classes,

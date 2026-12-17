@@ -227,6 +227,9 @@ fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
                 Some(BindingRow {
                     id: id.to_string(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: project.to_string(),
+                    source: "codex".into(),
+                    external_id: THREAD.into(),
                     session_type: "terminal".into(),
                     terminal_context: Some(json!({"cwd": "/fixture/old"})),
                 }),
@@ -334,6 +337,9 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
                 Some(BindingRow {
                     id: id.to_string(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: project.to_string(),
+                    source: "codex".into(),
+                    external_id: THREAD.into(),
                     session_type: "terminal".into(),
                     terminal_context: None,
                 }),
@@ -431,6 +437,9 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
                     Some(BindingRow {
                         id: id.to_string(),
                         machine_id: Some(MACHINE.into()),
+                        project_id: project.to_string(),
+                        source: "codex".into(),
+                        external_id: THREAD.into(),
                         session_type: "terminal".into(),
                         terminal_context: None,
                     }),

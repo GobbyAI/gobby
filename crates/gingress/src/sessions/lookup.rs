@@ -14,6 +14,9 @@ mod tests;
 pub struct BindingRow {
     pub id: String,
     pub machine_id: Option<String>,
+    pub project_id: String,
+    pub source: String,
+    pub external_id: String,
     pub session_type: String,
     pub terminal_context: Option<Value>,
 }

@@ -521,6 +521,7 @@ impl HookExecution {
                 event: &mut *event,
                 supports_model_context,
                 session_id,
+                session_binding: None,
                 project: PassProject::Project(project),
                 checkout_origin: binding.scope,
                 tool_classes: &binding.pass.tool_classes,

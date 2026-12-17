@@ -165,6 +165,7 @@ impl GatewayPolicy {
                 event: &mut event,
                 supports_model_context: false,
                 session_id: Some(session_id),
+                session_binding: None,
                 project: pass_project,
                 checkout_origin: EpochScope::Local,
                 tool_classes: &self.tool_classes,

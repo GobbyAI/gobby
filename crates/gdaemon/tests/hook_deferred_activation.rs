@@ -24,6 +24,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
+    SessionBinding,
 };
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
@@ -56,6 +57,7 @@ impl HelpRouting for Help {
 struct Pass {
     event: HookEvent,
     session_id: Option<Uuid>,
+    binding: Option<SessionBinding>,
     project: PassProject,
     origin: EpochScope,
 }
@@ -93,6 +95,7 @@ impl RuleDriver for Rules {
         self.seen.lock().unwrap().push(Pass {
             event: input.event.clone(),
             session_id: input.session_id,
+            binding: input.session_binding,
             project: input.project,
             origin: input.checkout_origin,
         });
@@ -348,7 +351,7 @@ fn a_help_prompt_defers_startup_until_a_work_prompt() -> Result<()> {
         )
     };
 
-    let deferred = runtime.block_on(world.service.activate(&mut help(), deadline()));
+    let deferred = runtime.block_on(world.service.activate(&mut help(), None, deadline()));
     assert_eq!(deferred, Ok(None));
     assert_eq!(world.variables()?[DEFERRED], json!(true));
     assert_eq!(world.rules.seen(), Vec::new(), "help runs no startup");
@@ -409,7 +412,7 @@ fn startup_runs_on_the_verified_row_and_stages_its_context() -> Result<()> {
         .metadata
         .insert("_session_start_context_mode".to_owned(), json!("full"));
 
-    let activated = runtime.block_on(world.service.activate(&mut delivery, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut delivery, None, deadline()));
     assert_eq!(activated, Ok(None));
 
     let session = uuid(SESSION)?;
@@ -534,7 +537,7 @@ fn deferred_activation_derives_and_persists_the_transcript() -> Result<()> {
             json!({"cwd": "/fixture/data-cwd"}),
         );
         assert_eq!(
-            runtime.block_on(world.service.activate(&mut delivery, deadline())),
+            runtime.block_on(world.service.activate(&mut delivery, None, deadline())),
             Ok(None)
         );
 
@@ -585,7 +588,7 @@ fn a_prompt_activation_skips_agent_instructions_and_a_live_mode_commits_no_claim
         HookEventType::BeforeAgent,
         json!({"prompt": "fix the build"}),
     );
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert_eq!(activated, Ok(None));
     let session = uuid(SESSION)?;
     assert_eq!(world.rules.seen()[0].origin, EpochScope::Local);
@@ -620,7 +623,7 @@ fn a_blocking_start_rule_answers_the_delivery_and_keeps_startup_deferred() -> Re
         HookEventType::BeforeAgent,
         json!({"prompt": "fix the build"}),
     );
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert_eq!(activated, Ok(Some(block)));
     let session = uuid(SESSION)?;
     assert_eq!(
@@ -654,7 +657,7 @@ fn a_blocking_webhook_answers_the_delivery() -> Result<()> {
         HookEventType::BeforeAgent,
         json!({"prompt": "fix the build"}),
     );
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert_eq!(activated, Ok(Some(block)));
     assert_eq!(world.variables()?[DEFERRED], json!(true));
     Ok(())
@@ -699,7 +702,7 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
         json!({"prompt": "Review the fixture project."}),
     );
     work.project_id = Some(PROJECT.to_owned());
-    let activated = runtime()?.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime()?.block_on(world.service.activate(&mut work, None, deadline()));
 
     let binding = admin
         .query_opt(
@@ -736,7 +739,7 @@ fn an_unbound_step_refuses_before_any_startup_effect() -> Result<()> {
         HookEventType::BeforeAgent,
         json!({"prompt": "fix the build"}),
     );
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert_eq!(
         activated,
         Err(HandlerError::SeamUnavailable {
@@ -764,7 +767,7 @@ fn a_session_row_the_hub_does_not_hold_is_refused() -> Result<()> {
     );
     work.metadata
         .insert("_platform_session_id".to_owned(), json!(Uuid::new_v4()));
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert!(
         matches!(activated, Err(HandlerError::Ingress { .. })),
         "{activated:?}"
@@ -792,7 +795,7 @@ fn the_start_pass_staged_effects_ride_the_delivery() -> Result<()> {
         HookEventType::BeforeAgent,
         json!({"prompt": "fix the build"}),
     );
-    let activated = runtime.block_on(world.service.activate(&mut work, deadline()));
+    let activated = runtime.block_on(world.service.activate(&mut work, None, deadline()));
     assert_eq!(activated, Ok(None));
     assert_eq!(
         work.metadata.get(STARTUP_STAGED_EFFECTS),
@@ -831,7 +834,7 @@ fn agent_instructions_merge_with_the_start_pass_receipt() -> Result<()> {
         Arc::new(HubAgentInstructions::new(Arc::clone(&world.hub.pool)));
     let mut work = event(HookEventType::BeforeTool, json!({}));
     assert_eq!(
-        runtime()?.block_on(world.service.activate(&mut work, deadline())),
+        runtime()?.block_on(world.service.activate(&mut work, None, deadline())),
         Ok(None)
     );
     assert_eq!(
@@ -893,7 +896,7 @@ fn failed_activation_preserves_the_start_pass_receipt() -> Result<()> {
         });
         world.service.agent_instructions = Arc::new(UnavailableInstructions);
         let mut work = event(HookEventType::BeforeTool, json!({}));
-        let result = runtime.block_on(world.service.activate(&mut work, deadline()));
+        let result = runtime.block_on(world.service.activate(&mut work, None, deadline()));
         if fail_webhook {
             assert!(matches!(result, Err(HandlerError::Handler { .. })));
         } else {
@@ -901,5 +904,37 @@ fn failed_activation_preserves_the_start_pass_receipt() -> Result<()> {
         }
         assert_eq!(work.metadata.get(STARTUP_STAGED_EFFECTS), Some(&expected));
     }
+    Ok(())
+}
+
+// The binding names another external ID than the stored row, so a binding rebuilt from that row
+// would show.
+#[test]
+fn deferred_activation_carries_the_delivery_binding() -> Result<()> {
+    let world = world(
+        NODE,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let admitted = SessionBinding {
+        session_id: uuid(SESSION)?,
+        machine_id: uuid(NODE)?,
+        project_id: uuid(PROJECT)?,
+        source: "grok".into(),
+        external_id: "admitted-external".into(),
+    };
+    for binding in [Some(&admitted), None] {
+        let mut work = event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+        let activated = runtime()?.block_on(world.service.activate(&mut work, binding, deadline()));
+        assert_eq!(activated, Ok(None));
+    }
+    let seen: Vec<_> = world
+        .rules
+        .seen()
+        .into_iter()
+        .map(|pass| pass.binding)
+        .collect();
+    assert_eq!(seen, [Some(admitted), None]);
     Ok(())
 }

@@ -22,7 +22,9 @@ use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::{McpSessionBrief, SessionRow, TaskRefs};
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::transcripts::paths::{TranscriptFolders, find_deferred_hook_transcript};
-use gobby_workflows::engine::driver::{AdmissionRelease, DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverInput, PassProject, RuleDriver, SessionBinding,
+};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
@@ -260,6 +262,7 @@ impl DeferredMaterialization for HubDeferredMaterialization {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        _binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
@@ -302,6 +305,7 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                     event: &mut start,
                     supports_model_context: false,
                     session_id: Some(session.id),
+                    session_binding: None,
                     project: PassProject::Project(session.project_id),
                     checkout_origin: origin,
                     tool_classes: &tool_classes,

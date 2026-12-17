@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
-    engine::tool_class::ToolClassPolicy,
+    engine::{driver::SessionBinding, tool_class::ToolClassPolicy},
     event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
@@ -438,6 +438,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         scope: EpochScope,
         cached_session: Option<&'a CachedProjectSession>,
         _deadline: Instant,
+        _admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             let explicit = self
@@ -487,6 +488,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        _admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             use PreparationEffect::*;
