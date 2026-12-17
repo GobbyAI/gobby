@@ -235,7 +235,9 @@ containers are healthy. `gobby restart --full`, `gobby cutover`,
 `gobby hub-backup`, `gobby pack`, `gobby unpack` and `gobby rollback` refuse and
 name the failing service, because their start half waits on it. A plain
 `gobby restart` replaces only the backend, so it prints a warning and continues.
-`gobby restart --docker` also only warns: it restarts the containers.
+When it must stop and start the whole daemon, it refuses too: that is always the
+case on Windows, and elsewhere when no backend is serving.
+`gobby restart --docker` only warns: it restarts the containers.
 
 ### `gobby status`
 

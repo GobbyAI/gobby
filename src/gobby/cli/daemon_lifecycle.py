@@ -546,9 +546,7 @@ def restart(
         warn_unhealthy_services=(lambda text: _step(f"Warning: {text}")) if warns else None,
     )
     if refusal:
-        _step(f"Refusing to restart: {refusal}", error=True)
-        _step("The running daemon was left alone.")
-        sys.exit(1)
+        _refuse_restart(refusal)
 
     if force and wait:
         raise click.UsageError("--force and --wait are mutually exclusive")
@@ -566,6 +564,9 @@ def restart(
             if not result:
                 sys.exit(1)
             return
+        # The fallback runs the full start half, Compose included, so prove it strictly.
+        if refusal := restart_start_refusal(get_cli_runtime(ctx)):
+            _refuse_restart(refusal)
 
     if not _do_stop(
         ctx,

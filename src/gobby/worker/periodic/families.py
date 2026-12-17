@@ -63,6 +63,8 @@ SERVICE_HEALTH = "service-health"
 GRAPH_SERVICE = "falkordb"
 GRAPH_PING_TIMEOUT_SECONDS = 5.0
 SERVICE_HEALTH_INTERVAL_SECONDS = 60
+# Pings still closing after their bound; asyncio keeps only a weak reference to a task.
+_GRAPH_PINGS: set[asyncio.Task[bool]] = set()
 
 
 async def _no_capture() -> object:
@@ -325,24 +327,42 @@ def _code_index_group(owner: object, config: Any) -> GroupDef | None:
     )
 
 
-async def _graph_answers(falkor: Any) -> bool:
-    """Whether the graph service answers one ping within the bound, on a fresh connection."""
+async def _ping_graph(falkor: Any) -> bool:
+    client = FalkorClient(
+        host=falkor.host,
+        port=falkor.port,
+        password=falkor.password,
+        graph_name=falkor.graph_name,
+        timeout=5.0,
+    )
     try:
-        async with asyncio.timeout(GRAPH_PING_TIMEOUT_SECONDS):
-            client = FalkorClient(
-                host=falkor.host,
-                port=falkor.port,
-                password=falkor.password,
-                graph_name=falkor.graph_name,
-                timeout=5.0,
-            )
-            try:
-                return await client.ping()
-            finally:
-                await client.close()
-    except Exception:
-        logger.debug("Graph service ping failed", exc_info=True)
-        return False
+        return await client.ping()
+    finally:
+        await client.close()
+
+
+def _graph_ping_ended(ping: asyncio.Task[bool]) -> None:
+    """Release the task and read its error, which asyncio would otherwise log in full."""
+    _GRAPH_PINGS.discard(ping)
+    if not ping.cancelled() and (error := ping.exception()) is not None:
+        # The client holds the password, so its error text never reaches a log.
+        logger.debug("Graph service ping failed: %s", type(error).__name__)
+
+
+async def _graph_answers(falkor: Any) -> bool:
+    """Whether the graph service answers one ping within the bound, on a fresh connection.
+
+    ``asyncio.wait`` returns at the bound even when the cancelled client is stuck closing;
+    ``asyncio.timeout`` would wait for that cleanup.
+    """
+    ping = asyncio.create_task(_ping_graph(falkor), name="graph-ping")
+    _GRAPH_PINGS.add(ping)
+    ping.add_done_callback(_graph_ping_ended)
+    try:
+        done, _ = await asyncio.wait({ping}, timeout=GRAPH_PING_TIMEOUT_SECONDS)
+    finally:
+        ping.cancel()
+    return bool(done) and not ping.cancelled() and ping.exception() is None and ping.result()
 
 
 def _service_health_group(owner: object) -> GroupDef:
