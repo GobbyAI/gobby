@@ -40,6 +40,7 @@ macro_rules! corpus_file {
     };
 }
 
+mod collaborator_faults;
 mod target_witnesses;
 
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
