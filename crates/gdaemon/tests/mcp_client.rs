@@ -591,3 +591,45 @@ async fn cancel_orderings_never_reach_upstream() {
     assert_eq!(count(dir.path(), "calls", "echo"), 5);
     pool.shutdown().await;
 }
+
+/// 1.1.7: the contract names the pool's public surface and every wire error code.
+#[test]
+fn contract_documents_pool_api_and_error_codes() {
+    let contract =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/contracts/mcp-multiplexer.md");
+    let text = fs::read_to_string(&contract).expect("the multiplexer contract exists");
+    for item in [
+        "Pool::new",
+        "Pool::request",
+        "Pool::cancel",
+        "Pool::disconnect",
+        "Pool::status",
+        "Pool::shutdown",
+        "PoolConfig",
+        "ServerSpec",
+        "McpRequest",
+        "McpReply",
+        "McpError",
+    ] {
+        assert!(text.contains(item), "the contract names {item}");
+    }
+    for code in [
+        McpErrorCode::InvalidRequest,
+        McpErrorCode::ConnectFailed,
+        McpErrorCode::CircuitOpen,
+        McpErrorCode::Unauthorized,
+        McpErrorCode::Timeout,
+        McpErrorCode::Cancelled,
+        McpErrorCode::TransportClosed,
+        McpErrorCode::ServerError,
+        McpErrorCode::ResultTooLarge,
+    ] {
+        let Value::String(wire) = serde_json::to_value(code).expect("a code serializes") else {
+            panic!("an error code serializes as a string");
+        };
+        assert!(
+            text.contains(&format!("`{wire}`")),
+            "the contract documents `{wire}`"
+        );
+    }
+}
