@@ -18,6 +18,12 @@ mod repository;
 mod snapshot;
 pub(crate) mod ws;
 
+/// Ends a workspace read or sweep statement, lock waits included, that another session holds
+/// up. PostgreSQL ends it, so the connection goes back to the pool idle. The limit is for each
+/// statement: a call that runs several can hold the workspace fence for several times as long,
+/// plus the pool's wait for a connection. Python sets no such limit.
+const STATEMENT_LIMIT: &str = "SET LOCAL statement_timeout = '5s'";
+
 #[cfg(test)]
 #[path = "tests/mod.rs"]
 mod tests;

@@ -2,8 +2,8 @@
 
 The daemon's client for external MCP servers. `crates/gdaemon/src/mcp_client/` owns it:
 `mod.rs` holds the connection `Pool`, `wire.rs` the serde types it shares with its callers and,
-later, node commands, `launch_env.rs` a stdio server's launch environment, and `stdio.rs` the
-stdio launch. Nothing activates the pool yet; the hub
+later, node commands, `launch_env.rs` a stdio server's launch environment, `stdio.rs` the
+stdio launch, `http.rs` the HTTP client and streamable HTTP, and `sse.rs` legacy SSE. Nothing activates the pool yet; the hub
 backend and the node commands that use it arrive in later steps of
 `.gobby/plans/external-mcp-transport-multiplexer.md`.
 
@@ -52,13 +52,13 @@ and `read_resource` needs `uri`. `timeout_ms` is the whole budget.
 
 | Code | When |
 | --- | --- |
-| `invalid_request` | The request is malformed, its `call_id` is already in flight, its transport is not available yet (`http` and `sse` until their step lands), or the pool is shut down. |
+| `invalid_request` | The request is malformed, its `call_id` is already in flight, or the pool is shut down. |
 | `connect_failed` | Every connect attempt failed, or the spec's `connect_timeout_ms` ran out first. |
 | `circuit_open` | The server's circuit is open. `recovery_in_ms` says how long until the half-open probe. |
-| `unauthorized` | The server refused the credentials; `www_authenticate` carries its challenge when present. Reserved for the HTTP transports. |
+| `unauthorized` | An HTTP or SSE server answered 401, at connect or to a request. `www_authenticate` carries its challenge unchanged when present; it is server data, which the pool neither logs nor follows. |
 | `timeout` | The request's budget ran out. A `timeout_ms` of 0 answers it before any connect. |
 | `cancelled` | `Pool::cancel` named the call, before or during it. |
-| `transport_closed` | The connection failed after the request was written, or failed again on the one reconnect. |
+| `transport_closed` | The connection, or the stream carrying the answer, failed after the request was written, or the connection failed again on the one reconnect. |
 | `server_error` | The server answered a JSON-RPC error. `rpc_code`, `message` and `data` are the upstream values unchanged; the pool does not clean them. |
 | `result_too_large` | The result exceeds the caller's bound. Reserved for the hub backend, which sets the bound. |
 
@@ -79,7 +79,8 @@ URL or URI. They never print a header value, an env value, an argument value, a 
 - **Connect retry.** A connect makes up to four attempts: the first, then retries after 1, 2
   and 4 seconds. Each failed attempt is counted in `failed_connects` before the retry wait
   starts. A connect that succeeds resets the count. No attempt starts once the request's
-  budget or the spec's connect budget is spent.
+  budget or the spec's connect budget is spent. A 401 is neither retried nor counted, so new
+  credentials connect at once.
 - **Circuit.** Three consecutive failed connects open the circuit for 30 seconds, and requests
   answer `circuit_open` meanwhile. After the window one half-open probe makes a single attempt:
   success closes the circuit, failure opens it again.
@@ -132,6 +133,58 @@ failure carries no detail, because launch errors can name spec values.
   server's stderr is untrusted output and may carry resolved env values, which is why the log is
   owner-only and is never copied into the daemon's own logs. The order is `prepare`, then the log
   open, then the spawn, so a refused runtime hook starts no process and opens no log.
+
+## HTTP servers
+
+`http.rs` implements rmcp's `StreamableHttpClient` over reqwest for `http`, and `sse.rs` the
+legacy SSE transport, which rmcp lacks, over the same client.
+
+- **Headers.** Every request carries the spec's headers. A header that the protocol sets itself
+  (`Accept`, `Content-Type`, `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID`) replaces
+  a spec header of the same name. A malformed URL, header name or header value fails the connect
+  without naming it.
+- **Origin.** A redirect is followed, at most 20 times, only to the same scheme, host and port,
+  or from `http` to `https` on the same host at the default ports. A `POST` or `DELETE` follows
+  only 307 and 308, and a `GET` every redirect. The legacy `endpoint` event must name the
+  configured origin and bring no credentials but the configured URL's. Anything else fails without
+  contacting the other server. Python compares the endpoint's host and port as text, so it also
+  refuses another spelling of the same origin, such as `http://h:80/` for `http://h/`.
+- **Cookies.** Cookies that a server sets are not kept. Python returns them on later requests. An
+  upstream whose load balancer pins a session by cookie alone may lose the session.
+- **Failed sends.** A message that is not delivered, such as one answered by a 401, a 404 for the
+  session or a 500 without a JSON-RPC body, drops the whole connection. Other requests on it
+  answer `transport_closed`, and the next request connects again. An expired session is never
+  re-initialized in place, because that would send the request twice.
+- **Error bodies.** On streamable HTTP, an HTTP error whose body is a JSON-RPC error answers
+  `server_error` and keeps the connection, even when the body names no request id. The exception is
+  a 404 in a session, which says that the session is gone: it is a failed send unless its body is a
+  JSON-RPC error with the request's own id. Python's client returns the error of any such 404 and
+  keeps the session, so it stays on a dead one. On legacy SSE every HTTP error is a failed send,
+  because answers come only on the stream.
+- **Streams.** An event stream that ends before the answer answers `transport_closed`. A streamable
+  HTTP stream belongs to one request, so the connection stays; when the server gave an event an
+  id, the stream is resumed with a `GET`, and the request is never posted again. Legacy SSE has
+  one stream, so its end closes the connection.
+- **Size.** One event, and one JSON body, may hold 16 MiB, which is rmcp's own event limit. A
+  larger event ends its stream, and a larger body is a failed send.
+- **Timeouts.** A TCP and TLS connect gets 30 seconds, and an open response may stay silent for
+  300. The request's own budget still bounds both.
+- **TLS.** Certificates are always verified, against the Mozilla roots built into the binary. When
+  the daemon's environment sets `SSL_CERT_FILE`, only the certificates in that file are trusted
+  instead. Otherwise, when it sets `SSL_CERT_DIR`, only those that OpenSSL's hashed lookup finds in
+  those directories are trusted. An empty variable counts as unset. As in Python, a server trusted
+  through either variable must also pass OpenSSL's strict check. An `SSL_CERT_FILE` that cannot be
+  loaded fails every HTTP and SSE connect, plain `http` included. A directory that cannot be listed
+  holds no certificates. Python also reads the operating system's certificate store when neither
+  variable is set. An upstream whose certificate authority is only in that store needs one of the
+  variables set.
+- **Proxies.** Proxies come only from the environment variables `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY` and `NO_PROXY`, in either case. Python also reads the operating system's proxy
+  settings. An upstream that is reachable only through an operating-system proxy needs the
+  variable set in the daemon's environment.
+- **Secrecy.** rmcp logs the URL and session id it is given, so it is given the word `withheld`
+  for both and never sees the spec's headers. Every failure has a fixed text with no URL, header,
+  session id or library error in it.
 
 ## Launch environment
 

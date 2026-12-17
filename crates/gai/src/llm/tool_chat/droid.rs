@@ -8,8 +8,8 @@ use tokio::sync::mpsc;
 
 use super::mcp_server::ToolRuntimeMcpServer;
 
-const FACTORY_API_VERSION: &str = "1.0.0";
-const FACTORY_PROTOCOL_VERSION: &str = "1.131.0";
+pub(super) const FACTORY_API_VERSION: &str = "1.0.0";
+pub(super) const FACTORY_PROTOCOL_VERSION: &str = "1.131.0";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Caller-resolved input for one Droid tool-chat exchange.
@@ -63,6 +63,14 @@ where
         address: server.address(),
         authorization: server.authorization_header().into(),
     });
+    run_initialized_stream(server, request, stream).await
+}
+
+pub(super) async fn run_initialized_stream(
+    server: ToolRuntimeMcpServer,
+    request: DroidToolChatRequest,
+    stream: DroidToolChatStream,
+) -> io::Result<DroidToolChatOutcome> {
     let outcome = run_stream(&server, request, stream).await;
     let calls_used = server.stop_and_count().await;
     let mut outcome = outcome?;
@@ -186,7 +194,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn protocol_supported(version: &Value) -> bool {
+pub(super) fn protocol_supported(version: &Value) -> bool {
     let Some(version) = version.as_str() else {
         return false;
     };

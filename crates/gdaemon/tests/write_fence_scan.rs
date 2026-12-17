@@ -22,8 +22,13 @@ const CRATES: [&str; 6] = [
     "gtpl",
 ];
 
-/// The guarded transaction itself, which owns the prelude.
-const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
+/// The guarded transaction itself, which owns the prelude, and the recorded hook replays, which
+/// compile only for tests and seed their own database.
+const SKIPPED_PATHS: [&str; 3] = [
+    "gcore/src/postgres_pool",
+    "gdaemon/src/hook_dispatch_composition/recorded_corpus.rs",
+    "gdaemon/src/hook_dispatch_composition/recorded_corpus",
+];
 
 /// Dormant writers whose listed activation pairs must remove these exceptions.
 const ALLOWED: [(&str, &str); 0] = [];
@@ -257,7 +262,9 @@ fn violations() -> BTreeMap<String, usize> {
                 .expect("under crates/")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if is_test_path(&relative) || SKIPPED_DIRS.iter().any(|dir| relative.starts_with(dir)) {
+            // `Path::starts_with` compares whole components, so no sibling shares a skip.
+            let skipped = |path| Path::new(&relative).starts_with(path);
+            if is_test_path(&relative) || SKIPPED_PATHS.into_iter().any(skipped) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a source file reads");
@@ -291,6 +298,19 @@ fn pooled_writes_run_inside_the_guarded_transaction() {
         stale.is_empty(),
         "allowed sites the scan no longer finds: {stale:?}"
     );
+}
+
+/// The scan skips the recorded hook replays only while no production build contains them.
+#[test]
+fn the_skipped_hook_replays_compile_only_for_tests() {
+    let parent = crates_root().join("gdaemon/src/hook_dispatch_composition.rs");
+    let text = std::fs::read_to_string(parent).expect("a source file reads");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let declared = lines
+        .iter()
+        .position(|line| line.ends_with("mod recorded_corpus;"))
+        .expect("the replay module is declared");
+    assert_eq!(lines[declared - 1], "#[cfg(test)]");
 }
 
 /// A raw checkout that calls a writing schema function is flagged. The same call inside a guarded

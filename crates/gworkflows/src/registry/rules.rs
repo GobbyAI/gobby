@@ -88,6 +88,10 @@ impl Route {
                 Some(Self::Toggle)
             }
             (&Method::PUT, path) if named_path(path) => Some(Self::Update),
+            // The `/detail` form reads a rule whose name a fixed route above would take.
+            (&Method::GET, path) if path.strip_suffix("/detail").is_some_and(named_path) => {
+                Some(Self::Get)
+            }
             (&Method::GET, path) if named_path(path) => Some(Self::Get),
             (&Method::DELETE, path) if named_path(path) => Some(Self::Delete),
             _ => None,

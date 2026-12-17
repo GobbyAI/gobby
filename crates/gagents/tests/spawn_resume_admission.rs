@@ -1,5 +1,6 @@
 use gobby_agents::spawn_resume_admission::{
-    ResumeDefinition, ResumeRefusal, ResumeTarget, admit_resume_target,
+    ResumeDefinition, ResumeLaunchDefaults, ResumeRefusal, ResumeTarget, admit_resume_target,
+    resume_launch_defaults,
 };
 use uuid::Uuid;
 
@@ -220,6 +221,82 @@ fn definition_change_requires_enabled_destination_with_permission() {
         assert_eq!(
             admit_resume_target(Some(PROJECT), Some(&target), None, Some(destination)),
             expected
+        );
+    }
+}
+
+#[test]
+fn resume_launch_uses_seat_provider_and_requested_overrides() {
+    assert_eq!(
+        resume_launch_defaults(
+            "grok",
+            Some("saved-model"),
+            Some("medium"),
+            Some("\t requested-model \n"),
+            Some(" high "),
+        ),
+        ResumeLaunchDefaults {
+            provider: "grok",
+            model: Some("requested-model"),
+            reasoning_effort: Some(" high "),
+        }
+    );
+}
+
+#[test]
+fn resume_launch_falls_back_for_missing_or_placeholder_model_and_empty_effort() {
+    for requested_model in [
+        None,
+        Some(""),
+        Some("\t \n"),
+        Some("INHERIT"),
+        Some("<model>"),
+    ] {
+        for requested_effort in [None, Some("")] {
+            assert_eq!(
+                resume_launch_defaults(
+                    "codex",
+                    Some(" saved-model "),
+                    Some("medium"),
+                    requested_model,
+                    requested_effort,
+                ),
+                ResumeLaunchDefaults {
+                    provider: "codex",
+                    model: Some("saved-model"),
+                    reasoning_effort: Some("medium"),
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn resume_launch_normalizes_saved_model_and_preserves_raw_effort() {
+    for saved_model in [None, Some("\t  "), Some("inherit"), Some("<model>")] {
+        assert_eq!(
+            resume_launch_defaults("claude", saved_model, None, None, None),
+            ResumeLaunchDefaults {
+                provider: "claude",
+                model: None,
+                reasoning_effort: None
+            }
+        );
+        assert_eq!(
+            resume_launch_defaults("claude", saved_model, Some(""), None, None),
+            ResumeLaunchDefaults {
+                provider: "claude",
+                model: None,
+                reasoning_effort: Some("")
+            }
+        );
+        assert_eq!(
+            resume_launch_defaults("claude", saved_model, Some("medium"), None, Some(" ")),
+            ResumeLaunchDefaults {
+                provider: "claude",
+                model: None,
+                reasoning_effort: Some(" ")
+            }
         );
     }
 }

@@ -10,10 +10,12 @@
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
 //! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
-//! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read is
-//! rechecked under the transfer lock. A recipient whose pending edits could not be observed
-//! keeps them, and the shared body refuses it as an ordinary claim would.
+//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim
+//! edits ([`edit_adoption`]): the probe's [`CheckoutProbe::recipient_fingerprints`] runs before
+//! any lock, and the ledger it read and the rows binding the recipient to that checkout
+//! ([`checkout_binding`]) are rechecked under the transfer lock. A recipient whose pending
+//! edits could not be observed keeps them, and the shared body refuses it as an ordinary claim
+//! would.
 //!
 //! The final authorization is one point in time inside the write transaction. Its locks
 //! come in this order: the claim-authority transition lock (`ClaimedTransition`), the
@@ -32,7 +34,8 @@
 //! check-to-effect race this module does not close. That teardown is removed (#26032); the
 //! route stays dormant until its activation is reviewed against the remaining claim policy.
 
-mod edit_adoption;
+mod checkout_binding;
+pub(crate) mod edit_adoption;
 
 use std::collections::BTreeSet;
 
@@ -202,8 +205,9 @@ pub enum CheckoutState {
     Unresolved,
 }
 
-/// Inspects a holder's checkout for a task's uncommitted attributed files, and a hand-off
-/// recipient's checkout for the content of its pending pre-claim edits.
+/// Inspects a holder's checkout for a task's uncommitted attributed files, and a claimant's
+/// checkout for the content of its pending pre-claim edits. The claimant, named `recipient`
+/// here, is a hand-off's recipient or the session `claim_task` or `create_task` claims for.
 pub trait CheckoutProbe: Send + Sync {
     fn holder_checkout<'a>(
         &'a self,
@@ -212,8 +216,9 @@ pub trait CheckoutProbe: Send + Sync {
     ) -> BoxFut<'a, CheckoutState>;
 
     /// The absolute checkout root trusted code binds the `recipient` session to, spelled as
-    /// the edit ledger stores roots. Never derived from the recipient's ledger. Unbound by
-    /// default: nothing is adopted.
+    /// the edit ledger stores roots. Never derived from the recipient's ledger. It must be the
+    /// checkout the recipient's stored rows select, or nothing is adopted; those rows are
+    /// proven unchanged under the claim's locks. Unbound by default: nothing is adopted.
     fn recipient_checkout<'a>(&'a self, _recipient: &'a str) -> BoxFut<'a, Option<String>> {
         Box::pin(async { None })
     }
@@ -460,7 +465,9 @@ pub(crate) async fn hand_off_claim_as(
         if holder.id == recipient.id {
             return Err(TransferRefusal::SameSeat.into());
         }
-        edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await?;
+        if !edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await? {
+            return Err(TransferRefusal::RecipientEditsChanged.into());
+        }
         let claim = Claim {
             task_id: hand_off.task_id,
             session_id: hand_off.recipient,

@@ -972,6 +972,26 @@ async fn grok_rejects_a_malformed_or_missing_answer() {
     }
 }
 
+#[tokio::test]
+async fn grok_accepts_current_headless_json() {
+    for (reason, text, expected) in [
+        ("end_turn", "fixture answer", StopReason::Completed),
+        ("max_turn_requests", "", StopReason::MaxTurns),
+    ] {
+        let outcome = run_grok_tool_chat(grok_policy(), |_| async move {
+            Ok(GrokToolChatOutput {
+                result: json!({"text": text, "stopReason": reason, "num_turns": 2}).to_string(),
+                session_log: None,
+            })
+        })
+        .await
+        .expect("current Grok headless result");
+        assert_eq!(outcome.stop_reason, Some(expected));
+        assert_eq!(outcome.turns, Some(2));
+        assert_eq!(outcome.text, text);
+    }
+}
+
 fn grok_policy() -> ToolPolicy {
     ToolPolicy {
         cli: "gcode".into(),

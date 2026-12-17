@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod family;
 mod http;
+pub mod inbound_access;
 pub mod mcp;
 pub mod model;
 pub mod polling;
@@ -18,6 +19,8 @@ pub mod store;
 pub mod teams_webhook;
 pub mod telegram_callbacks;
 pub mod telegram_formatting;
+pub mod telegram_http;
 pub mod telegram_inbound;
+pub mod telegram_proxy;
 mod telegram_stickers;
 pub mod webhook;

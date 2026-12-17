@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::context::step_invocation_id;
 use super::context::{ContextSeed, python_str, python_type, truthy};
 use super::exec::run_exec_step;
+use super::mcp::run_mcp_step;
 use super::prompt::run_prompt_step;
 use super::wait::run_wait_step;
 use super::{ExecError, Executor, Run, fields, python_json};
@@ -333,10 +334,7 @@ impl Executor {
             return self.run_nested(reference, context, run).await;
         }
         if step.get("mcp").is_some_and(|mcp| !mcp.is_null()) {
-            return Err(ExecError::Runtime(format!(
-                "MCP step {} requires tool_proxy_getter but none configured",
-                step_id(&rendered)
-            )));
+            return run_mcp_step(self.tool_host.as_deref(), &rendered, run).await;
         }
         Ok(Value::Null)
     }
