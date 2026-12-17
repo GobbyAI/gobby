@@ -373,6 +373,40 @@ mod serial_db {
         invalidate_test_project(&ctx);
     }
 
+    /// A refresh takes the file lock before its `git ls-tree`, so a read that answers
+    /// `Checked` while a writer holds the project did neither.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn file_scope_of_an_unchanged_primary_file_takes_no_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(root.join("src/lib.rs"), b"pub fn kept_name() {}\n").expect("write source");
+        let ctx =
+            postgres_context_with_root(&test_project_id("gcode-freshness-file-unchanged"), root);
+        invalidate_test_project(&ctx);
+        full_index(&ctx);
+
+        let holder = hold_project_lock(&ctx);
+        let status = ensure_fresh(
+            &ctx,
+            FreshnessScope::Files(vec![PathBuf::from("src/lib.rs")]),
+        )
+        .expect("unchanged file freshness");
+        drop(holder);
+        invalidate_test_project(&ctx);
+
+        assert_eq!(
+            status,
+            FreshnessStatus::Checked,
+            "an unchanged file needs no refresh, so no lock and no git call"
+        );
+    }
+
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
