@@ -212,12 +212,7 @@ fn update_prefers_id_and_explicit_fields() {
     assert_eq!(updated["definition"]["name"], "update-target");
     assert_eq!(updated["definition"]["description"], "explicit");
     assert_eq!(updated["definition"]["version"], "2.0");
-    assert!(
-        updated["definition"]["tags"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("gobby"))
-    );
+    assert_eq!(updated["definition"]["tags"], json!(["checked", "gobby"]));
     assert_eq!(
         fixture.call("update_pipeline", json!({"definition_id": id})),
         json!({"success": false, "error": "No fields to update"})
@@ -233,6 +228,11 @@ fn delete_requires_a_selector_and_protects_bundled_rows() {
         fixture.call("delete_pipeline", json!({})),
         json!({"success": false, "error": "Either 'name' or 'definition_id' is required"})
     );
+    let custom = fixture.seed("delete-custom", None, &["user"], "custom");
+    assert_eq!(
+        fixture.call("delete_pipeline", json!({"definition_id": custom})),
+        json!({"success": true, "deleted": {"id": custom, "name": "delete-custom"}})
+    );
     let id = fixture.seed("delete-target", None, &["gobby"], "bundled");
     let protected = fixture.call("delete_pipeline", json!({"name": "delete-target"}));
     assert_eq!(protected["success"], false);
@@ -241,6 +241,19 @@ fn delete_requires_a_selector_and_protects_bundled_rows() {
             .as_str()
             .unwrap()
             .contains("Use force=True")
+    );
+    let unauthenticated = fixture
+        .runtime
+        .block_on(fixture.registry.call(
+            SERVER,
+            "delete_pipeline",
+            ToolContext::default(),
+            json!({"definition_id": id, "force": true}),
+        ))
+        .expect("verify missing caller refusal through the registry");
+    assert_eq!(
+        unauthenticated,
+        json!({"success": false, "error": "Pipeline definition tools require a verified caller"})
     );
     assert_eq!(
         fixture.call(
