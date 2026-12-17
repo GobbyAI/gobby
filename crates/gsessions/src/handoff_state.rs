@@ -24,7 +24,7 @@ const PULL: &str = "handoff_pull_pending";
 const FOUND_WORK: &str = "set_handoff_found_work";
 const CONTINUE: &str = "handoff_compact_continue_pending";
 const CLEAR_ATTEMPT: &str = "clear_attempt";
-const FOUND_WORK_GATE: &str = "_found_work_gate_armed_at";
+pub(crate) const FOUND_WORK_GATE: &str = "_found_work_gate_armed_at";
 const STAGED_MARKERS: [&str; 4] = [PENDING, PULL, TURN_END, FOUND_WORK];
 pub(crate) const NOT_DELIVERABLE: &str = "failed_not_deliverable";
 const TURN_STATUSES: [&str; 4] = ["active", "idle", "paused", "waiting"];
@@ -102,16 +102,19 @@ pub(crate) fn has_open_work(found_work: &[FoundWork]) -> bool {
 
 /// Latches found-work detection. A valid earlier time is kept.
 pub(crate) fn arm_found_work_gate(variables: &mut Variables) {
-    let armed = variables
+    if !found_work_gate_is_armed(variables) {
+        variables.insert(FOUND_WORK_GATE.to_owned(), json!(isoformat(&Utc::now())));
+    }
+}
+
+pub(crate) fn found_work_gate_is_armed(variables: &Variables) -> bool {
+    variables
         .get(FOUND_WORK_GATE)
         .and_then(Value::as_str)
         .is_some_and(|armed| {
             DateTime::parse_from_rfc3339(armed).is_ok()
                 || NaiveDateTime::parse_from_str(armed, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
-        });
-    if !armed {
-        variables.insert(FOUND_WORK_GATE.to_owned(), json!(isoformat(&Utc::now())));
-    }
+        })
 }
 
 /// The failed marker that keeps a withdrawn attempt readable by its owner.
@@ -495,29 +498,36 @@ pub(crate) async fn retire_session_handoff(
     pool: &Pool,
     session_id: Uuid,
 ) -> Result<(), DomainError> {
-    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
-        lock_session(tx, session_id).await?;
-        let Some(mut variables) = lock_variables(tx, session_id).await? else {
-            return Ok(());
-        };
-        if let Some(pending) = variables.get(PENDING).filter(|marker| marker.is_object()) {
-            let failed = failed_marker(pending, variables.get(FOUND_WORK));
-            variables.insert(FAILED.to_owned(), failed);
-        }
-        for key in [
-            PENDING,
-            GATE,
-            PULL,
-            TURN_END,
-            CLEAR_ATTEMPT,
-            "handoff_source",
-            "compact_notification_started_at",
-            CONTINUE,
-        ] {
-            variables.remove(key);
-        }
-        store_variables(tx, session_id, variables).await
+    pool.transaction(None, async |tx| {
+        retire_session_handoff_in(tx, session_id).await
     })
     .await
     .map_err(DomainError::internal)
+}
+
+pub(crate) async fn retire_session_handoff_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<(), TransactionError> {
+    lock_session(tx, session_id).await?;
+    let Some(mut variables) = lock_variables(tx, session_id).await? else {
+        return Ok(());
+    };
+    if let Some(pending) = variables.get(PENDING).filter(|marker| marker.is_object()) {
+        let failed = failed_marker(pending, variables.get(FOUND_WORK));
+        variables.insert(FAILED.to_owned(), failed);
+    }
+    for key in [
+        PENDING,
+        GATE,
+        PULL,
+        TURN_END,
+        CLEAR_ATTEMPT,
+        "handoff_source",
+        "compact_notification_started_at",
+        CONTINUE,
+    ] {
+        variables.remove(key);
+    }
+    store_variables(tx, session_id, variables).await
 }

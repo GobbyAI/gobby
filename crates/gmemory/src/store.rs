@@ -49,6 +49,12 @@ pub(crate) enum StoreError {
 const PROJECT_VISIBLE: &str =
     "($1::text IS NULL OR m.project_id = $1::text::uuid OR m.is_global IS TRUE)";
 
+pub(crate) enum MemoryLookup {
+    Found(Value),
+    Missing,
+    Ambiguous,
+}
+
 pub(crate) const RECORD: &str = "jsonb_build_object(
     'id', m.id, 'memory_type', m.memory_type, 'content', m.content,
     'created_at', m.created_at, 'updated_at', m.updated_at,
@@ -189,12 +195,37 @@ impl MemoryStore {
         connection
             .query_opt(&sql, &[&project_id, &id])
             .await?
-            .map(|row| {
-                let mut record = decode(&row, "record")?;
-                normalize_timestamps(&mut record)?;
-                Ok(record)
-            })
+            .as_ref()
+            .map(decode_record)
             .transpose()
+    }
+
+    pub(crate) async fn get_live_reference(
+        &self,
+        reference: &str,
+        project_id: Option<&str>,
+    ) -> Result<MemoryLookup> {
+        let connection = self.pool.get().await?;
+        // Keep PostgreSQL's full UUID input grammar and its indexed equality lookup.
+        let sql = format!(
+            "WITH input_id AS (
+                 SELECT (CASE WHEN pg_input_is_valid($2::text, 'uuid') THEN $2::text END)::uuid AS id
+             )
+             SELECT ({RECORD})::text AS record FROM memories AS m
+             WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
+               AND m.id = (SELECT id FROM input_id)
+             UNION ALL
+             SELECT ({RECORD})::text AS record FROM memories AS m
+             WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
+               AND (SELECT id FROM input_id) IS NULL AND starts_with(m.id::text, $2)
+             LIMIT 2"
+        );
+        let rows = connection.query(&sql, &[&project_id, &reference]).await?;
+        Ok(match rows.as_slice() {
+            [] => MemoryLookup::Missing,
+            [row] => MemoryLookup::Found(decode_record(row)?),
+            _ => MemoryLookup::Ambiguous,
+        })
     }
 
     pub(crate) async fn list(&self, filter: ListFilter<'_>) -> Result<Value> {
@@ -473,6 +504,12 @@ fn search_scope(include_global: bool) -> &'static str {
     } else {
         "($1::text IS NULL OR (m.project_id = $1::text::uuid AND m.is_global IS NOT TRUE))"
     }
+}
+
+fn decode_record(row: &Row) -> Result<Value> {
+    let mut record = decode(row, "record")?;
+    normalize_timestamps(&mut record)?;
+    Ok(record)
 }
 
 pub(crate) fn decode(row: &Row, column: &str) -> Result<Value> {

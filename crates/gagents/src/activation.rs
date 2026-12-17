@@ -40,6 +40,7 @@ pub struct ActivationCommit<'a, B> {
 pub struct WorkspaceChange<'a, B> {
     pub binding: &'a B,
     pub persistent: bool,
+    pub preserve_injection_on_same_directory: bool,
 }
 
 /// The project and optional source override used to prepare an explicit activation.
@@ -299,6 +300,12 @@ pub(crate) async fn write_activation<B: DefinitionWorkspaceBinding>(
             &mut delta,
         )
         .await?;
+        if workspace.preserve_injection_on_same_directory
+            && current.get("_agent_workspace_dir").unwrap_or(&Value::Null)
+                == delta.get("_agent_workspace_dir").unwrap_or(&Value::Null)
+        {
+            delta.remove("_agent_workspace_injected");
+        }
     }
 
     let keys: Vec<_> = delta.keys().cloned().collect();

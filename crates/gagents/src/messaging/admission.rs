@@ -565,16 +565,33 @@ pub trait DefinitionSource: Send + Sync {
     ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>>;
 }
 
-/// The seat facts of `ids`, each derived from that session's durable row whatever the
-/// caller variant (Python `_SEATS`, `operator_terminal` and `_definition`,
-/// `agents/team_communications.py:31-51`). The operator terminal is a row with no agent
-/// run, no depth and a role that is absent or `default`. An id with no row is omitted, so
-/// it stays an unknown seat; the order is unspecified.
-pub async fn durable_seats(
-    pool: &Pool,
-    definitions: &dyn DefinitionSource,
-    ids: &[Uuid],
-) -> Result<Vec<SeatFacts>, DomainError> {
+/// A session's durable seat row, before any definition lookup.
+pub(crate) struct SeatRow {
+    session_id: Uuid,
+    project_id: Uuid,
+    role: Option<String>,
+    /// The session is the operator's own terminal.
+    pub(crate) operator_terminal: bool,
+}
+
+impl SeatRow {
+    /// The enabled definition of the row's role.
+    pub(crate) async fn definition(
+        &self,
+        definitions: &dyn DefinitionSource,
+    ) -> Result<Option<DefinitionFacts>, DomainError> {
+        match self.role.as_deref() {
+            Some(role) if !role.is_empty() => definitions.enabled(role, self.project_id).await,
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The seat rows of `ids` (Python `_SEATS` and `operator_terminal`,
+/// `agents/team_communications.py:31-40`). The operator terminal is a row with no agent
+/// run, no depth and a role that is absent or `default`. An id with no row is omitted; the
+/// order is unspecified.
+pub(crate) async fn seat_rows(pool: &Pool, ids: &[Uuid]) -> Result<Vec<SeatRow>, DomainError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -593,20 +610,34 @@ pub async fn durable_seats(
         .map_err(DomainError::internal)?;
     let mut seats = Vec::with_capacity(rows.len());
     for row in rows {
-        let session_id: Uuid = row.try_get(0).map_err(DomainError::internal)?;
-        let project_id: Uuid = row.try_get(1).map_err(DomainError::internal)?;
         let run: bool = row.try_get(2).map_err(DomainError::internal)?;
         let deep: bool = row.try_get(3).map_err(DomainError::internal)?;
         let role: Option<String> = row.try_get(4).map_err(DomainError::internal)?;
-        let operator_terminal = !run && !deep && matches!(role.as_deref(), None | Some("default"));
-        let definition = match role.as_deref() {
-            Some(role) if !role.is_empty() => definitions.enabled(role, project_id).await?,
-            _ => None,
-        };
+        seats.push(SeatRow {
+            session_id: row.try_get(0).map_err(DomainError::internal)?,
+            project_id: row.try_get(1).map_err(DomainError::internal)?,
+            operator_terminal: !run && !deep && matches!(role.as_deref(), None | Some("default")),
+            role,
+        });
+    }
+    Ok(seats)
+}
+
+/// The seat facts of `ids`, each derived from that session's [`SeatRow`] whatever the
+/// caller variant (Python `_definition`, `agents/team_communications.py:43-51`). An id with
+/// no row is omitted, so it stays an unknown seat; the order is unspecified.
+pub async fn durable_seats(
+    pool: &Pool,
+    definitions: &dyn DefinitionSource,
+    ids: &[Uuid],
+) -> Result<Vec<SeatFacts>, DomainError> {
+    let rows = seat_rows(pool, ids).await?;
+    let mut seats = Vec::with_capacity(rows.len());
+    for row in rows {
         seats.push(SeatFacts {
-            session_id,
-            operator_terminal,
-            definition,
+            session_id: row.session_id,
+            operator_terminal: row.operator_terminal,
+            definition: row.definition(definitions).await?,
         });
     }
     Ok(seats)

@@ -18,24 +18,49 @@ pub struct WorktreeInfo {
 }
 
 pub fn worktree_info(path: &Path) -> anyhow::Result<WorktreeInfo> {
-    let top_level = match git_output(path, &["rev-parse", "--show-toplevel"]) {
-        Ok(output) => PathBuf::from(output).canonicalize()?,
-        Err(_) => {
-            let root = path
-                .canonicalize()
-                .unwrap_or_else(|_| absolute_fallback(path));
-            return Ok(WorktreeInfo {
-                top_level: root,
-                git_dir: None,
-                git_common_dir: None,
-                kind: WorktreeKind::NotGit,
-            });
-        }
+    // Three lines mean all three values came back whole. Otherwise ask for each alone, which
+    // tells a directory outside git from a checkout git cannot resolve, and allows a newline
+    // in a path.
+    let combined = git_output(
+        path,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .unwrap_or_default();
+    let lines: Vec<&str> = combined.split('\n').map(str::trim).collect();
+    let (top_level, git_dir, common_raw) = if let [top_level, git_dir, common_dir] = lines[..] {
+        (
+            PathBuf::from(top_level).canonicalize()?,
+            git_dir.to_string(),
+            common_dir.to_string(),
+        )
+    } else {
+        let top_level = match git_output(path, &["rev-parse", "--show-toplevel"]) {
+            Ok(output) => PathBuf::from(output).canonicalize()?,
+            Err(_) => {
+                let root = path
+                    .canonicalize()
+                    .unwrap_or_else(|_| absolute_fallback(path));
+                return Ok(WorktreeInfo {
+                    top_level: root,
+                    git_dir: None,
+                    git_common_dir: None,
+                    kind: WorktreeKind::NotGit,
+                });
+            }
+        };
+        (
+            top_level,
+            git_output(path, &["rev-parse", "--absolute-git-dir"])?,
+            git_output(path, &["rev-parse", "--git-common-dir"])?,
+        )
     };
 
-    let git_dir =
-        PathBuf::from(git_output(path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?;
-    let common_raw = git_output(path, &["rev-parse", "--git-common-dir"])?;
+    let git_dir = PathBuf::from(git_dir).canonicalize()?;
     let git_common_dir = resolve_git_path(&top_level, &git_dir, &common_raw)?;
     let kind = if git_dir == git_common_dir {
         WorktreeKind::Main
@@ -146,6 +171,20 @@ mod tests {
         assert_eq!(info.kind, WorktreeKind::Main);
         assert_eq!(info.top_level, repo.canonicalize().unwrap());
         assert_eq!(info.git_dir, info.git_common_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_main_worktree_whose_path_contains_a_newline() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("line\nbreak");
+        std::fs::create_dir(&repo).expect("create repo");
+        run_git(&repo, &["init"]);
+
+        let info = worktree_info(&repo).expect("worktree info");
+
+        assert_eq!(info.kind, WorktreeKind::Main);
+        assert_eq!(info.top_level, repo.canonicalize().unwrap());
     }
 
     #[test]

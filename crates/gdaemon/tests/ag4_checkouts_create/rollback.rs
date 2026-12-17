@@ -6,7 +6,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::world::{CALLER_TIP, Call, Effect, Fixture, Setup, git, refusal};
+use super::world::{CALLER_TIP, Call, Effect, Fixture, PROJECT, Setup, git, refusal};
 
 /// A failing marker or pin on a new branch leaves no branch, checkout or row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -39,6 +39,7 @@ async fn late_failure_on_a_new_branch_removes_branch_and_checkout() -> Result<()
         assert_eq!(answer, refusal(error, code));
         let checkout = fixture.default_path("seat");
         let mut expected = vec![Call::Marker {
+            project: PROJECT,
             source: fixture.repo.clone(),
             checkout: checkout.clone(),
             base_commit: CALLER_TIP.into(),

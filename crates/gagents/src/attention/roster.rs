@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{FromRow, RowError, TransactionError};
@@ -18,6 +20,7 @@ pub enum RosterScope {
 pub struct AttentionRoster {
     pub snapshot: AttentionSnapshot,
     pub entries: Vec<RosterEntry>,
+    pub(crate) blocked_reasons_by_session: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 #[derive(Debug)]
@@ -50,6 +53,14 @@ pub struct RosterTask {
 impl AttentionStore {
     /// Load current roster facts and their attention under one published cursor.
     pub async fn roster(&self, scope: RosterScope) -> Result<AttentionRoster, DomainError> {
+        self.roster_with_blocked_reasons(scope, false).await
+    }
+
+    pub(crate) async fn roster_with_blocked_reasons(
+        &self,
+        scope: RosterScope,
+        include_blocked_reasons: bool,
+    ) -> Result<AttentionRoster, DomainError> {
         let project = match scope {
             RosterScope::AllProjects => None,
             RosterScope::Project(id) => Some(id),
@@ -58,7 +69,7 @@ impl AttentionStore {
         // the same cursor through commit and publication, and independent identity
         // writers can commit while the read runs without splitting its DB view.
         let mut cursor = self.inner.cursor.lock().await;
-        let (entries, ids, states) = self
+        let (entries, ids, states, blocked_reasons_by_session) = self
             .inner
             .pool
             .read_snapshot(async |tx| {
@@ -75,13 +86,33 @@ impl AttentionStore {
                 ids.sort_unstable();
                 ids.dedup();
                 let states = load_snapshot_states(tx, Some(&ids)).await?;
-                Ok::<_, TransactionError>((entries, ids, states))
+                let blocked_reasons_by_session = if include_blocked_reasons && project.is_none() {
+                    let rows = tx
+                        .query(
+                            "SELECT session_id, COALESCE(NULLIF(reason, ''), 'Attention required')
+                             FROM attention_states
+                             WHERE state = 'blocked' AND session_id IS NOT NULL",
+                            &[],
+                        )
+                        .await?;
+                    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                    for row in rows {
+                        let session_id = row.try_get(0).map_err(RowError::from)?;
+                        let reason = row.try_get(1).map_err(RowError::from)?;
+                        grouped.entry(session_id).or_default().insert(reason);
+                    }
+                    Some(grouped)
+                } else {
+                    None
+                };
+                Ok::<_, TransactionError>((entries, ids, states, blocked_reasons_by_session))
             })
             .await
             .map_err(DomainError::internal)?;
         Ok(AttentionRoster {
             snapshot: cursor.snapshot_view(states, Some(&ids), (self.inner.clock)()),
             entries,
+            blocked_reasons_by_session,
         })
     }
 }

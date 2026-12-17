@@ -365,6 +365,10 @@ async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {
         run_id: None,
         expires_at: i64::MAX,
     });
+    get_as(router, uri, caller).await
+}
+
+async fn get_as(router: &Router, uri: &str, caller: Caller) -> (StatusCode, Value) {
     let request = Request::builder()
         .uri(uri)
         .extension(Admission::Admitted(caller))
@@ -385,6 +389,78 @@ async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {
         serde_json::from_slice(&bytes).expect("reads response JSON")
     };
     (head.status, body)
+}
+
+#[test]
+fn operator_list_includes_stored_parent_separately_from_live_ancestor() {
+    with_fixture(async |fixture| {
+        fixture
+            .pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET status = 'expired', parent_session_id = $2 WHERE id = $1",
+                    &[&PARENT, &FOREIGN_SESSION],
+                )
+                .await?;
+                Ok::<_, gobby_core::postgres_pool::TransactionError>(())
+            })
+            .await
+            .expect("seed an expired direct parent with a live ancestor");
+        let router = native_router(fixture);
+        let caller = Caller::ApiKey {
+            user_id: USER.to_string(),
+            machine_id: MACHINE.to_string(),
+            key_id: "synthetic-operator".to_owned(),
+        };
+        let (status, body) = get_as(&router, "/api/sessions", caller).await;
+        assert_eq!(status, StatusCode::OK, "operator list: {body}");
+        let rows = body["sessions"].as_array().expect("operator rows");
+        let child = rows
+            .iter()
+            .find(|row| row["id"] == json!(CHILD))
+            .expect("child row");
+        assert_eq!(child["parent_session_id"], json!(FOREIGN_SESSION));
+        assert_eq!(child.get("stored_parent_session_id"), Some(&json!(PARENT)));
+        let root = rows
+            .iter()
+            .find(|row| row["id"] == json!(FOREIGN_SESSION))
+            .expect("root row");
+        assert_eq!(root.get("stored_parent_session_id"), Some(&Value::Null));
+    });
+}
+
+#[test]
+fn browser_list_omits_stored_cross_project_parent() {
+    with_fixture(async |fixture| {
+        let router = native_router(fixture);
+        let (status, confined) = get(&router, "/api/sessions").await;
+        assert_eq!(status, StatusCode::OK, "confined list: {confined}");
+        let row = |body: &Value| {
+            body["sessions"]
+                .as_array()
+                .expect("browser rows")
+                .iter()
+                .find(|row| row["id"] == json!(SESSION))
+                .expect("cross-project child")
+                .clone()
+        };
+        let confined_row = row(&confined);
+        assert_eq!(confined_row["parent_session_id"], Value::Null);
+        assert!(confined_row.get("stored_parent_session_id").is_none());
+
+        let caller = Caller::Browser {
+            user_id: USER.to_string(),
+        };
+        let (status, unconfined) = get_as(&router, "/api/sessions", caller).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "unconfined browser list: {unconfined}"
+        );
+        let browser_row = row(&unconfined);
+        assert_eq!(browser_row["parent_session_id"], json!(FOREIGN_SESSION));
+        assert!(browser_row.get("stored_parent_session_id").is_none());
+    });
 }
 
 #[test]

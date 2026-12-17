@@ -1,4 +1,6 @@
-//! Dormant storage boundary for cross-session coordination waits.
+//! Dormant storage and delivery for cross-session coordination waits.
+
+pub mod worker;
 
 use std::fmt;
 
@@ -143,7 +145,10 @@ impl CoordinationWaits<'_> {
                 };
                 tx.query_one("SELECT resolve_coordination_wait($1)", &[&id])
                     .await?;
-                read_wait(tx, &id).await?.ok_or(WaitError::Unavailable)
+                read_wait(tx, &id)
+                    .await?
+                    .map(|state| state.delivery.wait)
+                    .ok_or(WaitError::Unavailable)
             })
             .await
     }
@@ -153,6 +158,17 @@ impl CoordinationWaits<'_> {
         id: &str,
         waiter_machine: Uuid,
     ) -> Result<Option<CoordinationWait>, WaitError> {
+        Ok(self
+            .refresh_delivery(id, waiter_machine)
+            .await?
+            .map(|state| state.delivery.wait))
+    }
+
+    async fn refresh_delivery(
+        &self,
+        id: &str,
+        waiter_machine: Uuid,
+    ) -> Result<Option<DeliveryState>, WaitError> {
         self.0
             .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
                 let Some(row) = tx
@@ -188,6 +204,67 @@ impl CoordinationWaits<'_> {
             .await
     }
 
+    /// Return waits for this machine that still need scheduling or delivery.
+    pub async fn pending_ids(&self, waiter_machine: Uuid) -> Result<Vec<String>, WaitError> {
+        self.0
+            .transaction(None, async |tx| {
+                tx.query(
+                    "SELECT w.id FROM coordination_waits w
+                     JOIN sessions s ON s.id = w.waiter_session_id
+                     WHERE s.machine_id = $1 AND w.delivered_at IS NULL",
+                    &[&waiter_machine],
+                )
+                .await?
+                .into_iter()
+                .map(|row| row.try_get(0).map_err(WaitError::from))
+                .collect()
+            })
+            .await
+    }
+
+    /// Acknowledge a terminal wait after protected delivery succeeds.
+    /// Pass the trusted local machine ID as `waiter_machine`.
+    pub async fn mark_delivered(&self, id: &str, waiter_machine: Uuid) -> Result<bool, WaitError> {
+        self.0
+            .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
+                let Some(row) = tx
+                    .query_opt(
+                        "SELECT w.waiter_session_id FROM coordination_waits w
+                         JOIN sessions s ON s.id = w.waiter_session_id
+                         WHERE w.id = $1 AND s.machine_id = $2
+                           AND w.outcome <> 'waiting' AND w.delivered_at IS NULL",
+                        &[&id, &waiter_machine],
+                    )
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let waiter: Uuid = row.try_get(0)?;
+                let sessions = session_rows(
+                    tx,
+                    SessionSelector::SessionIds(&[waiter]),
+                    RowLock::ForUpdate,
+                )
+                .await?;
+                if !sessions
+                    .iter()
+                    .any(|session| session.machine_id == waiter_machine)
+                {
+                    return Ok(false);
+                }
+                let updated = tx
+                    .execute(
+                        "UPDATE coordination_waits SET delivered_at = clock_timestamp()
+                         WHERE id = $1 AND waiter_session_id = $2
+                           AND outcome <> 'waiting' AND delivered_at IS NULL",
+                        &[&id, &waiter],
+                    )
+                    .await?;
+                Ok(updated == 1)
+            })
+            .await
+    }
+
     pub async fn cancel(&self, id: &str, waiter: Uuid) -> Result<CoordinationWait, WaitError> {
         self.0.transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
             if tx.query_opt(
@@ -202,7 +279,7 @@ impl CoordinationWaits<'_> {
                  WHERE id = $1 AND outcome = 'waiting'",
                 &[&id],
             ).await?;
-            read_wait(tx, id).await?.ok_or(WaitError::Unavailable)
+            read_wait(tx, id).await?.map(|state| state.delivery.wait).ok_or(WaitError::Unavailable)
         }).await
     }
 }
@@ -217,18 +294,37 @@ async fn lock_owner(tx: &Transaction<'_>, owner: Uuid) -> Result<bool, Transacti
     .is_empty())
 }
 
-async fn read_wait(tx: &Transaction<'_>, id: &str) -> Result<Option<CoordinationWait>, WaitError> {
+struct DeliveryState {
+    delivery: worker::CoordinationDelivery,
+    delivered: bool,
+    observed_at: DateTime<Utc>,
+}
+
+async fn read_wait(tx: &Transaction<'_>, id: &str) -> Result<Option<DeliveryState>, WaitError> {
     tx.query_opt(
-        "SELECT id, outcome, expires_at, matched_status, message_id, completed_at
+        "SELECT id, outcome, expires_at, matched_status, message_id, completed_at,
+                waiter_session_id, owner_session_id, delivered_at, clock_timestamp() AS observed_at
          FROM coordination_waits WHERE id = $1",
         &[&id],
     )
     .await?
-    .map(decode_wait)
+    .map(|row| {
+        Ok(DeliveryState {
+            delivery: worker::CoordinationDelivery {
+                waiter: row.try_get("waiter_session_id")?,
+                owner: row.try_get("owner_session_id")?,
+                wait: decode_wait(&row)?,
+            },
+            delivered: row
+                .try_get::<_, Option<DateTime<Utc>>>("delivered_at")?
+                .is_some(),
+            observed_at: row.try_get("observed_at")?,
+        })
+    })
     .transpose()
 }
 
-fn decode_wait(row: Row) -> Result<CoordinationWait, WaitError> {
+fn decode_wait(row: &Row) -> Result<CoordinationWait, WaitError> {
     let outcome = match row.try_get::<_, &str>("outcome")? {
         "waiting" => WaitOutcome::Waiting,
         "released" => WaitOutcome::Released,

@@ -2368,6 +2368,127 @@ fn receipt_contains_only_step_notices_emitted_by_the_adapter() -> Result<()> {
     Ok(())
 }
 
+const CLAUDE_CASES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/adapters/cases/claude.json"
+));
+const CODEX_CASES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/adapters/cases/codex.json"
+));
+const DROID_CASES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/adapters/cases/droid.json"
+));
+
+/// The case Python recorded as `id` in the adapter corpus `cases`.
+fn recorded_adapter_case(cases: &str, id: &str) -> Result<Value> {
+    let corpus: Value = serde_json::from_str(cases)?;
+    corpus["cases"]
+        .as_array()
+        .and_then(|cases| cases.iter().find(|case| case["id"] == id))
+        .cloned()
+        .with_context(|| format!("no recorded case {id}"))
+}
+
+/// An allowing pass whose response is the one recorded as `id`.
+fn recorded_pass(cases: &str, id: &str) -> Result<DriverOutcome> {
+    let mut recorded = recorded_adapter_case(cases, id)?["response"]
+        .as_object()
+        .cloned()
+        .context("a recorded response")?;
+    let mut text = |field: &str| -> Result<Option<String>> {
+        let value = recorded.remove(field).context(field.to_owned())?;
+        Ok(Some(serde_json::from_value(value)?))
+    };
+    let decision = text("decision")?;
+    ensure!(decision.as_deref() == Some("allow"), "{id}: {decision:?}");
+    let mut response = HookResponse {
+        decision: HookDecision::Allow,
+        context: text("context")?,
+        system_message: text("system_message")?,
+        reason: text("reason")?,
+        ..HookResponse::default()
+    };
+    let metadata = recorded.remove("metadata").context("metadata")?;
+    response.metadata = serde_json::from_value(metadata)?;
+    ensure!(recorded.is_empty(), "{id} also records {recorded:?}");
+    Ok(decided(response))
+}
+
+/// The door renders a prompt's context exactly as Python recorded it for each CLI.
+#[test]
+fn a_prompt_context_is_rendered_as_python_recorded_it() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    const CLAUDE_CASE: &str = "claude-out-user-prompt-submit";
+    const CODEX_CASE: &str = "codex-out-UserPromptSubmit";
+    const DROID_CASE: &str = "droid-out-UserPromptSubmit";
+    let claude: Reply =
+        || recorded_pass(CLAUDE_CASES, CLAUDE_CASE).map_err(|_| DriverError::InputUnavailable);
+    let codex: Reply =
+        || recorded_pass(CODEX_CASES, CODEX_CASE).map_err(|_| DriverError::InputUnavailable);
+    let droid: Reply =
+        || recorded_pass(DROID_CASES, DROID_CASE).map_err(|_| DriverError::InputUnavailable);
+
+    let hub = Hub::new(Some(HUB))?;
+    let mut wrong = Vec::new();
+    for (source, hook_type, session, cases, id, reply) in [
+        (
+            "claude",
+            "user-prompt-submit",
+            SESSION,
+            CLAUDE_CASES,
+            CLAUDE_CASE,
+            claude,
+        ),
+        (
+            "codex",
+            "UserPromptSubmit",
+            CODEX_SESSION,
+            CODEX_CASES,
+            CODEX_CASE,
+            codex,
+        ),
+        (
+            "droid",
+            "UserPromptSubmit",
+            DROID_SESSION,
+            DROID_CASES,
+            DROID_CASE,
+            droid,
+        ),
+    ] {
+        recorded_pass(cases, id)?;
+        let want = recorded_adapter_case(cases, id)?["expect"]["output"].take();
+        hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
+        let delivery = Delivery::claude(
+            hook_type,
+            EpochScope::Local,
+            json!({
+                "session_id": EXTERNAL,
+                "cwd": hub.project_dir,
+                "machine_id": HUB,
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "hello",
+            }),
+        )
+        .source(source)
+        .header(session);
+        let parts = Parts {
+            codex: Some(codex_port(&Built::default())),
+            ..Parts::with(&Recorder::new(reply))
+        };
+        let observed = run(&binding(&hub, parts), &delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let expected = Ok((want, false));
+        if observed != expected {
+            wrong.push((id, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(case, observed, expected): {wrong:#?}");
+    Ok(())
+}
+
 /// hooks.py:263 and :281: a delivery with neither an envelope id nor a live decision id has no
 /// delivery id, so the store is never asked and the decision renders without a receipt.
 #[test]

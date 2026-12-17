@@ -1,5 +1,6 @@
 //! Memory MCP metadata, independent of runtime binding.
 
+pub(crate) mod backup_tools;
 pub mod descriptors;
 pub(crate) mod dream_tools;
 pub(crate) mod id_resolution;

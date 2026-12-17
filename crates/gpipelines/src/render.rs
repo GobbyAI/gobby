@@ -32,6 +32,7 @@ use gobby_workflows::templates::{RenderError, TemplateMode, Templates};
 use serde_json::{Map, Value};
 
 pub use coerce::coerce_value;
+pub(crate) use coerce::parse_float;
 pub use host::{filter_env, host_local_today, project_file_exists};
 pub use inputs::input_refusal;
 pub use outputs::{build_outputs, coerce_rendered_value};

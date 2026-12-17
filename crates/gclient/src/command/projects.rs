@@ -1,11 +1,17 @@
-//! Dormant operator project reads.
+//! Dormant operator project verbs.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
-use super::{OperatorClient, OperatorOutput};
+use super::{escape_terminal_text, OperatorClient, OperatorOutput};
 use crate::command::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
@@ -44,9 +50,62 @@ Options:
   --json  Output as JSON
   --help  Show this message and exit.
 ";
+const RENAME_USAGE: &str = "Usage: gobby projects rename [OPTIONS] PROJECT_REF NEW_NAME\n";
+const RENAME_HELP: &str = "
+  Rename a project.
+
+  PROJECT_REF can be a project name or UUID.
+
+Options:
+  --help  Show this message and exit.
+";
+const DELETE_USAGE: &str = "Usage: gobby projects delete [OPTIONS] PROJECT_REF\n";
+const DELETE_HELP: &str = "
+  Soft-delete a project.
+
+  The project is marked as deleted but data is preserved. Use --confirm=<name>
+  to confirm.
+
+Options:
+  --confirm TEXT  Type the project name to confirm deletion  [required]
+  --help          Show this message and exit.
+";
+const PURGE_USAGE: &str = "Usage: gobby projects purge [OPTIONS] PROJECT_REF\n";
+const PURGE_HELP: &str = "
+  Permanently purge a project through the running daemon.
+
+Options:
+  --confirm TEXT  Confirm permanent deletion by entering the project name.
+                  [required]
+  --help          Show this message and exit.
+";
+/// Python's timeout for the purge request.
+const PURGE_DEADLINE: Duration = Duration::from_secs(300);
+const REBIND_USAGE: &str = "Usage: gobby projects rebind [OPTIONS] PROJECT_REF [PATH]\n";
+const REBIND_HELP: &str = "
+  Rebind this machine's checkout for PROJECT_REF to PATH (default: cwd).
+
+  Verifies the local machine, validates the marker at PATH, then rebinds.
+  Soft-deleted projects stay deleted. Ambiguous deleted names need a UUID or a
+  PATH whose marker selects one row.
+
+Options:
+  --help  Show this message and exit.
+";
+const REBIND_CACHE_HINT: &str = "Note: a running daemon caches each project's root until it \
+                                 restarts; run `gobby restart` so it uses the new checkout.\n";
+const INCLUDE_DELETED: &[(&str, &str)] = &[("include_deleted", "true")];
+/// Names that can be neither renamed, deleted nor taken. The daemon's PATCH does not check them.
+const SYSTEM_NAMES: [&str; 5] = ["_orphaned", "_migrated", "_personal", "_global", "gobby"];
+const MISSING_REFERENCE: &str = "Missing argument 'PROJECT_REF'.";
 
 /// Run the dormant projects group using arguments after `projects`.
-pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
+pub async fn run(
+    arguments: &[String],
+    cwd: &Path,
+    gobby_home: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
     let Some((verb, rest)) = arguments.split_first() else {
         return OperatorOutput {
             exit: 2,
@@ -58,6 +117,10 @@ pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutpu
         "--help" => return help(GROUP_USAGE, GROUP_HELP),
         "list" => list(rest, client).await,
         "show" => show(rest, client).await,
+        "rename" => rename(rest, client).await,
+        "delete" => delete(rest, client).await,
+        "purge" => purge(rest, client).await,
+        "rebind" => rebind(rest, cwd, gobby_home, client).await,
         option if option.starts_with('-') => return no_such_option(GROUP_USAGE, "", option),
         name => return usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")),
     };
@@ -78,7 +141,7 @@ async fn list(
     if !parsed.positions.is_empty() {
         return Ok(extra_arguments(LIST_USAGE, " list", &parsed.positions));
     }
-    let mut rows = projects(client).await?;
+    let mut rows = projects(client, &[]).await?;
     if !parsed.has("--all") {
         rows.retain(|row| {
             row.get("name")
@@ -100,11 +163,11 @@ async fn list(
         let _ = write!(
             stdout,
             "  {:<20} {}",
-            text(row, "name")?,
-            id.get(..12).unwrap_or(id)
+            shown(row, "name")?,
+            escape_terminal_text(id.get(..12).unwrap_or(id))
         );
         if let Some(root) = checkout_root(row)? {
-            let _ = write!(stdout, "  {root}");
+            let _ = write!(stdout, "  {}", escape_terminal_text(root));
         }
         stdout.push('\n');
     }
@@ -126,49 +189,342 @@ async fn show(
         return Ok(help(SHOW_USAGE, SHOW_HELP));
     }
     let Some((reference, extra)) = parsed.positions.split_first() else {
-        return Ok(usage_error(
-            SHOW_USAGE,
-            " show",
-            "Missing argument 'PROJECT_REF'.",
-        ));
+        return Ok(usage_error(SHOW_USAGE, " show", MISSING_REFERENCE));
     };
     if !extra.is_empty() {
         return Ok(extra_arguments(SHOW_USAGE, " show", extra));
     }
-    let rows = projects(client).await?;
-    let matches = |key: &str| {
-        rows.iter()
-            .find(|row| row.get(key).and_then(Value::as_str) == Some(*reference))
-    };
-    let Some(row) = matches("id").or_else(|| matches("name")) else {
-        return Ok(OperatorOutput {
-            exit: 1,
-            stderr: format!("Project not found: {reference}\n"),
-            ..OperatorOutput::default()
-        });
-    };
+    let rows = projects(client, &[]).await?;
+    let row = resolve(&rows, reference)?;
     if parsed.has("--json") {
         return OperatorOutput::json(&project(row)?);
     }
     let mut stdout = format!(
         "Project: {}\n  ID: {}\n",
-        text(row, "name")?,
-        text(row, "id")?
+        shown(row, "name")?,
+        shown(row, "id")?
     );
     if let Some(root) = checkout_root(row)? {
-        let _ = writeln!(stdout, "  Checkout: {root}");
+        let _ = writeln!(stdout, "  Checkout: {}", escape_terminal_text(root));
     }
-    let _ = writeln!(stdout, "  Created: {}", text(row, "created_at")?);
-    let _ = writeln!(stdout, "  Updated: {}", text(row, "updated_at")?);
+    let _ = writeln!(stdout, "  Created: {}", shown(row, "created_at")?);
+    let _ = writeln!(stdout, "  Updated: {}", shown(row, "updated_at")?);
     Ok(OperatorOutput {
         stdout,
         ..OperatorOutput::default()
     })
 }
 
-async fn projects(client: &OperatorClient) -> Result<Vec<Value>, CommandError> {
+/// Rename through the daemon. The checkout marker keeps the old name until the checkout next
+/// registers.
+async fn rename(
+    arguments: &[String],
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let parsed = match Arguments::parse(arguments, &[], RENAME_USAGE, " rename") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    if parsed.has("--help") {
+        return Ok(help(RENAME_USAGE, RENAME_HELP));
+    }
+    let (reference, new_name) = match parsed.positions[..] {
+        [] => return Ok(usage_error(RENAME_USAGE, " rename", MISSING_REFERENCE)),
+        [_] => {
+            return Ok(usage_error(
+                RENAME_USAGE,
+                " rename",
+                "Missing argument 'NEW_NAME'.",
+            ))
+        }
+        [reference, new_name] => (reference, new_name),
+        [_, _, ref extra @ ..] => return Ok(extra_arguments(RENAME_USAGE, " rename", extra)),
+    };
+    let rows = projects(client, &[]).await?;
+    let row = resolve(&rows, reference)?;
+    let old_name = text(row, "name")?;
+    if SYSTEM_NAMES.contains(&old_name) {
+        return Err(refusal(format!(
+            "Cannot rename protected project: {old_name}"
+        )));
+    }
+    if SYSTEM_NAMES.contains(&new_name) {
+        return Err(refusal(format!("Cannot use reserved name: {new_name}")));
+    }
+    if find(&rows, "name", new_name).is_some() {
+        return Err(refusal(format!(
+            "A project named '{new_name}' already exists."
+        )));
+    }
+    client
+        .request(
+            Method::PATCH,
+            &["api", "projects", text(row, "id")?],
+            &[],
+            None,
+            Some(&json!({"name": new_name})),
+        )
+        .await?
+        .into_json()?;
+    let old_name = escape_terminal_text(old_name);
+    let new_name = escape_terminal_text(new_name);
+    Ok(OperatorOutput {
+        stdout: format!(
+            "Renamed '{old_name}' -> '{new_name}'\n\
+             Note: Existing commits with [{old_name}-#N] won't auto-link to the new name.\n"
+        ),
+        ..OperatorOutput::default()
+    })
+}
+
+async fn delete(
+    arguments: &[String],
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let (reference, confirm) = match confirmed(arguments, DELETE_USAGE, DELETE_HELP, " delete") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    let rows = projects(client, &[]).await?;
+    let row = resolve(&rows, reference)?;
+    let name = text(row, "name")?;
+    if SYSTEM_NAMES.contains(&name) {
+        return Err(refusal(format!("Cannot delete protected project: {name}")));
+    }
+    if confirm != name {
+        return Err(refusal(format!(
+            "Confirmation mismatch: expected '{name}', got '{confirm}'"
+        )));
+    }
+    client
+        .request(
+            Method::DELETE,
+            &["api", "projects", text(row, "id")?],
+            &[],
+            None,
+            None,
+        )
+        .await?
+        .into_json()?;
+    Ok(OperatorOutput {
+        stdout: format!("Deleted project: {}\n", escape_terminal_text(name)),
+        ..OperatorOutput::default()
+    })
+}
+
+/// Purge through the daemon, which refuses protected projects. A name that several projects have
+/// held is refused here, where Python picks one of them.
+async fn purge(
+    arguments: &[String],
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let (reference, confirm) = match confirmed(arguments, PURGE_USAGE, PURGE_HELP, " purge") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    let rows = projects(client, INCLUDE_DELETED).await?;
+    let row = match find(&rows, "id", reference) {
+        Some(row) => row,
+        None => match named(&rows, reference)[..] {
+            [] => return Err(not_found(reference)),
+            [row] => row,
+            _ => {
+                return Err(refusal(format!(
+                    "ambiguous project name '{reference}'; use a UUID"
+                )))
+            }
+        },
+    };
+    let name = text(row, "name")?;
+    if confirm != name {
+        return Err(refusal(format!(
+            "Confirmation mismatch. Enter the exact project name: {name}"
+        )));
+    }
     let reply = client
-        .request(Method::GET, &["api", "projects"], &[], None, None)
+        .request_with_deadline(
+            Method::POST,
+            &["api", "projects", text(row, "id")?, "purge"],
+            &[],
+            None,
+            None,
+            PURGE_DEADLINE,
+        )
+        .await?;
+    let purged = reply.status.is_success();
+    let mut body = reply.into_json().map_err(|mut error| {
+        if !purged {
+            error.message = format!("Purge failed: {}", error.message);
+        }
+        error
+    })?;
+    body.sort_all_objects();
+    OperatorOutput::json(&body)
+}
+
+/// Rebind this machine's checkout through the daemon, which validates the machine, the path and
+/// its marker.
+async fn rebind(
+    arguments: &[String],
+    cwd: &Path,
+    gobby_home: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let parsed = match Arguments::parse(arguments, &[], REBIND_USAGE, " rebind") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    if parsed.has("--help") {
+        return Ok(help(REBIND_USAGE, REBIND_HELP));
+    }
+    let (reference, path) = match parsed.positions[..] {
+        [] => return Ok(usage_error(REBIND_USAGE, " rebind", MISSING_REFERENCE)),
+        [reference] => (reference, cwd),
+        [reference, path] => (reference, Path::new(path)),
+        [_, _, ref extra @ ..] => return Ok(extra_arguments(REBIND_USAGE, " rebind", extra)),
+    };
+    let root = root_candidate(path);
+    let rows = projects(client, INCLUDE_DELETED).await?;
+    let row = resolve_retained(&rows, reference, &root)?;
+    let (name, id) = (text(row, "name")?, text(row, "id")?);
+    let machine = read_machine_id_from_home(gobby_home)
+        .map_err(|_| refusal("Local machine ID is unavailable".to_owned()))?;
+    let root = root
+        .to_str()
+        .ok_or_else(|| refusal("checkout root is not UTF-8".to_owned()))?;
+    let reply = client
+        .request(
+            Method::POST,
+            &["api", "projects", id, "checkouts", &machine, "rebind"],
+            &[],
+            None,
+            Some(&json!({"root_path": root})),
+        )
+        .await?
+        .into_json()?;
+    let rebound = checkout_root(&reply)?
+        .ok_or_else(|| CommandError::connection("daemon returned no checkout"))?;
+    Ok(OperatorOutput {
+        stdout: format!(
+            "Rebound {} ({}) to {}\n{REBIND_CACHE_HINT}",
+            escape_terminal_text(name),
+            escape_terminal_text(id),
+            escape_terminal_text(rebound)
+        ),
+        ..OperatorOutput::default()
+    })
+}
+
+/// An absolute path without `.` and `..`. The daemon refuses any other path, so it is sent as is.
+fn root_candidate(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_owned();
+    }
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                root.pop();
+            }
+            component => root.push(component),
+        }
+    }
+    root
+}
+
+/// The project `reference` names: by UUID, then the live one, then the only deleted one, then the
+/// deleted one the marker at `root` names.
+fn resolve_retained<'a>(
+    rows: &'a [Value],
+    reference: &str,
+    root: &Path,
+) -> Result<&'a Value, CommandError> {
+    if let Ok(id) = Uuid::parse_str(reference) {
+        return find(rows, "id", &id.to_string()).ok_or_else(|| not_found(reference));
+    }
+    let (deleted, live): (Vec<_>, Vec<_>) = named(rows, reference)
+        .into_iter()
+        .partition(|row| row.get("deleted_at").is_some_and(|at| !at.is_null()));
+    match (&live[..], &deleted[..]) {
+        ([row], _) | ([], [row]) => Ok(row),
+        ([], [_, _, ..]) => marker_id(root)
+            .and_then(|id| deleted.into_iter().find(|row| row["id"] == id))
+            .ok_or_else(|| {
+                refusal(format!(
+                    "ambiguous project name '{reference}'; use a UUID or a PATH whose marker \
+                     selects one"
+                ))
+            }),
+        _ => Err(not_found(reference)),
+    }
+}
+
+fn marker_id(root: &Path) -> Option<String> {
+    if !root.is_absolute() || !root.is_dir() {
+        return None;
+    }
+    read_project_id(&find_project_root(root)?).ok()
+}
+
+/// The reference and the confirmation of a verb that destroys a project, or what to print instead.
+fn confirmed<'a>(
+    arguments: &'a [String],
+    usage: &str,
+    body: &str,
+    verb: &str,
+) -> Result<(&'a str, &'a str), OperatorOutput> {
+    let parsed = Arguments::parse(arguments, &["--confirm"], usage, verb)?;
+    if parsed.has("--help") {
+        return Err(help(usage, body));
+    }
+    let Some((reference, extra)) = parsed.positions.split_first() else {
+        return Err(usage_error(usage, verb, MISSING_REFERENCE));
+    };
+    let Some(confirm) = parsed.confirm else {
+        return Err(usage_error(usage, verb, "Missing option '--confirm'."));
+    };
+    if !extra.is_empty() {
+        return Err(extra_arguments(usage, verb, extra));
+    }
+    Ok((*reference, confirm))
+}
+
+fn not_found(reference: &str) -> CommandError {
+    refusal(format!("Project not found: {reference}"))
+}
+
+fn named<'a>(rows: &'a [Value], name: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row.get("name").and_then(Value::as_str) == Some(name))
+        .collect()
+}
+
+/// A one-line refusal. It may quote project names and arguments, so it is escaped here.
+fn refusal(message: String) -> CommandError {
+    CommandError {
+        code: 1,
+        message: escape_terminal_text(&message).into_owned(),
+    }
+}
+
+fn find<'a>(rows: &'a [Value], key: &str, value: &str) -> Option<&'a Value> {
+    rows.iter()
+        .find(|row| row.get(key).and_then(Value::as_str) == Some(value))
+}
+
+fn resolve<'a>(rows: &'a [Value], reference: &str) -> Result<&'a Value, CommandError> {
+    find(rows, "id", reference)
+        .or_else(|| find(rows, "name", reference))
+        .ok_or_else(|| not_found(reference))
+}
+
+async fn projects(
+    client: &OperatorClient,
+    query: &[(&str, &str)],
+) -> Result<Vec<Value>, CommandError> {
+    let reply = client
+        .request(Method::GET, &["api", "projects"], query, None, None)
         .await?;
     match reply.into_json()? {
         Value::Array(rows) => Ok(rows),
@@ -205,6 +561,11 @@ fn checkout_root(row: &Value) -> Result<Option<&str>, CommandError> {
         .transpose()
 }
 
+/// A field as text output prints it. Comparisons and requests use `text`.
+fn shown<'a>(row: &'a Value, key: &str) -> Result<Cow<'a, str>, CommandError> {
+    text(row, key).map(escape_terminal_text)
+}
+
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandError> {
     value
         .get(key)
@@ -215,6 +576,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandError> {
 struct Arguments<'a> {
     switches: Vec<&'a str>,
     positions: Vec<&'a str>,
+    confirm: Option<&'a str>,
 }
 
 impl<'a> Arguments<'a> {
@@ -227,6 +589,7 @@ impl<'a> Arguments<'a> {
         let mut parsed = Self {
             switches: Vec::new(),
             positions: Vec::new(),
+            confirm: None,
         };
         let mut arguments = arguments.iter().map(String::as_str);
         while let Some(argument) = arguments.next() {
@@ -234,10 +597,24 @@ impl<'a> Arguments<'a> {
                 parsed.positions.extend(arguments.by_ref());
             } else if argument == "-" || !argument.starts_with('-') {
                 parsed.positions.push(argument);
-            } else if argument == "--help" || known.contains(&argument) {
-                parsed.switches.push(argument);
             } else {
-                return Err(no_such_option(usage, verb, argument));
+                let (name, attached) = match argument.split_once('=') {
+                    Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+                    _ => (argument, None),
+                };
+                if name != "--help" && !known.contains(&name) {
+                    return Err(no_such_option(usage, verb, name));
+                }
+                if name == "--confirm" {
+                    parsed.confirm = attached.or_else(|| arguments.next());
+                    if parsed.confirm.is_none() {
+                        return Err(option_value_error(name, "requires an argument"));
+                    }
+                } else if attached.is_some() {
+                    return Err(option_value_error(name, "does not take a value"));
+                } else {
+                    parsed.switches.push(name);
+                }
             }
         }
         Ok(parsed)
@@ -259,6 +636,15 @@ fn no_such_option(usage: &str, verb: &str, option: &str) -> OperatorOutput {
     usage_error(usage, verb, &format!("No such option '{option}'."))
 }
 
+/// Python prints these errors without the usage block.
+fn option_value_error(option: &str, problem: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!("Error: Option '{option}' {problem}.\n"),
+        ..OperatorOutput::default()
+    }
+}
+
 fn extra_arguments(usage: &str, verb: &str, extra: &[&str]) -> OperatorOutput {
     let noun = if extra.len() == 1 {
         "argument"
@@ -273,7 +659,9 @@ fn extra_arguments(usage: &str, verb: &str, extra: &[&str]) -> OperatorOutput {
     )
 }
 
+/// The message may quote arguments, so it is escaped here.
 fn usage_error(usage: &str, verb: &str, message: &str) -> OperatorOutput {
+    let message = escape_terminal_text(message);
     OperatorOutput {
         exit: 2,
         stderr: format!("{usage}Try 'gobby projects{verb} --help' for help.\n\nError: {message}\n"),

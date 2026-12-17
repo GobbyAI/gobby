@@ -1,7 +1,9 @@
+use gobby_sessions::hook_rows::HookMutationScope;
+
 use super::{
     BoxFut, DomainError, Json, Pool, StatusSink, TurnDisposition, TurnError, TurnEvidence,
     TurnReducer, TurnSnapshot, TurnTransition, TurnWriteError, Uuid, WaitKind, WaitResolution,
-    end_turn, enter_wait, resolve_wait, text_field, turn_generation,
+    end_turn, enter_wait, field, resolve_wait, text_field, turn_generation, wait_fields,
 };
 
 /// Read the persisted turn identity for a session without reserving an attention row.
@@ -49,6 +51,86 @@ pub struct DatabaseTurnReducer {
 impl DatabaseTurnReducer {
     pub fn new(pool: Pool, status_sink: StatusSink) -> Self {
         Self { pool, status_sink }
+    }
+
+    /// Read status, generation and protected waits under one scoped session snapshot.
+    /// A missing binding or malformed lifecycle is unavailable to the caller.
+    pub async fn continuation_state(
+        pool: &Pool,
+        session_id: Uuid,
+        scope: HookMutationScope,
+        source: &str,
+        external_id: &str,
+        terminal_id: Uuid,
+    ) -> Result<Option<(String, i64, bool)>, TurnError> {
+        let entry_id = format!("session:{session_id}");
+        let terminal = terminal_id.to_string();
+        pool.read_snapshot(async |tx| -> Result<_, TurnWriteError> {
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT s.status, a.entry_id IS NOT NULL,
+                            COALESCE(jsonb_typeof(a.payload) = 'object', false),
+                            (a.payload -> 'turn_lifecycle')::text
+                 FROM sessions s LEFT JOIN attention_states a ON a.entry_id = $7
+                 WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
+                   AND s.source = $4 AND s.external_id = $5 AND s.session_type = 'terminal'
+                   AND s.terminal_context ->> 'gobby_terminal_id' = $6",
+                    &[
+                        &session_id,
+                        &scope.machine_id,
+                        &scope.project_id,
+                        &source,
+                        &external_id,
+                        &terminal,
+                        &entry_id,
+                    ],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let Some(status): Option<String> = row.try_get(0).map_err(DomainError::internal)?
+            else {
+                return Ok(None);
+            };
+            let has_attention: bool = row.try_get(1).map_err(DomainError::internal)?;
+            if !has_attention {
+                return Ok(Some((status, 0, false)));
+            }
+            let object_payload: bool = row.try_get(2).map_err(DomainError::internal)?;
+            if !object_payload {
+                return Ok(None);
+            }
+            let lifecycle: Option<String> = row.try_get(3).map_err(DomainError::internal)?;
+            let Some(lifecycle) = lifecycle else {
+                return Ok(Some((status, 0, false)));
+            };
+            let Json::Object(fields) = Json::parse(&lifecycle).map_err(DomainError::internal)?
+            else {
+                return Ok(None);
+            };
+            match field(&fields, "generation") {
+                Some(Json::Int(value)) if !value.starts_with('-') => {}
+                Some(Json::Bool(_)) => {}
+                _ => return Ok(None),
+            }
+            let Some(Json::Array(waits)) = field(&fields, "outstanding_wait_tokens") else {
+                return Ok(None);
+            };
+            let mut protected_wait = false;
+            for wait in waits {
+                let Some((token, kind)) = wait_fields(wait) else {
+                    return Ok(None);
+                };
+                if token.is_empty() {
+                    return Ok(None);
+                }
+                protected_wait |= matches!(kind, "input" | "approval");
+            }
+            Ok(Some((status, turn_generation(&fields)?, protected_wait)))
+        })
+        .await
+        .map_err(|error| storage_error(error.0))
     }
 }
 
