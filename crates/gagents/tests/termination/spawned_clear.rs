@@ -11,6 +11,7 @@ use super::*;
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const PROJECT: Uuid = Uuid::from_u128(0x1000_0000_0000_0000_0000_0000_0000_0001);
 const ENDED_RUN: Uuid = Uuid::from_u128(402);
+const OTHER_RUN: Uuid = Uuid::from_u128(403);
 const DEPTH_ONLY: Uuid = Uuid::from_u128(901);
 const SPAWNER_ONLY: Uuid = Uuid::from_u128(902);
 const EMPTY_SPAWNER: Uuid = Uuid::from_u128(903);
@@ -246,4 +247,27 @@ fn an_ended_run_is_left_as_it_is() {
         })
     );
     assert_eq!(stored, untouched("success"));
+}
+
+#[test]
+fn a_run_bound_to_another_session_is_left_as_it_is() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_run(OTHER_RUN, "running", None);
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET child_session_id = '{}' WHERE id = '{RUN}'",
+        session_for(OTHER_RUN)
+    ));
+    let session_external = external(RUN);
+    let (outcome, stored) = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear-moved");
+        let outcome = schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
+            .await
+            .map_err(|error| error.to_string());
+        (outcome, intent(&pool, RUN).await)
+    });
+    fixture.teardown();
+
+    assert_eq!(outcome, Ok(SpawnedClear::RunMissing { run_id: RUN }));
+    assert_eq!(stored, untouched("running"));
 }

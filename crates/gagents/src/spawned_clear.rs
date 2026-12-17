@@ -34,7 +34,8 @@ pub enum SpawnedClear {
     Scheduled { run_id: Uuid },
     /// The run had already ended, so nothing was recorded.
     RunNotActive { run_id: Uuid, status: RunStatus },
-    /// The bound run is gone, so nothing was recorded.
+    /// The bound run is gone, or its recorded child is another session, so nothing was
+    /// recorded.
     RunMissing { run_id: Uuid },
     /// The session was not spawned, so a clear keeps it.
     Unmanaged,
