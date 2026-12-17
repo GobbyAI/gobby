@@ -43,6 +43,16 @@ struct Contract {
     protocol_version: String,
     stale_error_code: String,
     wait_tool_names: Vec<String>,
+    extended_timeout_tool_names: Vec<String>,
+}
+
+pub(super) fn ordinary_wrapper_tool(tool: &str) -> bool {
+    let contract = contract();
+    !contract
+        .wait_tool_names
+        .iter()
+        .chain(&contract.extended_timeout_tool_names)
+        .any(|name| name == tool)
 }
 
 fn contract() -> &'static Contract {
@@ -112,19 +122,19 @@ pub(super) fn internal_error() -> Response<Body> {
 /// - a server the dispatch project does not resolve answers the service's undispatched
 ///   result as the route shapes a failure (`tool_execution.py`, `_call_tool_impl`).
 pub(super) fn server_checks(
-    context: &FamilyContext,
     checks: Option<&ServerResolution>,
     server: &mut String,
 ) -> Option<Response<Body>> {
     let checks = checks?;
     let Some(route) = &checks.route else {
-        count(context, Counter::Total);
         let unknown = format!("Unknown MCP server: '{server}'");
         return Some(ok(&json!({"success": false, "error": unknown})));
     };
     if let Some(unresolved) = &checks.unresolved {
-        count(context, Counter::Total);
-        return Some(ok(&shaped(context, unresolved.clone(), false)));
+        return Some(super::request_budget::tag_reply(&shape(
+            unresolved.clone(),
+            false,
+        )));
     }
     server.clone_from(route);
     None
@@ -354,19 +364,6 @@ pub(super) fn overlay_all(
 /// the succeeded or failed counter moved. A failed MCP tool result, or any failed result
 /// that is not an object, is wrapped with its error snippet; a failed object answers itself
 /// with `success` false; a success that does not report `success: true` is wrapped.
-pub(super) fn shaped(context: &FamilyContext, result: Value, tool_result: bool) -> Value {
-    let failed = classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed;
-    count(
-        context,
-        if failed {
-            Counter::Failed
-        } else {
-            Counter::Succeeded
-        },
-    );
-    shape(result, tool_result)
-}
-
 /// [`shaped`] without the counters, for replays that compare a route's answer.
 pub(crate) fn shape(result: Value, tool_result: bool) -> Value {
     if classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed {

@@ -20,7 +20,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::files::{delivery_companions, document_projection, file_type, sha256_hex};
+use crate::files::{
+    ReferenceMetadata, delivery_companion, delivery_companions, document_projection, file_type,
+    sha256_hex,
+};
 use crate::model::SkillSummary;
 use crate::registry::Failure;
 use crate::repo;
@@ -47,6 +50,17 @@ pub(crate) struct DeliveryRequest {
     // Completion credit uses the gateway's verified ToolContext.
     #[serde(rename = "session_id")]
     _session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceRequest {
+    name: Option<String>,
+    skill_id: Option<String>,
+    path: Option<String>,
+    cursor: Option<String>,
+    #[serde(rename = "brief")]
+    _brief: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +91,29 @@ pub struct DeliveryDocument {
     pub source_ref: Option<String>,
 }
 
+impl DeliveryDocument {
+    fn companion(&self, path: String, content: String) -> Self {
+        // The entry supplies package metadata and provenance for serve scans.
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            path: Some(path),
+            content,
+            description: String::new(),
+            version: None,
+            license: None,
+            compatibility: None,
+            allowed_tools: Vec::new(),
+            metadata: Value::Null,
+            enabled: self.enabled,
+            source_scope: self.source_scope.clone(),
+            source_type: self.source_type.clone(),
+            source_path: None,
+            source_ref: None,
+        }
+    }
+}
+
 type Tracker<'a> = &'a mut dyn FnMut(&[Completion<'_>]);
 
 /// An instruction completed by a delivery page.
@@ -89,6 +126,7 @@ pub struct Completion<'a> {
 #[derive(Default)]
 pub struct DeliverySnapshot {
     documents: Vec<DeliveryDocument>,
+    reference_metadata: Option<ReferenceMetadata>,
 }
 
 impl DeliverySnapshot {
@@ -100,8 +138,9 @@ impl DeliverySnapshot {
         track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
         diagnose_tracking_failure: impl FnMut(&DomainError),
     ) -> Value {
-        deliver(
+        deliver_snapshot(
             &self.documents,
+            self.reference_metadata.as_ref(),
             tool,
             request,
             &mut Scanner::embedded(),
@@ -119,6 +158,26 @@ pub fn deliver(
     tool: DeliveryTool,
     request: &Value,
     scanner: &mut Scanner,
+    track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
+    diagnose_tracking_failure: impl FnMut(&DomainError),
+) -> Value {
+    deliver_snapshot(
+        documents,
+        None,
+        tool,
+        request,
+        scanner,
+        track,
+        diagnose_tracking_failure,
+    )
+}
+
+fn deliver_snapshot(
+    documents: &[DeliveryDocument],
+    reference_metadata: Option<&ReferenceMetadata>,
+    tool: DeliveryTool,
+    request: &Value,
+    scanner: &mut Scanner,
     mut track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
     mut diagnose_tracking_failure: impl FnMut(&DomainError),
 ) -> Value {
@@ -129,7 +188,13 @@ pub fn deliver(
     };
     let outcome = match tool {
         DeliveryTool::Entry => entry(documents, request, scanner, &mut track_page),
-        DeliveryTool::Reference => reference(documents, request, scanner, &mut track_page),
+        DeliveryTool::Reference => reference(
+            documents,
+            reference_metadata,
+            request,
+            scanner,
+            &mut track_page,
+        ),
     };
     match outcome {
         Ok(page) | Err(page) => page,
@@ -294,12 +359,7 @@ impl crate::registry::Registry {
         if id.is_none() && names.is_empty() {
             return Ok(DeliverySnapshot::default());
         }
-        let project = context
-            .project_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| DomainError::new(DomainErrorClass::Validation, "Invalid project ID"))?;
+        let project = delivery_project(context)?;
         let snapshot = self
             .pool()
             .read_snapshot(async |tx| -> Result<_, Failure> {
@@ -323,30 +383,75 @@ impl crate::registry::Registry {
                     let files = delivery_companions(tx, owner.id).await?;
                     let owner_index = documents.len();
                     documents.push(owner);
-                    // Companion entries carry identity and bytes. The entry document
-                    // supplies package metadata and provenance for every serve scan.
                     for (path, content) in files {
-                        let owner = &documents[owner_index];
-                        documents.push(DeliveryDocument {
-                            id: owner.id,
-                            name: owner.name.clone(),
-                            path: Some(path),
-                            content,
-                            description: String::new(),
-                            version: None,
-                            license: None,
-                            compatibility: None,
-                            allowed_tools: Vec::new(),
-                            metadata: Value::Null,
-                            enabled: owner.enabled,
-                            source_scope: owner.source_scope.clone(),
-                            source_type: owner.source_type.clone(),
-                            source_path: None,
-                            source_ref: None,
-                        });
+                        documents.push(documents[owner_index].companion(path, content));
                     }
                 }
-                Ok(DeliverySnapshot { documents })
+                Ok(DeliverySnapshot {
+                    documents,
+                    reference_metadata: None,
+                })
+            })
+            .await?;
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn delivery_reference_snapshot(
+        &self,
+        context: &ToolContext,
+        request: &ReferenceRequest,
+    ) -> Result<DeliverySnapshot, DomainError> {
+        let continuation;
+        let (id, name, path) = if let Some(cursor) = request.cursor.as_deref() {
+            if request.name.is_some() || request.skill_id.is_some() || request.path.is_some() {
+                return Ok(DeliverySnapshot::default());
+            }
+            let Ok(state) = decode_cursor(cursor, Kind::File) else {
+                return Ok(DeliverySnapshot::default());
+            };
+            continuation = state;
+            (
+                Some(continuation.skill_id.as_str()),
+                None,
+                continuation.path.as_deref(),
+            )
+        } else {
+            (
+                request.skill_id.as_deref(),
+                request.name.as_deref(),
+                request.path.as_deref(),
+            )
+        };
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            return Ok(DeliverySnapshot::default());
+        };
+        let id = id.and_then(|id| Uuid::parse_str(id).ok());
+        let project = delivery_project(context)?;
+        let snapshot = self
+            .pool()
+            .read_snapshot(async |tx| -> Result<_, Failure> {
+                let mut owner = match id {
+                    Some(id) => repo::delivery_owner(tx, id).await?,
+                    None => None,
+                };
+                if owner.is_none()
+                    && let Some(name) = name
+                    && let Some(skill) = repo::by_name(tx, project, name).await?
+                {
+                    owner = repo::delivery_owner(tx, skill.id).await?;
+                }
+                let Some(owner) = owner else {
+                    return Ok(DeliverySnapshot::default());
+                };
+                let mut snapshot = DeliverySnapshot::default();
+                if let Some((content, metadata)) = delivery_companion(tx, owner.id, path).await? {
+                    snapshot
+                        .documents
+                        .push(owner.companion(path.to_owned(), content));
+                    snapshot.reference_metadata = Some(metadata);
+                }
+                snapshot.documents.push(owner);
+                Ok(snapshot)
             })
             .await?;
         Ok(snapshot)
@@ -368,6 +473,16 @@ impl crate::registry::Registry {
             .await?;
         Ok(found)
     }
+}
+
+pub(crate) fn delivery_project(context: &ToolContext) -> Result<Option<Uuid>, DomainError> {
+    // Name lookup uses the dispatch project authorized by the gateway.
+    context
+        .project_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| DomainError::new(DomainErrorClass::Validation, "Invalid project ID"))
 }
 
 /// Python `get_skill` (`get_skill.py:410-556`), batch requests included.
@@ -566,6 +681,7 @@ fn brief_skill(skill: &DeliveryDocument, content: &str) -> Value {
 /// Python `get_skill_file` (`get_skill.py:592-730`).
 fn reference(
     documents: &[DeliveryDocument],
+    metadata: Option<&ReferenceMetadata>,
     request: &Value,
     scanner: &mut Scanner,
     track: Tracker<'_>,
@@ -690,9 +806,9 @@ fn reference(
                     "skill_id": skill.id.to_string(),
                     "skill_name": skill.name,
                     "path": wanted,
-                    "file_type": file_type(wanted),
-                    "size_bytes": total,
-                    "content_hash": hash,
+                    "file_type": metadata.map_or_else(|| file_type(wanted), |file| file.file_type.as_str()),
+                    "size_bytes": metadata.map_or_else(|| json!(total), |file| json!(file.size_bytes)),
+                    "content_hash": metadata.map_or(hash.as_str(), |file| file.content_hash.as_str()),
                     "content": chunk,
                 },
                 "page": {

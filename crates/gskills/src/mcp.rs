@@ -1,15 +1,17 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
+mod companions;
 mod hubs;
 
 use std::sync::Arc;
 
+use gobby_core::domain_error::DomainError;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::delivery::{Completion, DeliveryRequest, DeliveryTool};
+use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
 use crate::hubs::HubReads;
 use crate::registry::Registry;
 
@@ -63,6 +65,7 @@ impl ToolFamily for DeliveryFamily {
                 async move { deliver_entry(&registry, context, request).await }
             },
         )];
+        tools.extend(companions::tools(&self.registry));
         if let Some(hubs) = &self.hubs {
             tools.extend(hubs::tools(hubs));
         }
@@ -77,6 +80,15 @@ async fn deliver_entry(
 ) -> Result<Value, ToolError> {
     let lookup = DeliveryRequest::deserialize(&request)
         .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+    require_caller(&context)?;
+    let snapshot = registry
+        .delivery_entry_snapshot(&context, &lookup)
+        .await
+        .map_err(domain_error)?;
+    Ok(deliver_page(registry, &context, snapshot, DeliveryTool::Entry, &request).await)
+}
+
+fn require_caller(context: &ToolContext) -> Result<(), ToolError> {
     match context.caller.as_ref() {
         Some(
             ToolCaller::ApiKey { .. }
@@ -84,28 +96,32 @@ async fn deliver_entry(
             | ToolCaller::Session { .. }
             | ToolCaller::Agent { .. }
             | ToolCaller::DaemonOwned { .. },
-        ) => {}
-        None => {
-            return Err(ToolError::Failed {
-                code: "CALLER_REQUIRED".into(),
-                message: "Verified caller required for skill delivery".into(),
-            });
-        }
+        ) => Ok(()),
+        None => Err(ToolError::Failed {
+            code: "CALLER_REQUIRED".into(),
+            message: "Verified caller required for skill delivery".into(),
+        }),
     }
+}
 
-    // The gateway supplies the dispatch project in ToolContext. The caller's
-    // verified identity does not select a registry project.
-    let snapshot = registry
-        .delivery_entry_snapshot(&context, &lookup)
-        .await
-        .map_err(|error| ToolError::Failed {
-            code: error.class().as_str().to_ascii_uppercase(),
-            message: error.message().to_owned(),
-        })?;
+fn domain_error(error: DomainError) -> ToolError {
+    ToolError::Failed {
+        code: error.class().as_str().to_ascii_uppercase(),
+        message: error.message().to_owned(),
+    }
+}
+
+async fn deliver_page(
+    registry: &Registry,
+    context: &ToolContext,
+    snapshot: DeliverySnapshot,
+    tool: DeliveryTool,
+    request: &Value,
+) -> Value {
     let mut completed = Vec::new();
     let result = snapshot.deliver(
-        DeliveryTool::Entry,
-        &request,
+        tool,
+        request,
         |page| {
             completed.extend(
                 page.iter()
@@ -139,5 +155,5 @@ async fn deliver_entry(
                 "Best-effort completed skill tracking failed");
         }
     }
-    Ok(result)
+    result
 }

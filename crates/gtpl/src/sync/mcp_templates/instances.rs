@@ -19,9 +19,37 @@ use crate::sync::revisions::pool_database_error;
 
 use super::model::{Config, SECRET_REF_PREFIX, Template, TextMap, string_map, strings};
 use super::{
-    BUNDLED_TAG, GLOBAL_PROJECT_ID, McpTemplateRefreshError, McpTemplateRefreshReport,
-    McpTemplateSyncReport, db_error,
+    BUNDLED_TAG, GLOBAL_PROJECT_ID, McpTemplateExpansion, McpTemplateRefreshError,
+    McpTemplateRefreshReport, McpTemplateSyncReport, db_error,
 };
+
+pub(super) async fn expand_installed(
+    transaction: &Transaction<'_>,
+    template_id: Uuid,
+    project_id: Uuid,
+    values: &TextMap,
+) -> Result<McpTemplateExpansion, String> {
+    let row = transaction
+        .query_opt(
+            "SELECT definition::text FROM mcp_server_templates
+             WHERE id = $1 AND project_id IN ($2, $3::text::uuid) AND enabled FOR SHARE",
+            &[&template_id, &project_id, &GLOBAL_PROJECT_ID],
+        )
+        .await
+        .map_err(redacted)?
+        .ok_or("MCP template is unavailable in the instance scope")?;
+    let definition = serde_json::from_str(row.get::<_, &str>(0))
+        .map_err(|_| "Invalid stored MCP template definition")?;
+    let template = Template::parse(&definition)?;
+    let references =
+        existing_references(transaction, &template, values, &project_id.to_string()).await?;
+    let (config, values) = template.expand(values, &references)?;
+    Ok(McpTemplateExpansion {
+        config,
+        description: template.description,
+        values,
+    })
+}
 
 struct Instance {
     transport: String,
@@ -181,7 +209,7 @@ async fn adopt_one(
     template_id: &str,
     name: &str,
 ) -> Result<Option<&'static str>, String> {
-    let Some(template) = locked_template(transaction, template_id, true).await? else {
+    let Some(template) = locked_template(transaction, template_id, true, None).await? else {
         return Ok(None);
     };
     let Some(instance) = locked_instance(transaction, id, None, GLOBAL_PROJECT_ID, name).await?
@@ -213,12 +241,25 @@ async fn adopt_one(
     Ok(None)
 }
 
-pub(super) async fn refresh(pool: &Pool, store: &SecretStore) -> McpTemplateRefreshReport {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshMode {
+    TemplateSync,
+    NativeRegistry,
+}
+
+pub(super) async fn refresh(
+    pool: &Pool,
+    store: &SecretStore,
+    mode: RefreshMode,
+) -> McpTemplateRefreshReport {
     let mut report = McpTemplateRefreshReport::default();
     // Every instance write runs under the authority the refresh entered with, so a lease lost
     // part way refuses the remaining writes instead of rebinding them.
     let capture = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
-    if let Err(error) = capture.scope(refresh_all(pool, store, &mut report)).await {
+    if let Err(error) = capture
+        .scope(refresh_all(pool, store, mode, &mut report))
+        .await
+    {
         report.scan_error = Some(error);
     }
     report
@@ -259,6 +300,7 @@ impl From<String> for RefreshFailure {
 async fn refresh_all(
     pool: &Pool,
     store: &SecretStore,
+    mode: RefreshMode,
     report: &mut McpTemplateRefreshReport,
 ) -> Result<(), String> {
     let rows = pool
@@ -280,7 +322,7 @@ async fn refresh_all(
         let name: &str = row.get(3);
         let result = pool
             .transaction(None, async |transaction| {
-                refresh_one(transaction, store, id, template_id, project_id, name).await
+                refresh_one(transaction, store, id, template_id, project_id, name, mode).await
             })
             .await;
         let error = match result {
@@ -319,8 +361,16 @@ async fn refresh_one(
     template_id: &str,
     scope: &str,
     name: &str,
+    mode: RefreshMode,
 ) -> Result<bool, RefreshFailure> {
-    let Some(template) = locked_template(transaction, template_id, false).await? else {
+    let native_scope = (mode == RefreshMode::NativeRegistry).then_some(scope);
+    let Some(template) = locked_template(transaction, template_id, false, native_scope).await?
+    else {
+        if native_scope.is_some() {
+            return Err("MCP template is unavailable in the instance scope"
+                .to_owned()
+                .into());
+        }
         return Ok(false);
     };
     let Some(instance) = locked_instance(transaction, id, Some(template_id), scope, name).await?
@@ -330,6 +380,13 @@ async fn refresh_one(
     let values = template_values(instance.values.as_deref())?;
     let references = existing_references(transaction, &template, &values, scope).await?;
     let (config, _) = template.expand(&values, &references)?;
+    if mode == RefreshMode::NativeRegistry && config.transport == "websocket" {
+        return Err(
+            "WebSocket MCP servers are unavailable in the native registry"
+                .to_owned()
+                .into(),
+        );
+    }
     if !instance.needs_update(&config) {
         return Ok(true);
     }
@@ -553,13 +610,15 @@ async fn locked_template(
     transaction: &impl InstanceReads,
     id: &str,
     bundled_only: bool,
+    scope: Option<&str>,
 ) -> Result<Option<Template>, String> {
     let row = transaction
         .read_one(
             "SELECT definition::text FROM mcp_server_templates
          WHERE id = $1::text::uuid AND (NOT $2 OR (owner = $3 AND project_id = $4::text::uuid))
+           AND ($5::text IS NULL OR project_id IN ($5::text::uuid, $4::text::uuid))
          FOR SHARE",
-            &[&id, &bundled_only, &BUNDLED_TAG, &GLOBAL_PROJECT_ID],
+            &[&id, &bundled_only, &BUNDLED_TAG, &GLOBAL_PROJECT_ID, &scope],
         )
         .await?;
     row.map(|row| {
@@ -611,9 +670,27 @@ async fn existing_references(
 }
 
 fn credential_literal(key: &str, value: &str) -> bool {
-    if references(value).next().is_some() {
-        return false;
-    }
+    references(value).next().is_none() && credential_shaped(key, value)
+}
+
+/// Accept only complete secret references in credential-shaped copy fields.
+pub fn has_unprotected_credential(key: &str, value: &str) -> bool {
+    let value = strip(value);
+    let mut parts = value.split_whitespace();
+    let first = parts.next().unwrap_or_default();
+    let auth_scheme = first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic");
+    let reference = match parts.next() {
+        None => first,
+        Some(second) if auth_scheme && parts.next().is_none() => second,
+        _ => "",
+    };
+    let protected = reference
+        .strip_prefix(SECRET_REF_PREFIX)
+        .is_some_and(|name| references(reference).next() == Some(name));
+    !protected && (auth_scheme || credential_shaped(key, value))
+}
+
+fn credential_shaped(key: &str, value: &str) -> bool {
     let normalized = key.to_lowercase();
     let mut previous = "";
     for token in normalized

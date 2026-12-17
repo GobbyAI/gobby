@@ -34,7 +34,15 @@ impl Prompt {
         path: &str,
         project: Option<Uuid>,
     ) -> Result<Self, PromptError> {
-        let connection = store.pool().get().await.map_err(StoreError::from)?;
+        Self::load_from_pool(store.pool(), path, project).await
+    }
+
+    pub(crate) async fn load_from_pool(
+        pool: &gobby_core::postgres_pool::Pool,
+        path: &str,
+        project: Option<Uuid>,
+    ) -> Result<Self, PromptError> {
+        let connection = pool.get().await.map_err(StoreError::from)?;
         let row = connection
             .query_opt(
                 "SELECT content, variables FROM prompts WHERE name = $1 AND enabled AND
