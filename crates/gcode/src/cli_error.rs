@@ -108,6 +108,20 @@ impl CliError {
         }
     }
 
+    pub const MANAGED_READ_UNANCHORED: &str = "managed_read_unanchored";
+
+    /// A tool-chat read that cannot be served through the checkout directory it holds.
+    pub fn managed_read_unanchored(reason: &str) -> Self {
+        Self {
+            code: Self::MANAGED_READ_UNANCHORED,
+            message: format!("tool-chat read refused: {reason}"),
+            recovery: Some(
+                "run the read from the held checkout root, naming paths below it".to_string(),
+            ),
+            exit_status: 2,
+        }
+    }
+
     pub fn capability_unavailable(capability: &str) -> Self {
         Self {
             code: "capability_unavailable",

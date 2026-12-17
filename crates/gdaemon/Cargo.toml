@@ -56,6 +56,7 @@ gobby-codeindex = { path = "../gcodeindex" }
 gobby-ingress = { path = "../gingress" }
 gobby-memory = { path = "../gmemory" }
 gobby-obs = { path = "../gobs" }
+gobby-pipelines = { path = "../gpipelines" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }

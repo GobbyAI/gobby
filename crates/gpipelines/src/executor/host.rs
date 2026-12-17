@@ -185,6 +185,16 @@ pub trait PipelineSessions: Send + Sync {
         source: &'a str,
     ) -> BoxFuture<'a, Result<Option<SessionRecord>, String>>;
 
+    /// The most recently updated live session with this external id and source, in any
+    /// project (`SessionManager.find_active_by_external_id`, `storage/sessions/
+    /// _discovery.py:74-103`): what a rejected or expired run closes
+    /// (`storage/pipelines.py:42-56`).
+    fn find_active_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+        source: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>, String>>;
+
     fn register(&self, request: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>>;
 
     /// Sets the session variable `_agent_type` to `pipeline` (best effort).
@@ -207,7 +217,21 @@ pub trait ProjectContext: Send + Sync {
 /// success runs the status write, `webhook_completed`, the `pipeline_completed` event,
 /// `notify_completion` and the session close; failure runs the step and execution writes,
 /// `webhook_failed`, the `pipeline_failed` event, `notify_completion` and the session close.
+/// An approval pause runs the step and execution writes, `webhook_approval_pending` and the
+/// `approval_required` event.
 pub trait CompletionDelivery: Send + Sync {
+    /// `notify_approval_pending(execution, step_id, token, message, pipeline)`
+    /// (`pipeline/gatekeeper.py:133-148`). `execution` is the record read before the pause,
+    /// so its status is still running. The implementation must never log `token`.
+    fn webhook_approval_pending<'a>(
+        &'a self,
+        execution: &'a PipelineExecution,
+        pipeline: &'a Value,
+        step_id: &'a str,
+        token: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, ()>;
+
     fn webhook_completed<'a>(
         &'a self,
         execution: &'a PipelineExecution,

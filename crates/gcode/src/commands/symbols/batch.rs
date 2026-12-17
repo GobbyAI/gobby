@@ -42,6 +42,11 @@ pub(super) fn prepare_symbol_batch(
             continue;
         };
         let source = read_symbol_source(root, &symbol)?;
+        // A held checkout answers for a symbol it cannot read as for one that does not exist.
+        if source.is_none() && crate::config::anchored::current().is_some() {
+            missing_ids.push(id.clone());
+            continue;
+        }
         results.push(RetrievedSymbol {
             symbol,
             source: source.map(|source| source.text),
@@ -164,11 +169,13 @@ pub fn symbols(
             page.next_offset,
         ),
     };
-    if rendered.is_empty() {
+    let printed = if rendered.is_empty() {
         Ok(())
     } else {
         output::print_text(&rendered)
-    }
+    };
+    crate::config::anchored::print_notes(ctx.quiet);
+    printed
 }
 
 pub(super) fn render_symbols_text(symbols: &[RetrievedSymbol], missing_ids: &[String]) -> String {

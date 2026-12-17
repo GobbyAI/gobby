@@ -8,6 +8,8 @@ mod graph_reads;
 mod mcp_descriptors;
 #[path = "mcp_reads.rs"]
 mod mcp_reads;
+#[path = "mcp_review.rs"]
+mod mcp_review;
 #[path = "mcp_writes.rs"]
 mod mcp_writes;
 #[path = "search.rs"]
