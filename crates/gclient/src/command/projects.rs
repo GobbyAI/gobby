@@ -1,5 +1,6 @@
 //! Dormant operator project verbs.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{OperatorClient, OperatorOutput};
+use super::{escape_terminal_text, OperatorClient, OperatorOutput};
 use crate::command::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
@@ -162,11 +163,11 @@ async fn list(
         let _ = write!(
             stdout,
             "  {:<20} {}",
-            text(row, "name")?,
-            id.get(..12).unwrap_or(id)
+            shown(row, "name")?,
+            escape_terminal_text(id.get(..12).unwrap_or(id))
         );
         if let Some(root) = checkout_root(row)? {
-            let _ = write!(stdout, "  {root}");
+            let _ = write!(stdout, "  {}", escape_terminal_text(root));
         }
         stdout.push('\n');
     }
@@ -200,14 +201,14 @@ async fn show(
     }
     let mut stdout = format!(
         "Project: {}\n  ID: {}\n",
-        text(row, "name")?,
-        text(row, "id")?
+        shown(row, "name")?,
+        shown(row, "id")?
     );
     if let Some(root) = checkout_root(row)? {
-        let _ = writeln!(stdout, "  Checkout: {root}");
+        let _ = writeln!(stdout, "  Checkout: {}", escape_terminal_text(root));
     }
-    let _ = writeln!(stdout, "  Created: {}", text(row, "created_at")?);
-    let _ = writeln!(stdout, "  Updated: {}", text(row, "updated_at")?);
+    let _ = writeln!(stdout, "  Created: {}", shown(row, "created_at")?);
+    let _ = writeln!(stdout, "  Updated: {}", shown(row, "updated_at")?);
     Ok(OperatorOutput {
         stdout,
         ..OperatorOutput::default()
@@ -265,6 +266,8 @@ async fn rename(
         )
         .await?
         .into_json()?;
+    let old_name = escape_terminal_text(old_name);
+    let new_name = escape_terminal_text(new_name);
     Ok(OperatorOutput {
         stdout: format!(
             "Renamed '{old_name}' -> '{new_name}'\n\
@@ -304,7 +307,7 @@ async fn delete(
         .await?
         .into_json()?;
     Ok(OperatorOutput {
-        stdout: format!("Deleted project: {name}\n"),
+        stdout: format!("Deleted project: {}\n", escape_terminal_text(name)),
         ..OperatorOutput::default()
     })
 }
@@ -402,7 +405,12 @@ async fn rebind(
     let rebound = checkout_root(&reply)?
         .ok_or_else(|| CommandError::connection("daemon returned no checkout"))?;
     Ok(OperatorOutput {
-        stdout: format!("Rebound {name} ({id}) to {rebound}\n{REBIND_CACHE_HINT}"),
+        stdout: format!(
+            "Rebound {} ({}) to {}\n{REBIND_CACHE_HINT}",
+            escape_terminal_text(name),
+            escape_terminal_text(id),
+            escape_terminal_text(rebound)
+        ),
         ..OperatorOutput::default()
     })
 }
@@ -492,8 +500,12 @@ fn named<'a>(rows: &'a [Value], name: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// A one-line refusal. It may quote project names and arguments, so it is escaped here.
 fn refusal(message: String) -> CommandError {
-    CommandError { code: 1, message }
+    CommandError {
+        code: 1,
+        message: escape_terminal_text(&message).into_owned(),
+    }
 }
 
 fn find<'a>(rows: &'a [Value], key: &str, value: &str) -> Option<&'a Value> {
@@ -547,6 +559,11 @@ fn checkout_root(row: &Value) -> Result<Option<&str>, CommandError> {
         .filter(|checkout| !checkout.is_null())
         .map(|checkout| text(checkout, "root_path"))
         .transpose()
+}
+
+/// A field as text output prints it. Comparisons and requests use `text`.
+fn shown<'a>(row: &'a Value, key: &str) -> Result<Cow<'a, str>, CommandError> {
+    text(row, key).map(escape_terminal_text)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandError> {
@@ -642,7 +659,9 @@ fn extra_arguments(usage: &str, verb: &str, extra: &[&str]) -> OperatorOutput {
     )
 }
 
+/// The message may quote arguments, so it is escaped here.
 fn usage_error(usage: &str, verb: &str, message: &str) -> OperatorOutput {
+    let message = escape_terminal_text(message);
     OperatorOutput {
         exit: 2,
         stderr: format!("{usage}Try 'gobby projects{verb} --help' for help.\n\nError: {message}\n"),
