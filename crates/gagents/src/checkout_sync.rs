@@ -4,7 +4,7 @@
 //! on another machine is refused before any Git. Every Git timeout is the value Python's
 //! `sync_from_main` and `CloneGitManager.sync_clone` use.
 
-use crate::deletion::Kind;
+use crate::{checkout_gate::Principal, deletion::Kind};
 use axum::http::StatusCode;
 use gobby_core::{
     admission::Caller,
@@ -68,7 +68,12 @@ struct Checkout {
 }
 
 /// The caller's user, or `None` for break-glass; `Err` when the caller has no user.
-fn caller_owner(caller: &Caller, project: Uuid) -> Result<(Option<Uuid>, bool), ()> {
+fn caller_owner(principal: &Principal, project: Uuid) -> Result<(Option<Uuid>, bool), ()> {
+    let caller = match principal {
+        Principal::Route(caller) => caller,
+        Principal::Owner(user) => return Ok((Some(*user), false)),
+        Principal::Unbound => return Ok((None, false)),
+    };
     match caller {
         Caller::BreakGlass => Ok((None, false)),
         Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => user_id
@@ -105,7 +110,7 @@ async fn locate(
     pool: &Pool,
     kind: Kind,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     local: Uuid,
     reference: &str,
 ) -> Result<Result<Checkout, Value>, DomainError> {
@@ -207,7 +212,7 @@ fn checkout(kind: Kind, row: &tokio_postgres::Row, local: Uuid) -> Result<Checko
 pub(crate) async fn mcp(
     context: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     server: &str,
     tool: &str,
     arguments: &Value,
@@ -237,7 +242,7 @@ async fn sync_tool(
     context: &FamilyContext,
     kind: Kind,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     let id_key = match kind {

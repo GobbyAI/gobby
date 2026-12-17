@@ -1,5 +1,6 @@
 //! Shared checkout deletion transaction for HTTP, MCP, and recovery.
 
+use crate::checkout_gate::Principal;
 use crate::effects::{
     DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
     LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
@@ -112,7 +113,12 @@ fn refusal(code: &str) -> Value {
     json!({"success": false, "error_code": code})
 }
 
-pub(crate) fn authorized(caller: &Caller, project: Uuid, owner: Option<Uuid>) -> bool {
+pub(crate) fn authorized(principal: &Principal, project: Uuid, owner: Option<Uuid>) -> bool {
+    let caller = match principal {
+        Principal::Route(caller) => caller,
+        Principal::Owner(user) => return owner == Some(*user),
+        Principal::Unbound => return true,
+    };
     match caller {
         Caller::BreakGlass => true,
         Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => {
@@ -152,7 +158,7 @@ pub(crate) async fn delete(
     kind: Kind,
     id: Uuid,
     project: Option<Uuid>,
-    caller: Option<&Caller>,
+    caller: Option<&Principal>,
     options: Options,
     surface: LocalRemovalSurface,
 ) -> Result<Outcome, DomainError> {
@@ -163,7 +169,7 @@ pub(crate) async fn remove_cleanup(
     ctx: &FamilyContext,
     id: Uuid,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     options: Options,
     cleanup: Cleanup<'_>,
 ) -> Result<Outcome, DomainError> {
@@ -187,7 +193,7 @@ async fn remove(
     ctx: &FamilyContext,
     target: (Kind, Uuid),
     project: Option<Uuid>,
-    caller: Option<&Caller>,
+    caller: Option<&Principal>,
     options: Options,
     surface: LocalRemovalSurface,
     cleanup: Option<Cleanup<'_>>,
@@ -463,7 +469,7 @@ pub(crate) async fn resolve_reference(
     ctx: &FamilyContext,
     kind: Kind,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     id: Option<&str>,
     path: Option<&str>,
     project_path: Option<&str>,
@@ -541,7 +547,7 @@ async fn adopt_path(
     pool: &Pool,
     kind: Kind,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     path: &str,
     project_path: Option<&str>,
 ) -> Result<Result<Uuid, String>, DomainError> {

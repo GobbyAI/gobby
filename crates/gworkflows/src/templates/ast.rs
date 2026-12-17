@@ -181,7 +181,7 @@ fn walk_expr<'a>(expr: &'a Expr<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
 pub(super) fn check_names(source: &str, mode: TemplateMode) -> Result<(), CompileError> {
     let root = parse_source(source)?;
     let mode_filters = match mode {
-        TemplateMode::Rule => sandbox::RULE_FILTERS,
+        TemplateMode::Rule | TemplateMode::StrictWorkflow => sandbox::RULE_FILTERS,
         TemplateMode::Prompt => sandbox::PROMPT_FILTERS,
     };
     let mut unknown = None;
