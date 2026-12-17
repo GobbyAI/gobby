@@ -629,3 +629,52 @@ fn the_production_hook_binds_the_sessions_terminal_owner() {
             .is_some()
     );
 }
+
+/// The owner the production hook binds stops tracked terminals through the host the
+/// served home names. With a UUID machine id the owner has a host, so expiry goes on to
+/// read the row and meets the unreachable pool; with none it answers unavailable at once.
+#[cfg(unix)]
+#[test]
+fn the_production_hook_binds_the_expiry_host_from_the_served_home() {
+    use gobby_core::domain_error::DomainErrorClass;
+
+    let bound = tempfile::tempdir().expect("bound home");
+    std::fs::write(
+        bound.path().join("machine_id"),
+        "26589000-0000-4000-8000-000000000001\n",
+    )
+    .expect("machine id");
+    let unbound = tempfile::tempdir().expect("unbound home");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let classes: Vec<DomainErrorClass> = [bound.path(), unbound.path()]
+        .into_iter()
+        .map(|home| {
+            let mut services = Extensions::new();
+            services.insert(TemplatesHome(home.to_owned()));
+            let mut deps = ServeDeps {
+                composer_release: None,
+                pool: lazy_pool(),
+                services: &mut services,
+                worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                    tokio::sync::watch::channel(None).1,
+                ),
+            };
+            drop(production_families(&mut deps));
+            let port = services
+                .get::<gobby_sessions::ports::SessionTerminalsPort>()
+                .expect("the hook binds the owner");
+            let answer = runtime.block_on(port.0.terminate_tracked(
+                uuid::Uuid::from_u128(0x26589000_0000_4000_8000_000000000002),
+                uuid::Uuid::from_u128(0x26589000_0000_4000_8000_000000000003),
+            ));
+            answer.expect_err("nothing is killed").class()
+        })
+        .collect();
+    assert_eq!(
+        classes,
+        [DomainErrorClass::Internal, DomainErrorClass::Unavailable]
+    );
+}

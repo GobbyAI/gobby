@@ -39,6 +39,8 @@ const KILL_DEADLINE: Duration = Duration::from_secs(10);
 /// The gterm host as expiry reaches it: each tracked kill opens one authenticated
 /// control connection, so the identity read and the kill reach the same host epoch.
 pub trait ExpiryHost: Send + Sync {
+    /// The machine this host runs on: expiry refuses another machine's row unopened.
+    fn machine(&self) -> Uuid;
     fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>>;
 }
 
@@ -273,6 +275,13 @@ impl SessionTerminals {
             pool,
             host: Some(host),
         }
+    }
+
+    /// Tracked termination through the gterm host `home` configures, on the machine its
+    /// `machine_id` names. A missing or non-UUID machine id binds no host.
+    pub fn for_home(pool: Arc<Pool>, _home: &std::path::Path) -> Self {
+        // RED stub (#26589): GREEN binds the production host.
+        Self::new(pool)
     }
 }
 

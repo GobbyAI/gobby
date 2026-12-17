@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -23,7 +24,7 @@ use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -175,6 +176,12 @@ struct FakeHost {
     list_gate: Option<Gate>,
     /// Holds the `kill` reply.
     kill_gate: Option<Gate>,
+    /// The machine the host reports it runs on.
+    machine: Uuid,
+    opens: AtomicUsize,
+    /// When set, each open tries the row lock without waiting and records whether it got it.
+    probe_lock: bool,
+    lock_free_at_open: Mutex<Vec<bool>>,
 }
 
 impl FakeHost {
@@ -190,7 +197,32 @@ impl FakeHost {
             terminal,
             list_gate: None,
             kill_gate: None,
+            machine: MACHINE,
+            opens: AtomicUsize::new(0),
+            probe_lock: false,
+            lock_free_at_open: Mutex::new(Vec::new()),
         }
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    fn lock_free_at_open(&self) -> Vec<bool> {
+        self.lock_free_at_open.lock().expect("probe lock").clone()
+    }
+
+    /// Whether another connection takes the row lock at once.
+    async fn row_lock_is_free(&self) -> bool {
+        // One autocommit statement: it takes the lock only for itself and releases it at once.
+        let client = self.observer.get().await.expect("probe connection");
+        client
+            .query(
+                "SELECT 1 FROM terminals WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                &[&self.terminal.to_string()],
+            )
+            .await
+            .is_ok()
     }
 
     fn lists(&self) -> usize {
@@ -276,8 +308,21 @@ type Mismatch = fn(&mut FakeHost);
 struct HostHandle(Arc<FakeHost>);
 
 impl ExpiryHost for HostHandle {
+    fn machine(&self) -> Uuid {
+        self.0.machine
+    }
+
     fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>> {
         Box::pin(async move {
+            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            if self.0.probe_lock {
+                let free = self.0.row_lock_is_free().await;
+                self.0
+                    .lock_free_at_open
+                    .lock()
+                    .expect("probe lock")
+                    .push(free);
+            }
             let (client_side, host_side) = tokio::io::duplex(64 * 1024);
             tokio::spawn(Arc::clone(&self.0).serve(host_side));
             let mut client = ControlClient::new(client_side);
@@ -317,10 +362,57 @@ async fn bind(pool: &Pool, terminal: Uuid, session: Uuid, previous: Option<Uuid>
     .expect("bind runs")
 }
 
+/// [`bind`] of `terminal` to `RIVAL` away from `HOLDER`, sending its backend's pid to
+/// `pid` before the bind statement runs.
+async fn bind_reporting(pool: &Pool, terminal: Uuid, pid: oneshot::Sender<i32>) -> BindOutcome {
+    pool.transaction(None, async |tx| -> Result<_, RepositoryError> {
+        let backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        pid.send(backend).expect("the test awaits the backend pid");
+        session_binding::bind_session(tx, terminal, RIVAL, PROJECT, Some(HOLDER)).await
+    })
+    .await
+    .expect("bind runs")
+}
+
+/// Returns once the backend `waiter` names holds an ungranted lock in `pg_locks`, the lock
+/// manager's own table: the only lock it can wait on is the row expiry holds. Each read is
+/// its own statement on a separate connection, polled until `DEADLINE`.
+async fn lock_waiter(pool: &Pool, waiter: oneshot::Receiver<i32>) {
+    let pid = timeout(DEADLINE, waiter)
+        .await
+        .expect("the waiter reports its backend")
+        .expect("the waiter's backend pid");
+    let client = pool.get().await.expect("lock connection");
+    timeout(DEADLINE, async {
+        loop {
+            let waiting: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                    &[&pid],
+                )
+                .await
+                .expect("lock read")
+                .get(0);
+            if waiting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a waiter blocks on the held row");
+}
+
 /// Python's exit settlement CAS (`terminal_settlement.py:553-596`): live or orphaned
-/// becomes exited.
-async fn python_mark_exited(pool: &Pool, terminal: Uuid) -> u64 {
+/// becomes exited. It sends its backend's pid to `pid` before the update runs.
+async fn python_mark_exited(pool: &Pool, terminal: Uuid, pid: oneshot::Sender<i32>) -> u64 {
     let client = pool.get().await.expect("worker connection");
+    let backend: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("worker backend")
+        .get(0);
+    pid.send(backend).expect("the test awaits the backend pid");
     client
         .execute(
             "UPDATE terminals SET state = 'exited', updated_at = now()
@@ -748,11 +840,12 @@ fn a_bind_waiting_on_the_row_finds_the_fence() -> anyhow::Result<()> {
         timeout(DEADLINE, gate.entered.notified())
             .await
             .expect("expiry reads the identity");
+        let (pid, waiter) = oneshot::channel();
         let rebind = tokio::spawn({
             let other = Arc::clone(&other);
-            async move { bind(&other, TERMINAL, RIVAL, Some(HOLDER)).await }
+            async move { bind_reporting(&other, TERMINAL, pid).await }
         });
-        tokio::time::sleep(BLOCKED).await;
+        lock_waiter(&other, waiter).await;
         assert!(
             !rebind.is_finished(),
             "the bind waits on the row expiry holds"
@@ -837,11 +930,12 @@ fn python_exit_settlement_waits_on_the_row_without_deadlock() -> anyhow::Result<
         timeout(DEADLINE, list_gate.entered.notified())
             .await
             .expect("expiry reads the identity");
+        let (pid, waiter) = oneshot::channel();
         let settle = tokio::spawn({
             let other = Arc::clone(&other);
-            async move { python_mark_exited(&other, TERMINAL).await }
+            async move { python_mark_exited(&other, TERMINAL, pid).await }
         });
-        tokio::time::sleep(BLOCKED).await;
+        lock_waiter(&other, waiter).await;
         assert!(
             !settle.is_finished(),
             "the settlement waits on the row expiry holds"
@@ -868,6 +962,107 @@ fn python_exit_settlement_waits_on_the_row_without_deadlock() -> anyhow::Result<
             row(&other, TERMINAL).await,
             ("exited".to_owned(), Some(HOLDER))
         );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A row another machine records is refused before the host opens: no dial, no list, no
+/// fence and no kill, and the row stays live with its holder.
+#[test]
+fn expiry_refuses_another_machines_row_before_opening_the_host() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26589300_0000_4000_8000_000000000001);
+    const ELSEWHERE: Uuid = Uuid::from_u128(0x26589000_0000_4000_8000_000000000009);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.machine = ELSEWHERE;
+        let host = Arc::new(host);
+        let killed = terminals(&daemon, &host)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(
+            (host.opens(), host.lists(), host.kills()),
+            (0, 0, 0),
+            "the host is never opened"
+        );
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("live".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// The host is dialled before expiry takes the row lock, so neither the host's settings
+/// read nor the dial runs while the row is held.
+#[test]
+fn expiry_opens_the_host_before_taking_the_row_lock() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26589300_0000_4000_8000_000000000002);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.probe_lock = true;
+        let host = Arc::new(host);
+        let killed = terminals(&daemon, &host)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(host.lock_free_at_open(), vec![true], "one open, lock free");
+        assert_eq!(host.states_at_kill(), vec!["orphaned"]);
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// The production owner binds a host only for a home whose machine id is a UUID. Bound, a
+/// home with no gterm host listening refuses the kill and leaves the row live; unbound,
+/// tracked termination is unavailable. Each home is a fresh temporary directory, so the
+/// default socket directory resolves under it and nothing can reach a running host.
+#[test]
+fn the_production_owner_binds_a_host_from_the_home() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26589300_0000_4000_8000_000000000003);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    let bound = tempfile::tempdir()?;
+    std::fs::write(bound.path().join("machine_id"), format!("{MACHINE}\n"))?;
+    let missing = tempfile::tempdir()?;
+    let malformed = tempfile::tempdir()?;
+    std::fs::write(malformed.path().join("machine_id"), "not-a-uuid")?;
+    runtime()?.block_on(async {
+        let killed = SessionTerminals::for_home(Arc::clone(&daemon), bound.path())
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("live".to_owned(), Some(HOLDER))
+        );
+        for home in [missing.path(), malformed.path()] {
+            let refused = SessionTerminals::for_home(Arc::clone(&daemon), home)
+                .terminate_tracked(HOLDER, TERMINAL)
+                .await;
+            assert!(
+                matches!(&refused, Err(error) if error.class() == DomainErrorClass::Unavailable),
+                "{refused:?}"
+            );
+        }
         anyhow::Ok(())
     })?;
     drop((daemon, client));
