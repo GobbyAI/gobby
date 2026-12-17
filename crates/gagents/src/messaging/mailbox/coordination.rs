@@ -98,3 +98,15 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 }
+
+impl Mailbox {
+    /// Deliver an unacknowledged coordination wait through the protected mailbox.
+    pub async fn deliver_coordination_completion(
+        &self,
+        _wait_id: &str,
+        _waiter: Uuid,
+        _machine: Uuid,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+}
