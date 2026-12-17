@@ -24,6 +24,7 @@ mod checkout_sync;
 pub mod checkout_tools;
 pub mod clear_identity;
 pub mod completion_wait;
+pub mod coordination_wait;
 pub mod definition_changes;
 pub mod definitions;
 mod deletion;
