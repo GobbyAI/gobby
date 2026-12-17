@@ -3,7 +3,7 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_cleanup,
+    checkout_cleanup, checkout_create,
     checkout_gate::Principal,
     checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
@@ -35,6 +35,14 @@ const CLAIMS: &[RouteClaim] = &[
     RouteClaim {
         method: Some(Method::POST),
         path: PathMatch::Exact(checkout_cleanup::HTTP_PATH),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Exact(checkout_create::HTTP_PATH),
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
@@ -280,12 +288,16 @@ fn response(status: StatusCode, body: Value) -> Response<Body> {
         .expect("static JSON response headers")
 }
 async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<Body> {
-    let (parts, _) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let caller = match agent_http_admission_class(&parts) {
         Ok(caller) => caller,
         Err(refusal) => return refusal.into_response(),
     };
     let path = parts.uri.path();
+    if parts.method == Method::POST && path == checkout_create::HTTP_PATH {
+        let (status, body) = checkout_create::http(ctx, body).await;
+        return response(status, body);
+    }
     if parts.method == Method::POST && path == checkout_cleanup::HTTP_PATH {
         let Some(ctx) = ctx else {
             return response(
