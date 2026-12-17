@@ -12,6 +12,8 @@ use crate::durable_file::durable_replace;
 use crate::installed_set::native_bin_name;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
+pub mod native;
+
 #[cfg(test)]
 mod tests;
 
