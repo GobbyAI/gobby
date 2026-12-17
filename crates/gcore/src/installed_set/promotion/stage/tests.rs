@@ -210,3 +210,19 @@ fn rejects_unknown_workspace_members_before_touching_the_destination() {
     );
     assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
 }
+
+#[test]
+fn refuses_positional_runtime_stamp_json() {
+    let fixture = Fixture::new();
+    let result = stage_with(
+        fixture.request("ghook", false),
+        |_| Ok(()),
+        |_| Ok((0, br#"["9.8.7", 1, true]"#.to_vec())),
+        |_| Ok(()),
+    );
+    assert_eq!(
+        result.err().as_deref(),
+        Some("ghook does not support --runtime-stamp (exit 0); rebuild ghook from this workspace")
+    );
+    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+}

@@ -1,10 +1,24 @@
 //! Private staging for workspace binary promotion.
 
+use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::installed_set::{
+    OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
+};
 
 #[cfg(test)]
 mod tests;
 
+/// A candidate and the version established by release preflight.
 pub struct StageRequest<'a> {
     pub member: &'a str,
     pub source: &'a Path,
@@ -13,8 +27,9 @@ pub struct StageRequest<'a> {
     pub allow_unstamped_ghook: bool,
 }
 
-#[derive(Debug)]
+/// Owns a private staging directory until the caller swaps or drops the copy.
 pub struct StagedCandidate {
+    directory: PathBuf,
     path: PathBuf,
     runtime_stamp: Option<Vec<u8>>,
 }
@@ -29,18 +44,199 @@ impl StagedCandidate {
     }
 }
 
+impl fmt::Debug for StagedCandidate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StagedCandidate")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StagedCandidate {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.directory)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "could not clean up binary staging directory {}: {error}",
+                self.directory.display()
+            );
+        }
+    }
+}
+
+/// Copy and sign the candidate, then capture ghook's stamp and prepare the copy.
+///
+/// This runs subprocesses before the generation lock and prepares a copy under
+/// the destination directory. The caller owns release admission and the swap.
 pub fn stage_candidate(
     request: StageRequest<'_>,
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
-    stage_with(request, |_| Ok(()), |_| Ok((0, Vec::new())), prepare)
+    stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
 }
 
 fn stage_with(
-    _request: StageRequest<'_>,
-    _sign: impl FnOnce(&Path) -> Result<(), String>,
-    _probe_stamp: impl FnOnce(&Path) -> Result<(i32, Vec<u8>), String>,
-    _prepare: impl FnOnce(&Path) -> Result<(), String>,
+    request: StageRequest<'_>,
+    sign: impl FnOnce(&Path) -> Result<(), String>,
+    probe_stamp: impl FnOnce(&Path) -> Result<(i32, Vec<u8>), String>,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
-    Err("workspace binary staging unavailable".into())
+    let member = request.member;
+    if !SET_MEMBERS.contains(&member) {
+        return Err(format!("unknown workspace binary set member: {member}"));
+    }
+    let staged_io = |error| format!("{member} binary staging failed: {error}");
+    let bin_dir = std::path::absolute(request.bin_dir).map_err(staged_io)?;
+    fs::create_dir_all(&bin_dir).map_err(staged_io)?;
+    let name = native_bin_name(member);
+    let directory = bin_dir.join(format!(".{name}-staging-{}", uuid::Uuid::new_v4().simple()));
+    let mut create = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        create.mode(0o700);
+    }
+    create.create(&directory).map_err(staged_io)?;
+
+    let mut staged = StagedCandidate {
+        path: directory.join(name),
+        directory,
+        runtime_stamp: None,
+    };
+    copy_executable(request.source, staged.path()).map_err(staged_io)?;
+    sign(staged.path())?;
+    if member == "ghook" {
+        let (code, payload) = probe_stamp(staged.path())?;
+        staged.runtime_stamp = validate_stamp(
+            code,
+            payload,
+            request.version,
+            request.allow_unstamped_ghook,
+        )?;
+    }
+    prepare(staged.path())?;
+    Ok(staged)
+}
+
+fn copy_executable(source: &Path, destination: &Path) -> io::Result<()> {
+    if !source.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "candidate is not a regular file",
+        ));
+    }
+    let mut source_options = OpenOptions::new();
+    source_options.read(true);
+    let mut staging_options = OpenOptions::new();
+    staging_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        source_options.custom_flags(libc::O_NONBLOCK);
+        staging_options.mode(0o755);
+    }
+    let mut input = source_options.open(source)?;
+    if !input.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "candidate is not a regular file",
+        ));
+    }
+    let mut output = staging_options.open(destination)?;
+    io::copy(&mut input, &mut output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Set the final mode through the exclusive handle, inside the private directory.
+        output.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    output.sync_all()
+}
+
+#[cfg(target_os = "macos")]
+fn ad_hoc_sign(path: &Path) -> Result<(), String> {
+    let mut command = Command::new("/usr/bin/codesign");
+    command.args(["-f", "-s", "-"]).arg(path);
+    match capture_probe(command, Duration::from_secs(30)) {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "ad-hoc signing failed (exit {})",
+            exit_code(output.status)
+        )),
+        Err(ProbeError::Launch(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(ProbeError::Launch(error)) => Err(format!("ad-hoc signing could not start: {error}")),
+        Err(ProbeError::Wait(error)) => Err(format!("ad-hoc signing wait failed: {error}")),
+        Err(ProbeError::TimedOut | ProbeError::OutputTimedOut) => {
+            Err("ad-hoc signing timed out after 30 seconds".into())
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ad_hoc_sign(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn probe_runtime_stamp(path: &Path) -> Result<(i32, Vec<u8>), String> {
+    let mut command = Command::new(path);
+    command.arg("--runtime-stamp");
+    let output = capture_probe(command, PROBE_TIMEOUT).map_err(|error| match error {
+        ProbeError::Launch(error) => format!("failed to launch ghook --runtime-stamp: {error}"),
+        ProbeError::Wait(error) => format!("ghook --runtime-stamp wait failed: {error}"),
+        ProbeError::TimedOut | ProbeError::OutputTimedOut => format!(
+            "ghook --runtime-stamp timed out after {} seconds",
+            PROBE_TIMEOUT.as_secs()
+        ),
+    })?;
+    Ok((exit_code(output.status), output.stdout))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeStamp {
+    ghook_version: String,
+    #[serde(rename = "schema_version")]
+    _schema_version: Value,
+    #[serde(rename = "response_capability")]
+    _response_capability: Value,
+}
+
+fn validate_stamp(
+    code: i32,
+    payload: Vec<u8>,
+    version: &str,
+    allow_unstamped: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    // Capture could have truncated the stamp, including otherwise valid trailing whitespace.
+    if payload.len() >= OUTPUT_LIMIT {
+        return Err("ghook --runtime-stamp reached the output limit".into());
+    }
+    // Serde also accepts positional arrays for structs; a runtime stamp must be an object.
+    let is_object = payload.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{');
+    let stamp = (code == 0 && is_object)
+        .then(|| serde_json::from_slice::<RuntimeStamp>(&payload).ok())
+        .flatten();
+    let Some(stamp) = stamp else {
+        if allow_unstamped {
+            return Ok(None);
+        }
+        return Err(format!(
+            "ghook does not support --runtime-stamp (exit {code}); rebuild ghook from this workspace"
+        ));
+    };
+    let reported = stamp.ghook_version;
+    if reported != version
+        && !reported
+            .strip_prefix(version)
+            .is_some_and(|suffix| suffix.starts_with(['-', '+']))
+    {
+        return Err(format!(
+            "ghook --runtime-stamp reports {}, but the candidate reports {}",
+            reported.escape_debug(),
+            version.escape_debug()
+        ));
+    }
+    Ok(Some(payload))
 }
