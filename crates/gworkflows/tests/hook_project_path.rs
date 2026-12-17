@@ -652,6 +652,18 @@ async fn deliver_through_one_driver<N>(node: N, cwds: &[&str]) -> Vec<Option<See
 where
     N: NodeCheckoutBackend + Clone + Send + Sync + 'static,
 {
+    let events: Vec<_> = cwds.iter().map(|cwd| (*cwd, None)).collect();
+    deliver_events_through_one_driver(node, &events).await
+}
+
+/// `deliver_through_one_driver` with each delivery's cwd and optional metadata project path.
+async fn deliver_events_through_one_driver<N>(
+    node: N,
+    events: &[(&str, Option<&str>)],
+) -> Vec<Option<SeenPath>>
+where
+    N: NodeCheckoutBackend + Clone + Send + Sync + 'static,
+{
     let probe = Arc::new(Probe::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let lifecycle = RecordPath {
@@ -666,9 +678,12 @@ where
     )
     .with_node_checkout(move || Box::new(node.clone()));
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
-    for cwd in cwds {
+    for (cwd, metadata_path) in events {
         let mut hook: HookEvent = event(SessionSource::Codex);
         hook.cwd = Some((*cwd).to_owned());
+        if let Some(path) = metadata_path {
+            hook.metadata.insert("project_path".into(), json!(path));
+        }
         let mut admission = Admission(0);
         let result = driver
             .evaluate(DriverInput {
@@ -718,6 +733,86 @@ async fn candidate_outside_a_worktree_is_read_again() {
     let seen = deliver_through_one_driver(node, &[&cwd, &cwd]).await;
     assert_eq!(seen, vec![unresolved(); 2]);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// A node that resolves each request against that request's own cwd alone, as
+/// `checkout.read` does (docs/contracts/node-commands.md). Every path is a directory, a
+/// relative path resolves under the request's cwd, and only a directory named `repo` tops a
+/// worktree: a `rev-parse` whose cwd is not such an absolute directory fails. It records the
+/// cwd of every `rev-parse` it answers.
+#[derive(Clone, Default)]
+struct PerRequestCwdNode {
+    git_cwds: Arc<Mutex<Vec<String>>>,
+}
+
+impl NodeCheckoutBackend for PerRequestCwdNode {
+    fn read(&mut self, _machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        match request {
+            NodeRequest::Files { cwd, paths, .. } => {
+                let NodeReply::Files(mut facts) = node_facts(cwd.clone(), paths, PathKind::Dir)
+                else {
+                    unreachable!("node_facts answers files");
+                };
+                for fact in &mut facts.files {
+                    if !fact.path.starts_with('/') {
+                        fact.resolved = format!("{cwd}/{}", fact.path);
+                    }
+                }
+                Ok(NodeReply::Files(facts))
+            }
+            NodeRequest::Git { cwd, .. } => {
+                self.git_cwds
+                    .lock()
+                    .expect("fixture git cwds")
+                    .push(cwd.clone());
+                let top = cwd.starts_with('/') && cwd.ends_with("/repo");
+                Ok(NodeReply::Git(NodeGitResult {
+                    exit_code: Some(if top { 0 } else { 128 }),
+                    timed_out: false,
+                    stdout: if top {
+                        format!("{cwd}\n").into_bytes()
+                    } else {
+                        Vec::new()
+                    },
+                    stderr: String::new(),
+                    truncated: false,
+                }))
+            }
+        }
+    }
+}
+
+/// A relative candidate names a directory under each node delivery's own cwd. The
+/// `rev-parse` runs in the directory the node's directory test resolved, never in the bare
+/// spelling, and one delivery's root is no answer for another delivery's same spelling.
+#[tokio::test]
+async fn relative_candidate_root_is_read_per_delivery() {
+    let node = PerRequestCwdNode::default();
+    let git_cwds = Arc::clone(&node.git_cwds);
+    let seen = deliver_events_through_one_driver(
+        node,
+        &[
+            ("/synthetic/node/a", Some("repo")),
+            ("/synthetic/node/b", Some("repo")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        seen,
+        vec![
+            resolved("/synthetic/node/a/repo"),
+            resolved("/synthetic/node/b/repo"),
+        ]
+    );
+    assert_eq!(
+        *git_cwds.lock().expect("fixture git cwds"),
+        [
+            "/synthetic/node/a",
+            "/synthetic/node/a/repo",
+            "/synthetic/node/b",
+            "/synthetic/node/b/repo",
+        ]
+    );
 }
 
 /// Row 14 (ruling A1): the worktree-root read runs off the async worker, so another task on a
