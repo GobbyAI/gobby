@@ -59,6 +59,7 @@ fn terminal_context() -> Value {
 struct Ports {
     changes: Mutex<Vec<String>>,
     jobs: Mutex<Vec<ContinuationJob>>,
+    enqueued: tokio::sync::Notify,
     submitted: TypedDelivery,
     refuse_schedule: bool,
     has_pane: bool,
@@ -72,6 +73,7 @@ impl Default for Ports {
         Self {
             changes: Mutex::new(Vec::new()),
             jobs: Mutex::new(Vec::new()),
+            enqueued: tokio::sync::Notify::new(),
             submitted: TypedDelivery::ConfirmedBeforeAgent,
             refuse_schedule: false,
             has_pane: true,
@@ -158,6 +160,7 @@ impl Scheduler for Ports {
             return Err(ContinuationError::Unavailable("scheduler"));
         }
         self.jobs.lock().expect("scheduled jobs").push(job);
+        self.enqueued.notify_one();
         Ok(())
     }
 }
@@ -435,6 +438,173 @@ fn codex_immediately_takes_marker_and_schedules_after_ack() -> anyhow::Result<()
             Some("submit next action")
         );
         assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn stale_readiness_leaves_a_newer_continuation_marker_untouched() -> anyhow::Result<()> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports::default());
+        let owner = fixture.owner(&ports);
+        let mut marker = fixture.marker("continue the current attempt");
+        marker["attempt_id"] = json!("current-attempt");
+        fixture.set(SESSION, marker.clone()).await?;
+        assert_eq!(
+            owner
+                .schedule_for_attempt(&target(), None, fixture.now, "older-attempt")
+                .await?,
+            Scheduled::NoMarker,
+        );
+        assert_eq!(fixture.get(SESSION).await?, Some(marker));
+        assert!(ports.trace().is_empty());
+        Ok(())
+    })
+}
+
+struct HeldCompact(Arc<tokio::sync::Notify>);
+
+impl Drop for HeldCompact {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl crate::hook_handoff_delivery::command::CompactComposer for HeldCompact {
+    fn renew(&self) -> BoxFut<'_, crate::hook_handoff_delivery::command::Renewal> {
+        Box::pin(async { crate::hook_handoff_delivery::command::Renewal::Renewed })
+    }
+
+    fn has_exact_command<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move { command == "/compact" })
+    }
+
+    fn prepare<'a>(&'a self, _command: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn wipe(&self) -> BoxFut<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn submit<'a>(
+        &'a self,
+        command: &'a str,
+        enter_only: bool,
+    ) -> BoxFut<'a, crate::hook_handoff_delivery::command::Submission> {
+        use crate::hook_handoff_delivery::command::Submission;
+        Box::pin(async move {
+            if command == "/compact" && enter_only {
+                Submission::Submitted
+            } else {
+                Submission::Refused
+            }
+        })
+    }
+}
+
+#[test]
+fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::ClaimSite;
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery, boundary::BoundaryBinding,
+        watch::Readiness,
+    };
+
+    with_fixture(async |fixture| {
+        let handoff = Uuid::new_v4();
+        let attempt = handoff.simple().to_string();
+        let next_steps = json!(["Continue fixture"]);
+        fixture.pool.transaction(None, async |tx| {
+            tx.execute(
+                "INSERT INTO session_handoffs (id, session_id, payload_version, current_state,
+                    next_steps_json, what_was_accomplished_json, key_decisions_json,
+                    problems_encountered_json, what_didnt_work_json, blockers_json, notes_json,
+                    references_json, rendered_markdown, content_sha256, authored_at)
+                 VALUES ($1,$2,1,'fixture',$3,'[]','[]','[]','[]','[]','[]','[]','fixture',repeat('0',64),$4)",
+                &[&handoff, &SESSION, &next_steps, &fixture.now],
+            ).await?;
+            tx.execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1,$2,$3)",
+                &[&SESSION, &json!({"set_handoff_pending": {
+                    "attempt_id": attempt, "clear_session": false, "handoff_record_id": handoff,
+                }, "_handoff_turn_end_pending": true, "fixture_unrelated": "keep"}), &fixture.now],
+            ).await
+        }).await?;
+        let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+        let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+        let ports = Arc::new(Ports::default());
+        let released = Arc::new(Notify::new());
+        let readiness_checked = Arc::new(Notify::new());
+        let ready = Arc::new(AtomicBool::new(false));
+        let binding = BoundaryBinding {
+            session_id: SESSION,
+            machine_id: SCOPE.machine_id,
+            project_id: Some(SCOPE.project_id),
+            source: "codex".to_owned(),
+            external_id: SESSION.to_string(),
+            process: None,
+        };
+        let composer = HeldCompact(released.clone());
+        let observe_ready = ready.clone();
+        let observe_checked = readiness_checked.clone();
+        assert!(
+            owner
+                .schedule(
+                    fixture.pool.clone(),
+                    StagedDelivery {
+                        binding: binding.clone(),
+                        attempt_id: attempt.clone(),
+                        site: ClaimSite::Stop,
+                        composer: async move { Some(composer) },
+                        observe_boundary: std::future::pending::<bool>(),
+                        codex_readiness: Some(Box::new(move || {
+                            observe_checked.notify_one();
+                            let outcome = if observe_ready.load(Ordering::Acquire) {
+                                Readiness::Ready
+                            } else {
+                                Readiness::Waiting
+                            };
+                            Box::pin(std::future::ready(outcome))
+                        })),
+                        continuation_owner: Arc::new(fixture.owner(&ports)),
+                        continuation_target: |session_id| async move {
+                            (session_id == SESSION).then(|| ContinuationTarget {
+                                target: target(),
+                                proof: None,
+                            })
+                        },
+                    }
+                )
+                .await
+        );
+        let deadline = Duration::from_secs(5);
+        timeout(deadline, released.notified()).await?;
+        assert!(ports.trace().is_empty());
+        assert!(owner.notify_compact(&fixture.pool, &binding).await?);
+        timeout(deadline, readiness_checked.notified()).await?;
+        assert_eq!(
+            fixture
+                .get(SESSION)
+                .await?
+                .expect("marker awaits readiness")["attempt_id"],
+            attempt
+        );
+        assert!(ports.trace().is_empty());
+        ready.store(true, Ordering::Release);
+        timeout(deadline, ports.enqueued.notified()).await?;
+        owner.stop().await;
+        assert!(!owner.notify_compact(&fixture.pool, &binding).await?);
+        assert_eq!(fixture.get(SESSION).await?, None);
+        assert_eq!(ports.trace(), ["ack /compact", "enqueue"]);
+        ports.run_job(false).await?;
+        assert_eq!(ports.trace().len(), 3);
         Ok(())
     })
 }
