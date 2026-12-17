@@ -419,6 +419,16 @@ where
             extensions.insert(port);
         }
         extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
+        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
+        if let Ok(id) = &machine_id
+            && let Ok(id) = id.parse()
+        {
+            extensions.insert(native_reload::WorkflowReload::new(
+                Arc::clone(&pool),
+                home.to_owned(),
+                id,
+            ));
+        }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,
@@ -516,7 +526,6 @@ where
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
         // the family refuses a node's question as admission unavailable.
-        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
         if let Err(error) = &machine_id {
             tracing::warn!(
                 target: TARGET,
@@ -971,6 +980,7 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+pub mod native_reload;
 #[cfg(unix)]
 mod native_templates;
 #[cfg(unix)]
