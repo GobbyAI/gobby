@@ -12,6 +12,7 @@ import asyncio
 import functools
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from gobby.config.persistence import DatabasesConfig, is_falkordb_enabled
 
@@ -35,6 +36,24 @@ _CONNECT_TIMEOUT_SECONDS = 5.0
 
 GraphNamespaceLister = Callable[[], Awaitable[list[str]]]
 
+# Closes of stores whose listing was cancelled while they were built, held until they end.
+_ABANDONED_CLOSES: set[asyncio.Task[Any]] = set()
+
+
+def _close_abandoned_store(build: asyncio.Task[Any]) -> None:
+    """Close the store a cancelled listing left building, or read the build's error, unlogged."""
+    if build.cancelled() or build.exception() is not None:
+        return
+    closing = asyncio.ensure_future(build.result().aclose())
+    _ABANDONED_CLOSES.add(closing)
+    closing.add_done_callback(_abandoned_close_ended)
+
+
+def _abandoned_close_ended(closing: asyncio.Task[Any]) -> None:
+    _ABANDONED_CLOSES.discard(closing)
+    if not closing.cancelled() and (error := closing.exception()) is not None:
+        logger.debug("Closing an abandoned graph store client failed: %s", type(error).__name__)
+
 
 async def list_graph_namespaces(
     *, host: str, port: int, password: str | None, graph_name: str = CODE_GRAPH_NAME
@@ -47,14 +66,21 @@ async def list_graph_namespaces(
     from falkordb.asyncio import FalkorDB
 
     # The constructor sends a blocking INFO, so it runs in a thread, off the event loop.
-    store = await asyncio.to_thread(
-        FalkorDB,
-        host=host,
-        port=port,
-        password=password,
-        socket_timeout=_SOCKET_TIMEOUT_SECONDS,
-        socket_connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+    build = asyncio.create_task(
+        asyncio.to_thread(
+            FalkorDB,
+            host=host,
+            port=port,
+            password=password,
+            socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+            socket_connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+        )
     )
+    try:
+        store = await asyncio.shield(build)
+    except asyncio.CancelledError:
+        build.add_done_callback(_close_abandoned_store)
+        raise
     project_ids: set[str] = set()
     try:
         if graph_name not in await store.list_graphs():

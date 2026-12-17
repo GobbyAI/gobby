@@ -6,7 +6,7 @@ after the daemon is already stopped. This asks Docker the same question first.
 
 from __future__ import annotations
 
-import subprocess  # nosec B404 # its timeout error and the docker guard's runner identity
+import subprocess  # nosec B404 # its timeout error only; spawn runs the query
 
 from gobby.cli.installers.docker_guard import ensure_docker_allowed
 from gobby.utils import spawn
@@ -36,7 +36,7 @@ def managed_services_refusal() -> str | None:
     half depends on the same Docker. The text reaches the daemon log, so Docker's error output
     is never quoted: only a managed service's name and its container status are.
     """
-    ensure_docker_allowed("managed service health check", runner=subprocess.run)
+    ensure_docker_allowed("managed service health check", runner=spawn.run_target())
     try:
         # The admin restart route asks inside the daemon, which must not fork.
         result = spawn.run(
