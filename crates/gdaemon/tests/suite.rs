@@ -69,12 +69,15 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
+#[path = "ag4_checkouts_status.rs"]
+mod ag4_checkouts_status;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -150,6 +153,9 @@ mod full_daemon_session_token;
 
 #[path = "heartbeat.rs"]
 mod heartbeat;
+
+#[path = "hook_agent_instructions.rs"]
+mod hook_agent_instructions;
 
 #[path = "hook_deferred_activation.rs"]
 mod hook_deferred_activation;

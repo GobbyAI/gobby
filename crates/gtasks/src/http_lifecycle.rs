@@ -11,14 +11,13 @@ use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Response, StatusCode};
-use gobby_core::admission::{Refusal, json_decode_error, json_media_type, json_text};
+use gobby_core::admission::Refusal;
 use gobby_core::family::FramePublisher;
 use serde_json::{Map, Value, json};
 
-use super::{Failure, Handles, admitted_task, answer, confined, connect, internal};
+use super::{Failure, Handles, admitted_task, answer, body, confined, connect, internal};
 use crate::model::isoformat;
 use crate::write::WriteError;
 use crate::write::claims::release_task_claim;
@@ -173,60 +172,21 @@ struct Model {
 }
 
 impl Model {
-    /// A body the route requires: none answers FastAPI's missing-body error.
+    /// A body the route requires (`body::required`).
     fn required(headers: &HeaderMap, bytes: &[u8]) -> Result<Self, Failure> {
-        Self::optional(headers, bytes)?.ok_or_else(|| {
-            invalid(vec![json!({
-                "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
-            })])
-        })
+        body::required(headers, bytes).map(Self::of)
     }
 
-    /// A body the route takes as `Model | None = None`: none, or JSON `null`, reads as absent.
-    /// As FastAPI's `get_request_handler` reads a body: JSON when the media type is JSON
-    /// or absent, else the raw text, which no model accepts; bytes `json.loads` cannot decode
-    /// answer its 400.
+    /// A body the route takes as `Model | None = None` (`body::optional`).
     fn optional(headers: &HeaderMap, bytes: &[u8]) -> Result<Option<Self>, Failure> {
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let json = headers
-            .get(CONTENT_TYPE)
-            .is_none_or(|header| json_media_type(header.as_bytes()));
-        let value = if json {
-            let text = json_text(bytes).ok_or_else(|| {
-                Failure::value_error(
-                    StatusCode::BAD_REQUEST,
-                    "There was an error parsing the body".to_owned(),
-                )
-            })?;
-            serde_json::from_str(&text).map_err(|refused| {
-                // Python reads a few texts serde_json cannot hold, such as a lone surrogate;
-                // they have no Python error, so serde_json's own is reported.
-                let (at, error) = json_decode_error(&text).map_or_else(
-                    || (0, refused.to_string()),
-                    |(at, error)| (at, error.to_owned()),
-                );
-                invalid(vec![json!({
-                    "type": "json_invalid", "loc": ["body", at], "msg": "JSON decode error",
-                    "input": {}, "ctx": {"error": error},
-                })])
-            })?
-        } else {
-            Value::String(String::from_utf8_lossy(bytes).into_owned())
-        };
-        match value {
-            Value::Null => Ok(None),
-            Value::Object(object) => Ok(Some(Self {
-                object,
-                errors: Vec::new(),
-                declared: Vec::new(),
-            })),
-            other => Err(invalid(vec![json!({
-                "type": "model_attributes_type", "loc": ["body"],
-                "msg": "Input should be a valid dictionary or object to extract fields from",
-                "input": other,
-            })])),
+        Ok(body::optional(headers, bytes)?.map(Self::of))
+    }
+
+    fn of(object: Map<String, Value>) -> Self {
+        Self {
+            object,
+            errors: Vec::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -266,12 +226,7 @@ impl Model {
         if self.errors.is_empty() {
             Ok(())
         } else {
-            Err(invalid(self.errors))
+            Err(body::invalid(self.errors))
         }
     }
-}
-
-/// FastAPI's request-validation `detail`, answered with the `Validation` class's 400.
-fn invalid(errors: Vec<Value>) -> Failure {
-    Failure::Detail(StatusCode::BAD_REQUEST, Value::Array(errors))
 }

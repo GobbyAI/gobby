@@ -13,8 +13,8 @@ use crate::{
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, DeliveryStage,
     EffectFailure, InspectedCheckout, LocalCheckoutInspection, LocalRemovalSurface,
-    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome,
-    WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, PreparedLocalRemoval,
+    RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use serde_json::json;
@@ -139,16 +139,25 @@ impl MachineEffects for AgentEffects {
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
         let pool = Arc::clone(&self.pool);
+        Box::pin(run_local_removal(home, request, move |home| {
+            cargo_target::build_root(home, &pool)
+        }))
+    }
+
+    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+        let home = self.home.clone();
+        let configuration_home = home.clone();
+        let pool = Arc::clone(&self.pool);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || remove_local(&home, &pool, &request))
-                .await
-                .unwrap_or_else(|_| {
-                    incomplete(
-                        "checkout removal worker failed",
-                        "worktree_removal_incomplete",
-                        false,
-                    )
-                })
+            let build_root = tokio::task::spawn_blocking(move || {
+                cargo_target::build_root(&configuration_home, &pool)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+            let remove: PreparedLocalRemoval = Box::new(move |request| {
+                Box::pin(run_local_removal(home, request, move |_| build_root))
+            });
+            Some(remove)
         })
     }
     fn workspace_merge(
@@ -224,7 +233,27 @@ fn git_ok(root: &Path, args: &[&str]) -> bool {
     git(root, args).is_ok_and(|r| r.status.success())
 }
 
-fn remove_local(home: &Path, pool: &Pool, request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+async fn run_local_removal(
+    home: PathBuf,
+    request: LocalWorkspaceRemove,
+    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf> + Send + 'static,
+) -> LocalRemoveOutcome {
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, build_root))
+        .await
+        .unwrap_or_else(|_| {
+            incomplete(
+                "checkout removal worker failed",
+                "worktree_removal_incomplete",
+                false,
+            )
+        })
+}
+
+fn remove_local(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+) -> LocalRemoveOutcome {
     let kind = if request.mode == WorkspaceMode::Worktree {
         "worktrees"
     } else {
@@ -275,7 +304,7 @@ fn remove_local(home: &Path, pool: &Pool, request: &LocalWorkspaceRemove) -> Loc
     if !matches!(outcome, LocalRemoveOutcome::Removed) {
         return outcome;
     }
-    let cleanup_error = match cargo_target::build_root(home, pool) {
+    let cleanup_error = match build_root(home) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,
             &request.path,
