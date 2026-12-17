@@ -143,7 +143,11 @@ impl ExpiryTerminal for UnboundTerminals<'_> {
         })
     }
 
-    fn terminate_tracked(&self, _terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+    fn terminate_tracked(
+        &self,
+        _session_id: Uuid,
+        _terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
         Box::pin(async { Ok(false) })
     }
 

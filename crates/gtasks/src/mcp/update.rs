@@ -2,8 +2,10 @@
 //!
 //! The task and a new parent are locked, checked against the caller's mutation policy and
 //! written in one transaction ([`update::update_checked_with_close`]); the parent an open task
-//! leaves is evaluated after commit. Labels are refused until the labels pair. Python's
-//! `targets_not_found` advisory is not answered (a declared difference).
+//! leaves is evaluated after commit. Labels are refused until the labels pair. Declared targets
+//! are judged in the session's checkout (`_crud.py:597-609`), resolved and probed inside the
+//! transaction after the parent checks: a refusal writes nothing, and the targets the checkout
+//! lacks are answered as `targets_not_found`.
 
 use std::sync::Arc;
 
@@ -15,9 +17,10 @@ use uuid::Uuid;
 use super::descriptors::{UPDATE_TASK_BRIEF, UPDATE_TASK_DESCRIPTION, UPDATE_TASK_SCHEMA};
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::closure::ClosureEvaluator;
+use crate::targets::{TargetCheck, declared_targets};
 use crate::write::WriteError;
 use crate::write::crud::WriteWithCloseError;
-use crate::write::update::{self, TaskPatch, UpdateCheck};
+use crate::write::update::{self, TaskPatch, UpdateCheck, Updated};
 
 recorded!(UpdateTask, UPDATE_TASK_SCHEMA);
 
@@ -26,8 +29,8 @@ pub(super) fn tools(
     current_machine: Uuid,
     evaluator: Arc<dyn ClosureEvaluator>,
 ) -> Vec<ToolDefinition> {
-    // The policy judges the calling session on its own machine, as Python's does.
-    let _ = current_machine;
+    // The policy judges the calling session on its own machine, as Python's does; the target
+    // check refuses a session of another machine and judges a sessionless call on this one.
     vec![tool::<UpdateTask, _, _>(
         pool,
         "update_task",
@@ -35,7 +38,7 @@ pub(super) fn tools(
         UPDATE_TASK_BRIEF,
         move |pool, context, arguments| {
             let evaluator = Arc::clone(&evaluator);
-            async move { update_task(pool, evaluator, context, arguments).await }
+            async move { update_task(pool, evaluator, current_machine, context, arguments).await }
         },
     )]
 }
@@ -88,6 +91,7 @@ fn texts(arguments: &Arguments<UpdateTask>, key: &str) -> Option<Vec<String>> {
 async fn update_task(
     pool: Arc<Pool>,
     evaluator: Arc<dyn ClosureEvaluator>,
+    current_machine: Uuid,
     context: ToolContext,
     arguments: Arguments<UpdateTask>,
 ) -> Result<Value, ToolError> {
@@ -137,9 +141,23 @@ async fn update_task(
         escalation_reason: text(&arguments, "escalation_reason"),
         affected_files: texts(&arguments, "affected_files"),
     };
+    let declared = declared_targets(
+        patch.description.as_ref().and_then(Option::as_deref),
+        patch.affected_files.as_deref(),
+    );
+    check.targets = (!declared.is_empty()).then_some(TargetCheck {
+        targets: declared,
+        current_machine,
+    });
     match update::update_checked_with_close(&pool, &task, &patch, &check, evaluator.as_ref()).await
     {
-        Ok(_) => Ok(json!({})),
+        Ok(Updated {
+            targets_not_found, ..
+        }) if targets_not_found.is_empty() => Ok(json!({})),
+        Ok(Updated {
+            targets_not_found, ..
+        }) => Ok(json!({"targets_not_found": targets_not_found})),
+        Err(WriteWithCloseError::Write(WriteError::Checkout(refusal))) => Ok(refusal.answer()),
         Err(WriteWithCloseError::Write(WriteError::NotFound(_))) => {
             Ok(json!({"error": format!("Task {reference} not found")}))
         }
