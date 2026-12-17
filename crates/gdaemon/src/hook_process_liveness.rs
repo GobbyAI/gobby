@@ -19,16 +19,45 @@ impl ProcessLiveness for SystemLiveness {
 
 /// Whether `pid`, recorded as started at `create_time`, is gone, by `table`'s start reads
 /// and `present`'s existence probe.
+///
+/// A readable start is the same process when it is within a second of the record, as
+/// `create_time_matches` judges; a record that is not a finite time proves nothing. An
+/// unreadable start is gone only when `present` finds no such pid at all.
 fn dead(
-    _table: &dyn ProcessTable,
-    _present: fn(u32) -> bool,
-    _pid: u32,
-    _create_time: Option<f64>,
+    table: &dyn ProcessTable,
+    present: fn(u32) -> bool,
+    pid: u32,
+    create_time: Option<f64>,
 ) -> bool {
-    false
+    match table.start(pid) {
+        Some(start) => create_time.is_some_and(|recorded| {
+            recorded.is_finite() && (start.legacy_seconds() - recorded).abs() >= 1.0
+        }),
+        None => !present(pid),
+    }
 }
 
-/// Whether a process with `pid` exists, readable or not.
+/// Whether a process with `pid` exists, readable or not. Signal 0 delivers nothing: it
+/// only checks the pid, so a process of another user still exists. Pid 0 is the kernel,
+/// and a pid past the signed range names no process.
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill takes plain integers; `pid` is positive, so it names one process, and
+    // signal 0 sends nothing to it.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Whether a process with `pid` exists. Without a probe, every pid may still run.
+#[cfg(not(unix))]
 fn exists(_pid: u32) -> bool {
     true
 }

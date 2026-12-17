@@ -46,8 +46,11 @@ fn the_running_process_is_alive_with_or_without_its_start() {
     assert!(!SystemLiveness.is_dead(pid, None));
     assert!(!SystemLiveness.is_dead(pid, Some(own_start())));
     assert!(!SystemLiveness.is_dead(pid, Some(own_start() + 0.5)));
+    assert!(!SystemLiveness.is_dead(pid, Some(f64::NAN)));
+    assert!(!SystemLiveness.is_dead(pid, Some(f64::INFINITY)));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_exited_and_reaped_child_is_dead() {
     let mut child = Command::new("true").spawn().expect("spawn a child");
