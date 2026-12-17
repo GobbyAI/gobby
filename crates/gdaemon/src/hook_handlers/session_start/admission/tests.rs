@@ -1,5 +1,6 @@
 use std::{collections::VecDeque, sync::Mutex};
 
+use gobby_workflows::event::HookEventType;
 use serde_json::json;
 
 use super::*;
@@ -54,13 +55,19 @@ impl Script {
         self.observed.lock().unwrap().push(call);
         value
     }
+}
 
-    async fn run(&self, event: &mut HookEvent, expected: Result<StartDisposition, HandlerError>) {
-        let actual = admit_session_start(event, self).await;
-        assert_eq!(actual, expected, "SessionStart admission disposition");
-        let steps = self.steps.lock().unwrap();
+macro_rules! assert_admission {
+    ($ports:expr, $event:expr, $expected:expr $(,)?) => {{
+        let ports = &$ports;
+        assert_eq!(
+            admit_session_start($event, ports).await,
+            $expected,
+            "SessionStart admission disposition",
+        );
+        let steps = ports.steps.lock().unwrap();
         assert!(steps.is_empty(), "missing SessionStart calls: {steps:?}");
-    }
+    }};
 }
 
 impl StartAdmissionPorts for Script {
@@ -95,13 +102,21 @@ impl StartAdmissionPorts for Script {
         &'a self,
         _: &'a HookEvent,
         clear_seat: Option<&'a ClearSeat>,
-    ) -> BoxFut<'a, Map<String, Value>> {
+    ) -> BoxFut<'a, StartTerminal> {
         Box::pin(async move {
-            self.answer(Call::Enrich(clear_seat.cloned()))
+            let mut context = self
+                .answer(Call::Enrich(clear_seat.cloned()))
                 .unwrap()
                 .as_object()
                 .unwrap()
-                .clone()
+                .clone();
+            let verified_owner = context
+                .remove("verified_owner")
+                .and_then(|owner| Uuid::parse_str(owner.as_str()?).ok());
+            StartTerminal {
+                context,
+                verified_owner,
+            }
         })
     }
 
@@ -137,6 +152,8 @@ impl StartAdmissionPorts for Script {
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
         Box::pin(async move {
+            assert!(event.project_id.is_none());
+            assert!(!event.data.contains_key("project_id"));
             self.answer(Call::Project).map(|value| {
                 let project = value.as_str().map(|id| Uuid::parse_str(id).unwrap());
                 event.project_id = project.map(|id| id.to_string());
@@ -302,7 +319,7 @@ async fn recorded_fresh_start_has_the_expected_admission_trace() {
     steps.push(miss(Call::Mark(StartMode::Startup)));
     let mut ports = Script::local(steps);
     ports.resolved_project = ports.resolve_project(&mut event).await.unwrap();
-    ports.run(&mut event, Ok(StartDisposition::Defer)).await;
+    assert_admission!(ports, &mut event, Ok(StartDisposition::Defer));
     let observed = ports.observed.lock().unwrap();
     let owner_calls: Vec<_> = observed
         .iter()
@@ -344,13 +361,15 @@ async fn recorded_project_fault_propagates_at_the_resolver_boundary() {
         })]
     );
     let error = fault("recorded resolver fault");
-    Script::local([
-        succeeds(Call::Enrich(None), json!({})),
-        miss(Call::Get(id)),
-        (Call::Project, Err(error.clone())),
-    ])
-    .run(&mut event, Err(error))
-    .await;
+    assert_admission!(
+        Script::local([
+            succeeds(Call::Enrich(None), json!({})),
+            miss(Call::Get(id)),
+            (Call::Project, Err(error.clone())),
+        ]),
+        &mut event,
+        Err(error)
+    );
 }
 
 #[tokio::test]
@@ -386,9 +405,11 @@ async fn each_active_recorded_startup_setup_reaches_deferral() {
                 };
                 let mut steps = fresh_miss_for(id);
                 steps.push(miss(Call::Mark(reported)));
-                Script::local(steps)
-                    .run(&mut event, Ok(StartDisposition::Defer))
-                    .await;
+                assert_admission!(
+                    Script::local(steps),
+                    &mut event,
+                    Ok(StartDisposition::Defer)
+                );
                 count += 1;
             }
         }
@@ -418,15 +439,15 @@ async fn admission_guards_precede_collaborators() {
     let mut blank = start(SessionSource::Claude, "startup");
     blank.session_id = " ".into();
     for mut event in [child, blank] {
-        Script::local([])
-            .run(&mut event, Ok(StartDisposition::Skip))
-            .await;
+        assert_admission!(Script::local([]), &mut event, Ok(StartDisposition::Skip));
     }
 
     let mut event = start(SessionSource::Claude, "startup");
-    Script::local([succeeds(Call::Enrich(None), json!({"gobby_acp_child":"1"}))])
-        .run(&mut event, Ok(StartDisposition::Skip))
-        .await;
+    assert_admission!(
+        Script::local([succeeds(Call::Enrich(None), json!({"gobby_acp_child":"1"}))]),
+        &mut event,
+        Ok(StartDisposition::Skip)
+    );
 }
 
 #[tokio::test]
@@ -438,12 +459,14 @@ async fn active_precreated_row_wins_and_inactive_startup_is_ignored() {
         } else {
             StartDisposition::Skip
         };
-        Script::local([
-            succeeds(Call::Enrich(None), json!({})),
-            succeeds(Call::Get(EXTERNAL), lookup),
-        ])
-        .run(&mut start(SessionSource::Claude, "startup"), Ok(expected))
-        .await;
+        assert_admission!(
+            Script::local([
+                succeeds(Call::Enrich(None), json!({"verified_owner":EXTERNAL})),
+                succeeds(Call::Get(EXTERNAL), lookup),
+            ]),
+            &mut start(SessionSource::Claude, "startup"),
+            Ok(expected)
+        );
     }
 }
 
@@ -451,38 +474,36 @@ async fn active_precreated_row_wins_and_inactive_startup_is_ignored() {
 async fn launch_hint_binds_only_the_current_or_unbound_conversation() {
     for external_id in [EXTERNAL, LAUNCH] {
         let lookup = row(LAUNCH, external_id, "active");
-        Script::local([
-            succeeds(Call::Enrich(None), json!({"gobby_session_id":LAUNCH})),
-            miss(Call::Get(EXTERNAL)),
-            succeeds(Call::Get(LAUNCH), lookup.clone()),
-            miss(Call::Bind(LAUNCH)),
-        ])
-        .run(
+        assert_admission!(
+            Script::local([
+                succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH})),
+                miss(Call::Get(EXTERNAL)),
+                succeeds(Call::Get(LAUNCH), lookup.clone()),
+                miss(Call::Bind(LAUNCH)),
+            ]),
             &mut start(SessionSource::Claude, "startup"),
             Ok(StartDisposition::PreCreated(to_row(lookup).unwrap())),
-        )
-        .await;
+        );
     }
 
     let mut steps = fresh_miss();
-    steps[0] = succeeds(Call::Enrich(None), json!({"gobby_session_id":LAUNCH}));
+    steps[0] = succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH}));
     let stale = row(LAUNCH, FOREIGN, "active");
     steps.insert(2, succeeds(Call::Get(LAUNCH), stale.clone()));
     steps.push(succeeds(Call::Get(LAUNCH), stale.clone()));
     steps.push(succeeds(Call::StopClear(LAUNCH), json!(false)));
     steps.push(miss(Call::Mark(StartMode::Startup)));
-    Script::local(steps)
-        .run(
-            &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut start(SessionSource::Claude, "startup"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
 async fn launch_bind_failure_keeps_the_scoped_lookup_path_available() {
     let mut steps = fresh_miss();
-    steps[0] = succeeds(Call::Enrich(None), json!({"gobby_session_id":LAUNCH}));
+    steps[0] = succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH}));
     let row = row(LAUNCH, LAUNCH, "active");
     steps.splice(
         2..2,
@@ -493,29 +514,28 @@ async fn launch_bind_failure_keeps_the_scoped_lookup_path_available() {
     );
     steps.push(succeeds(Call::Get(LAUNCH), row));
     steps.push(miss(Call::Mark(StartMode::Startup)));
-    Script::local(steps)
-        .run(
-            &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut start(SessionSource::Claude, "startup"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
 async fn a_scoped_web_chat_row_bypasses_terminal_selection() {
     let mut lookup = row(LAUNCH, EXTERNAL, "active");
     lookup["kind"] = json!("web_chat");
-    Script::local([
-        succeeds(Call::Enrich(None), json!({})),
-        miss(Call::Get(EXTERNAL)),
-        succeeds(Call::Project, json!(PROJECT)),
-        succeeds(exact(StartRowKind::WebChat), lookup.clone()),
-    ])
-    .run(
+    assert_admission!(
+        Script::local([
+            succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH})),
+            miss(Call::Get(EXTERNAL)),
+            miss(Call::Get(LAUNCH)),
+            succeeds(Call::Project, json!(PROJECT)),
+            succeeds(exact(StartRowKind::WebChat), lookup.clone()),
+        ]),
         &mut start(SessionSource::Claude, "startup"),
         Ok(StartDisposition::PreCreated(to_row(lookup).unwrap())),
-    )
-    .await;
+    );
 }
 
 #[tokio::test]
@@ -525,42 +545,61 @@ async fn project_skip_and_failure_never_read_scoped_rows() {
         (Ok(Value::Null), Ok(StartDisposition::Skip)),
         (Err(error.clone()), Err(error)),
     ] {
-        Script::local([
-            succeeds(Call::Enrich(None), json!({})),
-            miss(Call::Get(EXTERNAL)),
-            (Call::Project, result),
-        ])
-        .run(&mut start(SessionSource::Claude, "startup"), expected)
-        .await;
+        assert_admission!(
+            Script::local([
+                succeeds(Call::Enrich(None), json!({})),
+                miss(Call::Get(EXTERNAL)),
+                (Call::Project, result),
+            ]),
+            &mut start(SessionSource::Claude, "startup"),
+            expected
+        );
     }
 }
 
 #[tokio::test]
+async fn fallback_project_resolution_discards_conflicting_payload_project() {
+    let mut event = start(SessionSource::Claude, "startup");
+    event.project_id = Some(FOREIGN.to_string());
+    event.data.insert("project_id".into(), json!(OTHER_PROJECT));
+    let mut steps = fresh_miss();
+    steps.push(miss(Call::Mark(StartMode::Startup)));
+    assert_admission!(
+        Script::local(steps),
+        &mut event,
+        Ok(StartDisposition::Defer)
+    );
+    assert_eq!(
+        event.project_id.as_deref(),
+        Some(PROJECT.to_string().as_str())
+    );
+    assert_eq!(event.data.get("project_id"), Some(&json!(PROJECT)));
+}
+
+#[tokio::test]
 async fn lookup_failure_and_deferred_write_failure_follow_fail_open_order() {
-    Script::local([
-        succeeds(Call::Enrich(None), json!({})),
-        (Call::Get(EXTERNAL), Err(fault("pre-created lookup"))),
-        succeeds(Call::Project, json!(PROJECT)),
-        (exact(StartRowKind::WebChat), Err(fault("web-chat lookup"))),
-        (exact(StartRowKind::Terminal), Err(fault("terminal lookup"))),
-        (Call::Mark(StartMode::Startup), Err(fault("startup mark"))),
-    ])
-    .run(
+    assert_admission!(
+        Script::local([
+            succeeds(Call::Enrich(None), json!({})),
+            (Call::Get(EXTERNAL), Err(fault("pre-created lookup"))),
+            succeeds(Call::Project, json!(PROJECT)),
+            (exact(StartRowKind::WebChat), Err(fault("web-chat lookup"))),
+            (exact(StartRowKind::Terminal), Err(fault("terminal lookup"))),
+            (Call::Mark(StartMode::Startup), Err(fault("startup mark"))),
+        ]),
         &mut start(SessionSource::Claude, "startup"),
         Ok(StartDisposition::Defer),
-    )
-    .await;
+    );
 
     let mut steps = fresh_miss();
     let across = steps.last_mut().unwrap();
     across.1 = Err(fault("cross-project terminal lookup"));
     steps.push(miss(Call::Mark(StartMode::Startup)));
-    Script::local(steps)
-        .run(
-            &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut start(SessionSource::Claude, "startup"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
@@ -573,12 +612,11 @@ async fn foreign_machine_rows_cannot_authorize_a_local_start() {
     steps[4] = succeeds(exact(StartRowKind::Terminal), foreign.clone());
     steps[5] = succeeds(Call::Across(EXTERNAL.to_string()), foreign);
     steps.push(miss(Call::Mark(StartMode::Startup)));
-    Script::local(steps)
-        .run(
-            &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut start(SessionSource::Claude, "startup"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
@@ -586,19 +624,18 @@ async fn same_machine_foreign_provider_cannot_precreate_or_bind_launch() {
     let mut other_provider = row(LAUNCH, EXTERNAL, "active");
     other_provider["source"] = json!("codex");
     let mut steps = fresh_miss();
-    steps[0] = succeeds(Call::Enrich(None), json!({"gobby_session_id":LAUNCH}));
+    steps[0] = succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH}));
     let mut direct = other_provider.clone();
     direct["id"] = json!(EXTERNAL);
     steps[1] = succeeds(Call::Get(EXTERNAL), direct);
     steps.insert(2, succeeds(Call::Get(LAUNCH), other_provider.clone()));
     steps.push(succeeds(Call::Get(LAUNCH), other_provider));
     steps.push(miss(Call::Mark(StartMode::Startup)));
-    Script::local(steps)
-        .run(
-            &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut start(SessionSource::Claude, "startup"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
@@ -610,7 +647,7 @@ async fn clear_ignores_raw_hints_and_same_machine_foreign_provider_predecessors(
             json!({"gobby_session_id":LAUNCH}),
         );
         let context = if verified_hint {
-            json!({"gobby_session_id":LAUNCH})
+            json!({"verified_owner":LAUNCH})
         } else {
             json!({})
         };
@@ -623,16 +660,15 @@ async fn clear_ignores_raw_hints_and_same_machine_foreign_provider_predecessors(
             other_provider["source"] = json!("codex");
             steps.push(succeeds(Call::Get(LAUNCH), other_provider));
         }
-        Script::local(steps)
-            .run(
-                &mut event,
-                Ok(StartDisposition::Materialize {
-                    mode: StartMode::Clear,
-                    row: None,
-                    clear_owner: None,
-                }),
-            )
-            .await;
+        assert_admission!(
+            Script::local(steps),
+            &mut event,
+            Ok(StartDisposition::Materialize {
+                mode: StartMode::Clear,
+                row: None,
+                clear_owner: None,
+            }),
+        );
     }
 }
 
@@ -643,22 +679,48 @@ async fn terminal_row_selection_distinguishes_exact_and_project_drift() {
     for (across, found) in [(false, row(LAUNCH, EXTERNAL, "expired")), (true, drifted)] {
         let mut steps = fresh_miss();
         if across {
+            steps[0] = succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH}));
             steps[5] = succeeds(Call::Across(EXTERNAL.to_string()), found.clone());
+            steps[2] = succeeds(Call::Get(LAUNCH), found.clone());
         } else {
             steps.pop();
             steps[4] = succeeds(exact(StartRowKind::Terminal), found.clone());
         }
-        Script::local(steps)
-            .run(
-                &mut start(SessionSource::Claude, "startup"),
-                Ok(StartDisposition::Materialize {
-                    mode: StartMode::Startup,
-                    row: to_row(found),
-                    clear_owner: None,
-                }),
-            )
-            .await;
+        let mut ports = Script::local(steps);
+        if across {
+            ports.resolved_project = Some(PROJECT);
+        }
+        assert_admission!(
+            ports,
+            &mut start(SessionSource::Claude, "startup"),
+            Ok(StartDisposition::Materialize {
+                mode: StartMode::Startup,
+                row: to_row(found),
+                clear_owner: None,
+            }),
+        );
     }
+}
+
+#[tokio::test]
+async fn same_machine_and_provider_do_not_prove_direct_or_drifted_identity() {
+    let mut event = start(SessionSource::Claude, "startup");
+    event.data.insert(
+        "terminal_context".into(),
+        json!({"gobby_session_id":EXTERNAL}),
+    );
+    let mut foreign = row(EXTERNAL, EXTERNAL, "active");
+    foreign["project_id"] = json!(OTHER_PROJECT);
+    let mut steps = fresh_miss();
+    steps[0] = succeeds(Call::Enrich(None), json!({"gobby_session_id":EXTERNAL}));
+    steps[1] = succeeds(Call::Get(EXTERNAL), foreign.clone());
+    steps[5] = succeeds(Call::Across(EXTERNAL.to_string()), foreign);
+    steps.push(miss(Call::Mark(StartMode::Startup)));
+    assert_admission!(
+        Script::local(steps),
+        &mut event,
+        Ok(StartDisposition::Defer)
+    );
 }
 
 #[tokio::test]
@@ -666,21 +728,19 @@ async fn compact_refusal_and_missing_row_keep_their_distinct_outcomes() {
     let reason = "fixture compact identity is ambiguous";
     let mut refusal = fresh_miss();
     refusal.push(succeeds(Call::Compact(None), json!({"refuse":reason})));
-    Script::local(refusal)
-        .run(
-            &mut start(SessionSource::Claude, "compact"),
-            Ok(StartDisposition::Refuse(reason.into())),
-        )
-        .await;
+    assert_admission!(
+        Script::local(refusal),
+        &mut start(SessionSource::Claude, "compact"),
+        Ok(StartDisposition::Refuse(reason.into())),
+    );
 
     let mut missing = fresh_miss();
     missing.push(miss(Call::Compact(None)));
-    Script::local(missing)
-        .run(
-            &mut start(SessionSource::Claude, "compact"),
-            Ok(StartDisposition::Defer),
-        )
-        .await;
+    assert_admission!(
+        Script::local(missing),
+        &mut start(SessionSource::Claude, "compact"),
+        Ok(StartDisposition::Defer),
+    );
 }
 
 #[tokio::test]
@@ -698,16 +758,15 @@ async fn expired_resume_and_canonical_compact_reach_materialization() {
         steps[1] = succeeds(Call::Get(EXTERNAL), known.clone());
         steps[4] = succeeds(exact(StartRowKind::Terminal), known.clone());
         steps[5] = succeeds(Call::Compact(Some(EXTERNAL)), compact_result);
-        Script::local(steps)
-            .run(
-                &mut start(SessionSource::Claude, "resume"),
-                Ok(StartDisposition::Materialize {
-                    mode,
-                    row: to_row(row),
-                    clear_owner: None,
-                }),
-            )
-            .await;
+        assert_admission!(
+            Script::local(steps),
+            &mut start(SessionSource::Claude, "resume"),
+            Ok(StartDisposition::Materialize {
+                mode,
+                row: to_row(row),
+                clear_owner: None,
+            }),
+        );
     }
 }
 
@@ -725,9 +784,11 @@ async fn fresh_session_drops_inherited_launch_authority() {
     event.data.insert("workflow_name".into(), json!("fixture"));
     let mut steps = fresh_miss();
     steps.push(miss(Call::Mark(StartMode::New)));
-    Script::local(steps)
-        .run(&mut event, Ok(StartDisposition::Defer))
-        .await;
+    assert_admission!(
+        Script::local(steps),
+        &mut event,
+        Ok(StartDisposition::Defer)
+    );
     assert!(!event.metadata.contains_key("_parent_session_id"));
     assert!(!event.metadata.contains_key("_task_title"));
     assert!(event.task_id.is_none());
@@ -744,45 +805,43 @@ async fn codex_clear_checks_seat_and_managed_predecessor_before_any_successor() 
     };
     let mut predecessor = row(LAUNCH, LAUNCH, "active");
     predecessor["source"] = json!("codex");
-    Script::local([
-        succeeds(
-            Call::SearchClearSeat,
-            json!({
-                "thread_id":EXTERNAL, "owner":LAUNCH, "origin":"fixture",
-            }),
-        ),
-        succeeds(Call::Enrich(Some(seat)), json!({"gobby_session_id":LAUNCH})),
-        succeeds(Call::Project, json!(PROJECT)),
-        succeeds(Call::Get(LAUNCH), predecessor),
-        succeeds(Call::StopClear(LAUNCH), json!(true)),
-    ])
-    .run(
+    assert_admission!(
+        Script::local([
+            succeeds(
+                Call::SearchClearSeat,
+                json!({
+                    "thread_id":EXTERNAL, "owner":LAUNCH, "origin":"fixture",
+                }),
+            ),
+            succeeds(Call::Enrich(Some(seat)), json!({"verified_owner":LAUNCH})),
+            succeeds(Call::Project, json!(PROJECT)),
+            succeeds(Call::Get(LAUNCH), predecessor),
+            succeeds(Call::StopClear(LAUNCH), json!(true)),
+        ]),
         &mut start(SessionSource::Codex, "clear"),
         Ok(StartDisposition::Refuse(
             "Clear ends this spawned agent run.".into(),
         )),
-    )
-    .await;
+    );
 }
 
 #[tokio::test]
 async fn operator_clear_passes_the_owned_predecessor_to_materialization() {
     let predecessor = row(LAUNCH, LAUNCH, "active");
-    Script::local([
-        succeeds(Call::Enrich(None), json!({"gobby_session_id":LAUNCH})),
-        succeeds(Call::Project, json!(PROJECT)),
-        succeeds(Call::Get(LAUNCH), predecessor.clone()),
-        succeeds(Call::StopClear(LAUNCH), json!(false)),
-    ])
-    .run(
+    assert_admission!(
+        Script::local([
+            succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH})),
+            succeeds(Call::Project, json!(PROJECT)),
+            succeeds(Call::Get(LAUNCH), predecessor.clone()),
+            succeeds(Call::StopClear(LAUNCH), json!(false)),
+        ]),
         &mut start(SessionSource::Claude, "clear"),
         Ok(StartDisposition::Materialize {
             mode: StartMode::Clear,
             row: None,
             clear_owner: to_row(predecessor),
         }),
-    )
-    .await;
+    );
 }
 
 #[tokio::test]
@@ -791,5 +850,5 @@ async fn remote_start_without_owned_row_has_no_local_effects() {
     ports.scope = EpochScope::Remote(FOREIGN);
     let mut event = start(SessionSource::Claude, "startup");
     event.machine_id = Some(FOREIGN.to_string());
-    ports.run(&mut event, Ok(StartDisposition::Skip)).await;
+    assert_admission!(ports, &mut event, Ok(StartDisposition::Skip));
 }
