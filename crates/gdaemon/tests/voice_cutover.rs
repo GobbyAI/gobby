@@ -13,12 +13,14 @@ use gobby_ai::host::{
 };
 use gobby_ai::llm::status::{VoiceAudioStatus, llm_status};
 use gobby_core::bootstrap::{RouteBackend, RunMode};
+use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::voice_audio::{bind_voice_probe, composed_llm_status};
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_voice::VoiceSttProbe;
+use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerStreams, ListenerWire};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -186,4 +188,51 @@ fn dormant_voice_has_no_effects() {
         ctx.extension::<VoiceSttProbe>().is_some(),
         "Native Voice binds the dormant service"
     );
+}
+
+#[test]
+fn wire_keeps_web_metadata_pcm_pair() {
+    #[derive(Default)]
+    struct WebWire {
+        audio: Vec<[WsFrame; 2]>,
+    }
+
+    impl ListenerWire for WebWire {
+        fn send_audio(
+            &mut self,
+            _receipt: FrameReceipt,
+            frames: [WsFrame; 2],
+        ) -> Result<(), WsSendRefused> {
+            self.audio.push(frames);
+            Ok(())
+        }
+
+        fn finish(&mut self, _: Listener, _: &str, _: ListenerOutcome) {}
+    }
+
+    let mut streams = ListenerStreams::default();
+    let listener = streams
+        .bind(WsConnectionId::new(1), Some("session"))
+        .unwrap();
+    let mut reply = streams.begin_reply("session", "conversation", "reply");
+    let mut wire = WebWire::default();
+    streams.push(&mut reply, 24000, &[0, 1, 2, 3], &mut wire);
+    let [[WsFrame::Text(metadata), WsFrame::Binary(pcm)]] = wire.audio.as_slice() else {
+        panic!("expected one metadata frame followed by PCM");
+    };
+    let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
+    assert_eq!(
+        metadata,
+        json!({
+            "type": "tts_audio",
+            "conversation_id": "conversation",
+            "sample_rate": 24000,
+            "format": "pcm_s16le",
+            "chunk_index": 0,
+            "session_id": "session",
+            "reply_id": "reply",
+            "subscription_generation": listener.generation(),
+        })
+    );
+    assert_eq!(pcm, &[0, 1, 2, 3]);
 }

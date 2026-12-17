@@ -24,6 +24,7 @@ mod compose;
 pub mod crane;
 pub mod engine;
 mod http;
+pub mod stream;
 pub mod stt;
 pub mod text;
 mod vocab;

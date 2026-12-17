@@ -77,15 +77,16 @@ async fn reserve(
 /// The startup owner supplies the completed predecessor fence and durable/host
 /// reconciliation, including any recovered claims owned by other spawn paths.
 /// Install a single complete snapshot, with the workspace rows read afterward.
-async fn restore(
+pub(crate) async fn restore(
     pool: &Pool,
     machine: Uuid,
     owner: &SpawnOccupancy,
     fenced_reconciliation: impl Future<Output = anyhow::Result<Vec<SpawnClaim>>>,
 ) -> anyhow::Result<()> {
     let mut recovered = fenced_reconciliation.await?;
+    // Startup scopes this single-statement read to its captured lease fence.
     let durable = pool
-        .read_snapshot(async |tx| storage::unsettled(tx, machine).await)
+        .transaction(None, async |tx| storage::unsettled(tx, machine).await)
         .await?;
     recovered.extend(durable.into_iter().flat_map(claims));
     owner.initialize(&recovered)?;

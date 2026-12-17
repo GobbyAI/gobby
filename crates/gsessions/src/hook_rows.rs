@@ -895,12 +895,19 @@ impl<'a> HookRows<'a> {
 
     fn cache_row(&self, row: &SessionRow, source: &str) {
         let key = MappingKey::new(&row.external_id, source, row.project_id, &row.session_type);
+        self.cache_mapping(key, row.id, false);
+    }
+
+    fn cache_mapping(&self, key: MappingKey, id: Uuid, replace_aliases: bool) {
         let now = Instant::now();
         let mut mappings = self
             .mappings
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        mappings.retain(|_, (_, seen)| now.duration_since(*seen) < CACHE_TTL);
+        mappings.retain(|existing, (cached, seen)| {
+            now.duration_since(*seen) < CACHE_TTL
+                && (!replace_aliases || *cached != id || *existing == key)
+        });
         if mappings.len() >= CACHE_LIMIT
             && !mappings.contains_key(&key)
             && let Some(oldest) = mappings
@@ -910,7 +917,7 @@ impl<'a> HookRows<'a> {
         {
             mappings.remove(&oldest);
         }
-        mappings.insert(key, (row.id, now));
+        mappings.insert(key, (id, now));
     }
 }
 

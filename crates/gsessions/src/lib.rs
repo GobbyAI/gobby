@@ -26,6 +26,7 @@ pub mod hook_rows;
 pub mod hook_summary;
 pub mod http;
 pub mod hub_reads;
+pub mod inherited_tty_subagent;
 mod injected_context;
 pub mod jobs;
 pub mod lineage;
