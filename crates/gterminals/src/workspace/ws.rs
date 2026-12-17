@@ -27,7 +27,7 @@ pub struct WorkspaceOpError {
 }
 
 impl WorkspaceOpError {
-    fn invalid(reason: String) -> Self {
+    pub(super) fn invalid(reason: String) -> Self {
         Self {
             code: "invalid_op",
             reason,
@@ -59,11 +59,17 @@ pub trait WorkspaceOpService: Send + Sync + 'static {
 }
 
 /// Typed service shared through the family context. Its absence leaves the route on Python.
-pub struct WorkspaceOps(pub(super) Arc<dyn WorkspaceOpService>);
+pub struct WorkspaceOps {
+    pub(super) service: Arc<dyn WorkspaceOpService>,
+    pub(super) pane_mcp: Option<Arc<dyn super::mcp::WorkspacePaneMcp>>,
+}
 
 impl WorkspaceOps {
     pub fn new(service: Arc<dyn WorkspaceOpService>) -> Self {
-        Self(service)
+        Self {
+            service,
+            pane_mcp: None,
+        }
     }
 }
 
@@ -379,7 +385,7 @@ async fn dispatch(
     let ops = context
         .extension::<WorkspaceOps>()
         .ok_or_else(WorkspaceOpError::unavailable)?;
-    ops.0.execute(caller, request).await
+    ops.service.execute(caller, request).await
 }
 
 pub(crate) async fn handle(

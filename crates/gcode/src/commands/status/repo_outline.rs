@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::commands::token_budget;
+use crate::commands::{indexed_paths, token_budget};
 use crate::config::Context;
 use crate::db;
 use crate::output::Format;
@@ -26,16 +26,18 @@ pub fn repo_outline(
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
 
-    let files: Vec<serde_json::Value> = visibility::visible_tree(&mut conn, ctx)?
-        .into_iter()
-        .map(|file| {
-            serde_json::json!({
-                "file_path": file.file_path,
-                "language": file.language,
-                "symbol_count": file.symbol_count,
+    let visible = visibility::visible_tree(&mut conn, ctx)?;
+    let files: Vec<serde_json::Value> =
+        indexed_paths::retain_held(visible, |file| file.file_path.as_str())
+            .into_iter()
+            .map(|file| {
+                serde_json::json!({
+                    "file_path": file.file_path,
+                    "language": file.language,
+                    "symbol_count": file.symbol_count,
+                })
             })
-        })
-        .collect();
+            .collect();
 
     let mut dirs: BTreeMap<String, Vec<&serde_json::Value>> = BTreeMap::new();
     for f in &files {

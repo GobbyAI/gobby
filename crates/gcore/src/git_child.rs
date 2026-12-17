@@ -38,6 +38,28 @@ pub fn run_git(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
+    run_git_with_overlay(root, args, stdin, timeout, ProviderEnvironment::new())
+}
+
+/// Run Git with a child-local C locale for callers parsing human-readable output.
+pub fn run_git_in_c_locale(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
+    let overlay = [(OsString::from("LC_ALL"), OsString::from("C"))]
+        .into_iter()
+        .collect();
+    run_git_with_overlay(root, args, None, timeout, overlay)
+}
+
+fn run_git_with_overlay(
+    root: &Path,
+    args: &[OsString],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    overlay: ProviderEnvironment,
+) -> Result<GitOutput, GitChildError> {
     let cwd = std::env::current_dir().map_err(|_| GitChildError::SpawnFailed)?;
     let environment = std::env::vars_os()
         .filter(|(name, _)| !is_git_variable(name, cfg!(windows)))
@@ -52,7 +74,7 @@ pub fn run_git(
             environment,
             EnvPolicy::Inherit {
                 remove: &[],
-                overlay: Default::default(),
+                overlay,
             },
         );
     run(child, stdin, timeout)

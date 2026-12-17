@@ -811,7 +811,10 @@ fn name_conflict(name: &str, project_id: Option<&str>) -> WriteFailed {
 
 /// `_refuse_locked_network` (`agents.py:83-90`): lock the row, live or deleted, and refuse
 /// the write when its stored body is [`locked`].
-async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), WriteFailed> {
+pub(crate) async fn refuse_locked_network(
+    txn: &Transaction<'_>,
+    id: &str,
+) -> Result<(), WriteFailed> {
     let row = txn
         .query_opt(
             "SELECT definition_json::text FROM agent_definitions \
@@ -843,7 +846,7 @@ fn locked(stored: &str) -> bool {
 }
 
 /// Python's `body.get("network", "none") != "none"` (`agents.py:70-80`).
-fn widened(body: &Map<String, Value>) -> bool {
+pub(crate) fn widened(body: &Map<String, Value>) -> bool {
     body.get("network")
         .is_some_and(|network| network.as_str() != Some("none"))
 }

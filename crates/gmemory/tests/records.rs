@@ -8,6 +8,8 @@ mod graph_reads;
 mod mcp_descriptors;
 #[path = "mcp_reads.rs"]
 mod mcp_reads;
+#[path = "mcp_review.rs"]
+mod mcp_review;
 #[path = "mcp_writes.rs"]
 mod mcp_writes;
 #[path = "search.rs"]
@@ -264,7 +266,12 @@ async fn family_shell_and_placement() {
 
     let registered: &dyn RouteFamily<()> = &REGISTERED_MEMORY;
     assert_eq!(registered.default_backend(), RouteBackend::Proxy);
-    assert!(!registered.router().has_routes());
+    let response = registered
+        .router()
+        .oneshot(request("/api/memories"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let hub = MemoryFamily::record_fixture();
     let hub: &dyn RouteFamily<()> = &hub;
@@ -298,7 +305,7 @@ async fn production_search_stays_proxy_without_active_credential_source() {
             ])),
         },
     );
-    let (parts, _) = request("/api/memories/search?q=fixture").into_parts();
+    let (parts, body) = request("/api/memories/search?q=fixture").into_parts();
     let fixture = MemoryFamily::record_fixture();
     let fixture: &dyn RouteFamily<()> = &fixture;
     fixture.start(&ctx).await.unwrap();
@@ -311,7 +318,12 @@ async fn production_search_stays_proxy_without_active_credential_source() {
     production.start(&ctx).await.unwrap();
     assert_eq!(production.default_backend(), RouteBackend::Proxy);
     assert!(!production.claims(&parts));
-    assert!(!production.router().has_routes());
+    let response = production
+        .router()
+        .oneshot(Request::from_parts(parts, body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

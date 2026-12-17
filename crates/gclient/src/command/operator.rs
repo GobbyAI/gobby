@@ -1,0 +1,251 @@
+//! Shared HTTP and output boundary for dormant operator verbs.
+
+use std::path::Path;
+use std::time::Duration;
+
+use gobby_core::json::{indent::dumps2, Json};
+use gobby_core::project::{find_project_root, read_project_id};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::{Client, Method, StatusCode, Url};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::CommandError;
+
+#[path = "projects.rs"]
+pub mod projects;
+#[path = "tasks.rs"]
+pub mod tasks;
+
+#[cfg(test)]
+#[path = "../../tests/support/cli_golden.rs"]
+pub(crate) mod cli_golden;
+
+#[cfg(test)]
+#[path = "../../tests/projects_verb.rs"]
+mod projects_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_verb.rs"]
+mod tests;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+const PROJECT_HEADER: &str = "x-gobby-project-id";
+
+pub struct OperatorClient {
+    http: Client,
+    base_url: Url,
+    authorization: Option<HeaderValue>,
+}
+
+/// A completed HTTP exchange. Callers can handle selected statuses before using the fallback.
+pub struct OperatorReply {
+    pub status: StatusCode,
+    pub body: Option<Value>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OperatorOutput {
+    pub exit: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl OperatorClient {
+    pub fn new(base_url: &str, token: Option<&str>) -> Result<Self, CommandError> {
+        let base_url =
+            Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host().is_none()
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+            || base_url.query().is_some()
+            || base_url.fragment().is_some()
+        {
+            return Err(CommandError::connection("invalid daemon address"));
+        }
+        let authorization = token
+            .map(|token| {
+                if token.trim().is_empty() {
+                    return Err(CommandError::connection("daemon credential is empty"));
+                }
+                let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| CommandError::connection("daemon credential is invalid"))?;
+                header.set_sensitive(true);
+                Ok(header)
+            })
+            .transpose()?;
+        let http = Client::builder()
+            .connect_timeout(DEADLINE)
+            .timeout(DEADLINE)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
+        Ok(Self {
+            http,
+            base_url,
+            authorization,
+        })
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<OperatorReply, CommandError> {
+        self.request_with_deadline(method, path, query, project, body, DEADLINE)
+            .await
+    }
+
+    /// Set the total timeout for one request, including its response body.
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        // URL parsing can normalize dot segments and discard tabs and newlines.
+        if path
+            .iter()
+            .any(|segment| matches!(*segment, "." | "..") || segment.contains(['\t', '\r', '\n']))
+        {
+            return Err(CommandError::usage("invalid daemon path segment"));
+        }
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| CommandError::connection("invalid daemon address"))?
+            .pop_if_empty()
+            .extend(path);
+        let mut request = self.http.request(method, url).timeout(deadline);
+        if let Some(authorization) = &self.authorization {
+            request = request.header(AUTHORIZATION, authorization.clone());
+        }
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(project) = project {
+            let id =
+                Uuid::parse_str(project).map_err(|_| CommandError::usage("invalid project ID"))?;
+            request = request.header(PROJECT_HEADER, id.to_string());
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(|error| {
+            CommandError::connection(if error.is_timeout() {
+                "daemon request timed out"
+            } else {
+                "daemon request failed"
+            })
+        })?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| CommandError::connection("could not read daemon response"))?;
+        let body = serde_json::from_slice(&bytes).ok();
+        Ok(OperatorReply { status, body })
+    }
+
+    /// Resolve an explicit UUID or name, or the project marker above the working directory.
+    pub async fn resolve_project(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+    ) -> Result<Option<String>, CommandError> {
+        if let Some(project) = explicit {
+            if let Ok(id) = Uuid::parse_str(project) {
+                return Ok(Some(id.to_string()));
+            }
+            let response = self
+                .request(Method::GET, &["api", "projects"], &[], None, None)
+                .await?
+                .into_json()?;
+            let rows = response
+                .as_array()
+                .ok_or_else(|| CommandError::connection("invalid project listing"))?;
+            let mut matches = rows.iter().filter(|row| row["name"] == project);
+            let row = matches
+                .next()
+                .ok_or_else(|| CommandError::usage(format!("unknown project: {project}")))?;
+            if matches.next().is_some() {
+                return Err(CommandError::usage(format!("ambiguous project: {project}")));
+            }
+            let id = row["id"]
+                .as_str()
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .ok_or_else(|| CommandError::connection("invalid project ID in daemon response"))?;
+            return Ok(Some(id.to_string()));
+        }
+
+        find_project_root(cwd)
+            .map(|root| {
+                let id = read_project_id(&root)
+                    .map_err(|_| CommandError::usage("could not read the local project ID"))?;
+                Uuid::parse_str(&id)
+                    .map(|id| id.to_string())
+                    .map_err(|_| CommandError::usage("invalid local project ID"))
+            })
+            .transpose()
+    }
+}
+
+impl OperatorReply {
+    pub fn into_json(self) -> Result<Value, CommandError> {
+        let body = self.body.ok_or_else(|| {
+            CommandError::connection(format!(
+                "daemon returned non-JSON HTTP {}",
+                self.status.as_u16()
+            ))
+        })?;
+        if self.status.is_success() {
+            return Ok(body);
+        }
+        let error = body.get("detail").unwrap_or(&body);
+        let code = error.get("code").and_then(Value::as_str);
+        let message = error
+            .get("message")
+            .or_else(|| error.get("error"))
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str());
+        let message = match (code, message) {
+            (Some(code), Some(message)) => format!("{code}: {message}"),
+            (Some(text), None) | (None, Some(text)) => text.to_owned(),
+            (None, None) => format!("daemon returned HTTP {}", self.status.as_u16()),
+        };
+        Err(CommandError {
+            code: if self.status == StatusCode::UNAUTHORIZED {
+                3
+            } else {
+                1
+            },
+            message,
+        })
+    }
+}
+
+impl OperatorOutput {
+    pub fn json(value: &Value) -> Result<Self, CommandError> {
+        let mut stdout = dumps2(&Json::from(value));
+        stdout.push('\n');
+        Ok(Self {
+            stdout,
+            ..Self::default()
+        })
+    }
+
+    pub fn from_error(error: CommandError) -> Self {
+        Self {
+            exit: error.code,
+            stderr: format!("{}\n", error.message),
+            ..Self::default()
+        }
+    }
+}

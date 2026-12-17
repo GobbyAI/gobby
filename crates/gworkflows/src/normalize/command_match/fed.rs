@@ -5,7 +5,10 @@
 //! substitutions it runs: `| tee >(sh)`, `> >(sh)`, `| (sh)`, `| if …; then sh; fi`,
 //! `|& sh`, `sh < <(echo …)`, `source <(echo …)` and `bash -c sh <<< …`. A producer's
 //! printf or `echo -e` output is decoded as well. A command this cannot read adds nothing;
-//! the Python reading still stands for it.
+//! the Python reading still stands for it. [`flow`] adds the text that reaches a shell
+//! through a data flow.
+
+mod flow;
 
 use crate::normalize::commands::shell_command_name;
 use crate::normalize::launch::{
@@ -19,9 +22,15 @@ use crate::normalize::syntax::providers::prepare;
 use super::ECHO_FLAGS;
 
 /// The scripts a shell runs from literal producers in `command`, as the native reading
-/// sees them.
-pub(super) fn native_scripts(command: &str) -> Vec<String> {
-    read_scripts(command).unwrap_or_default()
+/// sees them. A data flow this cannot follow to its end is an error, so callers fail closed.
+pub(super) fn native_scripts(command: &str) -> Result<Vec<String>, ShellParseError> {
+    let mut scripts = read_scripts(command).unwrap_or_default();
+    for script in flow::flow_scripts(command)? {
+        if !scripts.contains(&script) {
+            scripts.push(script);
+        }
+    }
+    Ok(scripts)
 }
 
 fn read_scripts(command: &str) -> Result<Vec<String>, ShellParseError> {

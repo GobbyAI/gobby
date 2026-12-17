@@ -126,7 +126,7 @@ fn integer_text(raw: &str) -> Option<String> {
         .then(|| format!("{sign}{digits}"))
 }
 
-fn valid_ref(branch: &str) -> bool {
+pub(super) fn valid_ref(branch: &str) -> bool {
     // Python's `$` also matches immediately before one terminal newline.
     let matched = branch.strip_suffix('\n').unwrap_or(branch);
     !matched.is_empty()
@@ -137,7 +137,7 @@ fn valid_ref(branch: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
 }
 
-fn ref_repr(branch: &str) -> String {
+pub(super) fn ref_repr(branch: &str) -> String {
     let quote = if branch.contains('\'') && !branch.contains('"') {
         '"'
     } else {

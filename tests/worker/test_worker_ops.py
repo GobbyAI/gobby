@@ -334,6 +334,7 @@ def test_op_table_at_this_head() -> None:
         "mcp_tool_policy",
         "release_composer",
         "finalize_resume_handoff",
+        "consume_and_schedule_handoff_compact_continuation",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
@@ -411,6 +412,7 @@ def test_op_table_at_this_head() -> None:
         "recipient_policy",
         "capture_terminal",
         "write_terminal",
+        "agent_runtime_spawn",
         # The native completion deliverer's two delivery ops.
         "agents.deliver_existing_terminal_run",
         "agents.deliver_composed_terminal_run",

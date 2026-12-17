@@ -173,6 +173,10 @@ NATIVE_DIVERGENCES: dict[str, tuple[Any, str]] = {
         for index in range(1, len(LAUNCH_DIVERGENT) + 1)
     },
     **{
+        f"launch-data-flow-{index}": (True, STDIN_SHELL_WAIVER)
+        for index in range(1, len(LAUNCH_DATA_FLOW) + 1)
+    },
+    **{
         f"regex-category-{key}": ({"error": "case_insensitive_backreference"}, BACKREF_FOLD_WAIVER)
         for key in BACKREF_FOLD_REFUSALS
     },

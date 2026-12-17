@@ -1,6 +1,7 @@
 mod lifecycle;
 mod payload;
 mod projects;
+mod reachable_rows;
 mod reads;
 mod view;
 

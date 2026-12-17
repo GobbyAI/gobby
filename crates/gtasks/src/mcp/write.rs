@@ -3,8 +3,9 @@
 //!
 //! The two dependency tools check no caller in Python, so they run natively. `create_task` and
 //! `delete_task` act for the calling session (its project, claim and authority checks), and
-//! no native source of caller provenance has landed yet: each refuses the whole call and
-//! names that wait rather than run a subset of Python's checks.
+//! no native source of caller provenance has landed yet: each refuses the whole call here and
+//! names that wait rather than run a subset of Python's checks. Their dormant candidates
+//! ([`super::create`], [`super::delete`]) replace them at activation.
 //!
 //! The four operator extensions on `gobby-tasks-ops` (doctor, stats, validation history,
 //! restore) have no Python MCP equivalent and are composed by no production listing.
@@ -520,7 +521,7 @@ impl Direction {
 }
 
 /// Python's `task_error` (`tasks/_errors.py:19-27`).
-fn task_error(error: impl Into<String>, code: &str) -> Value {
+pub(super) fn task_error(error: impl Into<String>, code: &str) -> Value {
     json!({"success": false, "status": "error", "error": error.into(), "error_code": code})
 }
 
