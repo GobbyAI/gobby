@@ -2922,6 +2922,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "toml",
  "unicode_names2",
  "ureq",
  "urlencoding",
