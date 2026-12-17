@@ -5,6 +5,8 @@ use gobby_core::admission::Caller;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
 use uuid::Uuid;
 
 use crate::leases::Registry;
@@ -37,9 +39,11 @@ impl WorkspaceOpService for NoRows {
 
 #[derive(Default)]
 struct Host {
+    capture_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+
     deliveries: Mutex<VecDeque<Delivery>>,
     writes: Mutex<Vec<Step>>,
-    probes: Mutex<Vec<Uuid>>,
+    probes: Mutex<Vec<(Uuid, usize)>>,
     captures: Mutex<Vec<(Uuid, i64)>>,
 }
 
@@ -65,7 +69,8 @@ impl Runtime for Host {
 impl ComposerProbe for Host {
     fn read<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, ComposerState> {
         Box::pin(async move {
-            self.probes.lock().unwrap().push(terminal.id);
+            let writes = self.writes.lock().unwrap().len();
+            self.probes.lock().unwrap().push((terminal.id, writes));
             ComposerState::Empty
         })
     }
@@ -74,6 +79,12 @@ impl ComposerProbe for Host {
 impl PaneCapture for Host {
     async fn capture(&self, terminal: Uuid, lines: i64) -> Result<PaneSnapshot, PaneCaptureError> {
         self.captures.lock().unwrap().push((terminal, lines));
+        let pause = self.capture_pause.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            started.send(()).unwrap();
+            resume.await.unwrap();
+        }
+
         Ok(PaneSnapshot {
             text: "fixture ready".into(),
             truncated: false,
@@ -171,7 +182,13 @@ async fn held_mcp_routes_admitted_pane_effects() -> anyhow::Result<()> {
             step(Kind::Key, "enter", false)
         ]
     );
-    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    let terminal = TERMINAL.parse::<Uuid>()?;
+    let probes = host.probes.lock().unwrap();
+    let (before, after_enter) = probes.split_first().expect("probe before staging text");
+    assert_eq!(*before, (terminal, 0));
+    assert!(!after_enter.is_empty(), "probe after Enter");
+    assert!(after_enter.iter().all(|check| *check == (terminal, 2)));
+
     Ok(())
 }
 
@@ -200,6 +217,18 @@ async fn held_mcp_keys_keep_literal_named_and_retry_semantics() -> anyhow::Resul
     )
     .await;
     assert_eq!(conflict["code"], "invalid_op", "{conflict}");
+    let unsupported = call(
+        &tools,
+        "send_pane_keys",
+        session(SESSION),
+        json!({"pane":FIRST,"keys":"unsupported","literal":false}),
+    )
+    .await;
+    assert_eq!(
+        unsupported,
+        json!({"success":false,"code":"invalid_op","error":"Unsupported named key for managed terminal: unsupported"})
+    );
+
     let named = call(
         &tools,
         "send_pane_keys",
@@ -231,7 +260,7 @@ async fn held_mcp_wait_returns_capture_or_immediate_timeout() -> anyhow::Result<
             &tools,
             "wait_for_pane_output",
             session(SESSION),
-            json!({"pane":FIRST,"pattern":pattern,"timeout_seconds":-1.0}),
+            json!({"pane":FIRST,"node":LOCAL_MACHINE,"pattern":pattern,"timeout_seconds":-1.0}),
         )
         .await;
         assert_eq!(reply["success"], true, "{reply}");
@@ -299,7 +328,57 @@ async fn held_mcp_checks_terminal_admission_before_host_io() -> anyhow::Result<(
     )
     .await;
     assert_eq!(reply["code"], "forbidden", "{reply}");
+    let unknown_node = call(
+        &tools,
+        "send_text",
+        session(SESSION),
+        json!({"pane":FIRST,"node":"unknown-fixture-node","text":TEXT,"submit":true}),
+    )
+    .await;
+    assert_eq!(unknown_node["code"], "not_found", "{unknown_node}");
+
     assert!(host.writes.lock().unwrap().is_empty());
     assert!(host.probes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_mcp_discards_matching_output_after_binding_changes() -> anyhow::Result<()> {
+    let (fixture, host, tools) = bound().await?;
+    let (started, capture_started) = oneshot::channel();
+    let (resume, capture_resume) = oneshot::channel();
+    *host.capture_pause.lock().unwrap() = Some((started, capture_resume));
+    let change_binding = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), capture_started).await??;
+        fixture
+            .seed(
+                "UPDATE terminals SET attempt_generation = attempt_generation + 1
+             WHERE id = 'a3110000-0000-4000-8000-000000000016'::uuid",
+            )
+            .await?;
+        resume
+            .send(())
+            .map_err(|()| anyhow::anyhow!("capture ended before resuming"))
+    };
+    let (reply, changed) = tokio::join!(
+        call(
+            &tools,
+            "wait_for_pane_output",
+            session(SESSION),
+            json!({
+                "pane": FIRST, "pattern": "ready$", "timeout_seconds": 0.0,
+            })
+        ),
+        change_binding,
+    );
+    changed?;
+    assert_eq!(
+        reply,
+        json!({"success":true,"matched":false,"reason":"pane_lost","snapshot":null})
+    );
+    assert_eq!(
+        *host.captures.lock().unwrap(),
+        [(TERMINAL.parse::<Uuid>()?, 200)]
+    );
     Ok(())
 }
