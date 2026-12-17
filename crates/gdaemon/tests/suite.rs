@@ -436,6 +436,12 @@ mod pane_detection_warnings;
 #[path = "pid_file_golden.rs"]
 mod pid_file_golden;
 
+#[path = "pipeline_completions.rs"]
+mod pipeline_completions;
+
+#[path = "pipeline_wait_host.rs"]
+mod pipeline_wait_host;
+
 #[path = "pool_budget.rs"]
 mod pool_budget;
 
