@@ -871,9 +871,16 @@ fn local_operation_identity(git_dir: &Path) -> Result<Option<String>, OwnershipR
             i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
         let ctime_ns =
             i64::try_from(ctime_ns).map_err(|error| ownership_unavailable(error.to_string()))?;
-        return serde_json::to_string(&(path, metadata.dev(), metadata.ino(), ctime_ns, content))
-            .map(Some)
-            .map_err(|error| ownership_unavailable(error.to_string()));
+        // The Python and native readers compare the stored identity string byte for byte.
+        let identity =
+            serde_json::to_value((path, metadata.dev(), metadata.ino(), ctime_ns, content))
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+        return gobby_core::json::dumps(
+            &gobby_core::json::Json::from(&identity),
+            gobby_core::json::PYTHON,
+        )
+        .map(Some)
+        .map_err(|_| ownership_unavailable("cannot encode Git operation identity"));
     }
     Ok(None)
 }

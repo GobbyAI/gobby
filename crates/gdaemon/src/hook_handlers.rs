@@ -3,8 +3,10 @@
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::HookEventType;
 
+pub mod after_tool;
 pub mod agent;
 pub mod compaction;
+pub mod droid_compact_start;
 pub mod observation;
 pub mod session_end;
 pub mod session_start;

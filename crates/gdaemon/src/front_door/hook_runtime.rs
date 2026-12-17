@@ -3,6 +3,7 @@
 
 pub mod allow_audit;
 mod gateway;
+pub mod git_operation_ownership;
 pub mod helper_queries;
 pub mod hold_open;
 pub mod observer_host;

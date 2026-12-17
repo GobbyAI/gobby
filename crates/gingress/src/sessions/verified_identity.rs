@@ -8,6 +8,8 @@ use gobby_core::{
 use gobby_workflows::event::SessionSource;
 use uuid::Uuid;
 
+mod cli_claim;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Witness {

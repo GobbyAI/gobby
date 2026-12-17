@@ -7956,6 +7956,8 @@ The exception covers the deletions and the rewrites they required, with no other
 - #25971, Ruling 47 native claim parity, candidate `398d3dffaef3f1917662461f210f8f7a8d8ba2e7`, landed on `0.9.0` at `0511880a719d4d2d483d5c4ba666c61c791d7e17` (receipt `0cf88122`). Ordinary claims and exact-owner observer repair use their existing project, session, ownership, and edit-adoption checks regardless of pipeline ancestry. Order 2965 reproduced three ancestry-only refusals with two passing controls. Order 2985 passed all five on isolated hub 60895. Activation remains at the Tasks family checkpoint.
 - **Dormant label writes (#26545).** Candidate `fdc06086b2ecba5d857815458074bc338f1c9e11` landed at `cebf43c1df672d2ee724f4025aa15edd53d9b856`. Order 4198 covers add_label, remove_label, update_task labels and task PATCH labels. Claim authority, the admitted live-session label rule (coordinator `c09988f7`) and security-review label removal are checked on the write transaction before field changes or publication. The label pair leaves the activation checklist. The dropped instruction-loaded gate remains recorded in the chunk status.
 
+- **Dormant MCP task delegation (#26592).** Candidate `cf84ff886e594c937fb3205eff2bb2a0f45eb4b4` landed at `6daeb74a9e58e5b0e82d7a199f5890bbb2dc26e7`. The transaction locks the task before reading the filer, caller and receiving sessions, then applies Python's validation order and texts. Native refuses a receiving session that ends while the call waits for the lock (coordinator `861efaad`). GREEN 4313 matched the amended forecast and both readers passed. The HTTP delegate route stays on Python.
+
 <!-- gport:end found:B0-WRITE -->
 
 ### B0-CLOSE
@@ -8025,6 +8027,8 @@ The exception covers the deletions and the rewrites they required, with no other
 
 - **Dormant workspace read composition (#26484).** Merge `8e507e639edbf0af30c012e4dde9f41df8a4f760` landed at `aedfe515f975d60ac39b15cbd6449b139eb85ecf` with all 22 owned paths unchanged. Order 4075 had three intended failures. Order 4076 on `6cb5c5c3649c191a65e12ff6dbae739ae5265a13` passed strict Clippy, daemon lib 34/34, daemon suite 26/26 and terminals 32/32 with zero skips. Shared WorkspaceOps, WebSocket reads and the sweeper preserve both owners. Both routes default to Proxy. Confined reads keep addresses local and hide absent, foreign and hidden outcomes. Malformed MCP input fails before the sweep. Startup restoration and joint activation retain their own prerequisites.
 
+- **Dormant startup restore (#26560).** Candidate `cc7236b0faa0f88a20fcd0923715ebd222e6770f` landed at `1933a171052d7d4d63aac014367f4261d2000e6d` with six owned paths verified. RED 4088 recorded one pass and three intended failures. GREEN 4089 passed all-target Clippy and 38 tests, including four startup cases, with no selected skips. Both Workspace defaults remain Proxy. Activation must preserve private occupancy per lease generation and expose it only under current authority.
+
 <!-- gport:end found:TERM-2 -->
 
 ### TPL
@@ -8091,6 +8095,8 @@ The exception covers the deletions and the rewrites they required, with no other
 **Dormant routed Skills delivery (#26463).** Candidate `4b7fa5f250d71494504e3a51dd7b99b52d932d2b` landed at `47cd2b974873d4b6de3e19ed61d4d78c826556af`, closed. The routed `get_skill` descriptor matches the pinned Python schema. Single-entry continuation reloads the exact live owner, name fallback uses the dispatch project and completed pages credit the verified session. RED 4018 matched two intended failures and two controls. GREEN 4019 passed 5/5 with no selected skips on hub 60893 (`439b9fdb`). Static `95c71a27` and security `b1e984fd` passed. Native default remains dormant pending cutover.
 
 - **Dormant Skills MCP discovery (#26518).** Candidate `b29fd1839da02e85ac7cbf5a25f2a0a6d654ff9c` landed at `4f31e81b71bdfa6a44f9185f0ed4052d78d7792c`. Orders 4147 and 4148 recorded eight RED controls and four intended failures, then 15/15 GREEN with strict Clippy on hub 60893. The native list and search owners cover arguments, payloads, registry visibility, current-definition exclusions, same-name usage for visible names and keyword/fallback search without completion side effects. Routes default to Proxy. Cutover owns the live exclusions binder.
+
+- **Dormant registry mutations (#26544).** Candidate `5fe9fef985c317a6b7f76f70f7502b199954cc9c` landed at `cd1a2ca4db2c918d1e6aa69f982bef38b8f580be` with seven owned paths verified. RED 4199 matched 15 controls and 13 intended failures with zero selected skips. GREEN 4200 passed strict Clippy, 29/29 gateway and 3/3 refresh tests with zero selected skips. Both merge-only reviewers carried the evidence. The five routes retain Proxy defaults. Trusted refresh acquisition remains due at cutover.
 
 <!-- gport:end found:SKILLS -->
 
@@ -8232,6 +8238,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 <!-- gport:kept found:PLANS -->
 - **Draft section outline (#26558).** Candidate `8877dd27a6ecbf33450a1d37e8289581e2d93cd5` landed at `68efbc57bb06a2f148a2a34875922ca7969d71b5`. The native plan document builds the draft section outline. This records the landed document helper.
 
+- **Deferral field validation (#26583).** Merge `159e8729a84104f2284f06694c044573a8a6556b` landed at `3581b822ecf5107395b8aac267060995b400ce9e`. Python stringifies truthy task_ref, reason and owner, including collections. Native requires nonempty scalar values and returns typed InvalidDeferralField for truthy collections. Acceptance IDs remain validated strings (coordinator `a76818f5`).
+
 <!-- gport:end found:PLANS -->
 
 ### AI-2
@@ -8315,7 +8323,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Project reads and mutations.** Compare verified observed postconditions after one proxied write. Register and rebind verify persisted project, machine and root, with index reset and publication checked in isolation. Init marker mismatch is proved by 3721/3722. Its independent-root observation is Compare-only, and a future Native write caller must bind the read to its held checkout. Node/no-pool authority and live cwd-marker ingress/binding remain checkpoint gates. The named and missing-name stdio init replies are exact (GW-2, 2797); named refusal emits no init request or marker mutation.
 - **Project listing through MCP.** Order 4030 matched the original operator REST default, include-system and unknown-argument replies, exit 0 and zero skips (1574cca9, #23367/60893). Checkout pin 5e989bbb82c5e7dc4bea84f0f69c4c06e6308ad2, tree 280c8a68a0f4090f0148cec20b14705ce60efbff, gdaemon SHA256 75b8b2280cb037c399d40da0b3f4c1392a39f92f0eca471dd392afacdd9a0e6c. Static 881d2ed6 and security 94e21670 verified the compiled Native REST mount and absence of override. The recorder emitted no separate runtime mount marker or downstream tool owner trace.
 - **Native hub-only purge (#26481).** The original corpus replay preserves the recorded Python 500 from disabled code-index authority on projects_purge_live (record.md:2497), distinct from order 3554's active-terminal 500. Order 4031 reproduced fallback 500 on the eligible fixture (RED 4e0f37e15c79382a6c47423cf1b7bb06377701e9). Order 4032 proved production HTTP 200 with durable cleanup, 401/403/404 refusals, and external-data refusal before soft-delete. On c79c559fbe76f3673fe3bc0a9fd005d3e3e8ec25, strict Clippy passed and daemon/Projects focused/Projects lib passed 2/2, 8/8 and 73/73 (e23e16f4, #23336/60894). Landed and closed at 0c79f30dca3708afb95fa5003ad249f1e91c40aa, carry-forward ce6ff4bb and R23319-4032-89de8f2d. Config must be published, and code-index-on, external vector stores, FalkorDB and project cron drain remain activation gates. No activation; checkpoint owns it.
-- **PROJ-2 receipt scope.** The original 4032 S4 purge selector chose zero tests. The corrected Projects lib stage passed 73/73. The gport disposition is 24 done and one partial, `MCP gobby-hub:list_all_projects`. The three exact operator REST gateway replies passed in 4030. Tool-specific RED/GREEN and a runtime owner trace are still owed.
+- **PROJ-2 receipt scope.** The original 4032 S4 purge selector chose zero tests. The corrected Projects lib stage passed 73/73. The disposition at that pin was 24 done and one partial, `MCP gobby-hub:list_all_projects`. The three exact operator REST gateway replies passed in 4030. The 4030 receipt lacked tool-specific RED/GREEN and a runtime owner trace. The later #26571 proof is recorded below.
+
+- **Dormant native hub project listing (#26571, #26619).** Merge `167767f5c39cbfb7a2b6cc0d840868759a94ced2` landed at `c4d83c1bd9103524dc009077a0f3855b7cc8a5aa`. RED 4256 reached the missing production registry entry. GREEN 4257 passed strict Clippy and both selected tests with zero skips (receipt `53ab82cb`, hub 60893). The tool matched the original default, include_system and unknown-argument replies without Python MCP or compatibility dispatch. Registry proof retained the shipped Proxy default. #26619 marked the final partial disposition done at `b99244ff9f8c96386169294ed4ff35a3e6517881`. Activation remains gated on cutover.
 
 <!-- gport:end found:PROJ-2 -->
 
@@ -8611,6 +8621,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **AG-2 run-list project filter required for activation (#26002).** The dormant `run_list_in` binding pages candidates globally and filters each page by parent-session project. A project with no runs can traverse the full run history in one request. Python filters by `parent_s.project_id` in SQL before `LIMIT` (`_queries.py:393–397`). Pair A2, orders 3567/3568, moves the filter into the paged query before the route activates.
 - **Dormant run-list liveness (pair B, #26002).** Candidate `2b7c21068451cc2e8efa4ccd4bda22cd84f40887` landed at `f052fc036605ec159d8e3ba795585c3acba9ed56` (landing 642). The run list carries Python’s child status, wait kind, parent-block, last-progress, progress-age and stall keys. `last_progress_at` uses Python’s ISO `+00:00` representation. Open-tool start times use `attention::parse_turn_start`, including legacy naive timestamps. The route remains dormant.
 - **Dormant run-list log counts (pair C, #26335).** Candidate `7da994c2c2bff041b4d88ef26d3624c20313bcce` landed at `1226aa2e181138098db079a6f56655e7af57e7cf`. Native recounts each poll without Python’s 512-log cache and reports a truncated count after a 64 MiB read budget. A hard-linked log or a root or ancestor failing the writer check is untrusted. `open_read` refuses symlink components on the canonical relative path and accepts a raw ancestor alias that resolves to an admitted canonical path inside the root. The test run pins umask 022. Rust rejects frozen counts beyond u64 and omits `~user` expansion. Usage enrichment still fails the whole list where Python drops it, and fractional-second timestamps are unpinned. Exact static receipt `766d5336`.
+- **Dormant running-agent listing (#26537).** Candidate `47ce6715c8a2ebb91da2feb914e48a28523e76d6` landed at `ba66d031117cea25e8d25af81b90123f216fb7ab`. Order 4180 passed strict Clippy and 662/662 selected tests. The native endpoint reads one snapshot and returns up to 100 queued, pending and running runs across machines, oldest first. Sandbox paths require trusted-log admission and a successful open beneath the held root, stricter than Python. Unauthenticated requests refuse and handler failures return fixed HTTP 500. Both readers approved the merge.
+
 <!-- gport:end found:AG-2 -->
 
 ### CP-WAVE2-REVIEW
@@ -8659,6 +8671,10 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Dormant graph maintenance coordination (#26550).** Candidate `bb088d6bc7234cceb76b9b610ac1ff9e940b7d2f` landed at `6c26cef6f610f4fdcbcaaf84488ff7b8414eb5ba` with four owned paths verified. RED 4207 recorded three intended assertions and one control. GREEN 4208 passed strict Clippy and 64/64 with zero skips or warnings. Shared graph maintenance job state provides cancellation-safe reconciliation exclusion. Activation must bind one MaintenanceCoordination in FamilyContext for HTTP, MCP and background maintenance.
 
+- **Dormant native MCP cross-reference witness (#26605).** Candidate `4a9b1b1c97f190be886325ec0e074aac6a377c45` landed at `0e93ce5e40afe74c37652fe3b306dbb988b5f4b7` with the sole test blob verified. Order 4316 passed strict Clippy and 7/7 without skips or warnings. The positive witness persisted the cross-reference edge and scored it by revalidating the stored vector. The existing reindex witness remains in the suite. Landing validation `55b36398`.
+
+- **Dormant native MCP reindex witness (#26584).** Candidate `3ea6528685029730f2420d4e869affcd8e5f7e00` landed at `abf4bfdd9c5a9b6b1256973b0b336c57289aece0` with the sole test blob verified. Order 4270 passed strict Clippy and 6/6 with zero skips or warnings. The empty recorded case is supplemented by a seeded one-embedding and persisted vector witness. Order 4271 was dropped. Landing validation `f3a04983`.
+
 <!-- gport:end found:MEM-2 -->
 
 ### MEM-3
@@ -8672,6 +8688,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant dream service (#26528).** Candidate `4869256015b3642b8d4cc8c4eef25b7305fb25d8` landed at `2938750e699930df155784ace20edc456e657c5e` with eight owned paths unchanged. RED recorded three intended assertions. GREEN ran 18/18 with strict Clippy on hub 60896 (Nextest `8cf3a604-342d-43b0-b314-2f5bdef2b370`). The service covers effective include-global, fair project/global selection, restart and partial-child recovery, bounded dry preview, atomic terminal ledger, same-scope history and trusted-path best-effort reports. Later routes and activation remain. Pair 7 retains persisted `invalid dream prompt` and permits only the logical loader key in status (ruling `26207ffd`).
 
 - **Dormant dream HTTP trigger, status and revert (#26552).** Candidate `080d298d4e2e9cf06e0b4f2fa9355917bcc27aa2` landed at `b3ba6ed1f46bbf54e2de90eb62f6d0fb7f4e080b` with seven paths verified. Admission precedes parsing, Agent and confined mutations refuse, and confined status uses only UUID with the existing selector checks (coordinator `dba42773`). Prompt diagnostics expose the logical key. RED forecast eight assertions and GREEN passed 11/11 with strict Clippy on the guarded hub. The inherited Darwin link warning was accepted in `529ca33d`. Both merge-only reviews carried the tested behavior. The two waiver-manifest rows and citations remain due at activation under D48/D84.
+
+- **Dormant MCP dream tools (#26587).** Candidate `8aefe41e1b7dc3adc7b8052c78a20f31dc0ddae6` landed at `0dfb68ffb6a9231a51424c9e6d9790dc40256dcd` with nine paths verified. The four MCP tools share the existing HTTP service, verify trigger scope, bound historical decision pages and retain the logical prompt key per `c09312f9`. Descriptor schemas and defaults are preserved. GREEN 4273 passed 15/15 memory and 2/2 daemon tests with strict Clippy. The Darwin linker warning was accepted. Waiver entries and production activation remain at cutover.
 
 <!-- gport:end found:MEM-3 -->
 
@@ -8789,6 +8807,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Dormant STT readiness projection (#26547).** Candidate `2ee1b8eade93fbc55f3cdba4d14d2cab952f39d3` landed at `de830327f555ec084babd857f489dcf05fbfda2b` with five owned blobs verified. AI status receives the local STT probe via typed FamilyContext services in Native Hub and Standalone. Active Voice and STT configuration gates local readiness. RED 4195 recorded both intended failures. GREEN 4196 passed strict Clippy and both focused tests. Live Voice dispatch and the REC-CATALOG witness remain under #26014.
 
+- **Dormant listener ordering (#26588).** Candidate `bc268515602be4e814ebe958d78a3a4161cf005b` landed at `a7173a51256d66ec204e0b980e662145609c77d6` with five owned paths verified. Listener subscriptions bind the admitted session and verified connection generation. The driver snapshots reply targets and allows one outstanding ordered metadata/PCM pair per listener. Exact receipts and terminal outcomes isolate stale deliveries and backpressure. RED 4278 reached six expected assertions. GREEN 4279 passed both strict Clippy stages and all seven selected tests, with the accepted macOS linker warning. #26014 still owns live terminal target admission and transport ordering.
+
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE
@@ -8805,6 +8825,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - The native launcher, stdio replay and cancellation are built on checkout artifacts. The default proxy replay passes before activation. CP-WAVE3-CUT promotes gmcp with its version bump, S3-NAME switches the public CLI, and V1B owns the installer entries.
 - gmcp refused malformed arguments with JSON-RPC errors and forwarded others unconverted. One validator, driven by the embedded `tools_list.v1.json`, now checks and converts every argument before any tool runs, `call_tool` included. As in Python, a malformed call gets an error result and sends nothing, and undeclared arguments are ignored. Numbers and booleans given as text are converted. The Python SDK also reads text as JSON when the argument is not a plain string and the text holds a list, an object or null, so JSON-looking text in an optional string is refused. gmcp copies that. The wording of validation errors is native, except for an unknown tool and `init_project` without arguments. In a live comparison of 2,125 calls, four differ, by approval: `min_similarity` given as the text `nan` or `inf` to `search_tools` and `recommend_tools`. Neither side sends a request. Python gives an ordinary `success: false` answer and gmcp an error result.
 - gmcp now refuses a padded `session_id` or `project_id` header argument with Python's text, because HTTP would drop the padding and name another session or project. A second comparison of 329 `call_tool` calls that name a server and tool has no differences. Extra probes found two differences in session ids with unusual characters inside. With a line break, NUL or non-ASCII text, both refuse and send nothing, but the error text differs. With DEL (`\x7f`), Python sends the call and gmcp refuses it.
+- **MCP dispatch phase timing (#26569).** Candidate `8b40a5ab73be9a2a02e10828f7abdcf384003511` landed at `cf8a5b6464169c1d82459817e2e44237febcdf23`. Daemon MCP dispatch now reports phase timings across the REST request, interception, proxy and cancellation boundaries. The request-budget and cancellation test owners are in the same landing.
+
 <!-- gport:end found:MCP-CRATE -->
 
 ### RULE-1A
@@ -9378,6 +9400,62 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant workflow debug echo and skill prompt hint (#26548).** Merge `120c3b59d0` landed at `849cc751466bc4fcdadf481a7de27c5afa7f682e`. This supplies both collaborators missing at the 4187 characterization pin. The native hint reads the installed enabled catalog of the admitted project and omits the hint on catalog failure. Python can fall back to filesystem discovery and cache scoped results. Native omits Python's skill_search telemetry on this path. Per-event composition remains open.
 
+- **Dormant CLI claim takeover (#26029).** Merge `8b48855ef9699bc4b97bbb1545aa3c485e655059` landed at `ba5a9437b98f410633b7d5233a0fe735185765a6`. Order 4115's accepted tightening rechecks that the row still has the claim's external ID, source and machine, terminal session type and a live status when swapping owner. Python's swap compares the row ID and prior owner. A row that expires or changes thread identity is untouched and the native hook refuses as ClaimantMismatch (coordinator `cf6b5218`).
+
+- **Lifecycle broadcaster replay witness (#26542).** Merge `5e4b22b22017b258f6a60d6535dea2cc9b640f18` landed at `cbff4e36f6ad4954c35595544d57f7e92e1f570b`. The recorded hook replay now witnesses the lifecycle broadcaster's returns. This is test evidence on the dormant composition.
+
+- **Dormant credential ingress and host settlement (#26536).** Candidate `456361c13f0c18d8df3176aa34376be412a417b3` landed at `4faf449a3fc6147cff9b859458c0cf8d9e7ef8a6`. Native uses typed front-door key admission, verifies the machine-owner issuer and hub-machine equality, and binds the kernel-attested socket peer. Selector or agent-run header presence is refused, including empty headers. Refusals and errors share fixed HTTP 403 and omit request or credential details from logs. Thread-host register and refresh each use a single statement. Native starts retire a host row only for Codex and only while the exact hold or current startup pin still proves ownership. The proposed request size cap was removed by coordinator `11220d8e`.
+
+- **Dormant observation handlers (#26578).** Candidate `fe7a37f79e67490e7d1b1e42133d794c75e4a4e0` landed at `9d789f4db86144e423310561b6705c1b5e3e8a1b`. Record the observation hook bodies under the dormant handler lanes. Live wiring remains separate.
+
+- **Dormant native claim-hook composer (#26562).** Merge `11287a20baf1c66ddec7cf34071798d5d20741fc` landed at `1ee274c580e0686fba502b29042c0c25f5d55ec0`. RED 4226 reached nine intended assertions. GREEN 4227 passed 34/34 (Nextest `0fd99d84`) and both exact merge readers approved. The HOOK-D shared-host parent_pid branch remains a carry item.
+
+- **Dormant worktree hook bodies (#26580).** Candidate `19ea5af1c1e5e1d9ed55059e6cb0e8da5e043e41` landed at `c8dbb3ed5fbf98501eb88d09a6d4493496df811c`. This adds the worktree handler lane bodies alongside the earlier detached-HEAD preflight witness. Activation remains separate.
+
+- **Dormant PreCompact and PostCompact bodies (#26576).** Candidate `5bb7491598a7c66ba8127a2d569f31c4dde6b523` landed at `30dcf20ea86071a03a2d0d9b744e41189d02df72`. PreCompact runs after rule Allow and the blocking webhook. Grok PostCompact retains handler-first ordering. Python writes the notification marker after the boundary notification and before usage reset and Grok continuation. Native writes it once through the preparation owner after the handler. The 4248 PostCompact case exercises continuation with no prior marker. Its independent continuation variable or unique same-terminal sibling supplies the guard.
+
+- **Dormant SessionEnd body (#26574).** Candidate `c9dffbd81e5349f32e816a77ce68ad18a2844487` landed at `44b80e12b703d3c4d8b91e17a70a578d99120826`. Live-terminal and native-child suppression stay before the rule pass. Admitted SessionEnd effects follow the rule and blocking webhook gates. Remote run completion reads the prior turn generation. The body adds no final-turn or summary scheduling.
+
+- **Dormant Stop, Interrupt and StopFailure bodies (#26575).** Candidate `91421f8dea8aefe1d72ee96a719c69e4e33193a1` landed at `1787d6f88f0bb9022dff8ee69e9bf2e82748e3a0`. This delivers the stop-family handler lane. Live composition remains separate.
+
+- **Dormant AfterTool body (#26586).** Candidate `8d0d968438b2cb94506c1c8eec2eaa0d7847290a` landed at `ce30ef973f030b4ded31af849aaf96f249e98cb5`. GREEN order 4275 covers port ordering. Guarded steps log and continue and unguarded failures propagate. Bash receipts defer Git completion, otherwise completion occurs unless verification is pending. Tool-output scans add counts-only context.
+
+- **Dormant tool progress recording (#26597).** Candidate `7cdf96c7a5d93451758f2ee69a709e976577fd16` landed at `c2e09bc77535f562167556672cefdbb7391af250`. The sessions progress owner records native hook tool progress and includes focused owner tests. This records the owner landing.
+
+- **Dormant agent and subagent bodies (#26577).** Candidate `580d6fc7757321f34ebb0615dd2e02e6846b6862` landed at `f69cb3e6ba3864cac426a21dd15bf17d4b3ed949`. BeforeAgent activation reconciliation remains before evaluation. First-turn discovery capture and receipt staging remain in the pipeline. The admitted handler bodies run after rule and blocking webhook gates. For unbound help and skills, coordinator `56796093` preserves read-only Python output scoped to the verified admission project or global scope. Selection by payload identifiers and writes are excluded. Ordinary unbound session effects return Allow before lookup or mutation.
+
+- **Replay resolver fault (#26563).** Merge `0313ff1275` landed at `5052fcc85a2083c9ba67a26749bb114fca8de6a9`. The Claude-node missing-session replay remains classified without a native owner in the dispatch composition. The production front-door witness rejects this case under verified machine ownership before the rule pass, corresponding to Python's MachineOwnershipMismatchError. Lead ruling `51c142ee` records the split.
+
+- **Dormant process liveness (#26561).** Candidate `0400f70b5693ee6e0e91214614813b7f93dd58d1` landed at `efaed73d260e862e7639238455aebfb485af10b2`. Native treats a PID above i32::MAX as dead without calling kill, where Python raises OverflowError. PID zero reports alive. When the running process start is readable, a non-finite stored start cannot prove reuse and native reports alive. Python reports dead for that case. Focused witnesses are in the process liveness tests.
+
+- **Dormant Skill interception (#26603).** Candidate `da5caa7cd695c161f6a610053f07b149e1b0e6e4` landed at `ba10ef50e3742a2f4a9be0c10d45fe0bd6145850`. Native interception has its own ingress handler and focused tests. The live tool route remains outside this owner landing.
+
+- **Dormant BeforeTool body (#26579).** Candidate `f0e4b81a64b19743b8bedd6d5bca24e72730b6c9` landed at `9206188527ebddf4c5a7b4f3420c512011feb620`. The native BeforeTool handler body joins the dormant composition lanes. The existing rule pass retains ownership of rule evaluation.
+
+- **Dormant Grok inherited-TTY subagent counter (#26604).** Candidate `f59390d173ca542a669b32d2653d2d2f6be821f7` landed at `be627974bc6a3352882bcdef4ead79374b40b134`. The check and counter update share one session-variable lock. An already-active subagent writes nothing. Native treats a stored integer outside i64 as zero for adjustment (coordinator `429eb308`). GREEN 4309 passed strict Clippy and 419/419, including 22 Python-oracle tests whose RED run lacked the project venv. Provider and native-binding gates remain the caller's responsibility.
+
+- **Dormant SessionStart admission (#26594).** Candidate `01cc820bd2e36b35426f4ee420ac8bf43015fc1f` landed at `9fcebb369b8a5e1c9c18be9057a9eaf6142480b9`. RED 4238 reached 20 intended failures. GREEN 4239 passed strict Clippy and 22/22. Admission covers early machine, node and ACP guards, scoped selection, verified pre-created and drift reuse, stripping payload project and compact or clear dispositions with startup-mark deferral. The replay includes 63 recorded setup deliveries plus fresh admission and resolver failure witnesses. The lane is dormant. #26611, #26613, #26614 and #26618 supply verified authority and mutations for composition. #26598 and #26600 own lifecycle and response.
+
+- **Per-session hook admission order (#26610).** Candidate `fb9be9c9c5b12716d553320ab8a91442db8ac00a` landed at `40f2b854a68db9572dca441788e3ca151c0f05ec`. Ingress preserves admission ordering within each session. The landing includes focused execute tests.
+
+- **Dormant spawned-clear cancel intent (#26614).** Candidate `5a4c1e4eeefeaf8afe0260068477ea7be789e083` landed at `c7765c24f96933d3d3da7aacd790d120a5334cd1`. One fenced transaction locks the run then the session, revalidates admitted fields and the binding, and refuses a run bound to another child. Accepted clear records the existing user_cancelled intent. The termination retry owner carries it out.
+
+- **Dormant scoped launch binding (#26613).** Candidate `1b049d0b436e6af483c8838a572eca4146800f5a` landed at `cbbeb96d518f03cda80fd0514855fee52564fee8`. This is the owner landing for scoped launch binding and rotation needed by later SessionStart composition.
+
+- **Dormant CLI session verification (#26611).** Candidate `a89669379f281e39332998e68b768f21f8047f92` landed at `ffb80f83b36fb3412b49f84828e85fd4aa4efa4b`. The verified session owner and its focused tests land in support of SessionStart admission.
+
+- **Dormant worktree provider setup (#26602).** Candidate `d4ceaf823a5a5096b01f3ce9db8fddde328e5e5b` landed at `3ead9d31d081b1b9bef7d79b301c8f11464069e9`. The worktree setup handler and its error classification are landed. The rollback and installer confinement refusals below apply before activation.
+
+- **Dormant operator clear identity reset (#26608).** Candidate `c6bfb3d102f75f59725229e01170ba797167401e` landed at `133d5d047f37978f8193b1e5d44f819aa59b6904`. The admitted operator clear reset is owned by the agents crate and has focused owner tests.
+
+- **Dormant Codex clear successor verification (#26618).** Candidate `0656b784a80b59f4c65f5cb46a1e881772adcb89` landed at `90902b767af0eab150b77fd089e808c1aeee9ed1`. This supplies the verified Codex successor-seat owner for the SessionStart clear path.
+
+- **Activation refusal — post-add verification rollback (#26601, owner #26029).** Before activation, a native post-add worktree verification error must reach scoped rollback through the same LocalWorktrees instance before the adapter is dropped. The #26602 caller currently returns a generic create error. Coordinator `9510b765`, static `b6aecbab` on `1e77fa2e`.
+
+- **Activation refusal — repository-local Git helpers (#26601, owner #26029).** Before binding the live worktree adapter, confine repository-configured helpers such as checkout filters or refuse repositories that can invoke them. The dormant bounded Git runner clears inherited environment and disables global and system configuration, hooks, the credential helper and fsmonitor. Repository-local helpers remain in scope for the activation decision.
+
+- **Activation refusal — provider-hook installer write confinement (#26602, owner #26029).** Keep the native provider-hook installer dormant until #26612 proves confinement before write. #26602 landed at `3ead9d31`.
+
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
@@ -9394,6 +9472,12 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - **Dormant step rendering and conditions (#26530).** Candidate `5ee0e40622e71b010f6ade2bcc339e5fcfe9fd3d` landed at `8d7c6963ad3415676f3e22fa266404b44b499f02`. RED 4171 matched 76 intended failures. GREEN 4172 on hub 60895 passed strict Clippy, 76/76 render, 2/2 confinement, 4/4 library and 1,300 workflows tests. Static and security (`R23333-4172-955c30bc`) passed the exact candidate. The exact function vocabulary now matches Python allowed_funcs for bare builtins. Rule-mode behavior stays as it was. Two author test starts exceeded the author load gate and are disclosed in the packet.
 
 - **PIPE-2 departures and activation.** Template errors carry fixed text by kind. Integers beyond 64 bits and non-finite numbers remain strings, and non-JSON expression results use a typed representation. Paths that leave and re-enter the checkout return false, unsupported class introspection returns undefined, and non-string project_file_exists arguments produce a condition error. Non-UTF-8 environment values and warning logs are omitted. The pathname check assumes a fixed same-user checkout and retains the concurrent component-swap race by coordinator disposition. Project containment for stores and expiry and unscoped-operation admission remain activation gates.
+
+- **Dormant pipeline dry-run tracing (#26591).** Candidate `3130a0edfb564f41ad1c81518cb8d85600203db7` landed at `a75d4d4514da5bd6a2f711f1b9fb760ec8c1bd9b`. The native pipeline dry-run owner exposes trace output, with focused pipeline tests. Activation remains separate.
+
+- **Dormant executor core (#26585).** Merge `795a1201d22d83d6fc36007b99151fc96cdc33a2` landed at `a1ef630422db88881e83768d1d5ebac60832b847`. Native logs run ID, step ID and exit status without the rendered command, which may contain secrets. A wait missing completion_id returns fixed value-free text (coordinator `986f7125`). Exec spawn errors without an errno use fixed error-kind text, while errno errors preserve Python's form (`9fbf00bf`). Render, condition and output-build errors retain value-free inner text. Dormant wait and MCP steps return the missing-host diagnostic.
+
+- **Executor representations and activation.** Exec stdout merge uses serde_json, whose handling of non-finite numbers, out-of-range integers and lone surrogates differs from Python json.loads. A non-object invoke_pipeline.arguments value fails in the parent before child insertion, with the same parent error text as Python. Replayed output is decoded jsonb, and native identifiers use typed UUIDs. Before activation, the runner must start from a credential-free base environment and deliver failure text only in the admitted run scope without logging it (coordinator `2008a94c`, `e31fdc64`).
 
 <!-- gport:end found:PIPE-2 -->
 
@@ -9425,6 +9509,10 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - The Rust decoder rejects special JSON floats that Python's decoder recognizes.
 - A non-limit stream error maps to HTTP 422 `invalid_body` in the dormant Rust intake seam. Python transport errors escape the route handler.
 - **Dormant checkout machine header validation (#26565).** Candidate `52e853c6e5` landed at `3b2612b70c0f2188794fe1abb9f0670dbe938b97`. For POST /api/nodes/checkouts, Python strips the client machine header and proceeds with the verified key identity. Native admits an absent header or a single matching text value. A conflicting, repeated or non-text header returns HTTP 422 with `invalid_body` before reading the body or writing a row. The verified remote key owns the row in every admitted case. Projects criterion 4.5.5, NODEHUB D11 and coordinator `2b0ea877` govern the difference.
+
+- **Dormant remote code-index warning (#26590).** Candidate `ed5d901f421ef91c47b77fea5e0acef0f5e3e688` landed at `d2b3e0c45aa1dc570ba71ea8d6e27ee6d4e73e38`. Python strips one bundled skill reference from additional_skills. Stored spawn data has only skill strings. Native preserves the skill list and original prompt, appends the sanitized warning and merges only the warning and prompt variables (coordinator `33cf5426`). The test uses a synthetic skill string. NODEHUB activation remains separate.
+
+- **Remote initial prompt failure settlement (#26615).** Candidate `daa5a033d78919e64d7900b9367cfe54bed8bf94` landed at `bb35c07cddbd4a814ec98579525a4e1317900890`. The hub owner settles an uninitialized run once and dispatches its bound effects. Focused tests distinguish invalid bodies and unsupported versions, refuse non-remote admissions before polling, hide foreign runs and preserve ineligible runs.
 
 <!-- gport:end found:NODEHUB -->
 
@@ -9465,11 +9553,19 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant lifecycle, status, warm and description (#26532).** Candidate `3947ad53fb318bb8f76cfdab773e65882935e20b` landed at `daa4a9d2f008abc127a9f5d967c9961487ed8f02`. Order 4175 recorded five intended assertions. Order 4176 passed strict Clippy and 5/5 on hub 60895 (Nextest `1a10b303-5e83-4a52-89a2-794fd794dc06`). W5 still binds landed Backend, trusted admitted snapshots and raw-schema delivery, vetted auth command and trusted configured prompts with both untrusted filters.
 
+- **Dormant transport launch policy (#26557).** Candidate `b5b96bf4a4008da443103153cfebb4d125eb0e2a` landed at `6d209d90345cdadbde413bd85a3bf63c0b37589f`. Coordinator `a8a0bc19` applies AGENTS.md rule 16 and ruling 47 to supersede the example-specific asset and rewrite rows in plan 1.2 and their 1.2.2 test. The native loopback configuration hook refuses with connect_failed before process start until configuration is declared in the server definition (#26039). The executable path, environment expansion, inherited environment and offline launch scope remain in 1.2.
+
+- **Dormant supplied-index reply repair (#26549, D101).** Candidate `fd2d4e24bd3388bb8dc7d56132d7b6dc8c433ead` landed at `6dad52d4f7be28a41b129477e4975d813de98a23` with four owned files verified. RED 4205 reached seven expected assertions. GREEN 4206 passed strict Clippy and 7/7 on protected hub 60892 (Nextest `5a59da4e-41ca-48a4-9a66-4c20e83137e4`). The repair covers schema lookup, null policy, nested repair, bounded deviations and text/structured parity. Representable numeric strings follow Python syntax. Values outside the JSON integer wire range and non-finite float results preserve the original string and report an unchanged deviation (coordinator `0da04f9f`). W5 still owns admission, loading, cache, scheduling and live binding.
+
 <!-- gport:end found:MUX-2 -->
 
 ### COMMS-2
 
 <!-- gport:kept found:COMMS-2 -->
+- **Dormant webhook verification (#26564).** Merge `1cb8251a5baa096e5dff47fa85c9841c06ede36c` landed at `7fa5a922fb828fce87cc62afe602a8169bc4da0d`. Order 4231 passed 75 tests. The verification core preserves Python's secret, raw-body and verifier order for Slack, Twilio, Telegram and Discord. Under coordinator `aea95c14`, native Slack timestamps must be finite and use ASCII digits. Python can parse non-ASCII decimal digits and its freshness comparison leaves NaN unchecked. Native still accepts surrounding whitespace and digit underscores. Live webhook mount remains separate.
+
+- **Dormant Telegram outbound formatting (#26607).** Candidate `506bf3ba3f7c9de3e4b7941073f94429107b1060` landed at `ff05d1114fa1c3d6a1647067fee55f37925b0ff8`. Rust uses Unicode 17.0 alphanumeric properties and NFKC normalization, versus Python 3.14 Unicode 16.0. Only codepoints first assigned in Unicode 17.0 can differ for those checks. Whitespace follows the fixed 29-codepoint Python set.
+
 <!-- gport:end found:COMMS-2 -->
 
 ### MCP-FLIP
@@ -9491,6 +9587,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 <!-- gport:kept found:V1A -->
 - **Generation store format validation (#26553).** Candidate `125b99b45b` landed at `d53ca9897b1cdbe26aa400b6e8c7da47415337e2`. Python can interpret corrupt, manually edited boolean fields as integers and accept some negative sequence fields. Native requires unsigned JSON integers, ignores invalid manifest format or sequence, and refuses invalid state next_seq or hold first_seq. Python-written format-1 manifests and state remain interoperable (coordinator `d8b3c2af`).
+
+- **Dormant binary swap and settlement (#26593).** Candidate `7645ffb1215af20d13c407ecfd3c4fd021ef1fff` landed at `d779444b65935b41505fbf6f5c1e133340e47f75`. Python signs the staged copy and reuses the preflight receipt. Native checks the staging version and unsigned digest of the private copy against that receipt before promotion mutation. Generation provenance hashes the installed signed bytes separately. This prevents a changed artifact from being installed under the earlier release identity (coordinator `3fb8e3f4`).
 
 <!-- gport:end found:V1A -->
 

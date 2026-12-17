@@ -41,17 +41,7 @@ pub(crate) const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
 /// The managed execution owner header.
 pub(crate) const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
 
-/// Python's `LIVE_SESSION_STATUSES`.
-pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
-    "active",
-    "paused",
-    "waiting",
-    "idle",
-    "interrupted",
-    "awaiting_input",
-    "awaiting_approval",
-    "awaiting_handoff",
-];
+pub(crate) use gobby_ingress::sessions::LIVE_SESSION_STATUSES;
 
 /// Python's `ACTIVE_AGENT_RUN_STATUSES`.
 pub(crate) const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];

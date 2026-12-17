@@ -37,4 +37,4 @@ winapi-util = "=0.1.11"
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }
 tempfile = "3"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "test-util"] }
