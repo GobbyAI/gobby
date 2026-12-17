@@ -1,5 +1,11 @@
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
+use super::prompt::Stop;
 use super::{run, Console};
 use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
@@ -811,4 +817,106 @@ async fn writes_escape_the_names_they_print() {
     .await;
     assert_eq!(written.exit, 1);
     assert_eq!(written.stdout, "Error: Channel 'z\\u{9b}' not found.\n");
+}
+
+/// A daemon may quote submitted secrets back in any encoding, so a refused add that carried
+/// any prints its status alone.
+#[tokio::test]
+async fn refused_adds_with_secrets_print_the_status_alone() {
+    let body = json!({"detail": "rejected synthetic-bot and synthetic-signing"});
+    let written = write(
+        &["channels", "add", "slack", "team"],
+        "synthetic-bot\nsynthetic-signing\n\n",
+        vec![("POST", CHANNELS_PATH, 400, body)],
+    )
+    .await;
+    assert_eq!(written.exit, 1);
+    assert_eq!(
+        written.stdout,
+        "Configuring slack channel: team\nBot Token: \nSigning Secret: \n\
+         Channel ID (optional) []: Error: Failed to add channel: daemon returned HTTP 400\n"
+    );
+    assert_eq!(written.stderr, "");
+}
+
+/// A new pseudo-terminal: its controlling side, where the test types, and the terminal side.
+fn open_pty() -> (File, File) {
+    let (mut controller, mut terminal) = (-1, -1);
+    // SAFETY: the two pointers name live integers, and the optional arguments may be null.
+    let opened = unsafe {
+        libc::openpty(
+            &raw mut controller,
+            &raw mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: a successful openpty opened both descriptors, and nothing else owns them.
+    unsafe { (File::from_raw_fd(controller), File::from_raw_fd(terminal)) }
+}
+
+/// The terminal settings a hidden read changes: input flags, local flags and control keys.
+fn settings(terminal: &File) -> (libc::tcflag_t, libc::tcflag_t, [libc::cc_t; libc::NCCS]) {
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the descriptor is open, and tcgetattr fills the value when it returns 0.
+    let read = unsafe { libc::tcgetattr(terminal.as_raw_fd(), settings.as_mut_ptr()) };
+    assert_eq!(read, 0, "tcgetattr: {}", std::io::Error::last_os_error());
+    // SAFETY: tcgetattr returned 0, so it initialized the value.
+    let settings = unsafe { settings.assume_init() };
+    (settings.c_iflag, settings.c_lflag, settings.c_cc)
+}
+
+/// Whatever the terminal has sent back to the controlling side, without waiting.
+fn echoed(controller: &mut File) -> Vec<u8> {
+    let fd = controller.as_raw_fd();
+    // SAFETY: the descriptor is open; F_GETFL and F_SETFL only read and set its status flags.
+    unsafe {
+        libc::fcntl(
+            fd,
+            libc::F_SETFL,
+            libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+        )
+    };
+    let mut echoed = vec![0; 256];
+    match controller.read(&mut echoed) {
+        Ok(count) => echoed.truncate(count),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => echoed.clear(),
+        Err(error) => panic!("read the controlling side: {error}"),
+    }
+    echoed
+}
+
+/// A hidden answer on a terminal is read with echo off, using the terminal's own erase,
+/// interrupt and end-of-file keys, and every outcome gives the settings back.
+#[test]
+fn hidden_terminal_answers_are_not_echoed_and_the_settings_come_back() {
+    for (typed, expected) in [
+        (&b"synthetic-pty\x7fY\r"[..], Ok("synthetic-ptY".to_owned())),
+        (b"synth\x03", Err(Stop::Aborted)),
+        (b"\x04", Err(Stop::Aborted)),
+    ] {
+        let (mut controller, terminal) = open_pty();
+        let before = settings(&terminal);
+        let reader = terminal.try_clone().expect("terminal reader");
+        let asking = std::thread::spawn(move || {
+            let mut console = Console::terminal(reader);
+            let answer = console.hidden("Token");
+            (answer, console.shown().to_owned())
+        });
+        // Type only once echo is off, as a person answering the prompt would.
+        let mut waits = 0;
+        while settings(&terminal).1 & libc::ECHO != 0 {
+            waits += 1;
+            assert!(waits < 1000, "echo never went off");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        controller.write_all(typed).expect("type the answer");
+        let (answer, shown) = asking.join().expect("prompt thread");
+        assert_eq!(answer, expected, "{typed:?}");
+        assert_eq!(shown, "Token: \n", "{typed:?}");
+        assert_eq!(settings(&terminal), before, "{typed:?}");
+        assert_eq!(echoed(&mut controller), b"", "{typed:?}");
+    }
 }
