@@ -157,7 +157,7 @@ impl CoordinationWaits<'_> {
             .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
                 let Some(row) = tx
                     .query_opt(
-                        "SELECT w.owner_session_id FROM coordination_waits w
+                        "SELECT w.owner_session_id, w.waiter_session_id FROM coordination_waits w
                  JOIN sessions s ON s.id = w.waiter_session_id
                  WHERE w.id = $1 AND s.machine_id = $2",
                         &[&id, &waiter_machine],
@@ -166,7 +166,21 @@ impl CoordinationWaits<'_> {
                 else {
                     return Ok(None);
                 };
-                lock_owner(tx, row.try_get(0)?).await?;
+                let owner: Uuid = row.try_get(0)?;
+                let waiter: Uuid = row.try_get(1)?;
+                // Lock in session-store order so reciprocal waits cannot reverse the order.
+                let sessions = session_rows(
+                    tx,
+                    SessionSelector::SessionIds(&[owner, waiter]),
+                    RowLock::ForUpdate,
+                )
+                .await?;
+                if !sessions
+                    .iter()
+                    .any(|session| session.id == waiter && session.machine_id == waiter_machine)
+                {
+                    return Ok(None);
+                }
                 tx.query_one("SELECT resolve_coordination_wait($1)", &[&id])
                     .await?;
                 read_wait(tx, id).await
