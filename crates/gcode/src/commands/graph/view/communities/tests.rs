@@ -1,6 +1,5 @@
 use super::*;
 use crate::cli::{GraphViewArgs, GraphViewKind};
-use crate::communities::LabelSource;
 use crate::config::{CodeVectorSettings, ProjectIndexScope};
 use gobby_core::config::IndexingConfig;
 use gobby_core::mermaid::is_valid_mermaid;
@@ -283,4 +282,119 @@ fn mermaid_validates_for_list_and_detail() {
     let detail = build_detail_payload(&ctx(), &args(None), "1", &rows).expect("detail");
     assert!(is_valid_mermaid(&list.mermaid));
     assert!(is_valid_mermaid(&detail.mermaid));
+}
+
+/// Community 1 loses `gone.rs`, 2 and 4 are whole, and 3 has no reachable member.
+fn partly_reachable() -> Vec<StoredCommunity> {
+    let mut rows = vec![
+        community(
+            1,
+            "Secret Core",
+            "secret-dir",
+            &["gone.rs", "a.rs", "b.rs"],
+            &[(2, 7), (3, 5)],
+        ),
+        community(2, "two", "two", &["c.rs", "d.rs"], &[(1, 7), (4, 9)]),
+        community(
+            3,
+            "Vanished",
+            "vanished",
+            &["lost-1.rs", "lost-2.rs"],
+            &[(1, 5), (4, 3)],
+        ),
+        community(4, "four", "four", &["e.rs", "f.rs"], &[(2, 9), (3, 3)]),
+    ];
+    rows[0].label_stale = true;
+    retain_reachable_members(rows, |paths| {
+        paths
+            .into_iter()
+            .filter(|path| path != "gone.rs" && !path.starts_with("lost-"))
+            .collect()
+    })
+}
+
+#[test]
+fn list_describes_only_reachable_members() {
+    let payload = build_list_payload(&ctx(), &args(None), &partly_reachable()).expect("list");
+    let shown = payload
+        .communities
+        .iter()
+        .map(|row| (row.label.as_str(), row.size, row.cohesion))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        [
+            ("community:1", 2, None),
+            ("two", 2, Some(0.75)),
+            ("four", 2, Some(0.75)),
+        ]
+    );
+    assert_eq!(payload.communities[0].label_source, "deterministic");
+    assert!(!payload.communities[0].label_stale);
+    let edges = payload
+        .edges
+        .iter()
+        .map(|edge| (edge.source.as_str(), edge.target.as_str(), edge.count))
+        .collect::<Vec<_>>();
+    assert_eq!(edges, [("community:2", "community:4", Some(9))]);
+}
+
+#[test]
+fn min_size_counts_only_reachable_members() {
+    let payload = build_list_payload(&ctx(), &args(Some(3)), &partly_reachable()).expect("list");
+    assert!(payload.communities.is_empty());
+}
+
+#[test]
+fn detail_describes_only_reachable_members() {
+    let rows = partly_reachable();
+    let partial = build_detail_payload(&ctx(), &args(None), "1", &rows).expect("partial detail");
+    let mut names = partial
+        .nodes
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["a.rs", "b.rs", "community:1"]);
+    assert_eq!(partial.seed.name, "community:1");
+    assert!(!partial.incoming_truncated && !partial.outgoing_truncated);
+
+    let whole = build_detail_payload(&ctx(), &args(None), "2", &rows).expect("whole detail");
+    let neighbors = whole
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "community" && node.id != "community:2")
+        .map(|node| node.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(neighbors, ["community:4"]);
+}
+
+#[test]
+fn member_limit_counts_only_reachable_members() {
+    let members = (0..55)
+        .map(|index| format!("src/{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let refs = members.iter().map(String::as_str).collect::<Vec<_>>();
+    let rows = retain_reachable_members(vec![community(1, "root", "root", &refs, &[])], |paths| {
+        paths
+            .into_iter()
+            .filter(|path| path.as_str() < "src/50.rs")
+            .collect()
+    });
+    let payload = build_detail_payload(&ctx(), &args(None), "1", &rows).expect("detail");
+    assert_eq!(payload.communities[0].nodes.len(), 50);
+    assert!(!payload.outgoing_truncated);
+}
+
+#[test]
+fn hidden_labels_and_members_match_no_selector() {
+    let rows = partly_reachable();
+    for selector in ["Secret Core", "secret-dir", "gone.rs", "vanished", "3"] {
+        let error = resolve_selector(&rows, selector).expect_err("hidden selector must fail");
+        assert_eq!(
+            error.to_string(),
+            no_match(selector).to_string(),
+            "{selector}"
+        );
+    }
 }
