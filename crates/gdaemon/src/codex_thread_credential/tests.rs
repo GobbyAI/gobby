@@ -155,8 +155,19 @@ fn thread_exchange_returns_the_client_contract_only_for_the_verified_worker() ->
                 .headers_mut()
                 .insert("x-gobby-session-id", SESSION.parse()?);
             assert_unbound(exchange(&pool, HUB, Some(&key), selected).await).await?;
+            let mut delegated = request(Some(WORKER_START))?;
+            delegated.headers_mut().insert(AGENT_RUN_HEADER, SESSION.parse()?);
+            assert_unbound(exchange(&pool, HUB, Some(&key), delegated).await).await?;
+            for payload in ["{", "[]", "{\"thread_id\":12}", "{\"thread_id\":\"\"}"] {
+                let mut invalid = request(Some(WORKER_START))?;
+                *invalid.body_mut() = Body::from(payload);
+                assert_unbound(exchange(&pool, HUB, Some(&key), invalid).await).await?;
+            }
 
-            let response = exchange(&pool, HUB, Some(&key), request(Some(WORKER_START))?).await;
+            let mut valid = request(Some(WORKER_START))?;
+            let padded = json!({"thread_id": THREAD, "padding": "x".repeat(17 * 1024)});
+            *valid.body_mut() = Body::from(padded.to_string());
+            let response = exchange(&pool, HUB, Some(&key), valid).await;
             assert_eq!(
                 response.status(),
                 StatusCode::OK,

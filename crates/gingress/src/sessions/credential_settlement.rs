@@ -1,12 +1,16 @@
 //! Dormant settlement of verified hook claims.
 
 use gobby_core::{
-    admission::VerifiedSocketPeer, route_family::BoxFut, session_credential::SessionCredential,
+    admission::{PeerClaimant, VerifiedSocketPeer},
+    route_family::BoxFut,
+    session_credential::SessionCredential,
 };
+
+use crate::adapters::capabilities::provider_capabilities;
 
 use super::cli_claim::{ClaimDecision, ProvenCli};
 
-/// Persists a proven CLI's ownership and reads its live row for credential issuance.
+/// Persists a proven hook owner's settlement and reads its live row for credential issuance.
 pub trait CredentialSettlement: Send + Sync {
     fn settle_cli<'a>(
         &'a self,
@@ -23,30 +27,47 @@ pub trait CredentialSettlement: Send + Sync {
     ) -> BoxFut<'a, anyhow::Result<Option<SessionCredential>>>;
 }
 
-pub fn is_session_start_hook(_source: &str, _hook_type: &str) -> bool {
-    false
+pub fn is_session_start_hook(source: &str, hook_type: &str) -> bool {
+    provider_capabilities(source)
+        .and_then(|provider| provider.get_hook(hook_type))
+        .is_some_and(|hook| hook.starts_session || hook.event_type == "session_start")
 }
 
-pub fn is_session_end_hook(_source: &str, _hook_type: &str) -> bool {
-    false
+pub fn is_session_end_hook(source: &str, hook_type: &str) -> bool {
+    provider_capabilities(source)
+        .and_then(|provider| provider.get_hook(hook_type))
+        .is_some_and(|hook| hook.event_type == "session_end")
 }
 
 pub async fn settle_claim(
-    _port: &dyn CredentialSettlement,
-    _source: &str,
-    _hook_type: &str,
-    _external_id: &str,
-    _claim: &ClaimDecision,
+    port: &dyn CredentialSettlement,
+    source: &str,
+    hook_type: &str,
+    external_id: &str,
+    claim: &ClaimDecision,
 ) -> anyhow::Result<Option<SessionCredential>> {
-    Ok(None)
+    let ClaimDecision::Proven(owner) = claim else {
+        return Ok(None);
+    };
+    port.settle_cli(
+        source,
+        external_id,
+        owner,
+        is_session_start_hook(source, hook_type),
+    )
+    .await
 }
 
 pub async fn settle_shared_host(
-    _port: &dyn CredentialSettlement,
-    _external_id: &str,
-    _peer: &VerifiedSocketPeer,
+    port: &dyn CredentialSettlement,
+    external_id: &str,
+    peer: &VerifiedSocketPeer,
 ) -> anyhow::Result<Option<SessionCredential>> {
-    Ok(None)
+    if matches!(peer.claimant(), Some(PeerClaimant::SharedHost { .. })) {
+        port.settle_worker(external_id, peer).await
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

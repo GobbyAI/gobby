@@ -9,40 +9,129 @@ pub struct ThreadHost {
 }
 
 pub struct ThreadHosts<'a> {
-    _pool: &'a Pool,
-    _hub_machine: &'a str,
+    pool: &'a Pool,
+    hub_machine: &'a str,
 }
 
 impl<'a> ThreadHosts<'a> {
     pub fn new(pool: &'a Pool, hub_machine: &'a str) -> Self {
-        Self {
-            _pool: pool,
-            _hub_machine: hub_machine,
-        }
+        Self { pool, hub_machine }
     }
 
-    pub async fn thread_host(&self, _thread: &str) -> anyhow::Result<Option<ThreadHost>> {
-        Ok(None)
+    pub async fn thread_host(&self, thread: &str) -> anyhow::Result<Option<ThreadHost>> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT host_pid, host_create_time FROM codex_thread_hosts
+             WHERE machine_id = $1 AND external_id = $2",
+                &[&self.hub_machine, &thread],
+            )
+            .await?;
+        row.map(|row| {
+            Ok(ThreadHost {
+                pid: row.try_get(0)?,
+                create_time: row.try_get(1)?,
+            })
+        })
+        .transpose()
     }
 
     pub async fn register(
         &self,
-        _thread: &str,
-        _host: ThreadHost,
-        _displaced: Option<ThreadHost>,
+        thread: &str,
+        host: ThreadHost,
+        displaced: Option<ThreadHost>,
     ) -> anyhow::Result<bool> {
-        Ok(false)
+        let client = self.pool.get().await?;
+        let changed = if let Some(displaced) = displaced {
+            client
+                .execute(
+                    "UPDATE codex_thread_hosts
+                 SET host_pid = $3, host_create_time = $4, seen_at = clock_timestamp()
+                 WHERE machine_id = $1 AND external_id = $2
+                   AND ((host_pid = $5 AND host_create_time = $6)
+                     OR (host_pid = $3 AND host_create_time = $4))",
+                    &[
+                        &self.hub_machine,
+                        &thread,
+                        &host.pid,
+                        &host.create_time,
+                        &displaced.pid,
+                        &displaced.create_time,
+                    ],
+                )
+                .await?
+        } else {
+            client.execute(
+                "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (machine_id, external_id) DO UPDATE
+                 SET seen_at = clock_timestamp()
+                 WHERE codex_thread_hosts.host_pid = EXCLUDED.host_pid
+                   AND codex_thread_hosts.host_create_time = EXCLUDED.host_create_time",
+                &[&self.hub_machine, &thread, &host.pid, &host.create_time],
+            ).await?
+        };
+        Ok(changed == 1)
     }
 
-    pub async fn refresh(&self, _thread: &str, _host: ThreadHost) -> anyhow::Result<bool> {
-        Ok(false)
+    pub async fn refresh(&self, thread: &str, host: ThreadHost) -> anyhow::Result<bool> {
+        Ok(self.pool.get().await?.execute(
+            "UPDATE codex_thread_hosts SET seen_at = clock_timestamp()
+             WHERE machine_id = $1 AND external_id = $2 AND host_pid = $3 AND host_create_time = $4",
+            &[&self.hub_machine, &thread, &host.pid, &host.create_time],
+        ).await? == 1)
     }
 
-    pub async fn hold_thread_for_cli(&self, _thread: &str, _cli: ThreadHost) -> anyhow::Result<()> {
+    pub async fn hold_thread_for_cli(&self, thread: &str, cli: ThreadHost) -> anyhow::Result<()> {
+        self.pool.get().await?.execute(
+            "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (machine_id, external_id) DO UPDATE
+             SET host_pid = EXCLUDED.host_pid, host_create_time = EXCLUDED.host_create_time,
+                 seen_at = clock_timestamp()",
+            &[&self.hub_machine, &thread, &cli.pid, &cli.create_time],
+        ).await?;
         Ok(())
     }
 
-    pub async fn unregister(&self, _thread: &str, _host: Option<ThreadHost>) -> anyhow::Result<()> {
+    /// Retire the CLI hold or a worker registration covered by its current pin.
+    pub(crate) async fn retire_cli_hold(
+        &self,
+        thread: &str,
+        cli: ThreadHost,
+    ) -> anyhow::Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "DELETE FROM codex_thread_hosts h WHERE h.machine_id = $1 AND h.external_id = $2
+               AND ((h.host_pid = $3 AND h.host_create_time = $4) OR EXISTS (
+                 SELECT 1 FROM session_startup_marks m
+                 WHERE m.machine_id = $1 AND m.source = 'codex' AND m.external_id = $2
+                   AND m.cli_pid = $3 AND m.cli_create_time = $4
+                 FOR UPDATE
+               ))",
+                &[&self.hub_machine, &thread, &cli.pid, &cli.create_time],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unregister(&self, thread: &str, host: Option<ThreadHost>) -> anyhow::Result<()> {
+        let pid = host.map(|owner| owner.pid);
+        let create_time = host.map(|owner| owner.create_time);
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "DELETE FROM codex_thread_hosts WHERE machine_id = $1 AND external_id = $2
+               AND ($3::integer IS NULL OR (host_pid = $3 AND host_create_time = $4))",
+                &[&self.hub_machine, &thread, &pid, &create_time],
+            )
+            .await?;
         Ok(())
     }
 }
@@ -74,6 +163,11 @@ mod tests {
                 host_create_time double precision NOT NULL,
                 seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
                 PRIMARY KEY (machine_id, external_id));
+             CREATE TABLE session_startup_marks (
+                machine_id text NOT NULL, source text NOT NULL, external_id text NOT NULL,
+                cli_pid integer, cli_create_time double precision,
+                PRIMARY KEY (machine_id, source, external_id));
+             GRANT SELECT, INSERT, UPDATE ON session_startup_marks TO gobby_daemon_runtime;
              GRANT SELECT, INSERT, UPDATE, DELETE ON codex_thread_hosts TO gobby_daemon_runtime;",
         )?;
         let pool = Pool::build(
@@ -114,6 +208,31 @@ mod tests {
                 assert!(!hub.refresh(thread, reused_pid).await?);
                 assert_eq!(hub.thread_host(thread).await?, Some(first));
                 hub.unregister(thread, None).await?;
+                assert_eq!(hub.thread_host(thread).await?, None);
+                assert!(hub.register(thread, first, None).await?);
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "INSERT INTO session_startup_marks
+                         (machine_id, source, external_id, cli_pid, cli_create_time)
+                     VALUES ('fixture-hub', 'claude', $1, $2, $3)",
+                        &[&thread, &reused_pid.pid, &reused_pid.create_time],
+                    )
+                    .await?;
+                hub.retire_cli_hold(thread, reused_pid).await?;
+                assert_eq!(hub.thread_host(thread).await?, Some(first));
+                client
+                    .execute(
+                        "INSERT INTO session_startup_marks
+                         (machine_id, source, external_id, cli_pid, cli_create_time)
+                     VALUES ('fixture-hub', 'codex', $1, $2, $3)",
+                        &[&thread, &reused_pid.pid, &reused_pid.create_time],
+                    )
+                    .await?;
+                hub.retire_cli_hold(thread, reused_pid).await?;
+                assert_eq!(hub.thread_host(thread).await?, None);
+                assert!(hub.register(thread, first, None).await?);
+                hub.retire_cli_hold(thread, first).await?;
                 assert_eq!(hub.thread_host(thread).await?, None);
                 assert!(!hub.refresh(thread, first).await?);
                 Ok(())
