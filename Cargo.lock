@@ -2887,6 +2887,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-normalization",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -3177,12 +3179,14 @@ dependencies = [
  "gobby-core",
  "gobby-test-support",
  "regex",
+ "serde",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
