@@ -122,6 +122,8 @@ enum Answer {
     Reset,
     /// Reads the request and holds the connection until the client gives up.
     Hold,
+    /// Reads the request and answers without end until the client hangs up.
+    Endless,
 }
 
 /// Serves one connection per answer and returns the requests it read.
@@ -145,6 +147,13 @@ fn serve(answers: Vec<Answer>) -> (String, JoinHandle<Vec<String>>) {
                     requests.push(read_request(&mut stream));
                     // Ends with the client's close, in whichever way it closes.
                     let _ = stream.read(&mut [0]);
+                }
+                Answer::Endless => {
+                    requests.push(read_request(&mut stream));
+                    let mut part = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_owned();
+                    while stream.write_all(part.as_bytes()).is_ok() {
+                        part = " ".repeat(64 * 1024);
+                    }
                 }
             }
         }
@@ -261,6 +270,41 @@ async fn each_way_a_call_fails_is_told_apart() {
         .expect_err("a closed port");
     assert_eq!(error, TelegramHttpError::Unsent);
     assert!(!shown(&error).contains(TOKEN));
+}
+
+// The connection closes on a runtime thread while this one waits for the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_endless_answer_is_cut_off() {
+    let (root, server) = serve(vec![Answer::Endless]);
+    let client = client(&root);
+    let error = client
+        .call_once("getUpdates", None)
+        .await
+        .expect_err("too long an answer");
+    assert_eq!(error, TelegramHttpError::Failed);
+    drop(client);
+    server.join().expect("server");
+}
+
+#[test]
+fn a_description_is_one_short_line_without_the_token() {
+    let refused = |description: &str| {
+        let body = json!({"description": description}).to_string();
+        read_reply("sendMessage", TOKEN, 400, None, body.as_bytes()).expect_err("a refusal")
+    };
+    let error = refused(&format!(
+        "bad\r\n\u{1b}[2J{TOKEN}\u{85}end\u{2028}line\u{2029}para\u{202e}bidi\u{200b}gap"
+    ));
+    assert_eq!(
+        error.to_string(),
+        "Telegram sendMessage failed with HTTP 400: bad   [2J*** end line para bidi gap"
+    );
+    // The token lies across the cut.
+    let error = refused(&format!("{}{TOKEN}{}", "é".repeat(495), "x".repeat(900)));
+    let TelegramHttpError::Status { description, .. } = &error else {
+        panic!("unexpected error {error:?}");
+    };
+    assert_eq!(*description, format!("{}***xx", "é".repeat(495)));
 }
 
 #[tokio::test(start_paused = true)]
