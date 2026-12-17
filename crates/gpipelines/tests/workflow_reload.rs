@@ -1,0 +1,278 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_pipelines::reload::{ReloadReport, apply_reload, plan_reload, registered_checkouts};
+use gobby_pipelines::store::PipelineStore;
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use postgres::Client;
+use tokio::runtime::Runtime;
+use uuid::Uuid;
+
+const LOCAL: Uuid = Uuid::from_u128(0x7081_0000_0000_4000_8000_0000_0000_0001);
+const REMOTE: Uuid = Uuid::from_u128(0x7081_0000_0000_4000_8000_0000_0000_0002);
+const PROJECT: Uuid = Uuid::from_u128(0x7081_0000_0000_4000_8000_0000_0000_0003);
+const FOREIGN: Uuid = Uuid::from_u128(0x7081_0000_0000_4000_8000_0000_0000_0004);
+const DELETED: Uuid = Uuid::from_u128(0x7081_0000_0000_4000_8000_0000_0000_0005);
+const GLOBAL: Uuid = Uuid::from_u128(2);
+
+const FILES: [(&str, &str); 4] = [
+    (
+        "agents/a.yml",
+        "type: agent\nname: reload-agent\nworkflows:\n  rule_selectors: {}\nprompts:\n  agent: Fixture prompt\n",
+    ),
+    (
+        "pipelines/p.yml",
+        "type: pipeline\nname: reload-pipeline\nsteps:\n  - id: sample\n    exec: echo sample\n",
+    ),
+    (
+        "rules/r.yml",
+        "group: fixture-group\nrules:\n  reload-rule:\n    event: before_tool\n    effect:\n      type: block\n      reason: Fixture reason\n",
+    ),
+    (
+        "variables/v.yml",
+        "type: variable\nname: reload-variable\nvalue: fixture\n",
+    ),
+];
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("workflow-reload-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.email=reload@example.test",
+            "-c",
+            "user.name=Reload fixture",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn with_database(test: impl FnOnce(&mut Client, Pool, &Runtime)) {
+    let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).unwrap();
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut db = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut db, "public")?.apply()?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let mut db = connect_readwrite_without_grant(database.url()).unwrap();
+    db.batch_execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('70810000-0000-4000-8000-000000000006', 'reload@example.test', 'Synthetic', 'synthetic');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES
+         ('70810000-0000-4000-8000-000000000001', 'reload-local', '70810000-0000-4000-8000-000000000006'),
+         ('70810000-0000-4000-8000-000000000002', 'reload-remote', '70810000-0000-4000-8000-000000000006');
+         INSERT INTO projects (id, name, deleted_at) VALUES
+         ('70810000-0000-4000-8000-000000000003', 'reload-local', NULL),
+         ('70810000-0000-4000-8000-000000000004', 'reload-remote', NULL),
+         ('70810000-0000-4000-8000-000000000005', 'reload-deleted', NOW());",
+    )
+    .unwrap();
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-workflow-reload-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    test(&mut db, pool, &runtime);
+}
+
+fn register(db: &mut Client, machine: Uuid, project: Uuid, root: &Path) {
+    db.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&machine, &project, &root.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn selects_only_registered_local_live_project_checkouts() {
+    let scratch = Scratch::new();
+    with_database(|db, pool, runtime| {
+        for (machine, project) in [
+            (LOCAL, PROJECT),
+            (REMOTE, FOREIGN),
+            (LOCAL, DELETED),
+            (LOCAL, GLOBAL),
+        ] {
+            register(db, machine, project, &scratch.0.join(project.to_string()));
+        }
+        let select = |project| {
+            runtime
+                .block_on(registered_checkouts(&pool, LOCAL, project))
+                .unwrap()
+                .into_iter()
+                .map(|row| row.project_id())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(None), [PROJECT]);
+        assert_eq!(select(Some(PROJECT)), [PROJECT]);
+        assert!(select(Some(FOREIGN)).is_empty());
+    });
+}
+
+#[test]
+fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
+    let main = Scratch::new();
+    let scratch = Scratch::new();
+    let linked = scratch.0.join("linked");
+    let home = scratch.0.join("home");
+    fs::create_dir(&home).unwrap();
+    git(&main.0, &["init", "-q"]);
+    git(&main.0, &["commit", "-qm", "fixture", "--allow-empty"]);
+    git(
+        &main.0,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let workflows = main.0.join(".gobby/workflows");
+    for (path, body) in FILES {
+        write(&workflows, path, body);
+    }
+    write(
+        &linked.join(".gobby/workflows"),
+        "pipelines/overlay.yml",
+        &FILES[1].1.replace("reload-pipeline", "overlay-pipeline"),
+    );
+    write(
+        &home,
+        "workflows/pipelines/global.yml",
+        &FILES[1].1.replace("reload-pipeline", "reload-global"),
+    );
+
+    with_database(|db, pool, runtime| {
+        register(db, LOCAL, PROJECT, &linked);
+        let checkouts = runtime
+            .block_on(registered_checkouts(&pool, LOCAL, Some(PROJECT)))
+            .unwrap();
+        let store = PipelineStore::new(pool);
+        let reload = || -> ReloadReport {
+            let plan = plan_reload(&home, &checkouts);
+            runtime.block_on(apply_reload(&store, &plan)).unwrap()
+        };
+        let initial = reload();
+        assert_eq!(initial.synced, 5);
+        assert_eq!(initial.orphaned, 0);
+        assert!(initial.errors.is_empty());
+        let live_names = |db: &mut Client| -> Vec<String> {
+            db.query(
+                "SELECT name FROM agent_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM pipeline_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM rule_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM session_variable_defaults WHERE project_id = $1 AND deleted_at IS NULL
+                 ORDER BY name",
+                &[&PROJECT],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+        };
+        let existing = [
+            "reload-agent",
+            "reload-pipeline",
+            "reload-rule",
+            "reload-variable",
+        ];
+        assert_eq!(live_names(db), existing);
+        for (path, _) in FILES {
+            fs::remove_file(workflows.join(path)).unwrap();
+        }
+        fs::remove_file(home.join("workflows/pipelines/global.yml")).unwrap();
+        write(
+            &workflows,
+            "rules/rejected.yml",
+            "group: fixture-group\nrules:\n  invalid-rule:\n    event: before_tool\n    effect:\n      type: missing\n",
+        );
+        let rejected = reload();
+        assert_eq!(rejected.orphaned, 0);
+        assert_eq!(rejected.errors.len(), 1);
+        assert_eq!(live_names(db), existing);
+
+        fs::remove_file(workflows.join("rules/rejected.yml")).unwrap();
+        write(&workflows, "rules/malformed.yml", "rules: [");
+        let incomplete = reload();
+        assert_eq!(incomplete.orphaned, 0);
+        assert_eq!(incomplete.errors.len(), 1);
+        assert_eq!(live_names(db), existing);
+
+        fs::remove_file(workflows.join("rules/malformed.yml")).unwrap();
+        let config = main.0.join(".gobby");
+        let offline = main.0.join(".gobby-offline");
+        fs::rename(&config, &offline).unwrap();
+        assert_eq!(reload().orphaned, 0);
+        assert_eq!(live_names(db), existing);
+        fs::rename(offline, config).unwrap();
+
+        let complete = reload();
+        assert_eq!(complete.orphaned, 4);
+        assert!(complete.errors.is_empty());
+        assert!(live_names(db).is_empty());
+        assert_eq!(reload().orphaned, 0);
+        let global_live: bool = db
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pipeline_definitions
+                    WHERE project_id IS NULL AND name = 'reload-global' AND deleted_at IS NULL
+                )",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(global_live);
+    });
+}
