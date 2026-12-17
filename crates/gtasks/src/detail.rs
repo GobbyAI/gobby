@@ -913,6 +913,7 @@ pub async fn get_session_tasks(
 pub async fn get_worked_on_task(
     client: &Client,
     session_id: &str,
+    project_id: Uuid,
     task_id: Option<&str>,
 ) -> Result<Option<Map<String, Value>>, Error> {
     let row = client
@@ -923,9 +924,10 @@ pub async fn get_worked_on_task(
              WHERE st.session_id = $1::text::uuid
                AND st.action = 'worked_on'
                AND ($2::text IS NULL OR st.task_id::text = $2)
+               AND t.project_id = $3
              ORDER BY st.created_at DESC
              LIMIT 1",
-            &[&session_id, &task_id],
+            &[&session_id, &task_id, &project_id],
         )
         .await?;
     match row {

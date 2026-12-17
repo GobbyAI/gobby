@@ -301,11 +301,15 @@ impl Link {
     }
 }
 
+mod hook_events;
+pub use hook_events::HookEventPublisher;
+
 struct Entry {
     confined: bool,
     broadcast_ready: bool,
     state: SubscriptionState,
     workspace_subscriptions: Vec<WorkspaceSubscription>,
+    hook_observation: Option<hook_events::HookObservationScope>,
     link: Arc<Link>,
 }
 
@@ -426,6 +430,7 @@ impl BroadcastBroker {
                     broadcast_ready,
                     state: SubscriptionState::new(entry),
                     workspace_subscriptions: Vec::new(),
+                    hook_observation: None,
                     link: Arc::clone(&registration.link),
                 });
             }
@@ -710,6 +715,22 @@ struct RegisteredSender {
 }
 
 impl WsSender for RegisteredSender {
+    fn subscribe_workspace(
+        &self,
+        workspace_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), WsSendRefused> {
+        self.broker
+            .subscribe_workspace(
+                &self.registration,
+                WorkspaceSubscription {
+                    workspace_id: workspace_id.to_owned(),
+                    project_id: project_id.map(str::to_owned),
+                },
+            )
+            .map_err(|_| WsSendRefused)
+    }
+
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
         self.broker.send_frame(&self.registration, frame, false)
     }

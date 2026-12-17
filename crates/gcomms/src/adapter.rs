@@ -120,6 +120,10 @@ pub trait ChannelAdapter: Send + Sync {
     fn inbound<'a>(&'a self, delivery: InboundDelivery<'a>)
     -> AdapterCall<'a, Vec<InboundMessage>>;
 
+    /// Confirms to the platform the polled messages the daemon stored, so it does not deliver
+    /// them again (Python's `acknowledge_messages`).
+    fn acknowledge<'a>(&'a self, stored: &'a [InboundMessage]) -> AdapterCall<'a, ()>;
+
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
 

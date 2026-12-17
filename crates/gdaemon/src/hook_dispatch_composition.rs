@@ -27,12 +27,13 @@ use gobby_ingress::{
         coordinator::{LiveTranscript, SessionCoordinator, TranscriptRegistration},
         lookup::TerminalChecks,
         preparation::{CoordinatedPreparation, PreparationOwner},
-        refs::SessionRefResolver,
+        refs::{RefResolutionError, RefUsage, SessionRefResolver},
     },
 };
 use gobby_sessions::{
     hook_rows::{HookList, HookRows},
     processor::Processor,
+    refs::{SessionReference, resolve_session_ref, resolve_session_ref_in_project},
 };
 use gobby_workflows::{
     engine::driver::{
@@ -169,13 +170,21 @@ impl HookDispatchComposition<'_> {
                 None => owner,
             };
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
+            let hub_refs = HookSessionRefs {
+                pool: self.pool,
+                project: self.project,
+            };
+            let refs: &dyn SessionRefResolver = match self.refs {
+                Some(refs) => refs,
+                None => &hub_refs,
+            };
             let sessions = CoordinatedPreparation {
                 coordinator: self.coordinator,
                 hub_machine: &hub_machine,
                 owner: &owner,
                 terminal: self.terminal,
                 managed: &managed,
-                refs: self.refs,
+                refs: Some(refs),
             };
             let grok = GrokPendingOwner::new(self.pool);
             let project_reads = crate::hook_preparation_reads::PreparationProjectReads {
@@ -276,6 +285,44 @@ impl HookDispatchComposition<'_> {
             return Err(DispatchError::CallerScopeRefused);
         }
         Ok(())
+    }
+}
+
+struct HookSessionRefs<'a> {
+    pool: &'a Pool,
+    project: PassProject,
+}
+
+impl SessionRefResolver for HookSessionRefs<'_> {
+    fn resolve<'a>(
+        &'a self,
+        reference: &'a str,
+        _project_id: Option<&'a str>,
+        usage: RefUsage,
+    ) -> BoxFut<'a, Result<String, RefResolutionError>> {
+        Box::pin(async move {
+            let project = match self.project {
+                PassProject::Project(project) => Some(project),
+                PassProject::GlobalOnly => None,
+            };
+            let resolved = self
+                .pool
+                .transaction(None, async |tx| match usage {
+                    RefUsage::Originator => match project {
+                        Some(project) => {
+                            resolve_session_ref_in_project(tx, reference, project).await
+                        }
+                        None => Ok(SessionReference::ProjectRequired),
+                    },
+                    RefUsage::Target => resolve_session_ref(tx, reference, project).await,
+                })
+                .await
+                .map_err(|_| RefResolutionError::Unavailable)?;
+            match resolved {
+                SessionReference::Found(id) => Ok(id.to_string()),
+                _ => Err(RefResolutionError::NotResolved),
+            }
+        })
     }
 }
 
