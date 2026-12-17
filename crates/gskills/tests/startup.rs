@@ -108,9 +108,9 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
     fixture
         .client
         .execute(
-            "INSERT INTO skills (id, name, description, content, source, metadata, deleted_at, enabled)
-         VALUES ($1, 'synthetic-restore', 'Old', 'Old', 'installed', '{\"gobby\":{}}', now(), false),
-                ($2, 'synthetic-override', 'User override', 'Keep me', 'installed', '{}', NULL, true)",
+            "INSERT INTO skills (id, name, description, content, source, source_type, source_path, metadata, deleted_at, enabled)
+         VALUES ($1, 'synthetic-restore', 'Old', 'Old', 'installed', 'filesystem', 'gobby/install/shared/skills/synthetic-restore/SKILL.md', '{\"gobby\":{}}', now(), false),
+                ($2, 'synthetic-override', 'User override', 'Keep me', 'installed', 'local', NULL, '{}', NULL, true)",
             &[&restored, &override_id],
         )
         .await?;
@@ -202,12 +202,12 @@ async fn bundled_sync_reports_counts_and_retires_only_missing_bundled_rows() -> 
     fixture
         .client
         .execute(
-            "INSERT INTO skills (id, name, description, content, source, project_id, metadata, deleted_at, enabled)
-             VALUES ($1, 'synthetic-kept', 'Old', 'Old', 'installed', NULL, '{\"gobby\":{}}', NULL, false),
-                    ($2, 'synthetic-gone', 'Old', 'Old', 'installed', NULL, '{\"gobby\":{}}', NULL, true),
-                    ($3, 'synthetic-user', 'Mine', 'Mine', 'installed', NULL, '{}', NULL, true),
-                    ($4, 'synthetic-scoped', 'Mine', 'Mine', 'project', $6, '{\"gobby\":{}}', NULL, true),
-                    ($5, 'synthetic-freed', 'Mine', 'Mine', 'installed', NULL, '{}', now(), true)",
+            "INSERT INTO skills (id, name, description, content, source, source_type, source_path, project_id, metadata, deleted_at, enabled)
+             VALUES ($1, 'synthetic-kept', 'Old', 'Old', 'installed', 'filesystem', 'gobby/install/shared/skills/synthetic-kept/SKILL.md', NULL, '{\"gobby\":{}}', NULL, false),
+                    ($2, 'synthetic-gone', 'Old', 'Old', 'installed', 'filesystem', 'gobby/install/shared/skills/synthetic-gone/SKILL.md', NULL, '{\"gobby\":{}}', NULL, true),
+                    ($3, 'synthetic-user', 'Mine', 'Mine', 'installed', 'local', NULL, NULL, '{}', NULL, true),
+                    ($4, 'synthetic-scoped', 'Mine', 'Mine', 'project', 'filesystem', 'gobby/install/shared/skills/synthetic-scoped/SKILL.md', $6, '{\"gobby\":{}}', NULL, true),
+                    ($5, 'synthetic-freed', 'Mine', 'Mine', 'installed', 'local', NULL, NULL, '{}', now(), true)",
             &[&kept, &gone, &user, &scoped, &freed, &project],
         )
         .await?;
@@ -268,14 +268,22 @@ async fn bundled_sync_reports_counts_and_retires_only_missing_bundled_rows() -> 
 }
 
 #[tokio::test]
-async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Result<()> {
+async fn bundled_sync_owns_only_filesystem_rows_at_the_exact_path() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let [exact, shadowed, stray, installed, installed_stray] =
-        std::array::from_fn(|_| Uuid::new_v4());
-    // Unmarked rows count only at the exact embedded path. A marked row counts only
-    // when bundled or project sync wrote it, which installs and HTTP writes never do.
+    let [
+        exact,
+        shadowed,
+        stray,
+        legacy,
+        legacy_gone,
+        installed,
+        installed_stray,
+    ] = std::array::from_fn(|_| Uuid::new_v4());
+    // Only bundled sync writes source_type 'filesystem' at the exact relative path. The
+    // marker is user-editable metadata and grants nothing: a marked row at an absolute
+    // path, as Python wrote bundled rows, is kept as it is.
     fixture
         .client
         .execute(
@@ -286,18 +294,34 @@ async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Res
                      '/srv/elsewhere/gobby/install/shared/skills/synthetic-shadowed/SKILL.md', '{}'),
                     ($3, 'synthetic-stray', 'Mine', 'Mine', 'installed', 'filesystem',
                      '/srv/elsewhere/gobby/install/shared/skills/synthetic-stray/SKILL.md', '{}'),
-                    ($4, 'synthetic-installed', 'Mine', 'Mine', 'installed', 'local',
+                    ($4, 'synthetic-legacy', 'Mine', 'Mine', 'installed', 'filesystem',
+                     '/srv/python/gobby/install/shared/skills/synthetic-legacy/SKILL.md', '{\"gobby\":{}}'),
+                    ($5, 'synthetic-legacy-gone', 'Mine', 'Mine', 'installed', 'filesystem',
+                     '/srv/python/gobby/install/shared/skills/synthetic-legacy-gone/SKILL.md', '{\"gobby\":{}}'),
+                    ($6, 'synthetic-installed', 'Mine', 'Mine', 'installed', 'local',
                      NULL, '{\"gobby\":{}}'),
-                    ($5, 'synthetic-installed-stray', 'Mine', 'Mine', 'installed', 'local',
+                    ($7, 'synthetic-installed-stray', 'Mine', 'Mine', 'installed', 'local',
                      'gobby/install/shared/skills/synthetic-installed-stray/SKILL.md', '{\"gobby\":{}}')",
-            &[&exact, &shadowed, &stray, &installed, &installed_stray],
+            &[
+                &exact,
+                &shadowed,
+                &stray,
+                &legacy,
+                &legacy_gone,
+                &installed,
+                &installed_stray,
+            ],
         )
         .await?;
-    let assets: [Asset; 3] = [
+    let assets: [Asset; 4] = [
         ("skills/synthetic-kept/SKILL.md", KEPT),
         (
             "skills/synthetic-shadowed/SKILL.md",
             b"---\nname: synthetic-shadowed\ndescription: Bundled\n---\n\nBundled.\n",
+        ),
+        (
+            "skills/synthetic-legacy/SKILL.md",
+            b"---\nname: synthetic-legacy\ndescription: Bundled\nmetadata:\n  gobby: {}\n---\n\nBundled.\n",
         ),
         (
             "skills/synthetic-installed/SKILL.md",
@@ -313,7 +337,7 @@ async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Res
         report,
         BundledSyncReport {
             updated: 1,
-            skipped: 2,
+            skipped: 3,
             ..BundledSyncReport::default()
         }
     );
@@ -321,6 +345,8 @@ async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Res
         ("exact", exact, "New body."),
         ("shadowed", shadowed, "Mine"),
         ("stray", stray, "Mine"),
+        ("legacy", legacy, "Mine"),
+        ("legacy gone", legacy_gone, "Mine"),
         ("installed", installed, "Mine"),
         ("installed stray", installed_stray, "Mine"),
     ] {
@@ -334,6 +360,113 @@ async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Res
         assert!(row.try_get::<_, bool>(0)?, "{label} content");
         assert!(row.try_get::<_, bool>(1)?, "{label} stays live");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundled_sync_never_owns_a_moved_project_skill() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let checkout = Checkout::new()?;
+    let project_id = Uuid::new_v4();
+    fs::create_dir_all(checkout.0.join(".gobby/skills"))?;
+    fs::write(
+        checkout.0.join(".gobby/project.json"),
+        json!({"id": project_id}).to_string(),
+    )?;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'Moved skill fixture')",
+            &[&project_id],
+        )
+        .await?;
+    for name in ["synthetic-moved", "synthetic-refreshed"] {
+        let folder = checkout.0.join(".gobby/skills").join(name);
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            folder.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Project skill\nmetadata:\n  gobby: {{}}\n---\n\nProject body.\n"
+            ),
+        )?;
+    }
+    fixture
+        .registry
+        .reconcile_project_skills(project_id, &checkout.0)
+        .await
+        .context("expected project Skills reconciliation to succeed")?;
+    // The move route's write (registry/http.rs http_move): scope and source only.
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET project_id = NULL, source = 'installed', updated_at = now()
+             WHERE project_id = $1",
+            &[&project_id],
+        )
+        .await?;
+    // A refresh replaces metadata with the file's front matter, which drops project_sync.
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET metadata = '{\"gobby\":{}}' WHERE name = 'synthetic-refreshed'",
+            &[],
+        )
+        .await?;
+    let bundled = |name: &str| {
+        format!(
+            "---\nname: {name}\ndescription: Bundled\nmetadata:\n  gobby: {{}}\n---\n\nBundled.\n"
+        )
+    };
+    let (moved, refreshed, other) = (
+        bundled("synthetic-moved"),
+        bundled("synthetic-refreshed"),
+        bundled("synthetic-other"),
+    );
+    let with_names: [Asset; 2] = [
+        ("skills/synthetic-moved/SKILL.md", moved.as_bytes()),
+        ("skills/synthetic-refreshed/SKILL.md", refreshed.as_bytes()),
+    ];
+    let without_names: [Asset; 1] = [("skills/synthetic-other/SKILL.md", other.as_bytes())];
+
+    let mut reports = Vec::new();
+    for (case, assets) in [
+        ("with asset", &with_names[..]),
+        ("without asset", &without_names[..]),
+    ] {
+        reports.push(
+            fixture
+                .registry
+                .reconcile_bundled_skills(assets.iter().copied(), None)
+                .await?,
+        );
+        for name in ["synthetic-moved", "synthetic-refreshed"] {
+            let row = fixture
+                .client
+                .query_one(
+                    "SELECT content LIKE '%Project body.%', deleted_at IS NULL FROM skills
+                     WHERE name = $1 AND project_id IS NULL",
+                    &[&name],
+                )
+                .await?;
+            assert!(row.try_get::<_, bool>(0)?, "{name} {case}: content kept");
+            assert!(row.try_get::<_, bool>(1)?, "{name} {case}: stays live");
+        }
+    }
+    assert_eq!(
+        reports,
+        [
+            BundledSyncReport {
+                skipped: 2,
+                ..BundledSyncReport::default()
+            },
+            BundledSyncReport {
+                synced: 1,
+                ..BundledSyncReport::default()
+            },
+        ]
+    );
     Ok(())
 }
 
