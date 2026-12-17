@@ -1,17 +1,29 @@
 //! Dormant read-only resolution for Codex clear-successor seats.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
-use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     pipeline::DispatchError,
     sessions::{
+        cli_claim::create_time_matches,
         coordinator::StartupRegistration,
-        seat_search::{Seat, SeatOwners, SeatProcess},
+        seat_search::{Seat, SeatOwners, SeatProcess, SeatSearch, StoredSeat, search},
     },
 };
 use gobby_workflows::event::SessionSource;
+use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+use serde_json::Value;
 use uuid::Uuid;
+
+use crate::hook_seat_owners::HubSeatOwners;
+
+const MAX_HEADER_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClearSeatWitness {
@@ -60,18 +72,237 @@ pub trait ClearSeatReads: Sync {
 }
 
 pub async fn resolve_clear_seat(
-    _hub_machine: Uuid,
-    _request: ClearSeatRequest<'_>,
-    _marks: &dyn StartupRegistration,
-    _owners: &dyn SeatOwners,
-    _reads: &dyn ClearSeatReads,
-    _processes: &[SeatProcess<'_>],
+    hub_machine: Uuid,
+    request: ClearSeatRequest<'_>,
+    marks: &dyn StartupRegistration,
+    owners: &dyn SeatOwners,
+    reads: &dyn ClearSeatReads,
+    processes: &[SeatProcess<'_>],
 ) -> Result<ClearSeatOutcome, DispatchError> {
-    Err(DispatchError::SeamUnavailable)
+    if request.scope != EpochScope::Local
+        || hub_machine.is_nil()
+        || request.machine_id != hub_machine
+        || request.source != SessionSource::Codex
+    {
+        return Err(DispatchError::CallerScopeRefused);
+    }
+    let (Some(ClearSeatWitness::Caller(witness) | ClearSeatWitness::Launch(witness)), Some(path)) =
+        (request.witness, request.rollout_path)
+    else {
+        return Ok(ClearSeatOutcome::Pending);
+    };
+    if witness.pid == 0 || !witness.create_time.is_finite() || request.thread_id.is_empty() {
+        return Ok(ClearSeatOutcome::Pending);
+    }
+    let Some(originator) = reads.rollout_origin(path, request.thread_id).await else {
+        return Ok(ClearSeatOutcome::Pending);
+    };
+    if originator.is_empty() {
+        return Ok(ClearSeatOutcome::Pending);
+    }
+    if originator != "codex-tui" {
+        return Ok(ClearSeatOutcome::Headless { originator });
+    }
+    let Some(cwd) = request.cwd else {
+        return Ok(ClearSeatOutcome::Pending);
+    };
+    if !processes.iter().any(|process| {
+        process.pid == witness.pid
+            && process.facts.birth.created_at == witness.create_time
+            && process.facts.cwd == cwd
+    }) {
+        return Ok(ClearSeatOutcome::Pending);
+    }
+
+    let hub_key = hub_machine.to_string();
+    let seat = search(
+        marks,
+        owners,
+        SeatSearch {
+            scope: request.scope,
+            hub_machine: &hub_key,
+            source: request.source,
+            thread_id: request.thread_id,
+            cwd: Some(cwd),
+            stored: Ok(StoredSeat::PendingClear),
+            verified_clear: true,
+        },
+        processes,
+    )
+    .await?;
+    // Native search can prefer a process that names the thread in argv.
+    if seat != Some(witness) {
+        return Ok(ClearSeatOutcome::Pending);
+    }
+    let Some(predecessor) = reads
+        .predecessor(hub_machine, request.thread_id, witness)
+        .await?
+    else {
+        return Ok(ClearSeatOutcome::Pending);
+    };
+    if predecessor.machine_id != hub_machine
+        || predecessor.seat.pid != witness.pid
+        || !create_time_matches(witness.create_time, predecessor.seat.create_time)
+        || predecessor.id.is_nil()
+        || request
+            .reported_predecessor
+            .is_some_and(|reported| reported != predecessor.id)
+    {
+        return Ok(ClearSeatOutcome::Pending);
+    }
+    Ok(ClearSeatOutcome::Verified {
+        predecessor: predecessor.id,
+        seat: witness,
+    })
 }
 
-pub fn read_rollout_origin(_roots: &[PathBuf], _path: &Path, _thread_id: &str) -> Option<String> {
-    None
+/// Reads trusted rollout roots and the local hub without changing session state.
+pub struct HubClearSeat<'a> {
+    pool: &'a Pool,
+    hub_machine: Uuid,
+    rollout_roots: Arc<[PathBuf]>,
+}
+
+impl<'a> HubClearSeat<'a> {
+    pub fn new(pool: &'a Pool, hub_machine: Uuid, rollout_roots: Arc<[PathBuf]>) -> Self {
+        Self {
+            pool,
+            hub_machine,
+            rollout_roots,
+        }
+    }
+
+    pub async fn resolve(
+        &self,
+        request: ClearSeatRequest<'_>,
+        marks: &dyn StartupRegistration,
+        processes: &[SeatProcess<'_>],
+    ) -> Result<ClearSeatOutcome, DispatchError> {
+        let owners = HubSeatOwners::new(self.pool, self.hub_machine);
+        resolve_clear_seat(self.hub_machine, request, marks, &owners, self, processes).await
+    }
+}
+
+impl ClearSeatReads for HubClearSeat<'_> {
+    fn rollout_origin<'a>(
+        &'a self,
+        path: &'a Path,
+        thread_id: &'a str,
+    ) -> BoxFut<'a, Option<String>> {
+        let roots = Arc::clone(&self.rollout_roots);
+        let path = path.to_owned();
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || read_rollout_origin(&roots, &path, &thread_id))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn predecessor<'a>(
+        &'a self,
+        machine_id: Uuid,
+        thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PersistedClearSeat>, DispatchError>> {
+        Box::pin(async move {
+            if self.hub_machine.is_nil() || machine_id != self.hub_machine {
+                return Err(DispatchError::CallerScopeRefused);
+            }
+            let pid = seat.pid.to_string();
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            let rows = client
+                .query(
+                    "SELECT id, terminal_context->>'parent_create_time' AS birth
+                     FROM sessions
+                     WHERE machine_id = $1 AND source = 'codex' AND session_type = 'terminal'
+                       AND parent_session_id IS NULL
+                       AND status IN ('active', 'paused', 'waiting', 'idle', 'awaiting_handoff', 'expired')
+                       AND external_id <> $2 AND terminal_context->>'parent_pid' = $3
+                     ORDER BY last_activity DESC, id DESC LIMIT 250",
+                    &[&machine_id, &thread_id, &pid],
+                )
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            for row in rows {
+                let birth: Option<&str> = row
+                    .try_get("birth")
+                    .map_err(|_| DispatchError::SeamUnavailable)?;
+                let Some(create_time) = birth
+                    .and_then(|value| value.trim().parse().ok())
+                    .filter(|recorded| create_time_matches(seat.create_time, *recorded))
+                else {
+                    continue;
+                };
+                let id = row
+                    .try_get("id")
+                    .map_err(|_| DispatchError::SeamUnavailable)?;
+                return Ok(Some(PersistedClearSeat {
+                    id,
+                    machine_id,
+                    seat: Seat {
+                        pid: seat.pid,
+                        create_time,
+                    },
+                }));
+            }
+            Ok(None)
+        })
+    }
+}
+
+pub fn read_rollout_origin(roots: &[PathBuf], path: &Path, thread_id: &str) -> Option<String> {
+    if !roots.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_ok_and(|rest| !rest.as_os_str().is_empty())
+    }) {
+        return None;
+    }
+    let file = open_rollout(path)?;
+    let mut header = Vec::new();
+    BufReader::new(file)
+        .take((MAX_HEADER_BYTES + 1) as u64)
+        .read_until(b'\n', &mut header)
+        .ok()?;
+    if header.len() > MAX_HEADER_BYTES {
+        return None;
+    }
+    let entry: Value = serde_json::from_slice(&header).ok()?;
+    let payload = entry.get("payload")?;
+    if entry.get("type")?.as_str()? != "session_meta" || payload.get("id")?.as_str()? != thread_id {
+        return None;
+    }
+    let originator = payload.get("originator")?.as_str()?;
+    (!originator.is_empty()).then(|| originator.to_owned())
+}
+
+fn open_rollout(path: &Path) -> Option<File> {
+    let mut components = path.components();
+    if components.next()? != Component::RootDir {
+        return None;
+    }
+    let Component::Normal(leaf) = components.next_back()? else {
+        return None;
+    };
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let directory_flags = flags | OFlags::DIRECTORY;
+    let mut directory = open("/", directory_flags, Mode::empty()).ok()?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        directory = openat(&directory, name, directory_flags, Mode::empty()).ok()?;
+    }
+    let file = openat(&directory, leaf, flags, Mode::empty()).ok()?;
+    let stat = fstat(&file).ok()?;
+    (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink == 1)
+        .then(|| File::from(file))
 }
 
 #[cfg(test)]
