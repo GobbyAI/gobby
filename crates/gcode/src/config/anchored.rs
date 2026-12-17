@@ -4,12 +4,12 @@
 //! whatever its name leads to later. [`admit`] holds `.` before any path is resolved and refuses
 //! what cannot be anchored to it: a `--project` path, a command that does not read through the held
 //! directory yet, and a working directory that is not the checkout root. [`bind`] then ties the
-//! resolved context to the held directory. Every file a converted command reads is opened below the
+//! resolved context to the held directory. Every file an admitted command reads is opened below the
 //! held descriptor, refusing a link on the way and any file that is not regular.
 
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_core::grant::{self, PrincipalKind};
 
@@ -21,26 +21,6 @@ use crate::config::context::ProjectIdentity;
 use crate::config::context::normalize_project_id;
 #[cfg(unix)]
 use crate::config::{ProjectIdentitySource, ProjectIndexScope};
-
-/// The commands that read only through the held checkout. Every other command is refused for a
-/// tool-chat principal until it does.
-const CONVERTED: &[&str] = &[
-    "symbol-at",
-    "grep",
-    "search",
-    "search-symbol",
-    "search-text",
-    "search-content",
-    "tree",
-    "repo-outline",
-    "kinds",
-    "callers",
-    "callees",
-    "usages",
-    "imports",
-    "path",
-    "blast-radius",
-];
 
 /// What a many-file read leaves out when a row cannot be reached through the held checkout.
 const DROPPED_NOTE: &str = "not reachable through the held checkout";
@@ -54,8 +34,9 @@ pub(crate) struct Anchor {
 }
 
 static ANCHOR: OnceLock<Anchor> = OnceLock::new();
-/// The indexed paths this process's reads left out. A file several reads offer is dropped once.
-static DROPPED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Whether this process's reads left out an indexed file. How many is never reported: with the kept
+/// rows, a count would give the size of the unfiltered result.
+static DROPPED: AtomicBool = AtomicBool::new(false);
 
 /// The held checkout when this process serves a tool-chat principal.
 pub(crate) fn current() -> Option<&'static Anchor> {
@@ -79,7 +60,8 @@ pub(crate) fn admit(cli: &Cli) -> anyhow::Result<()> {
         .into_iter()
         .flatten()
         .collect();
-    if !PrincipalKind::admits_tool_chat_gcode(&words) || !CONVERTED.contains(&command) {
+    // `graph view` is an admitted read that does not go through the held checkout yet.
+    if !PrincipalKind::admits_tool_chat_gcode(&words) || command == "graph" {
         return Err(unanchored(&format!(
             "`{}` does not read through the held checkout",
             words.join(" ")
@@ -136,34 +118,39 @@ pub(crate) fn spelled(requested: &str) -> anyhow::Result<String> {
     Ok(names.join("/"))
 }
 
-/// Keeps the indexed paths the held checkout still reaches as regular files and counts the rest.
+/// Keeps the indexed paths the held checkout still reaches as regular files and notes that the rest
+/// were left out.
 pub(crate) fn reachable(anchor: &Anchor, paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut kept = Vec::new();
     for path in paths {
         if anchor.reaches(&path) {
             kept.push(path);
         } else {
-            dropped().insert(path);
+            DROPPED.store(true, Ordering::Relaxed);
         }
     }
     kept
 }
 
-/// The dropped paths. A panic while they were held left the set whole, so a poisoned lock is
-/// recovered rather than refused.
-fn dropped() -> MutexGuard<'static, BTreeSet<String>> {
-    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+/// Refuses a single-file read whose file the held checkout does not reach as a regular file.
+pub(crate) fn require(anchor: &Anchor, relative: &str) -> anyhow::Result<()> {
+    if anchor.reaches(relative) {
+        Ok(())
+    } else {
+        Err(unanchored(&format!(
+            "`{relative}` is not a regular file below the held checkout"
+        )))
+    }
 }
 
-/// Names the rows a many-file read left out, and that the index was served without a refresh.
+/// Says when a many-file read left files out, and that the index was served without a refresh.
 pub(crate) fn print_notes(quiet: bool) {
     if current().is_none() {
         return;
     }
-    let dropped = dropped().len();
-    if dropped > 0 {
+    if DROPPED.load(Ordering::Relaxed) {
         eprintln!(
-            "note: {dropped} file(s) dropped: {DROPPED_NOTE} ({})",
+            "note: files dropped: {DROPPED_NOTE} ({})",
             CliError::MANAGED_READ_UNANCHORED
         );
     }
@@ -328,7 +315,7 @@ impl Anchor {
         Ok(Some(bytes))
     }
 
-    fn reaches(&self, relative: &str) -> bool {
+    pub(crate) fn reaches(&self, relative: &str) -> bool {
         use gobby_core::checkout_paths::Target;
 
         Target::below(&self.held, Path::new(relative))
@@ -379,7 +366,7 @@ impl Anchor {
         match self.never {}
     }
 
-    fn reaches(&self, _relative: &str) -> bool {
+    pub(crate) fn reaches(&self, _relative: &str) -> bool {
         match self.never {}
     }
 
@@ -442,19 +429,6 @@ mod tests {
             panic!("expected the held checkout's overlay scope");
         };
         assert_eq!(parent_project_id, PARENT_ID);
-    }
-
-    #[test]
-    fn a_file_two_reads_offer_is_dropped_once() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (anchor, _) = held_then_swapped(tmp.path());
-        let path = "src/dropped-once-by-two-reads.rs".to_string();
-
-        assert!(reachable(&anchor, [path.clone()]).is_empty());
-        assert!(reachable(&anchor, [path.clone()]).is_empty());
-
-        let held = dropped();
-        assert_eq!(held.iter().filter(|dropped| **dropped == path).count(), 1);
     }
 
     #[test]

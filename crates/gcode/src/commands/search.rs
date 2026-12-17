@@ -414,7 +414,7 @@ fn path_matches_filters(path_patterns: &[glob::Pattern], file_path: &str) -> boo
 
 fn filtered_fetch_cap_hint() -> String {
     format!(
-        "Path-filtered search hit the fetch cap of {}; refine the query or paths for complete totals.",
+        "Filtered search hit the fetch cap of {}; refine the query or paths for complete totals.",
         fts::FILTERED_FETCH_CAP
     )
 }

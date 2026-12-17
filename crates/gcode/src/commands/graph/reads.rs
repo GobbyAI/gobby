@@ -310,6 +310,18 @@ pub(super) fn resolve_symbol(
     Ok(resolved)
 }
 
+/// The external call target `lookup` finds. The project graph does not say which files call it, so
+/// a held checkout never looks: every external target is answered as an unknown one.
+fn external_call_target<T>(
+    held_checkout: bool,
+    lookup: impl FnOnce() -> anyhow::Result<(Option<T>, Vec<String>)>,
+) -> anyhow::Result<(Option<T>, Vec<String>)> {
+    if held_checkout {
+        return Ok((None, Vec::new()));
+    }
+    lookup()
+}
+
 fn resolve_blast_radius_target(
     ctx: &Context,
     input: &str,
@@ -323,7 +335,10 @@ fn resolve_blast_radius_target(
         return Ok(None);
     }
 
-    let (external, external_suggestions) = code_graph::resolve_external_call_target(ctx, input)?;
+    let (external, external_suggestions) =
+        external_call_target(crate::config::anchored::current().is_some(), || {
+            code_graph::resolve_external_call_target(ctx, input)
+        })?;
     if let Some(target) = external {
         return Ok(Some(ResolvedGraphSymbol {
             id: target.id,
@@ -749,6 +764,20 @@ mod tests {
             .as_nanos();
         let key = format!("graph-resolution-test:{label}:{nanos}");
         uuid::Uuid::new_v5(&crate::models::CODE_INDEX_UUID_NAMESPACE, key.as_bytes()).to_string()
+    }
+
+    #[test]
+    fn a_held_checkout_answers_an_external_target_as_unknown() {
+        let found = || Ok((Some("requests.get"), vec!["httpx.get".to_string()]));
+
+        let held = external_call_target(true, found).expect("held lookup");
+        let ordinary = external_call_target(false, found).expect("ordinary lookup");
+
+        assert_eq!(held, (None, Vec::new()));
+        assert_eq!(
+            ordinary,
+            (Some("requests.get"), vec!["httpx.get".to_string()])
+        );
     }
 
     struct GraphResolutionProjectCleanup {

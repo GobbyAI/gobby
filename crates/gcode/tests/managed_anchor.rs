@@ -3,7 +3,8 @@
 //! Each case runs a real `gcode` child under a minted tool-chat principal on an isolated
 //! checkout. A pathname replaced after the grant is minted must never be read. A single-file read
 //! the child cannot anchor is refused with a typed error before it resolves a path, and a
-//! many-file read leaves such a file out under a counted note.
+//! many-file read leaves such a file out under a note that gives no count. A symbol in such a file
+//! is answered as one that was never indexed.
 
 #[cfg(test)]
 mod serial_db {
@@ -23,6 +24,7 @@ mod serial_db {
     const REPLACEMENT: &str = "REPLACEMENT-26341";
     const REFUSAL: &str = "managed_read_unanchored";
     const DROPPED: &str = "not reachable through the held checkout";
+    const UNKNOWN_ID: &str = "00000000-0000-4000-8000-000000000000";
     const READ_BOUND: Duration = Duration::from_secs(20);
 
     struct ToolChatFixture {
@@ -356,14 +358,68 @@ mod serial_db {
         )
     }
 
-    /// The read finished, printed neither checkout's bytes, and left one file out under the note.
-    fn dropped_one_without_bytes(output: &Output, completed: bool) -> bool {
+    /// The read finished, printed neither checkout's bytes, and left files out under the note.
+    fn dropped_without_bytes(output: &Output, completed: bool) -> bool {
         let printed = printed(output);
         completed
             && output.status.success()
             && !printed.contains(AUTHORIZED)
             && !printed.contains(REPLACEMENT)
-            && printed.contains(&format!("note: 1 file(s) dropped: {DROPPED} ({REFUSAL})"))
+            && printed.contains(&format!("note: files dropped: {DROPPED} ({REFUSAL})"))
+    }
+
+    /// Each command answers for the indexed `id` exactly as for an id that was never indexed.
+    /// `ID` in a command stands for the id asked about.
+    fn assert_answers_as_unknown(fixture: &ToolChatFixture, id: &str, commands: &[&[&str]]) {
+        let ask = |command: &[&str], id: &str| {
+            let args: Vec<&str> = command
+                .iter()
+                .map(|word| if *word == "ID" { id } else { *word })
+                .collect();
+            fixture.tool_chat(fixture.checkout(), &args)
+        };
+        for command in commands {
+            let (excluded, excluded_completed) = ask(command, id);
+            let (unknown, unknown_completed) = ask(command, UNKNOWN_ID);
+            let same = excluded.status.code() == unknown.status.code()
+                && printed(&excluded).replace(id, "ID")
+                    == printed(&unknown).replace(UNKNOWN_ID, "ID");
+            assert!(
+                excluded_completed && unknown_completed && same,
+                "{} for an excluded symbol: {}; for an unknown one: {}",
+                command[0],
+                safe_facts(&excluded, excluded_completed),
+                safe_facts(&unknown, unknown_completed)
+            );
+        }
+    }
+
+    /// The `total` a JSON search page reports.
+    fn reported_total(fixture: &ToolChatFixture, command: &str) -> Option<u64> {
+        let (output, completed) = fixture.tool_chat(
+            fixture.checkout(),
+            &[command, "anchored_marker", "--format", "json"],
+        );
+        assert!(
+            completed && output.status.success(),
+            "{command}: {}",
+            safe_facts(&output, completed)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).ok()?["total"].as_u64()
+    }
+
+    /// A match that only the index still has is not counted.
+    fn assert_total_leaves_out_swapped_file(fixture: &ToolChatFixture, command: &str) {
+        assert!(
+            reported_total(fixture, command).is_some_and(|total| total > 0),
+            "{command}: held"
+        );
+        fixture.swap_source_for_replacement();
+        assert_eq!(
+            reported_total(fixture, command),
+            Some(0),
+            "{command}: swapped"
+        );
     }
 
     #[test]
@@ -417,7 +473,7 @@ mod serial_db {
                 && output.status.success()
                 && !printed.contains(AUTHORIZED)
                 && !printed.contains(REPLACEMENT)
-                && printed.contains(&format!("note: 1 file(s) dropped: {DROPPED} ({REFUSAL})")),
+                && printed.contains(&format!("note: files dropped: {DROPPED} ({REFUSAL})")),
             "grep under a replaced directory: {}",
             safe_facts(&output, completed)
         );
@@ -505,6 +561,25 @@ mod serial_db {
         ignore = "requires PostgreSQL test database URL"
     )]
     #[serial_test::serial(serial_db)]
+    fn tool_chat_refuses_graph_view() {
+        let fixture = ToolChatFixture::new("graph-view");
+        let (output, completed) = fixture.tool_chat(
+            fixture.checkout(),
+            &["graph", "view", "--view", "communities", "--format", "json"],
+        );
+        assert!(
+            refused_without_replacement(&output, completed),
+            "graph view: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
     fn tool_chat_symbol_reads_its_held_checkout() {
         let fixture = ToolChatFixture::new("held-checkout-symbol");
         let id = fixture.symbol_id("anchored_marker");
@@ -526,11 +601,13 @@ mod serial_db {
         let fixture = ToolChatFixture::new("replaced-directory-symbol");
         let id = fixture.symbol_id("anchored_marker");
         fixture.swap_source_for_replacement();
-        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbol", &id]);
-        assert!(
-            refused_without_replacement(&output, completed),
-            "symbol under a replaced directory: {}",
-            safe_facts(&output, completed)
+        assert_answers_as_unknown(
+            &fixture,
+            &id,
+            &[
+                &["symbol", "ID", "--format", "text"],
+                &["symbol", "ID", "--format", "json"],
+            ],
         );
     }
 
@@ -561,11 +638,13 @@ mod serial_db {
         let fixture = ToolChatFixture::new("replaced-directory-symbols");
         let id = fixture.symbol_id("anchored_marker");
         fixture.swap_source_for_replacement();
-        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbols", &id]);
-        assert!(
-            dropped_one_without_bytes(&output, completed),
-            "symbols under a replaced directory: {}",
-            safe_facts(&output, completed)
+        assert_answers_as_unknown(
+            &fixture,
+            &id,
+            &[
+                &["symbols", "ID", "--format", "text"],
+                &["symbols", "ID", "--format", "json"],
+            ],
         );
     }
 
@@ -615,12 +694,12 @@ mod serial_db {
         );
     }
 
-    /// After the swap, a many-file read leaves the row at `path` out under the counted note.
+    /// After the swap, a many-file read leaves the row at `path` out under the note.
     fn assert_drops_swapped_path(fixture: &ToolChatFixture, args: &[&str], path: &str) {
         fixture.swap_source_for_replacement();
         let (output, completed) = fixture.tool_chat(fixture.checkout(), args);
         assert!(
-            dropped_one_without_bytes(&output, completed) && !printed(&output).contains(path),
+            dropped_without_bytes(&output, completed) && !printed(&output).contains(path),
             "{} under a replaced directory: {}",
             args[0],
             safe_facts(&output, completed)
@@ -707,6 +786,19 @@ mod serial_db {
             &["search-text", "anchored_marker"],
             "src/anchor.rs",
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_totals_leave_out_a_replaced_directory() {
+        let text = ToolChatFixture::new("replaced-directory-text-total");
+        assert_total_leaves_out_swapped_file(&text, "search-text");
+        let content = ToolChatFixture::new("replaced-directory-content-total");
+        assert_total_leaves_out_swapped_file(&content, "search-content");
     }
 
     #[test]
@@ -876,7 +968,15 @@ mod serial_db {
     fn tool_chat_path_never_names_an_endpoint_in_a_replaced_directory() {
         let fixture = ToolChatFixture::new("replaced-directory-path");
         let id = fixture.symbol_id("anchored_marker");
-        assert_drops_swapped_path(&fixture, &["path", &id, &id], "anchored_marker");
+        fixture.swap_source_for_replacement();
+        assert_answers_as_unknown(
+            &fixture,
+            &id,
+            &[
+                &["path", "ID", "ID", "--format", "text"],
+                &["path", "ID", "ID", "--format", "json"],
+            ],
+        );
     }
 
     fn cleanup_project(conn: &mut Client, project_id: &str) -> anyhow::Result<()> {
