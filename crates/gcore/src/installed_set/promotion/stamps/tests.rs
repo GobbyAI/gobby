@@ -214,7 +214,7 @@ fn missing_staged_version_leaves_installed_binaries_and_stamps_untouched() {
     let report = promote_with_probe(
         install.request(&members, Some(&metadata())),
         |path| {
-            if path == stages[1].path() {
+            if path.file_name() == stages[1].path().file_name() {
                 None
             } else {
                 version_probe(path)
@@ -373,7 +373,7 @@ fn failed_schema_stamp_still_refreshes_runtime_and_reports_finalization() {
 
     assert_eq!(report.promoted, SET_MEMBERS);
     assert!(
-        matches!(report.failure, Some(SwapFailure::Finalization(ref cause)) if cause.to_string().contains("schema")),
+        matches!(report.failure, Some(SwapFailure::Finalization { ref cause, .. }) if cause.to_string().contains("schema")),
         "{report:?}"
     );
     assert_eq!(
@@ -400,7 +400,7 @@ fn after_swap_failure_leaves_finished_stamps_and_provenance() {
 
     assert_eq!(report.promoted, SET_MEMBERS);
     assert!(
-        matches!(report.failure, Some(SwapFailure::Finalization(ref cause)) if cause.to_string().contains("after-swap hook failed")),
+        matches!(report.failure, Some(SwapFailure::Finalization { ref cause, .. }) if cause.to_string().contains("after-swap hook failed")),
         "{report:?}"
     );
     assert_eq!(
@@ -410,6 +410,98 @@ fn after_swap_failure_leaves_finished_stamps_and_provenance() {
     assert_eq!(
         fs::read(install.bin.join(RUNTIME_STAMP_NAME)).unwrap(),
         RUNTIME
+    );
+    assert_eq!(
+        install.provenance()["ghook"]["source_commit"],
+        "test-source"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_staged_version_probe_after_executable_is_replaced_by_symlink() {
+    let install = Install::new();
+    let stages = install.stage_set();
+    let outside = install.root.path().join("outside-stage");
+    fs::write(&outside, b"untrusted").unwrap();
+    fs::remove_file(stages[0].path()).unwrap();
+    std::os::unix::fs::symlink(&outside, stages[0].path()).unwrap();
+    let members = members(&stages);
+    let report = promote_with_probe(
+        install.request(&members, Some(&metadata())),
+        |_| panic!("refused staged symlink must not be probed"),
+        |_| panic!("refused staged symlink must not settle"),
+        || panic!("refused staged symlink must not run after-swap"),
+    );
+
+    assert!(
+        matches!(report.failure, Some(SwapFailure::Preparation(ref cause)) if cause.kind() == io::ErrorKind::InvalidInput),
+        "{report:?}"
+    );
+    assert!(report.promoted.is_empty());
+    install.assert_outgoing();
+}
+
+#[test]
+fn settlement_unwind_refreshes_runtime_and_records_provenance() {
+    let install = Install::new();
+    let stages = install.stage_set();
+    let members = members(&stages);
+    let result = std::panic::catch_unwind(|| {
+        promote_with_probe(
+            install.request(&members, None),
+            |_| panic!("promotion without metadata must not probe versions"),
+            |_| panic!("injected settlement unwind"),
+            || panic!("unwound settlement must not run after-swap"),
+        )
+    });
+
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(install.bin.join(RUNTIME_STAMP_NAME)).unwrap(),
+        RUNTIME
+    );
+    assert_eq!(
+        fs::read(install.bin.join(IDENTITY_STAMP_NAME)).unwrap(),
+        b"old schema"
+    );
+    assert_eq!(
+        install.provenance()["ghook"]["source_commit"],
+        "test-source"
+    );
+}
+
+#[test]
+fn runtime_stamp_failure_carries_the_earlier_settlement_failure() {
+    let install = Install::new();
+    let stages = install.stage_set();
+    let members = members(&stages);
+    let runtime = install.bin.join(RUNTIME_STAMP_NAME);
+    fs::remove_file(&runtime).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    let report = promote_with_probe(
+        install.request(&members, None),
+        |_| panic!("promotion without metadata must not probe versions"),
+        |_| {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "member settlement interrupted",
+            ))
+        },
+        || panic!("failed stamps must not run after-swap"),
+    );
+
+    assert_eq!(report.promoted, SET_MEMBERS);
+    let Some(SwapFailure::Finalization {
+        cause,
+        earlier_settlement: Some(earlier),
+    }) = report.failure
+    else {
+        panic!("expected both finalization and settlement failures: {report:?}");
+    };
+    assert!(cause.to_string().contains(RUNTIME_STAMP_NAME));
+    assert!(
+        matches!(*earlier, SwapFailure::Settlement { cause, .. } if cause.kind() == io::ErrorKind::Interrupted)
     );
     assert_eq!(
         install.provenance()["ghook"]["source_commit"],
