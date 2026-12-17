@@ -18,15 +18,16 @@ use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_sessions::transcripts::raw_read::{
     TranscriptReference, TranscriptReferenceError, TranscriptRoots,
 };
+use gobby_sessions::variables::full_layered_variables;
 use gobby_workflows::engine::observers::task_bindings::{
-    pending_native_failure_candidates, retire_native_failures,
+    native_completion_abandoned, native_failure_candidates, retire_native_failures,
 };
 use gobby_workflows::engine::observers::{
     ClaimRepair, ContextConfig, HubObserverReads, ObserverRead, ObserverReads,
     SessionRow as ObserverSession, TaskLink, TaskRow, VariableMutator,
     normalize_task_checkout_root, tdd_skill_from_config,
 };
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
@@ -224,7 +225,8 @@ pub struct ObserverHost {
     pub config: watch::Receiver<ConfigEpoch>,
 }
 
-pub(crate) struct ComposedObserverReads {
+/// Hub-backed observer reads and local transcript access for dormant hooks.
+pub struct ComposedObserverReads {
     pool: Arc<Pool>,
     hub: HubObserverReads,
     local_machine: Uuid,
@@ -233,7 +235,7 @@ pub(crate) struct ComposedObserverReads {
 }
 
 impl ComposedObserverReads {
-    pub(crate) fn new(pool: Arc<Pool>, local_machine: Uuid, host: ObserverHost) -> Self {
+    pub fn new(pool: Arc<Pool>, local_machine: Uuid, host: ObserverHost) -> Self {
         Self {
             hub: HubObserverReads::new(Arc::clone(&pool)),
             pool,
@@ -255,11 +257,19 @@ impl ComposedObserverReads {
         }
     }
 
-    pub(crate) async fn reconcile_native_bindings(&self, session_id: Uuid, event: &HookEvent) {
+    pub(crate) async fn reconcile_native_bindings(
+        &self,
+        session_id: Uuid,
+        event: &HookEvent,
+    ) -> Option<bool> {
         self.reconcile_native_bindings_with(session_id, event, |mut file, candidates| {
-            Ok(NativeFailureReceipts::default().failed_native_outer_calls(&mut file, candidates))
+            NativeFailureReceipts::default()
+                .try_failed_native_outer_calls(&mut file, candidates)
+                .ok_or_else(|| {
+                    io::Error::other("native failure scan could not verify the transcript")
+                })
         })
-        .await;
+        .await
     }
 
     pub(crate) async fn reconcile_native_bindings_with(
@@ -267,33 +277,28 @@ impl ComposedObserverReads {
         session_id: Uuid,
         event: &HookEvent,
         scan: impl FnOnce(File, &BTreeSet<String>) -> io::Result<BTreeSet<String>> + Send + 'static,
-    ) {
+    ) -> Option<bool> {
+        let (row, mut variables) = self.native_binding_snapshot(session_id, event).await?;
+        let after_tool = event.event_type == HookEventType::AfterTool;
         let Some(path) = event.data.get("transcript_path").and_then(Value::as_str) else {
-            return;
+            return Some(after_tool && native_completion_abandoned(&variables, event));
         };
-        let ObserverRead::Available(candidates) =
-            pending_native_failure_candidates(self, session_id, event).await
-        else {
-            return;
-        };
+        let candidates = native_failure_candidates(&variables, event);
         if candidates.is_empty() {
-            return;
-        }
-        let ObserverRead::Available(row) = self.hub.session_row(session_id).await else {
-            return;
-        };
-        if row.source != event.source.as_str() {
-            return;
+            return Some(after_tool && native_completion_abandoned(&variables, event));
         }
         let epoch = self.host.config.borrow().clone();
         let roots = TranscriptFolders::new(&self.host.user_home, Some(&epoch)).roots();
-        let failures = self
+        let ObserverRead::Available(failures) = self
             .transcript_reader(&roots)
             .read_primary(&row, session_id, path, false, move |file| {
                 scan(file, &candidates)
             })
-            .await;
-        if let ObserverRead::Available(failures) = failures {
+            .await
+        else {
+            return None;
+        };
+        if !failures.is_empty() {
             let guarded = Self {
                 retirement_transcript: Some(row),
                 ..Self::new(
@@ -302,8 +307,51 @@ impl ComposedObserverReads {
                     self.host.clone(),
                 )
             };
-            let _ = retire_native_failures(&guarded, session_id, event, &failures).await;
+            if retire_native_failures(&guarded, session_id, event, &failures).await
+                != ObserverRead::Available(())
+            {
+                return None;
+            }
         }
+        if after_tool {
+            // The scan can overlap a binding update. Check the current scoped state.
+            (_, variables) = self.native_binding_snapshot(session_id, event).await?;
+        }
+        Some(after_tool && native_completion_abandoned(&variables, event))
+    }
+
+    async fn native_binding_snapshot(
+        &self,
+        session_id: Uuid,
+        event: &HookEvent,
+    ) -> Option<(SessionRow, Map<String, Value>)> {
+        let project = Uuid::parse_str(event.project_id.as_deref()?).ok()?;
+        if self.local_machine.is_nil() {
+            return None;
+        }
+        self.pool
+            .read_snapshot(async |tx| -> Result<_, SessionVariableError> {
+                let row = session_rows(
+                    tx,
+                    SessionSelector::SessionIds(&[session_id]),
+                    RowLock::None,
+                )
+                .await?
+                .into_iter()
+                .find(|row| {
+                    row.project_id == project
+                        && row.machine_id == self.local_machine
+                        && row.source == event.source.as_str()
+                });
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let variables = full_layered_variables(tx, session_id).await?;
+                Ok(Some((row, variables)))
+            })
+            .await
+            .ok()
+            .flatten()
     }
 }
 

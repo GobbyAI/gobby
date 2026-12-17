@@ -259,7 +259,21 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                 &[&LOCAL_SESSION],
             ).await?.try_get(0)?;
             assert!(abandoned, "the first hook must retire the failed binding");
-            for (execution, abandoned) in [("ordinary", false), ("failed", true)] {
+            let next_bindings = json!({
+                "codex:failed": {"pending": false, "abandoned": true, "aliases": ["codex:alias"]},
+                "codex:pending": {"pending": true, "native_outer_call_id": "outer-pending"}
+            });
+            pool.get().await?.execute(
+                "UPDATE session_variables SET variables = jsonb_set(variables, '{task_tool_bindings}', $2)
+                 WHERE session_id = $1",
+                &[&LOCAL_SESSION, &next_bindings],
+            ).await?;
+            for (execution, early_allow) in [
+                ("ordinary", false), ("failed", true), ("alias", true), ("unavailable", true),
+            ] {
+                if execution == "unavailable" {
+                    std::fs::remove_file(&transcript)?;
+                }
                 fixture.seen.lock().unwrap().clear();
                 let mut post = hook.clone();
                 post.event_type = HookEventType::AfterTool;
@@ -288,10 +302,10 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                 ).await?;
                 assert_eq!(response.decision, HookDecision::Allow);
                 let seen = fixture.seen.lock().unwrap();
-                if abandoned {
+                if early_allow {
                     assert!(
                         seen.is_empty(),
-                        "an abandoned Codex post must stop before rules or handler effects: {seen:?}"
+                        "{execution} Codex post must stop before rules or handler effects: {seen:?}"
                     );
                 } else {
                     assert!(

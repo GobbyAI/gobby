@@ -109,11 +109,12 @@ fn native_binding_retirement_preserves_state_after_transcript_rebind() -> anyhow
                 }).await?;
                 rebound.send(()).map_err(|()| anyhow::anyhow!("scan stopped before rebind committed"))
             };
-            let (_, rebound) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (completion, rebound) = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(reconcile, rebind)
             }).await?;
             rebound?;
             assert!(failure_proven.await?, "the original file must prove the failure");
+            assert_eq!(completion, None, "stale transcript proof cannot establish completion");
 
             let current: Value = pool.get().await?.query_one(
                 "SELECT variables FROM session_variables WHERE session_id = $1", &[&LIVE],
