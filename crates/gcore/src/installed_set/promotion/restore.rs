@@ -17,6 +17,8 @@ const RESTORE_ORDER: [&str; 6] = ["gcode", "gdaemon", "ghook", "gclient", "gmcp"
 // Format-1 manifests enumerate at most six members and their short sidecar names.
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
+mod cut;
+
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +50,23 @@ pub fn preflight_retained_restore(
     request: RestoreRequest<'_>,
 ) -> Result<Vec<RetainedMember>, String> {
     preflight_with_probe(request, probe_native_version)
+}
+
+/// Check runner-cut ancestry and retention as part of a dormant restore preflight.
+pub fn preflight_admitted_restore(
+    request: RestoreRequest<'_>,
+    checkout: &Path,
+) -> Result<Vec<RetainedMember>, String> {
+    preflight_admitted_with_probe(request, checkout, probe_native_version)
+}
+
+fn preflight_admitted_with_probe(
+    _request: RestoreRequest<'_>,
+    checkout: &Path,
+    _probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<Vec<RetainedMember>, String> {
+    cut::check_runner_cut(checkout, "", &Map::new(), &[])?;
+    Ok(Vec::new())
 }
 
 fn preflight_with_probe(
