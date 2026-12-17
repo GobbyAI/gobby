@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Utc};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -18,6 +19,7 @@ use crate::{
     },
     hook_deferred_activation::{
         HubDeferredMaterialization, HubMaterializedActivation, HubTranscriptRederive, UnboundStep,
+        agent_instructions::HubAgentInstructions,
     },
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
@@ -171,7 +173,8 @@ fn replay(
             "node front-door session lookup precedes this admitted composition".into(),
         ));
     }
-    let (source, external) = identity(row)?;
+    let target_key = identity(row)?;
+    let (_, external) = target_key;
     let setup = row["setup"].as_array().context("recorded setup")?;
     let mut seed_row = row.clone();
     // Reuse the isolated project, machine and rule seed. Startup owns the local session.
@@ -214,7 +217,6 @@ fn replay(
                 Arc::new(lifecycle),
             ));
             let activation_ports = Arc::new(ReplayPorts::default());
-            let unbound = Arc::new(UnboundStep);
             let deferred = HubDeferredMaterialization {
                 pool: Arc::clone(pool),
                 status: Arc::new(|_| {}),
@@ -233,8 +235,8 @@ fn replay(
                     HUB,
                     TranscriptFolders::new(&checkout, None),
                 )),
-                agent_instructions: unbound.clone(),
-                startup_claim: unbound,
+                agent_instructions: Arc::new(HubAgentInstructions::new(Arc::clone(pool))),
+                startup_claim: Arc::new(UnboundStep),
             };
             let rules = ObservedRulePass {
                 driver: driver.as_ref(),
@@ -254,11 +256,13 @@ fn replay(
             ));
             let mut setup_bound = 0;
             let mut setup_errors = Vec::new();
+            let mut deferrals = SetupDeferrals::default();
             for (index, step) in setup.iter().enumerate() {
                 let delivery =
                     setup_delivery(row, step).with_context(|| format!("setup delivery {index}"))?;
+                let key = identity(&delivery)?;
                 let receipt_id = format!("active-corpus-setup-{index}");
-                let observed = deliver(
+                let mut observed = deliver(
                     &composition,
                     fixture,
                     &owners,
@@ -269,23 +273,25 @@ fn replay(
                 )
                 .await
                 .with_context(|| format!("setup delivery {index}"))?;
-                if seed_fixture_startup_mark && index == 0 {
+                if seed_fixture_startup_mark && index == 0 && observed.after.mark.is_none() {
                     anyhow::ensure!(observed.event_type == HookEventType::SessionStart);
                     anyhow::ensure!(observed.error.is_none());
-                    anyhow::ensure!(
-                        bound_session(&composition, source, external)
-                            .await?
-                            .is_none()
-                    );
-                    pool.get()
+                    anyhow::ensure!(observed.before.session.is_none());
+                    anyhow::ensure!(observed.after.session.is_none());
+                    let (source, external) = key;
+                    let mark = pool
+                        .get()
                         .await?
-                        .execute(
+                        .query_one(
                             "INSERT INTO session_startup_marks (machine_id, source, external_id)
-                             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                             VALUES ($1, $2, $3) RETURNING created_at",
                             &[&HUB.to_string(), &source, &external],
                         )
                         .await?;
+                    observed.after.mark = Some(mark.try_get(0)?);
+                    observed.fixture_mark = true;
                 }
+                deferrals.observe(key, &observed, Some(index));
                 if let Some(error) = observed.error {
                     setup_errors.push(format!("{index}: {error}"));
                 } else {
@@ -306,23 +312,14 @@ fn replay(
                 "active-corpus-target",
             )
             .await?;
+            deferrals.observe(target_key, &observed, None);
             if seed_fixture_startup_mark {
                 anyhow::ensure!(
-                    observed.session_bound,
+                    observed.error.is_none() && observed.session_bound,
                     "fixture target must bind the session"
                 );
-                let mark_present: bool = pool
-                    .get()
-                    .await?
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM session_startup_marks
-                     WHERE machine_id = $1 AND source = $2 AND external_id = $3)",
-                        &[&HUB.to_string(), &source, &external],
-                    )
-                    .await?
-                    .get(0);
                 anyhow::ensure!(
-                    !mark_present,
+                    observed.before.mark.is_some() && observed.after.mark.is_none(),
                     "fixture target must consume the startup mark"
                 );
             }
@@ -387,7 +384,9 @@ fn replay(
             let rule_block_case = row["scenario"] == "rule_block_short_circuit";
             let native_rule_block = rule_block_case && rule_decision.is_some();
             let wrong_handler_order = native_rule_block && handler_ran;
-            let setup_proved = setup_bound == setup.len() && setup_errors.is_empty();
+            let setup_deferred = deferrals.native.len() + deferrals.fixture.len();
+            let setup_proved =
+                setup_bound + setup_deferred == setup.len() && setup_errors.is_empty();
             let verdict = if wrong_event
                 || wrong_handler_order
                 || rule_agrees == Some(false)
@@ -415,7 +414,7 @@ fn replay(
                 format!("setup delivery {error}")
             } else if let Some(error) = observed.error.as_ref() {
                 format!("target delivery: {error}")
-            } else if setup_bound != setup.len() {
+            } else if !setup_proved {
                 "native session binding missing from setup evidence".into()
             } else {
                 gap.clone()
@@ -424,8 +423,10 @@ fn replay(
                 owner,
                 verdict,
                 format!(
-                    "first stop for full proof: {first_stop}; owner gap: {gap}; {setup_bound}/{} setup deliveries bound to native session; setup errors={setup_errors:?}; native activity pulse={}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (Pass and RuleError native, other entries fixture)={trace:?}; partial agreement: native rule decision {:?} vs recorded final decision {expected_decision} = {}; rendered dispatch output (fixture boundaries may contribute) = {}; differences event={wrong_event}, response fields={response_fields:?}, metadata fields={metadata_fields:?}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
+                    "first stop for full proof: {first_stop}; owner gap: {gap}; {setup_bound}/{} setup deliveries bound to native session; {setup_deferred} deferred setup deliveries followed by native materialization (native mark indices={:?}, fixture mark indices={:?}); setup errors={setup_errors:?}; native activity pulse={}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (Pass and RuleError native, other entries fixture)={trace:?}; partial agreement: native rule decision {:?} vs recorded final decision {expected_decision} = {}; rendered dispatch output (fixture boundaries may contribute) = {}; differences event={wrong_event}, response fields={response_fields:?}, metadata fields={metadata_fields:?}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
                     setup.len(),
+                    deferrals.native,
+                    deferrals.fixture,
                     observed.activity_pulse,
                     rule_decision.map(HookDecision::as_str),
                     agreement(rule_agrees),
@@ -474,6 +475,33 @@ async fn bound_session(
         .map(|row| row.id))
 }
 
+#[derive(Default)]
+struct DeliveryState {
+    session: Option<Uuid>,
+    mark: Option<DateTime<Utc>>,
+}
+
+async fn delivery_state(
+    composition: &HookDispatchComposition<'_>,
+    source: &str,
+    external: &str,
+) -> Result<DeliveryState> {
+    let session = bound_session(composition, source, external).await?;
+    let mark = composition
+        .pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT created_at FROM session_startup_marks
+             WHERE machine_id = $1 AND source = $2 AND external_id = $3",
+            &[&HUB.to_string(), &source, &external],
+        )
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()?;
+    Ok(DeliveryState { session, mark })
+}
+
 struct Observation {
     event_type: HookEventType,
     response: Value,
@@ -481,6 +509,122 @@ struct Observation {
     error: Option<String>,
     activity_pulse: bool,
     session_bound: bool,
+    before: DeliveryState,
+    after: DeliveryState,
+    fixture_mark: bool,
+}
+
+struct PendingDeferral {
+    setup_index: usize,
+    mark: DateTime<Utc>,
+    fixture_mark: bool,
+}
+
+#[derive(Default)]
+struct SetupDeferrals {
+    pending: BTreeMap<(String, String), PendingDeferral>,
+    native: Vec<usize>,
+    fixture: Vec<usize>,
+}
+
+impl SetupDeferrals {
+    fn observe(&mut self, key: (&str, &str), delivery: &Observation, setup_index: Option<usize>) {
+        let key = (key.0.to_owned(), key.1.to_owned());
+        let Observation { before, after, .. } = delivery;
+        if let Some(pending) = self.pending.remove(&key) {
+            let same_mark = before.mark == Some(pending.mark);
+            if delivery.error.is_none() && same_mark && before.session.is_none() {
+                if after.mark.is_none() && delivery.session_bound {
+                    if pending.fixture_mark {
+                        self.fixture.push(pending.setup_index);
+                    } else {
+                        self.native.push(pending.setup_index);
+                    }
+                } else if after.session.is_none() && after.mark == before.mark {
+                    self.pending.insert(key, pending);
+                    return;
+                }
+            }
+        }
+        if let (Some(setup_index), Some(mark)) = (setup_index, after.mark)
+            && delivery.event_type == HookEventType::SessionStart
+            && delivery.error.is_none()
+            && before.session.is_none()
+            && before.mark.is_none()
+            && after.session.is_none()
+        {
+            self.pending.insert(
+                key,
+                PendingDeferral {
+                    setup_index,
+                    mark,
+                    fixture_mark: delivery.fixture_mark,
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_requires_matching_startup_mark_consumption() {
+    let key = ("claude", "recorded-session");
+    let mark = DateTime::from_timestamp(1, 0).unwrap();
+    let mut startup = Observation {
+        event_type: HookEventType::SessionStart,
+        response: Value::Null,
+        output: Value::Null,
+        error: None,
+        activity_pulse: false,
+        session_bound: false,
+        before: DeliveryState::default(),
+        after: DeliveryState {
+            session: None,
+            mark: Some(mark),
+        },
+        fixture_mark: false,
+    };
+    let mut prompt = Observation {
+        event_type: HookEventType::BeforeAgent,
+        response: Value::Null,
+        output: Value::Null,
+        error: None,
+        activity_pulse: false,
+        session_bound: true,
+        before: DeliveryState {
+            session: None,
+            mark: Some(mark),
+        },
+        after: DeliveryState {
+            session: Some(LOCAL_SESSION),
+            mark: None,
+        },
+        fixture_mark: false,
+    };
+    let account = |start: &Observation, target_key, target: &Observation| {
+        let mut deferrals = SetupDeferrals::default();
+        deferrals.observe(key, start, Some(0));
+        deferrals.observe(target_key, target, None);
+        deferrals.native
+    };
+    assert_eq!(account(&startup, key, &prompt), vec![0]);
+    assert!(account(&startup, ("claude", "another-session"), &prompt).is_empty());
+    assert!(account(&startup, ("codex", key.1), &prompt).is_empty());
+
+    startup.after.mark = None;
+    assert!(account(&startup, key, &prompt).is_empty());
+    startup.after.mark = Some(mark);
+
+    prompt.before.mark = DateTime::from_timestamp(2, 0);
+    assert!(account(&startup, key, &prompt).is_empty());
+    prompt.before.mark = Some(mark);
+    prompt.after.mark = Some(mark);
+    assert!(account(&startup, key, &prompt).is_empty());
+    prompt.after.mark = None;
+    prompt.error = Some("materialization failed".into());
+    assert!(account(&startup, key, &prompt).is_empty());
+    prompt.error = None;
+    prompt.session_bound = false;
+    assert!(account(&startup, key, &prompt).is_empty());
 }
 
 struct ReplayOwners {
@@ -498,7 +642,8 @@ async fn deliver(
     receipt_id: &str,
 ) -> Result<Observation> {
     let (source, external) = identity(row)?;
-    let platform_id = bound_session(composition, source, external).await?;
+    let before = delivery_state(composition, source, external).await?;
+    let platform_id = before.session;
     let root = checkout.to_str().context("temporary checkout path")?;
     let hook = row["hook_type"].as_str().unwrap_or_default();
     let local = LocalCheckout::default();
@@ -607,12 +752,13 @@ async fn deliver(
         )
         .await;
     let activity_pulse = session.as_deref().and_then(|id| owners.pulse.last(id)) != previous_pulse;
+    let after = delivery_state(composition, source, external).await?;
     let session_bound = event
         .metadata
         .get("_platform_session_id")
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
-        .zip(bound_session(composition, source, external).await?)
+        .zip(after.session)
         .is_some_and(|(observed, persisted)| observed == persisted);
     let response = match response {
         Ok(response) => response,
@@ -624,6 +770,9 @@ async fn deliver(
                 error: Some(error.to_string()),
                 activity_pulse,
                 session_bound,
+                before,
+                after,
+                fixture_mark: false,
             });
         }
     };
@@ -651,6 +800,9 @@ async fn deliver(
         error: None,
         activity_pulse,
         session_bound,
+        before,
+        after,
+        fixture_mark: false,
     })
 }
 

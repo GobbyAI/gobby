@@ -475,6 +475,7 @@ impl NativeLifecycle {
                     let reason = proxy_reason(denial.reason.as_deref());
                     recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
                     denial.reason = Some(reason);
+                    response::scrub_block(&mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
