@@ -74,10 +74,10 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
-#[path = "ag4_checkouts_mcp_callers.rs"]
-mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_create.rs"]
 mod ag4_checkouts_create;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -265,6 +265,10 @@ mod mcp_cancel;
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client.rs"]
 mod mcp_client;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]
