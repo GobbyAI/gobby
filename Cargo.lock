@@ -2955,6 +2955,7 @@ dependencies = [
  "rcgen",
  "regex",
  "ring",
+ "rmcp",
  "rustix",
  "schemars",
  "serde",

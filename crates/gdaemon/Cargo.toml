@@ -20,6 +20,15 @@ path = "src/lib.rs"
 name = "gdaemon"
 path = "src/main.rs"
 
+# The stdio MCP server the mcp_client tests drive. Never built in release.
+[[bin]]
+name = "gdaemon-mcp-fixture"
+path = "tests/support/mcp_fixture.rs"
+required-features = ["mcp-fixture"]
+
+[features]
+mcp-fixture = ["dep:rmcp"]
+
 [dependencies]
 anyhow = "1"
 rustix = { version = "=1.1.4", features = ["fs"] }
@@ -63,6 +72,7 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = ["http
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "tokio"] }
 # ring only, matching the workspace's rustls; aws-lc-rs stays out of the build.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rmcp = { version = "3.5", default-features = false, features = ["server", "transport-io"], optional = true }
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"
 fancy-regex = "0.11"
