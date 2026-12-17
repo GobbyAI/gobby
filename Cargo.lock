@@ -2978,6 +2978,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
+ "glob",
  "gobby-agents",
  "gobby-ai",
  "gobby-chat",
