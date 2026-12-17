@@ -44,6 +44,9 @@ use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
 use crate::ui_serving::UI;
 
+#[path = "workflow_reload.rs"]
+mod workflow_reload;
+
 #[cfg(all(test, unix))]
 #[path = "registry/tests.rs"]
 mod tests;
@@ -56,6 +59,7 @@ impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
 
 /// The one templates family the daemon registers, capping regexes as the rule engine reads them.
 static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
+static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
@@ -73,6 +77,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
     &OBS,
+    &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
     &RULES,
