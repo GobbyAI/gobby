@@ -222,3 +222,52 @@ existing candidate wins:
 
 `prepare` fails only when the command is missing or the hook is refused. A failure is a failed
 connect (`connect_failed`), with no detail, and starts no process.
+
+## Scoped secrets
+
+`gobby_runtime::secrets::SecretStore` (`crates/gruntime/src/secrets.rs`) reads and writes the
+secrets that a server definition references. A secret is one row of `secrets`, keyed by its
+normalized name and project. Global secrets belong to the global project,
+`00000000-0000-0000-0000-000000000002`. Rust and Python use the same rows and the same
+encryption, so each reads what the other wrote.
+
+| Item | Behavior |
+| --- | --- |
+| `SecretStore::secret_scoped(name, project_id)` | The project's own secret if it has one, else the global one. `None` reads the global secret alone. One project's secret is never read for another. |
+| `SecretStore::set_in(name, value, category, description, project_id)` | Stores the secret of exactly that scope, in its own transaction. `None` is the global scope. The other scopes are unchanged. |
+
+`SecretStore::set_in` is the single writer for the multiplexer's secrets. It runs
+`secret_write::set_scoped`, which a caller that already holds a transaction calls directly, so
+there is one insert statement for every scope. A global secret that a config key references is
+saved through the config writer (`config_write.rs`) instead, which holds the config lock, advances
+the revision and runs the same statement.
+
+`POST /api/config/secrets` saves a secret by hand, and its native handler takes an optional
+`project_id`:
+
+| `project_id` | Result |
+| --- | --- |
+| Absent, null or the global project's id | Saves the global secret, as Python's route does, through the config keys that reference it. |
+| An existing project's id | Saves that project's own secret. No config key, revision or other scope changes. |
+| A deleted or unknown project's id | 400 `Unknown project`. Nothing is written. |
+| Anything else | 422 `invalid secret request`. Nothing is written. |
+
+The project is checked and locked in the transaction that writes the secret. `project_id` is a
+native extension: Python's route ignores it and saves the global secret. The route's admission is
+the same with or without it.
+
+Only the native handler, on a Native route that claims the caller, saves a project's secret.
+Every other path to Python checks the save first, through the runtime family's `forward_screen`:
+a Proxy route, a Compare route, a Native route that does not claim the caller, a request the
+class B step declines, the native router's fallback, and an upgrade request. The front door reads
+the body within 2 MiB and forwards it only when it reads, as `json.loads` reads it, as a JSON
+object whose `project_id` is absent, null or the global project's id.
+
+| Save body on a path to Python | Answer |
+| --- | --- |
+| A JSON object whose `project_id` is absent, null or the global project's id | Forwarded unchanged. |
+| Any other body: a project's id, a malformed `project_id`, or a body that is not a readable JSON object | 400 `A project-scoped secret save is served natively only`. Nothing is forwarded. |
+| A body over 2 MiB, or one whose read fails or times out | 413 `Request body too large`. Nothing is forwarded. |
+
+A body that is not a readable JSON object used to reach Python and get its 422; it now gets the
+400 above. Neither answer repeats anything of the request.

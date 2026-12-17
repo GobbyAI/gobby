@@ -52,7 +52,7 @@ use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
+use gobby_core::route_family::{BoxFut, ForwardScreen, ProxiedCheck, RouteFamily};
 
 /// One natively served route. `path` uses axum 0.8 route syntax; `callers` are the
 /// admitted caller classes the family serves it for.
@@ -422,6 +422,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
                 && row.callers.contains(&caller)
                 && row.gate.is_none_or(|gate| gate(parts))
         })
+    }
+    /// Python's save ignores `project_id` and writes the global secret, so a save is checked
+    /// before any forward and only a plainly global one reaches Python.
+    fn forward_screen(&self, method: &Method, path: &str) -> Option<ForwardScreen> {
+        secret_routes::is_save_route(method, path)
+            .then_some(secret_routes::screen_forward as ForwardScreen)
     }
 
     fn check_proxied<'a>(

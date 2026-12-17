@@ -16,11 +16,12 @@ use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::RuntimeFamily;
 use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_postgres::{Client, NoTls};
@@ -725,8 +726,10 @@ async fn failed_first_save_leaves_only_a_reusable_key_file() -> Result<()> {
 /// with the generic 500 and write nothing.
 async fn assert_embedding_secret_held(hub: &Hub, case: &str) -> Result<()> {
     let before = hub.state().await?;
-    let save = json!({"name": " Embeddings_API_Key ", "value": "after"});
-    assert_eq!(hub.save(&save).await?, internal(), "save, {case}");
+    for project in [Value::Null, json!(GLOBAL_PROJECT_ID)] {
+        let save = json!({"name": " Embeddings_API_Key ", "value": "after", "project_id": project});
+        assert_eq!(hub.save(&save).await?, internal(), "save, {case}");
+    }
     assert_eq!(
         hub.delete("Embeddings_API_Key").await?,
         internal(),
@@ -1166,14 +1169,55 @@ async fn an_unusable_project_saves_nothing() -> Result<()> {
             );
         }
 
-        let unknown = hub
-            .save(&json!({"name": "mine", "value": "lost", "project_id": Uuid::new_v4()}))
-            .await?;
-        assert_eq!(unknown, detail(StatusCode::BAD_REQUEST, "Unknown project"));
+        let deleted = Uuid::new_v4();
+        db.seed_project(deleted).await?;
+        db.retire_project(deleted).await?;
+        for (label, project) in [("absent", Uuid::new_v4()), ("deleted", deleted)] {
+            let answer = hub
+                .save(&json!({"name": "mine", "value": "lost", "project_id": project}))
+                .await?;
+            assert_eq!(
+                answer,
+                detail(StatusCode::BAD_REQUEST, "Unknown project"),
+                "{label}"
+            );
+        }
+
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        for (name, category, expected) in [
+            ("mine", "invalid", bad_category("invalid")),
+            ("2nd", "general", detail(StatusCode::BAD_REQUEST, BAD_NAME)),
+        ] {
+            let answer = hub
+                .save(&json!({
+                    "name": name, "value": "lost", "category": category, "project_id": project,
+                }))
+                .await?;
+            assert_eq!(answer, expected);
+        }
         assert!(
             hub.state().await? == before,
             "a refused save wrote something"
         );
+        Ok(())
+    })
+    .await
+}
+
+/// A save names its project in the body, so admission alone keeps a caller that is confined
+/// to one project from saving any project's secret.
+#[tokio::test]
+async fn project_scoped_callers_cannot_save() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let mut served = Vec::new();
+        for (label, admission) in admissions() {
+            if hub.serves_to(&Method::POST, SECRETS, admission)? {
+                served.push(label);
+            }
+        }
+        assert_eq!(served, ["api_key", "browser"]);
         Ok(())
     })
     .await
@@ -1365,4 +1409,83 @@ async fn proxied_deletions_are_checked() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// `body` in UTF-16 little-endian after its byte order mark, which `json.loads` reads.
+fn utf16(body: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
+/// The family's screen of a save before a forward to Python reads the body as `json.loads`
+/// does and lets through only an object whose `project_id` names the global scope. Duplicate
+/// keys take their last value, as in Python.
+#[tokio::test]
+async fn only_plainly_global_saves_pass_the_forward_screen() -> Result<()> {
+    let home = TempDir::new()?;
+    let pool = Arc::new(Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-secret-screen-test".into(),
+            acquire_timeout: std::time::Duration::from_secs(1),
+        },
+    )?);
+    let family = RuntimeFamily::new(pool, home.path().to_owned());
+    let screen = |method: Method, path: &str| {
+        <RuntimeFamily as RouteFamily<()>>::forward_screen(&family, &method, path)
+    };
+    assert!(
+        screen(Method::GET, SECRETS).is_none()
+            && screen(Method::POST, "/api/config/secrets/k").is_none(),
+        "a route other than the save is screened"
+    );
+    let save = screen(Method::POST, SECRETS).expect("the save is screened");
+    let project = Uuid::new_v4();
+    let global =
+        |selector: &str| format!(r#"{{"name": "k", "value": "v", "project_id": {selector}}}"#);
+    let forwarded = [
+        br#"{"name": "k", "value": "v"}"#.to_vec(),
+        global("null").into_bytes(),
+        global(&format!(r#""{GLOBAL_PROJECT_ID}""#)).into_bytes(),
+        global(&format!(r#""{}""#, GLOBAL_PROJECT_ID.to_uppercase())).into_bytes(),
+        format!(r#"{{"project_id": "{project}", "name": "k", "value": "v", "project_id": null}}"#)
+            .into_bytes(),
+        utf16(&global("null")),
+    ];
+    let refused = [
+        global(&format!(r#""{project}""#)).into_bytes(),
+        format!(r#"{{"project_id": null, "name": "k", "value": "v", "project_id": "{project}"}}"#)
+            .into_bytes(),
+        utf16(&global(&format!(r#""{project}""#))),
+        global(r#""mine""#).into_bytes(),
+        b"[]".to_vec(),
+        br#""text""#.to_vec(),
+        b"not json".to_vec(),
+        Vec::new(),
+        b"\xff{}".to_vec(),
+    ];
+    let mut answers = Vec::new();
+    for body in forwarded.iter().chain(&refused) {
+        answers.push(match save(body) {
+            None => None,
+            Some(response) => {
+                let status = response.status();
+                let bytes = response.into_body().collect().await?.to_bytes();
+                Some((status, serde_json::from_slice::<Value>(&bytes)?))
+            }
+        });
+    }
+    let refusal = Some((
+        StatusCode::BAD_REQUEST,
+        json!({"detail": "A project-scoped secret save is served natively only"}),
+    ));
+    let expected: Vec<_> = forwarded
+        .iter()
+        .map(|_| None)
+        .chain(refused.iter().map(|_| refusal.clone()))
+        .collect();
+    assert!(answers == expected, "a save is screened against its scope");
+    Ok(())
 }

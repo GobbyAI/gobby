@@ -184,6 +184,34 @@ async fn unclaimed_scoped_saves_never_reach_python() {
     }
 }
 
+/// A save that asks for an upgrade is spliced to Python past the routing table, and Python
+/// serves a request it does not upgrade as a plain one, so the refusal holds there too.
+#[tokio::test]
+async fn upgrade_scoped_saves_never_reach_python() {
+    let (target, seen) = recording_backend().await;
+    let home = home();
+    let family: &'static RuntimeFamily = Box::leak(Box::new(RuntimeFamily::new(
+        unreachable_pool(),
+        home.path().to_owned(),
+    )));
+    let door = door(target, &home, family, RouteBackend::Proxy);
+    let upgrade = [
+        ("connection".to_owned(), "upgrade".to_owned()),
+        ("upgrade".to_owned(), "h2c".to_owned()),
+    ];
+    for (label, body) in scoped_saves() {
+        let answer = save(&door, body, &upgrade).await;
+        assert!(
+            take_forwarded(&seen).is_empty(),
+            "{label}: the upgrade save reached Python"
+        );
+        assert!(
+            answer == scoped_refusal(),
+            "{label}: the upgrade save is not refused with the fixed answer"
+        );
+    }
+}
+
 /// What a native save's answer says of the secret besides its id, description and times.
 fn saved_as((status, body): &(u16, Value)) -> (u16, Value) {
     let secret = &body["secret"];
