@@ -32,6 +32,7 @@ const CASCADE_SESSION_COLUMNS: &[(&str, &str)] = &[
     ("loop_progress", "session_id"),
     ("pending_interactions", "session_id"),
     ("plan_review_evidence", "session_id"),
+    ("session_agent_definition_bindings", "session_id"),
     ("session_feedback", "session_id"),
     ("session_handoffs", "session_id"),
     ("session_reported_usage", "session_id"),
@@ -982,6 +983,10 @@ async fn seed_delete_dependents(pool: &Pool) -> Result<()> {
          INSERT INTO plan_review_evidence (evidence_id, project_id, plan_path, plan_hash,
                                            section_manifest, snapshot, round_number, session_id)
          VALUES ('{DEPENDENT}', '{PROJECT}', '/fixture/plan.md', 'fixture', '[]', 'fixture', 1, '{SESSION}');
+         INSERT INTO agent_definitions (id, name, definition_json)
+         VALUES ('{DEPENDENT}', 'synthetic-fixture', '{{}}');
+         INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ('{SESSION}', '{PROJECT}', '{DEPENDENT}');
          INSERT INTO session_feedback (id, session_id, source, kind, evidence, impact, frequency)
          VALUES ('{DEPENDENT}', '{SESSION}', 'fixture', 'bug', 'evidence', 'impact', 'once');
          INSERT INTO session_handoffs (id, session_id, current_state, next_steps_json,

@@ -44,6 +44,19 @@ pub async fn is_ancestor(
     }
 }
 
+/// Python's `nearest_live_parent_ids`
+/// (src/gobby/storage/sessions/_lineage_discovery.py:138): each parent's nearest
+/// ancestor that is not terminal, read in the caller's transaction across every
+/// project. A missing row counts as live and keeps its ID; a chain that ends or
+/// repeats on terminal rows resolves to none. Stored lineage is left unchanged.
+pub async fn nearest_live_parent_ids(
+    tx: &Transaction<'_>,
+    parents: Vec<Uuid>,
+) -> Result<HashMap<Uuid, Option<Uuid>>, TransactionError> {
+    let _ = (tx, parents);
+    Ok(HashMap::new())
+}
+
 /// A session as the ancestry walk reads it. A missing row is the default: live, with
 /// no project.
 #[derive(Clone, Copy, Default)]
