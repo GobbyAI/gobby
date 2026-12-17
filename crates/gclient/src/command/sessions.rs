@@ -1,12 +1,552 @@
 //! Dormant operator entry point for session commands.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
-use super::operator::{OperatorClient, OperatorOutput};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+use uuid::Uuid;
 
-pub async fn run(_arguments: &[String], _cwd: &Path, _client: &OperatorClient) -> OperatorOutput {
+use super::operator::{OperatorClient, OperatorOutput};
+use super::CommandError;
+
+const LIST_PATH: &[&str] = &["api", "sessions"];
+const SHOW_PATH: &[&str] = &["api", "mcp", "gobby-sessions", "tools", "get_session"];
+const ATTENTION_PATH: &[&str] = &["api", "attention", "roster"];
+const STATUSES: &[&str] = &["active", "completed", "awaiting_handoff", "expired"];
+const SOURCES: &[&str] = &["claude", "grok", "codex", "droid", "agy"];
+const PAGE_LIMIT: usize = 1000;
+
+const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
+const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
+const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list  List sessions with optional filtering.\n  show  Show details for a session.\n";
+const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
+const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
+
+pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    let command = match parse(arguments) {
+        Ok(command) => command,
+        Err(output) => return output,
+    };
+    let output = match command {
+        Command::List(options) => list(options, cwd, client).await,
+        Command::Show { reference, json } => show(reference, json, cwd, client).await,
+    };
+    output.unwrap_or_else(OperatorOutput::from_error)
+}
+
+enum Command<'a> {
+    List(ListOptions<'a>),
+    Show { reference: &'a str, json: bool },
+}
+
+struct ListOptions<'a> {
+    project: Option<&'a str>,
+    status: Option<&'a str>,
+    source: Option<&'a str>,
+    machine: Option<&'a str>,
+    limit: usize,
+    json: bool,
+}
+
+fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
+    let Some((verb, arguments)) = arguments.split_first() else {
+        return Err(usage(GROUP_USAGE, "sessions", "Missing command."));
+    };
+    let (syntax, command, help) = match verb.as_str() {
+        "list" => (LIST_USAGE, "sessions list", LIST_HELP),
+        "show" => (SHOW_USAGE, "sessions show", SHOW_HELP),
+        "--help" => return Err(stdout(format!("{GROUP_USAGE}{GROUP_HELP}"))),
+        other => {
+            let message = if other.starts_with('-') {
+                format!("No such option '{other}'.")
+            } else {
+                format!("No such command '{other}'.")
+            };
+            return Err(usage(GROUP_USAGE, "sessions", &message));
+        }
+    };
+    let invalid = |message: &str| usage(syntax, command, message);
+    let mut options = ListOptions {
+        project: None,
+        status: None,
+        source: None,
+        machine: None,
+        limit: 20,
+        json: false,
+    };
+    let mut positionals = Vec::new();
+    let mut scanning_options = true;
+    let mut remaining = arguments.iter().map(String::as_str);
+    while let Some(raw) = remaining.next() {
+        if scanning_options && raw == "--" {
+            scanning_options = false;
+            continue;
+        }
+        if !scanning_options || !raw.starts_with('-') || raw == "-" {
+            positionals.push(raw);
+            continue;
+        }
+        let (flag, attached) = option_parts(raw);
+        match (flag, attached) {
+            ("--help", None) => return Err(stdout(format!("{syntax}{help}"))),
+            ("--json", None) => {
+                options.json = true;
+                continue;
+            }
+            ("--json" | "--help", Some(_)) => {
+                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
+            }
+            _ => {}
+        }
+        if verb != "list"
+            || !matches!(
+                flag,
+                "-p" | "--project"
+                    | "-s"
+                    | "--status"
+                    | "--source"
+                    | "--machine-id"
+                    | "-n"
+                    | "--limit"
+            )
+        {
+            return Err(invalid(&format!("No such option '{flag}'.")));
+        }
+        let value = attached
+            .or_else(|| remaining.next())
+            .ok_or_else(|| invalid(&format!("Option '{flag}' requires an argument.")))?;
+        match flag {
+            "-p" | "--project" => options.project = Some(value),
+            "-s" | "--status" => {
+                options.status =
+                    Some(choice(value, STATUSES, "'-s' / '--status'").map_err(|e| invalid(&e))?);
+            }
+            "--source" => {
+                options.source =
+                    Some(choice(value, SOURCES, "'--source'").map_err(|e| invalid(&e))?);
+            }
+            "--machine-id" => options.machine = Some(value),
+            "-n" | "--limit" => {
+                options.limit = value
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|limit| *limit > 0)
+                    .ok_or_else(|| {
+                        let problem = if value.trim().parse::<i128>().is_ok_and(|n| n < 1) {
+                            "is not in the range x>=1."
+                        } else {
+                            "is not a valid integer."
+                        };
+                        invalid(&format!(
+                            "Invalid value for '-n' / '--limit': '{value}' {problem}"
+                        ))
+                    })?;
+            }
+            _ => unreachable!("list option was checked"),
+        }
+    }
+    match (verb.as_str(), positionals.as_slice()) {
+        ("list", []) => Ok(Command::List(options)),
+        ("show", [reference]) => Ok(Command::Show {
+            reference,
+            json: options.json,
+        }),
+        ("show", []) => Err(invalid("Missing argument 'SESSION_ID'.")),
+        ("show", [_, extra @ ..]) | ("list", extra) => {
+            let label = if extra.len() == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            Err(invalid(&format!(
+                "Got unexpected extra {label} ({})",
+                extra.join(" ")
+            )))
+        }
+        _ => unreachable!("session command was checked"),
+    }
+}
+
+fn option_parts(option: &str) -> (&str, Option<&str>) {
+    if option.starts_with("--") {
+        return option
+            .split_once('=')
+            .map_or((option, None), |(flag, value)| (flag, Some(value)));
+    }
+    for flag in ["-p", "-s", "-n"] {
+        if let Some(value) = option.strip_prefix(flag).filter(|value| !value.is_empty()) {
+            return (flag, Some(value));
+        }
+    }
+    (option, None)
+}
+
+fn choice<'a>(value: &'a str, choices: &[&str], flags: &str) -> Result<&'a str, String> {
+    if choices.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid value for {flags}: '{value}' is not one of '{}'.",
+            choices.join("', '")
+        ))
+    }
+}
+
+async fn list(
+    options: ListOptions<'_>,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let mut project = None;
+    if let Some(reference) = options.project {
+        match resolve_list_project(reference, cwd, client).await? {
+            Some(id) => project = Some(id),
+            None => return Ok(project_not_found(reference)),
+        }
+    }
+    let mut filters = Vec::new();
+    filters.extend(project.as_deref().map(|project| ("project_id", project)));
+    filters.extend(options.status.map(|status| ("status", status)));
+    filters.extend(options.source.map(|source| ("source", source)));
+    filters.extend(options.machine.map(|machine| ("machine_id", machine)));
+    let mut rows = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    while rows.len() < options.limit {
+        let count = (options.limit - rows.len()).min(PAGE_LIMIT);
+        let limit = count.to_string();
+        let mut query = filters.clone();
+        query.push(("limit", &limit));
+        if let Some((updated_at, id)) = &cursor {
+            query.extend([
+                ("cursor_updated_at", updated_at.as_str()),
+                ("cursor_id", id.as_str()),
+            ]);
+        }
+        let mut response = client
+            .request(Method::GET, LIST_PATH, &query, None, None)
+            .await?
+            .into_json()?;
+        let Some(Value::Array(page)) = response.get_mut("sessions").map(Value::take) else {
+            return Err(CommandError::connection("invalid session list response"));
+        };
+        let empty = page.is_empty();
+        rows.extend(page.into_iter().take(count));
+        if empty || rows.len() == options.limit || response["next_cursor"].is_null() {
+            break;
+        }
+        let next = &response["next_cursor"];
+        let (Some(updated_at), Some(id)) = (next["updated_at"].as_str(), next["id"].as_str())
+        else {
+            return Err(CommandError::connection("invalid session list cursor"));
+        };
+        if cursor
+            .as_ref()
+            .is_some_and(|(time, current)| time == updated_at && current == id)
+        {
+            return Err(CommandError::connection(
+                "session list cursor did not advance",
+            ));
+        }
+        cursor = Some((updated_at.to_owned(), id.to_owned()));
+    }
+    if options.json {
+        let rows: Result<Vec<_>, _> = rows.into_iter().map(cli_row).collect();
+        return OperatorOutput::json(&Value::Array(rows?));
+    }
+    if rows.is_empty() {
+        return Ok(stdout("No sessions found.\n".to_owned()));
+    }
+    render_list(&rows, client).await.map(stdout)
+}
+
+async fn resolve_list_project(
+    reference: &str,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<Option<String>, CommandError> {
+    let resolved = match client.resolve_project(cwd, Some(reference)).await {
+        Err(error) if error.message.starts_with("unknown project: ") => return Ok(None),
+        other => other?,
+    };
+    // The shared resolver canonicalizes UUIDs without a datastore round trip.
+    if let Some(id) = resolved
+        .as_deref()
+        .filter(|_| Uuid::parse_str(reference).is_ok())
+    {
+        let response = client
+            .request(Method::GET, &["api", "projects", id], &[], None, None)
+            .await?;
+        if response.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response.into_json()?;
+    }
+    Ok(resolved)
+}
+
+async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, CommandError> {
+    let roster = client
+        .request(Method::GET, ATTENTION_PATH, &[], None, None)
+        .await?
+        .into_json()?;
+    let entries = roster["entries"]
+        .as_array()
+        .ok_or_else(|| CommandError::connection("invalid attention roster response"))?;
+    let mut attention: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in entries {
+        if entry["attention"]["state"] != "blocked" {
+            continue;
+        }
+        if let (Some(session), Some(blocked)) =
+            (entry["session_id"].as_str(), entry["attention"].as_object())
+        {
+            let reason = blocked
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("Attention required");
+            attention.entry(session).or_default().insert(reason);
+        }
+    }
+    let mut output = format!("Found {} sessions:\n\n", rows.len());
+    for row in rows {
+        let id = field(row, "id")?;
+        let source = field(row, "source")?;
+        let reference = field(row, "ref")?;
+        let icon = match row["status"].as_str() {
+            Some("active") => "●",
+            Some("completed") => "✓",
+            Some("awaiting_handoff") => "→",
+            Some("expired") => "○",
+            _ => "?",
+        };
+        let blocked = attention.get(id).map_or_else(String::new, |reasons| {
+            let reason = reasons.iter().copied().collect::<Vec<_>>().join("; ");
+            if reasons.len() == 1 {
+                format!("! {reason}")
+            } else {
+                format!("!{} {reason}", reasons.len())
+            }
+        });
+        let total = i128::from(tokens(row, "usage_input_tokens"))
+            + i128::from(tokens(row, "usage_output_tokens"));
+        let total = match total {
+            1_000_000.. => format!("{:.1}M", total as f64 / 1_000_000.0),
+            1_000.. => format!("{:.1}K", total as f64 / 1_000.0),
+            1.. => total.to_string(),
+            _ => String::new(),
+        };
+        let short_id: String = id.chars().take(8).collect();
+        let _ = writeln!(
+            output,
+            "{icon} {reference:<5} {short_id}  {source:<12} {blocked:<28} {total}"
+        );
+    }
+    Ok(output)
+}
+
+async fn show(
+    reference: &str,
+    json_format: bool,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let project = client.resolve_project(cwd, None).await?;
+    let request = json!({"session_id": reference});
+    let mut response = client
+        .request(
+            Method::POST,
+            SHOW_PATH,
+            &[],
+            project.as_deref(),
+            Some(&request),
+        )
+        .await?
+        .into_json()?;
+    if response["success"] != true {
+        return Err(CommandError {
+            code: 1,
+            message: "Daemon could not look up the session".to_owned(),
+        });
+    }
+    let row = response["result"].take();
+    match row["found"].as_bool() {
+        Some(false) => Ok(OperatorOutput {
+            exit: 1,
+            ..OperatorOutput::default()
+        }),
+        Some(true) if json_format => OperatorOutput::json(&cli_row(row)?),
+        Some(true) => render_show(&row).map(stdout),
+        None => Err(CommandError::connection("invalid session lookup response")),
+    }
+}
+
+fn render_show(row: &Value) -> Result<String, CommandError> {
+    let id = field(row, "id")?;
+    let source = field(row, "source")?;
+    let project = field(row, "project_id")?;
+    let status = row["status"].as_str().unwrap_or("None");
+    let mut output =
+        format!("Session: {id}\nStatus: {status}\nSource: {source}\nProject: {project}\n");
+    if let Some(branch) = nonempty(row, "git_branch") {
+        let _ = writeln!(output, "Branch: {branch}");
+    }
+    let _ = writeln!(
+        output,
+        "Created: {}\nUpdated: {}",
+        field(row, "created_at")?,
+        field(row, "updated_at")?
+    );
+    if let Some(parent) = nonempty(row, "parent_session_id") {
+        let _ = writeln!(output, "Parent: {parent}");
+    }
+    let input = tokens(row, "usage_input_tokens");
+    let output_tokens = tokens(row, "usage_output_tokens");
+    if input > 0 || output_tokens > 0 {
+        let _ = writeln!(
+            output,
+            "\nUsage Stats:\n  Input Tokens: {input}\n  Output Tokens: {output_tokens}\n  Cache Write: {}\n  Cache Read: {}",
+            tokens(row, "usage_cache_creation_tokens"),
+            tokens(row, "usage_cache_read_tokens"),
+        );
+    }
+    if let Some(summary) = nonempty(row, "summary_markdown") {
+        let cutoff = summary.char_indices().nth(500).map(|(index, _)| index);
+        let _ = writeln!(
+            output,
+            "\nSummary:\n{}",
+            &summary[..cutoff.unwrap_or(summary.len())]
+        );
+        if cutoff.is_some() {
+            output.push_str("...\n");
+        }
+    }
+    Ok(output)
+}
+
+// The CLI's JSON contract fixes field order and excludes HTTP or MCP metadata.
+const CLI_FIELDS: &[&str] = &[
+    "ref",
+    "external_id",
+    "machine_id",
+    "source",
+    "project_id",
+    "reasoning_effort",
+    "status",
+    "transcript_path",
+    "summary_path",
+    "summary_markdown",
+    "handoff_markdown",
+    "summary_source_context_hash",
+    "summary_generation_mode",
+    "summary_generated_at",
+    "git_branch",
+    "parent_session_id",
+    "agent_depth",
+    "spawned_by_agent_id",
+    "workflow_name",
+    "agent_run_id",
+    "context_injected",
+    "original_prompt",
+    "usage_input_tokens",
+    "usage_output_tokens",
+    "usage_cache_creation_tokens",
+    "usage_cache_read_tokens",
+    "context_window",
+    "context_used_tokens",
+    "context_usage_ratio",
+    "context_usage_source",
+    "context_usage_confidence",
+    "context_usage_updated_at",
+    "last_prompt_input_tokens",
+    "last_prompt_uncached_input_tokens",
+    "last_prompt_cache_read_tokens",
+    "last_prompt_cache_creation_tokens",
+    "last_completion_output_tokens",
+    "model",
+    "is_local",
+    "terminal_context",
+    "had_edits",
+    "chat_mode",
+    "message_count",
+    "turn_count",
+    "tool_call_count",
+    "last_assistant_content",
+    "approved_tools_json",
+    "session_type",
+    "sandbox_enabled",
+    "sandbox_policy_hash",
+    "workspace_path",
+    "workspace_generation",
+    "startup_claim_generation",
+    "startup_claim_owner",
+    "startup_claim_state",
+    "can_proxy_attach",
+    "created_at",
+    "updated_at",
+    "last_activity",
+    "seq_num",
+    "claimed_task_refs",
+    "created_task_refs",
+    "closed_task_refs",
+    "id",
+];
+
+fn cli_row(row: Value) -> Result<Value, CommandError> {
+    let Value::Object(mut fields) = row else {
+        return Err(CommandError::connection("invalid session row"));
+    };
+    CLI_FIELDS
+        .iter()
+        .map(|&key| {
+            fields
+                .swap_remove(key)
+                .map(|value| (key.to_owned(), value))
+                .ok_or_else(|| {
+                    CommandError::connection(format!("session response is missing {key}"))
+                })
+        })
+        .collect::<Result<serde_json::Map<_, _>, _>>()
+        .map(Value::Object)
+}
+
+fn field<'a>(row: &'a Value, name: &str) -> Result<&'a str, CommandError> {
+    row[name]
+        .as_str()
+        .ok_or_else(|| CommandError::connection(format!("invalid session {name}")))
+}
+
+fn nonempty<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
+    row[name].as_str().filter(|value| !value.is_empty())
+}
+
+fn tokens(row: &Value, name: &str) -> i64 {
+    row[name].as_i64().unwrap_or(0)
+}
+
+fn usage(syntax: &str, command: &str, problem: &str) -> OperatorOutput {
     OperatorOutput {
-        exit: 3,
+        exit: 2,
+        stderr: format!("{syntax}\nTry 'gobby {command} --help' for help.\n\nError: {problem}\n"),
+        ..OperatorOutput::default()
+    }
+}
+
+fn stdout(stdout: String) -> OperatorOutput {
+    OperatorOutput {
+        stdout,
+        ..OperatorOutput::default()
+    }
+}
+
+fn project_not_found(reference: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 1,
+        stderr: format!("Project not found: {reference}\n"),
         ..OperatorOutput::default()
     }
 }
