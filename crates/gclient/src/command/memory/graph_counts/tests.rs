@@ -263,13 +263,25 @@ async fn graph_counts_escapes_the_human_graph_name() {
 
 #[tokio::test]
 async fn graph_counts_escapes_http_error_keys_and_values() {
-    let output = counts_with_response(503, json!({(CONTROL_TEXT): CONTROL_TEXT}), &[]).await;
+    let output = counts_with_response(500, json!({(CONTROL_TEXT): CONTROL_TEXT}), &[]).await;
     assert_eq!(output.exit, 1);
     let field = r"mémoires\u001b[31m\r\n\u{85}\u{2028}\u{202e}";
     assert_eq!(
         output.stderr,
-        format!("Error: Count failed (HTTP 503): {{\"{field}\":\"{field}\"}}\n"),
+        format!("Error: Count failed (HTTP 500): {{\"{field}\":\"{field}\"}}\n"),
     );
+}
+
+#[tokio::test]
+async fn graph_counts_does_not_print_a_gateway_error_body() {
+    for status in [502, 503] {
+        let output = counts_with_response(status, json!({"error": "synthetic"}), &[]).await;
+        assert_eq!(output.exit, 1);
+        assert_eq!(
+            output.stderr,
+            format!("Error: Count failed (HTTP {status}): non-JSON response\n"),
+        );
+    }
 }
 
 #[tokio::test]

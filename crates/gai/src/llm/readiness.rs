@@ -17,6 +17,7 @@ use crate::host::{CommandError, CommandOutput};
 use crate::registry::display_api_base;
 
 use super::embed::health_check;
+pub use super::embed_transport::strip_local_prefix;
 use super::embed_transport::{PreparedEmbedding, models_ready};
 
 const LM_STUDIO_PORT: u16 = 1234;
@@ -110,11 +111,12 @@ pub async fn ensure_ready(state: &AiState, binding: &EmbeddingBinding) -> Readin
     else {
         return Readiness::failed(None);
     };
+    let local_model = strip_local_prefix(&binding.model);
     if !is_lm_studio_endpoint(base) {
         if healthy(state, binding).await {
             return Readiness::ready();
         }
-        if !is_ollama_endpoint(base) || !autoload(state, &binding.model, base).await {
+        if !is_ollama_endpoint(base) || !autoload(state, local_model, base).await {
             return Readiness::failed(None);
         }
         return if healthy(state, binding).await {
@@ -165,7 +167,7 @@ pub async fn ensure_ready(state: &AiState, binding: &EmbeddingBinding) -> Readin
     if healthy(state, binding).await {
         return Readiness::ready();
     }
-    if !autoload(state, &binding.model, base).await {
+    if !autoload(state, local_model, base).await {
         return fail(format!("LM Studio model load failed for {}", binding.model));
     }
     if !healthy(state, binding).await {
@@ -236,11 +238,7 @@ async fn autoload(state: &AiState, model: &str, base: &str) -> bool {
     if !is_lm_studio_endpoint(base) || host.which("lms").is_none() {
         return false;
     }
-    let load_id = if model.starts_with("text-embedding-") && model.contains('@') {
-        model
-    } else {
-        LM_STUDIO_MODEL_ID
-    };
+    let load_id = lm_studio_load_id(model);
     let Ok(ps) = host.run(&["lms", "ps"], STATUS_TIMEOUT).await else {
         return false;
     };
@@ -251,6 +249,15 @@ async fn autoload(state: &AiState, model: &str, base: &str) -> bool {
         host.run(&["lms", "load", load_id, "-y"], LOAD_TIMEOUT)
             .await,
     )
+}
+
+/// Resolve the LM Studio load operand from a provider model ID.
+pub fn lm_studio_load_id(model: &str) -> &str {
+    if model.starts_with("text-embedding-") && model.contains('@') {
+        model
+    } else {
+        LM_STUDIO_MODEL_ID
+    }
 }
 
 fn succeeded(result: Result<CommandOutput, CommandError>) -> bool {

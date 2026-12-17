@@ -172,6 +172,9 @@ mod hook_execution;
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
 
+#[path = "hook_skill_metadata.rs"]
+mod hook_skill_metadata;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
 
@@ -571,6 +574,8 @@ mod webui_replay;
 mod waivers;
 
 mod workspace_family;
+
+mod workflow_reload_adapters;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;

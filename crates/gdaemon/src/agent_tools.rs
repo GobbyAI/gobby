@@ -9,6 +9,7 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolSe
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
 use gobby_tasks::detail::resolve_mcp_task_reference;
+use gobby_terminals::WorkspaceRead;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,7 +26,7 @@ mod attachments;
 #[cfg(unix)]
 pub(crate) mod daemon_notices;
 
-pub use assignment::assignment_notifier;
+pub use assignment::install_assignment_notifier;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
@@ -33,6 +34,7 @@ const ACTIVATION_FAILED: &str = "Agent definition activation failed";
 pub(crate) fn family(
     pool: Arc<Pool>,
     broker: Option<BroadcastBroker>,
+    workspaces: Option<Arc<WorkspaceRead>>,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
     let wakes = Arc::new(attachment_wakes::WorkerWake {
@@ -46,6 +48,7 @@ pub(crate) fn family(
         pool,
         wakes,
         broker,
+        workspaces,
     })
 }
 
@@ -53,6 +56,9 @@ struct AgentTools {
     pool: Arc<Pool>,
     wakes: Arc<attachment_wakes::WorkerWake>,
     broker: Option<BroadcastBroker>,
+    /// Announces the pane labels a definition change clears; served only when both
+    /// workspace routes are native.
+    workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +91,7 @@ impl ToolFamily for AgentTools {
     fn server(&self) -> ToolServer {
         let persona_pool = Arc::clone(&self.pool);
         let definition_pool = Arc::clone(&self.pool);
+        let workspaces = self.workspaces.clone();
         ToolServer::new(
             "gobby-agents",
             "Agent spawning - start, monitor, and manage subagents",
@@ -102,7 +109,10 @@ impl ToolFamily for AgentTools {
                     "Activate an agent definition on the current session: prompt, rules, skills, variables, tool restrictions and step workflow without opening another pane.",
                     move |ctx, args| {
                         let pool = Arc::clone(&definition_pool);
-                        async move { apply_definition_tool(&pool, &ctx, args).await }
+                        let workspaces = workspaces.clone();
+                        async move {
+                            apply_definition_tool(&pool, workspaces.as_ref(), &ctx, args).await
+                        }
                     },
                 ),
                 attachments::send_tool(
@@ -153,6 +163,7 @@ async fn apply_persona_tool(
 
 async fn apply_definition_tool(
     pool: &Pool,
+    workspaces: Option<&Arc<WorkspaceRead>>,
     ctx: &ToolContext,
     args: ApplyAgentArgs,
 ) -> Result<Value, ToolError> {
@@ -187,6 +198,14 @@ async fn apply_definition_tool(
     )
     .await
     .map_err(definition_error)?;
+    // The change has committed: announce each pane it cleared, detached as
+    // `runner_broadcasting.py:142-163` does, so the tool never waits for the workspace fence.
+    if let Some(workspaces) = workspaces {
+        for pane in result.cleared_panes {
+            let workspaces = Arc::clone(workspaces);
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+        }
+    }
     if let Some(agent) = result.invalid_definition {
         tracing::warn!(agent = %agent, "Failed to parse agent definition");
     }

@@ -31,7 +31,6 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
-    sync::watch,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -52,7 +51,6 @@ pub(crate) struct BackendChild {
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
-    pub(super) last_line: watch::Receiver<String>,
     /// The parent's attachment to the worker this child serves, or None when it serves none.
     pub(super) worker: Option<WorkerAttachment>,
     /// The generation of that worker's session, kept after the attachment moves to its exchange.
@@ -199,7 +197,6 @@ impl BackendChild {
             _ => {}
         }
         let mut stderr = child.stderr.take().context("backend stderr pipe missing")?;
-        let (last, last_line) = watch::channel(String::new());
         let stderr = tokio::spawn(async move {
             let mut bytes = [0u8; 1024];
             let mut line = Vec::new();
@@ -207,17 +204,17 @@ impl BackendChild {
                 let count = stderr.read(&mut bytes).await?;
                 for byte in &bytes[..count] {
                     if *byte == b'\n' {
-                        publish_line(&mut line, &last)
+                        forward_line(&mut line)
                     } else {
-                        // Retain a bounded last line even for malformed output.
+                        // Bound the held line even for malformed output.
                         if line.len() == 4096 {
-                            publish_line(&mut line, &last)
+                            forward_line(&mut line)
                         }
                         line.push(*byte);
                     }
                 }
                 if count == 0 {
-                    publish_line(&mut line, &last);
+                    forward_line(&mut line);
                     return Ok(());
                 }
             }
@@ -230,7 +227,6 @@ impl BackendChild {
             _liveness: writer,
             _write_token: write_token,
             stderr,
-            last_line,
             generation: worker.as_ref().map(|worker| worker.session.generation()),
             worker,
             #[cfg(test)]
@@ -614,11 +610,10 @@ fn signal_group(group: i32, signal: i32) -> io::Result<bool> {
     }
 }
 
-fn publish_line(line: &mut Vec<u8>, last: &watch::Sender<String>) {
+fn forward_line(line: &mut Vec<u8>) {
     let text = String::from_utf8_lossy(line).trim().to_string();
     if !text.is_empty() {
         crate::logging::raw_stderr(&text);
-        last.send_replace(text);
     }
     line.clear();
 }
