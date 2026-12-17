@@ -2,6 +2,8 @@
 pub mod admission_api;
 pub mod agents;
 pub mod channel;
+pub mod checkouts;
+pub mod code_index_warning;
 pub mod detection_manifests;
 pub mod hooks;
 pub mod hub_ingress;
@@ -9,6 +11,7 @@ pub mod internal_api;
 pub mod machines_api;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
+pub mod prompt_delivery_failure;
 pub mod registry;
 pub mod report_inbox;
 pub mod reported_panes;

@@ -13,7 +13,7 @@ use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
-use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments, write_fragments};
+use gobby_tasks::mcp::{Fragment, HUB_DESCRIPTION, Slot, compose, read_fragments, write_fragments};
 use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -128,6 +128,13 @@ fn production_families_with_broker(
     // get_task, add_dependency before get_dependency_tree).
     let mut fragments = write_fragments(Arc::clone(&deps.pool));
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
+    fragments.push(Fragment {
+        slot: Slot::HubProjects,
+        family: Box::new(gobby_projects::projects::hub_tools(
+            Arc::clone(&deps.pool),
+            HUB_DESCRIPTION,
+        )),
+    });
     fragments.push(Fragment {
         slot: Slot::HubCrossProjectSessions,
         family: Box::new(sessions::hub_tools(&deps.pool)),

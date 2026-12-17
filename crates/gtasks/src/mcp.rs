@@ -11,10 +11,12 @@
 
 mod claim_transfer;
 mod closure;
+mod delegate;
 mod delete;
 mod descriptors;
 mod evidence;
 mod isoformat;
+mod labels;
 mod listing;
 mod observed_files;
 mod ops;
@@ -290,8 +292,8 @@ impl ToolFamily for DeleteCandidate {
     }
 }
 
-/// The dormant update candidate, separate from the production registry until activation,
-/// which lists no `update_task` yet. `evaluator` closes the parent an update moves a task out of.
+/// The dormant update candidate (`update_task`, `add_label` and `remove_label`), separate from
+/// the production registry until activation, which lists none of them yet. `evaluator` closes the parent an update moves a task out of.
 pub fn update_candidate_fragment(
     pool: Arc<Pool>,
     current_machine: Uuid,
@@ -315,15 +317,13 @@ struct UpdateCandidate {
 
 impl ToolFamily for UpdateCandidate {
     fn server(&self) -> ToolServer {
-        ToolServer::new(
-            TASKS_SERVER,
-            TASKS_DESCRIPTION,
-            update::tools(
-                &self.pool,
-                self.current_machine,
-                Arc::clone(&self.evaluator),
-            ),
-        )
+        let mut tools = update::tools(
+            &self.pool,
+            self.current_machine,
+            Arc::clone(&self.evaluator),
+        );
+        tools.extend(labels::tools(&self.pool, self.current_machine));
+        ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, tools)
     }
 }
 

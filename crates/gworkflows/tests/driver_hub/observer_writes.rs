@@ -1,8 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
 use gobby_core::postgres_pool::Pool;
+use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys, mutate_in};
+use gobby_workflows::engine::observers::task_bindings::{self, BindingStart};
 use gobby_workflows::engine::observers::{ClaimRepair, HubObserverReads, ObserverRead};
-use serde_json::json;
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use gobby_workflows::evidence::tool_errors::track_tool_outcome;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{fixture_pool, fixture_runtime, migrated_database, seed_step_fixture};
@@ -10,6 +14,185 @@ use super::{fixture_pool, fixture_runtime, migrated_database, seed_step_fixture}
 const OWNER: Uuid = Uuid::from_u128(270);
 const CLAIMANT: Uuid = Uuid::from_u128(271);
 const TASK: Uuid = Uuid::from_u128(272);
+const DESTINATION: Uuid = Uuid::from_u128(274);
+
+#[test]
+fn isolated_native_tool_binding_and_outcome_write_only_admitted_session_variables() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), OWNER);
+    let pool = fixture_pool(db.url());
+    fixture_runtime().block_on(async {
+        seed(&pool).await;
+        for session in [OWNER, CLAIMANT] {
+            pool.transaction(None, async |txn| {
+                mutate_in(txn, session, &["unrelated"], false, |variables| {
+                    variables.insert("unrelated".into(), json!({"kept": true}));
+                    ((), true)
+                })
+                .await
+            })
+            .await
+            .expect("seed a variable outside both mutation scopes");
+        }
+
+        let mut event = crate::driver_cases::event(SessionSource::Codex);
+        event.event_type = HookEventType::BeforeTool;
+        event.session_id = CLAIMANT.to_string();
+        event.data = json!({
+            "verification_execution_id": "fixture", "tool_name": "Read",
+            "tool_input": {"file_path": "src/missing.rs"}
+        })
+        .as_object()
+        .expect("fixture event object")
+        .clone();
+        let client = pool.get().await.expect("fixture client");
+        let machine_id: Uuid = client
+            .query_one("SELECT machine_id FROM sessions WHERE id = $1", &[&OWNER])
+            .await
+            .expect("read fixture machine identity")
+            .get(0);
+        drop(client);
+        let stored = |id| {
+            let pool = &pool;
+            async move {
+                let client = pool.get().await.expect("fixture client");
+                let row = client
+                    .query_one(
+                        "SELECT variables::text FROM session_variables WHERE session_id = $1",
+                        &[&id],
+                    )
+                    .await
+                    .expect("read stored variables");
+                serde_json::from_str::<Value>(&row.get::<_, String>(0))
+                    .expect("parse stored variables")
+            }
+        };
+        let before = stored(OWNER).await;
+        assert_eq!(
+            task_bindings::start(&pool, OWNER, Uuid::from_u128(273), &event)
+                .await
+                .expect("check machine mismatch"),
+            BindingStart::CheckoutSnapshotUnavailable
+        );
+        assert_eq!(stored(OWNER).await, before);
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("resolve fixture temp directory")
+            .join("binding-destination-checkout");
+        let root = root.to_str().expect("fixture checkout path is UTF-8");
+        start_across_project_move(&pool, machine_id, &event, root).await;
+
+        event.event_type = HookEventType::AfterTool;
+        event.metadata.insert("is_failure".into(), json!(true));
+        event
+            .data
+            .insert("tool_output".into(), json!("read failed"));
+        track_tool_outcome(&pool, OWNER, &event)
+            .await
+            .expect("record failure");
+        task_bindings::complete(&pool, OWNER, &event)
+            .await
+            .expect("complete binding");
+
+        let owner = stored(OWNER).await;
+        assert_eq!(
+            owner["task_tool_bindings"]["codex:fixture"]["pending"],
+            false
+        );
+        assert_eq!(
+            owner["task_tool_bindings"]["codex:fixture"]["checkout_tasks"],
+            json!({(root): null})
+        );
+        assert_eq!(owner["open_tool_errors"][0]["count"], 1);
+        assert_eq!(owner["unrelated"], json!({"kept": true}));
+        assert_eq!(stored(CLAIMANT).await, json!({"unrelated": {"kept": true}}));
+
+        event.metadata.insert("is_failure".into(), json!(false));
+        event
+            .data
+            .insert("tool_output".into(), json!("read succeeded"));
+        track_tool_outcome(&pool, OWNER, &event)
+            .await
+            .expect("resolve matching failure");
+        let owner = stored(OWNER).await;
+        assert_eq!(owner["open_tool_errors"], json!([]));
+        assert_eq!(owner["unrelated"], json!({"kept": true}));
+    });
+}
+
+async fn start_across_project_move(pool: &Pool, machine_id: Uuid, event: &HookEvent, root: &str) {
+    let holder = pool.get().await.expect("fixture lock holder");
+    holder
+        .batch_execute("BEGIN")
+        .await
+        .expect("begin project move transaction");
+    let key = advisory_lock_keys(&SessionVariableMutation { session_id: OWNER }).remove(0);
+    holder
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+        .await
+        .expect("hold the admitted session's variable lock");
+
+    let start = task_bindings::start(pool, OWNER, machine_id, event);
+    tokio::pin!(start);
+    let wait_for_start = async {
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            interval.tick().await;
+            let waiting: bool = holder
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                     AND locktype = 'advisory' AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .expect("observe the binding's advisory lock wait")
+                .get(0);
+            if waiting {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut start => panic!("binding start did not wait: {result:?}"),
+            () = wait_for_start => (),
+        }
+    })
+    .await
+    .expect("binding reaches the variable lock");
+    holder
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'binding-destination')",
+            &[&DESTINATION],
+        )
+        .await
+        .expect("seed the destination project");
+    holder
+        .execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES (gen_random_uuid(), $1, $2, 'binding-fixture', $3)",
+            &[&DESTINATION, &machine_id, &root],
+        )
+        .await
+        .expect("register the checkout in the destination project");
+    holder
+        .execute(
+            "UPDATE sessions SET project_id = $2 WHERE id = $1",
+            &[&OWNER, &DESTINATION],
+        )
+        .await
+        .expect("move the admitted session while start waits");
+    holder.batch_execute("COMMIT").await.expect("commit move");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), &mut start)
+            .await
+            .expect("binding resumes after the move")
+            .expect("start the binding in the destination project"),
+        BindingStart::Accepted
+    );
+}
 
 async fn seed(pool: &Pool) {
     let client = pool.get().await.expect("fixture client");

@@ -1,4 +1,4 @@
-//! Read-only generation-store policy for binary promotion.
+//! Generation-store policy and dormant storage operations for binary promotion.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -10,6 +10,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::constant_time_eq;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
+
+mod store;
+
+pub use store::{GenerationLock, retain_outgoing, retention_refusal};
 
 #[cfg(test)]
 mod tests;
@@ -42,7 +46,7 @@ fn refusal_reason(
     token: Option<&str>,
     now: SystemTime,
 ) -> Result<Option<String>, String> {
-    let Some(state) = read_state(path)? else {
+    let Some(state) = read_state(path, false)? else {
         return Ok(None);
     };
     let burned = match section(&state, "burned")? {
@@ -95,15 +99,20 @@ fn section<'a>(
         .transpose()
 }
 
-fn read_state(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+fn read_state(path: &Path, no_follow: bool) -> Result<Option<Map<String, Value>>, String> {
     let unreadable = |error| {
         format!(
             "generation state is unreadable: {}: {error}",
             path.display()
         )
     };
-    match path.metadata() {
-        Ok(metadata) if metadata.is_file() => {}
+    let metadata = if no_follow {
+        path.symlink_metadata()
+    } else {
+        path.metadata()
+    };
+    match metadata {
+        Ok(metadata) if metadata.is_file() && !(no_follow && store::is_link(&metadata)) => {}
         Ok(_) => return Err(unreadable(io::ErrorKind::InvalidInput.into())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unreadable(error)),
@@ -117,8 +126,12 @@ fn read_state(path: &Path) -> Result<Option<Map<String, Value>>, String> {
         // Avoid blocking if a FIFO replaced the observed entry before open.
         options.custom_flags(libc::O_NONBLOCK);
     }
+    if no_follow {
+        store::no_follow(&mut options);
+    }
     let mut file = options.open(path).map_err(unreadable)?;
-    if !file.metadata().map_err(unreadable)?.is_file() {
+    let metadata = file.metadata().map_err(unreadable)?;
+    if !metadata.is_file() || (no_follow && store::is_link(&metadata)) {
         return Err(unreadable(io::ErrorKind::InvalidInput.into()));
     }
     let mut text = String::new();

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use postgres::GenericClient;
 
 use super::ids::{id_param, id_string, opt_id_string};
+use crate::index::indexer::IndexTimings;
 
 const MODULE_ROOT_FILES: &[&str] = &[
     "mod.rs",
@@ -77,16 +78,18 @@ pub fn resolve_local_callee_symbol_ids(
             exact.push(slot, [file.clone(), name.clone()])?;
         }
     }
-    let rows = conn.query(
-        &exact_callee_query(),
-        &[
-            &machine_id,
-            &project_id,
-            &exact.slots,
-            &exact.columns[0],
-            &exact.columns[1],
-        ],
-    )?;
+    let rows = IndexTimings::sql("local_import_calls.lookup_exact", || {
+        conn.query(
+            &exact_callee_query(),
+            &[
+                &machine_id,
+                &project_id,
+                &exact.slots,
+                &exact.columns[0],
+                &exact.columns[1],
+            ],
+        )
+    })?;
     let found = candidates_by_slot(&rows)?;
     let mut prefix = SlotRequests::default();
     for &slot in &live {
@@ -103,17 +106,19 @@ pub fn resolve_local_callee_symbol_ids(
         return Ok(answers);
     }
     let kinds = ["function", "class", "type"];
-    let rows = conn.query(
-        prefix_callee_query(),
-        &[
-            &machine_id,
-            &project_id,
-            &prefix.slots,
-            &prefix.columns[0],
-            &prefix.columns[1],
-            &kinds.as_slice(),
-        ],
-    )?;
+    let rows = IndexTimings::sql("local_import_calls.lookup_prefix", || {
+        conn.query(
+            prefix_callee_query(),
+            &[
+                &machine_id,
+                &project_id,
+                &prefix.slots,
+                &prefix.columns[0],
+                &prefix.columns[1],
+                &kinds.as_slice(),
+            ],
+        )
+    })?;
     for (slot, candidates) in candidates_by_slot(&rows)? {
         answers[slot] = select_local_callee_candidate_id(&candidates);
     }
@@ -221,17 +226,19 @@ pub fn resolve_local_type_member_symbol_ids(
                AND s.kind = 'method'
          ) s"
     );
-    let rows = conn.query(
-        &sql,
-        &[
-            &machine_id,
-            &project_id,
-            &members.slots,
-            &members.columns[0],
-            &members.columns[1],
-            &members.columns[2],
-        ],
-    )?;
+    let rows = IndexTimings::sql("local_import_calls.lookup_member", || {
+        conn.query(
+            &sql,
+            &[
+                &machine_id,
+                &project_id,
+                &members.slots,
+                &members.columns[0],
+                &members.columns[1],
+                &members.columns[2],
+            ],
+        )
+    })?;
     for (slot, candidates) in candidates_by_slot(&rows)? {
         let ids: Vec<&String> = candidates.iter().map(|candidate| &candidate.id).collect();
         answers[slot] = unique_id(&ids);
@@ -270,16 +277,18 @@ pub fn resolve_default_import_symbol_ids(
                AND s.kind = ANY($5)
          ) s"
     );
-    let rows = conn.query(
-        &sql,
-        &[
-            &machine_id,
-            &project_id,
-            &defaults.slots,
-            &defaults.columns[0],
-            &target_kinds.as_slice(),
-        ],
-    )?;
+    let rows = IndexTimings::sql("local_import_calls.lookup_default", || {
+        conn.query(
+            &sql,
+            &[
+                &machine_id,
+                &project_id,
+                &defaults.slots,
+                &defaults.columns[0],
+                &target_kinds.as_slice(),
+            ],
+        )
+    })?;
     for (slot, candidates) in candidates_by_slot(&rows)? {
         answers[slot] = select_default_import_candidate_id(&candidates);
     }

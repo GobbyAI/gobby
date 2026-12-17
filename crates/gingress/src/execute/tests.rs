@@ -1,16 +1,17 @@
-//! Request-side ownership of the envelope claim, held without a production seam.
+//! Native hook admission and request-side ownership of envelope claims.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use gobby_core::hook_ledger::{EpochScope, Ledger};
+use tokio::time::Instant;
 
-use super::claim_detached;
+use super::{Admission, claim_detached};
 
 /// Long enough for a spawned release to land; a claim still active after it was stranded.
 const BOUND: Duration = Duration::from_secs(5);
-const TICK: Duration = Duration::from_millis(10);
 const MACHINE: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 
 /// A request dropped after the claim task sent its claim, but before the request read it,
@@ -45,7 +46,7 @@ fn claim_sent_but_never_received_is_released() {
                 tokio::time::Instant::now() < deadline,
                 "the claim task never finished"
             );
-            tokio::time::sleep(TICK).await;
+            tokio::task::yield_now().await;
         }
         assert!(
             ledger.is_active(id, None).await.expect("the marker read"),
@@ -59,7 +60,104 @@ fn claim_sent_but_never_received_is_released() {
                 tokio::time::Instant::now() < deadline,
                 "a claim sent to a dropped request stayed active"
             );
-            tokio::time::sleep(TICK).await;
+            tokio::task::yield_now().await;
         }
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_session_waiter_cannot_be_overtaken() {
+    let admission = Arc::new(Admission::default());
+    let deadline = Instant::now() + BOUND;
+    let held = admission
+        .acquire("same", BOUND, deadline)
+        .await
+        .expect("the initial slot");
+    let mut context = Context::from_waker(Waker::noop());
+    let mut older = Box::pin(admission.acquire("same", BOUND, deadline));
+    assert!(older.as_mut().poll(&mut context).is_pending());
+
+    let mut other = Box::pin(admission.acquire("other", BOUND, deadline));
+    assert!(
+        matches!(other.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "a different session must acquire while the first session is occupied"
+    );
+
+    drop(held);
+    // Poll a new arrival before the notified waiter gets CPU time.
+    let mut newer = Box::pin(admission.acquire("same", BOUND, deadline));
+    assert!(
+        newer.as_mut().poll(&mut context).is_pending(),
+        "a new arrival took the slot ahead of the older waiter"
+    );
+    let Poll::Ready(Some(older_slot)) = older.as_mut().poll(&mut context) else {
+        panic!("the released slot must go to the older waiter");
+    };
+    assert!(newer.as_mut().poll(&mut context).is_pending());
+    drop(older_slot);
+    assert!(matches!(
+        newer.as_mut().poll(&mut context),
+        Poll::Ready(Some(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_session_waiter_passes_its_place_to_the_next_waiter() {
+    let admission = Arc::new(Admission::default());
+    let deadline = Instant::now() + BOUND;
+    let held = admission
+        .acquire("same", BOUND, deadline)
+        .await
+        .expect("the initial slot");
+    let mut context = Context::from_waker(Waker::noop());
+    let mut head = Box::pin(admission.acquire("same", BOUND, deadline));
+    let mut next = Box::pin(admission.acquire("same", BOUND, deadline));
+    assert!(head.as_mut().poll(&mut context).is_pending());
+    assert!(next.as_mut().poll(&mut context).is_pending());
+
+    drop(held);
+    // Cancel the head after release but before it can accept the slot.
+    drop(head);
+    let mut newcomer = Box::pin(admission.acquire("same", BOUND, deadline));
+    assert!(
+        newcomer.as_mut().poll(&mut context).is_pending(),
+        "cancelling the head must pass its place to the next waiter"
+    );
+    let Poll::Ready(Some(next_slot)) = next.as_mut().poll(&mut context) else {
+        panic!("the next waiter must get the cancelled head's place");
+    };
+    drop(next_slot);
+    assert!(matches!(
+        newcomer.as_mut().poll(&mut context),
+        Poll::Ready(Some(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_session_waiter_leaves_no_reservation() {
+    let admission = Arc::new(Admission::default());
+    let start = Instant::now();
+    let deadline = start + BOUND;
+    let held = admission
+        .acquire("same", BOUND, deadline)
+        .await
+        .expect("the initial slot");
+    let short_wait = Duration::from_secs(1);
+    let mut timed = Box::pin(admission.acquire("same", BOUND, start + short_wait));
+    let mut next = Box::pin(admission.acquire("same", BOUND, deadline));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(timed.as_mut().poll(&mut context).is_pending());
+    assert!(next.as_mut().poll(&mut context).is_pending());
+    tokio::time::advance(short_wait).await;
+    assert!(
+        timed.await.is_none(),
+        "the head waiter must time out while the slot is held"
+    );
+
+    assert!(next.as_mut().poll(&mut context).is_pending());
+    drop(held);
+    assert!(
+        matches!(next.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "the timed-out waiter must leave its place available"
+    );
 }

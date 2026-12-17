@@ -3,8 +3,8 @@
 //! Python's eleven recorded calls replay through a fixture built from each recording's seed:
 //! its projects, the protection policy its project declares in a checkout, its principals'
 //! sessions with their `_agent_type`, and one synthetic definition per agent name. The other
-//! cases follow `tasks/_crud.py:494-702` and `storage/tasks/_updates.py:75-286`. Labels wait
-//! for the labels pair and refuse the whole call until then (a declared difference).
+//! cases follow `tasks/_crud.py:494-702` and `storage/tasks/_updates.py:75-286`. Label writes
+//! are covered with `add_label` and `remove_label` in `labels.rs` (RED 4197).
 
 use std::fs;
 use std::path::PathBuf;
@@ -37,13 +37,19 @@ macro_rules! update_case {
 /// The holder every policy recording seeds with a fixed id; the spawned refusal names it.
 const UPDATE_HOLDER: &str = "badb532f-6283-50ed-aa5e-4b3ddb74fc63";
 /// The session id given to each other recorded principal, by label.
-const UPDATE_PRINCIPALS: [(&str, &str); 6] = [
+const UPDATE_PRINCIPALS: [(&str, &str); 12] = [
     ("writer", "d9000000-0000-4000-8000-000000000001"),
     ("plain", "d9000000-0000-4000-8000-000000000002"),
     ("visitor", "d9000000-0000-4000-8000-000000000003"),
     ("guarded", "d9000000-0000-4000-8000-000000000004"),
     ("caller", "d9000000-0000-4000-8000-000000000005"),
     ("owner", "d9000000-0000-4000-8000-000000000006"),
+    ("spawned", "d9000000-0000-4000-8000-000000000007"),
+    ("bystander", "d9000000-0000-4000-8000-000000000008"),
+    ("remover", "d9000000-0000-4000-8000-000000000009"),
+    ("seat", "d9000000-0000-4000-8000-00000000000a"),
+    ("filer", "d9000000-0000-4000-8000-00000000000b"),
+    ("receiver", "d9000000-0000-4000-8000-00000000000c"),
 ];
 const UPDATE_ROOT: &str = "d9000000-0000-4000-8000-000000000011";
 const UPDATE_MOVED: &str = "d9000000-0000-4000-8000-000000000012";
@@ -59,10 +65,12 @@ const UPDATE_MISSING: &str = "d9000000-0000-4000-8000-0000000000ff";
 const SYNTHETIC_DEFINITIONS: [(&str, bool); 2] =
     [("synthetic-protected", true), ("synthetic-plain", false)];
 
-/// The answer the dormant binding gives to any `labels` argument until the labels pair lands.
-const LABELS_WAIT: &str = "update_task cannot change labels yet.";
+/// The synthetic definition the label recordings name for a seat that may remove the
+/// security-review label, and the one capability it holds.
+pub(super) const LABEL_REMOVER: (&str, &str) =
+    ("synthetic-label-remover", "remove_security_review_label");
 
-fn update_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<ToolRegistry> {
+pub(super) fn update_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<ToolRegistry> {
     let evaluator: Arc<dyn ClosureEvaluator> = Arc::clone(evaluator) as _;
     Ok(registry(vec![update_candidate_fragment(
         pool(url)?,
@@ -105,7 +113,7 @@ async fn armed_update_registry(
 
 /// A temporary checkout of one project on [`MACHINE`] whose `.gobby/project.json` holds
 /// `metadata`, removed on drop.
-struct PolicyCheckout(PathBuf);
+pub(super) struct PolicyCheckout(PathBuf);
 
 impl PolicyCheckout {
     async fn create(client: &Client, project: &str, metadata: &Value) -> Result<Self> {
@@ -131,28 +139,39 @@ impl Drop for PolicyCheckout {
     }
 }
 
-async fn insert_definitions(client: &Client, project: &str) -> Result<()> {
-    for (name, respects) in SYNTHETIC_DEFINITIONS {
+pub(super) async fn insert_definitions(client: &Client, project: &str) -> Result<()> {
+    let (remover, capability) = LABEL_REMOVER;
+    let definitions = SYNTHETIC_DEFINITIONS
+        .into_iter()
+        .map(|(name, respects)| {
+            let definition = json!({
+                "prompts": {"agent": "Synthetic."},
+                "respect_task_protections": respects,
+                "workflows": {"rule_selectors": {}},
+            });
+            (name, definition)
+        })
+        .chain(std::iter::once((
+            remover,
+            json!({
+                "prompts": {"agent": "Synthetic."},
+                "capabilities": [capability],
+                "workflows": {"rule_selectors": {}},
+            }),
+        )));
+    for (name, definition) in definitions {
         client
             .execute(
                 "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
                  VALUES (gen_random_uuid(), $1::text::uuid, $2, $3, true)",
-                &[
-                    &project,
-                    &name,
-                    &json!({
-                        "prompts": {"agent": "Synthetic."},
-                        "respect_task_protections": respects,
-                        "workflows": {"rule_selectors": {}},
-                    }),
-                ],
+                &[&project, &name, &definition],
             )
             .await?;
     }
     Ok(())
 }
 
-async fn insert_session(
+pub(super) async fn insert_session(
     client: &Client,
     (id, external, project, seq): (&str, &str, &str, i32),
     agent: &str,
@@ -178,7 +197,7 @@ async fn insert_session(
 /// Seed one recorded case as its recording's seed describes, and answer the call context its
 /// credential names: `operator` calls with no session, `session:<label>` as that principal's
 /// session, `agent_run:<label>` as that spawned principal's agent bearer.
-async fn seed_recorded(
+pub(super) async fn seed_recorded(
     client: &Client,
     case: &Case,
     peer: Option<&str>,
@@ -321,7 +340,10 @@ fn replay_update(case: Case, peer: Option<&'static str>) -> Result<()> {
 #[test]
 fn update_candidate_descriptor_matches_python_listing() -> Result<()> {
     let registry = update_registry("postgresql://test@127.0.0.1:1/test", &Vacated::new(true))?;
-    assert_eq!(names(&registry, TASKS), ["update_task"]);
+    // RED 4197: the label tools join the update candidate; labels.rs checks their descriptors.
+    let mut listed_names = names(&registry, TASKS);
+    listed_names.sort_unstable();
+    assert_eq!(listed_names, ["add_label", "remove_label", "update_task"]);
     let registered = registry.tool(TASKS, "update_task").expect("update_task");
     let schema = structured(update_json!("tasks_mcp_schema_update_task"))["tool"].clone();
     let listed = recorded_listing(TASKS)
@@ -715,44 +737,6 @@ fn update_task_resolves_task_and_parent_references() -> Result<()> {
             .await?
             .get(0);
         assert_eq!(title, "Retitled across projects");
-        Ok(())
-    })
-}
-
-/// Labels wait for the labels pair: any `labels` argument refuses the whole call with one fixed
-/// answer and writes nothing, the other fields included.
-#[test]
-fn update_task_refuses_labels_until_the_labels_pair() -> Result<()> {
-    with_database_url(async |url, client| {
-        seed_guarded_links(&client).await?;
-        let registry = update_registry(&url, &Vacated::new(true))?;
-        let before = titles(&client).await?;
-        for labels in [json!(["synthetic-label"]), json!([])] {
-            assert_eq!(
-                registry
-                    .call(
-                        TASKS,
-                        "update_task",
-                        session_context(LINK_OWNER, LINK_PROJECT),
-                        json!({"task_id": "#1", "title": "Unused", "labels": labels}),
-                    )
-                    .await?,
-                json!({"error": LABELS_WAIT}),
-                "{labels}"
-            );
-        }
-        assert_eq!(titles(&client).await?, before);
-        let labels: Option<Value> = client
-            .query_one(
-                "SELECT labels FROM tasks WHERE id = $1::text::uuid",
-                &[&LINK_TASK],
-            )
-            .await?
-            .get(0);
-        assert!(
-            labels.as_ref().is_none_or(|labels| labels == &json!([])),
-            "{labels:?}"
-        );
         Ok(())
     })
 }

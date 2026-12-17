@@ -1,9 +1,6 @@
 //! The HTTP boundary for the existing dream service.
 
-use std::{
-    sync::{Arc, OnceLock},
-    time::SystemTime,
-};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -13,61 +10,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodFilter, on, post},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::{
-    admission::{Admission, Caller, Refusal},
-    route_family::BoxFut,
-};
+use gobby_core::admission::{Admission, Caller, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::dream::{
-    ActiveRun, Admission as RunAdmission, DreamApplyError, DreamPlanner, DreamRun, DreamRunRequest,
-    DreamServiceError, DreamStoreError, DreamSweepConfig, MemoryDreamService,
+    Admission as RunAdmission, DreamApplyError, DreamRunRequest, DreamServiceError,
+    service::{DreamBinding, DreamService, UNAVAILABLE, status_payload, trigger_payload},
 };
 
 pub(crate) const PREFIX: &str = "/memory/dream";
 const STATUS: &str = "/memory/dream/{run_id}";
 const REVERT: &str = "/memory/dream/{run_id}/revert";
-const INVALID_PROMPT: &str = "invalid dream prompt";
-const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
-const LAUNCH_FAILED: &str = "Failed to launch memory dream run";
-
 type Reply = (StatusCode, Json<Value>);
-pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamHttpService>>>;
-
-pub(crate) trait DreamHttpService: Send + Sync {
-    fn trigger(
-        self: Arc<Self>,
-        request: DreamRunRequest,
-    ) -> BoxFut<'static, Result<RunAdmission, DreamServiceError>>;
-    fn status(&self, id: Uuid) -> BoxFut<'_, Result<Option<DreamRun>, DreamStoreError>>;
-    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>>;
-}
-
-impl<P: DreamPlanner + Send + 'static> DreamHttpService for MemoryDreamService<P> {
-    fn trigger(
-        self: Arc<Self>,
-        request: DreamRunRequest,
-    ) -> BoxFut<'static, Result<RunAdmission, DreamServiceError>> {
-        Box::pin(async move {
-            if request.project_id.is_some() {
-                self.start(&request).await
-            } else {
-                self.start_all_due_projects(&request).await
-            }
-        })
-    }
-
-    fn status(&self, id: Uuid) -> BoxFut<'_, Result<Option<DreamRun>, DreamStoreError>> {
-        Box::pin(MemoryDreamService::status(self, id))
-    }
-
-    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>> {
-        Box::pin(MemoryDreamService::revert(self, id))
-    }
-}
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: DreamBinding) -> Router<S> {
     Router::new()
@@ -131,7 +87,7 @@ async fn authorize(request: Request, next: Next) -> Response {
     }
 }
 
-fn bound(state: &DreamBinding) -> Result<&Arc<dyn DreamHttpService>, Reply> {
+fn bound(state: &DreamBinding) -> Result<&Arc<dyn DreamService>, Reply> {
     state
         .get()
         .ok_or_else(|| detail(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE))
@@ -174,48 +130,19 @@ async fn trigger(
         full_sweep: input.full_sweep,
         ..DreamRunRequest::default()
     };
-    match Arc::clone(service).trigger(request).await {
-        Ok(RunAdmission::Admitted(run_id) | RunAdmission::Resumed(run_id)) => (
-            StatusCode::ACCEPTED,
-            Json(
-                json!({ "success": true, "run_id": run_id, "status": "running", "coalesced": false }),
-            ),
-        ),
-        Ok(RunAdmission::Coalesced(active)) => (
-            StatusCode::OK,
-            Json(
-                json!({ "success": true, "run_id": active.run_id, "status": "running", "coalesced": true, "active": active_payload(active) }),
-            ),
-        ),
-        Ok(RunAdmission::Conflict(active)) => (
-            StatusCode::CONFLICT,
-            Json(
-                json!({ "success": false, "error": "a memory dream run is already active with incompatible options", "error_code": "dream_run_conflict", "conflict": active_payload(active) }),
-            ),
-        ),
+    let result = Arc::clone(service).trigger(request).await;
+    let status = match &result {
+        Ok(RunAdmission::Admitted(_) | RunAdmission::Resumed(_)) => StatusCode::ACCEPTED,
+        Ok(RunAdmission::Coalesced(_)) => StatusCode::OK,
+        Ok(RunAdmission::Conflict(_)) => StatusCode::CONFLICT,
         Err(
-            error @ (DreamServiceError::Disabled
+            DreamServiceError::Disabled
             | DreamServiceError::ConflictingScope
-            | DreamServiceError::InvalidAggregateScope),
-        ) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "error": error.to_string() })),
-        ),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "success": false, "status": "failed", "error": LAUNCH_FAILED })),
-        ),
-    }
-}
-
-fn active_payload(active: ActiveRun) -> Value {
-    json!({
-        "run_id": active.run_id,
-        "scope": active.scope,
-        "options": active.options,
-        "phase": active.phase,
-        "checkpoint": active.checkpoint,
-    })
+            | DreamServiceError::InvalidAggregateScope,
+        ) => StatusCode::BAD_REQUEST,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(trigger_payload(result)))
 }
 
 async fn status(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -> Reply {
@@ -224,10 +151,7 @@ async fn status(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -
         Err(reply) => return reply,
     };
     match service.status(id).await {
-        Ok(Some(run)) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "run": run_payload(run) })),
-        ),
+        Ok(Some(run)) => (StatusCode::OK, Json(status_payload(run))),
         Ok(None) => missing_run(id),
         Err(_) => detail(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -272,7 +196,7 @@ async fn revert(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -
 fn bound_run<'a>(
     state: &'a DreamBinding,
     raw_id: &str,
-) -> Result<(&'a Arc<dyn DreamHttpService>, Uuid), Reply> {
+) -> Result<(&'a Arc<dyn DreamService>, Uuid), Reply> {
     let service = bound(state)?;
     let id = Uuid::parse_str(raw_id)
         .map_err(|_| detail(StatusCode::NOT_FOUND, "Dream run not found"))?;
@@ -285,40 +209,4 @@ fn missing_run(id: Uuid) -> Reply {
 
 fn detail(status: StatusCode, message: &str) -> Reply {
     (status, Json(json!({ "detail": message })))
-}
-
-fn run_payload(run: DreamRun) -> Value {
-    let error = match (run.status.as_str(), run.error) {
-        ("failed", Some(error)) if error == INVALID_PROMPT => Some(format!(
-            "{INVALID_PROMPT}: {}",
-            DreamSweepConfig::DEFAULT_PROMPT_KEY
-        )),
-        (_, error) => error,
-    };
-    json!({
-        "id": run.id,
-        "project_id": run.project_id,
-        "status": run.status,
-        "dry_run": run.dry_run,
-        "options": run.options,
-        "plan": run.plan,
-        "summary": run.summary,
-        "checkpoint": run.checkpoint,
-        "error": error,
-        "started_at": run.started_at.map(timestamp),
-        "completed_at": run.completed_at.map(timestamp),
-        "reverted_at": run.reverted_at.map(timestamp),
-        "created_at": timestamp(run.created_at),
-        "updated_at": timestamp(run.updated_at),
-    })
-}
-
-fn timestamp(time: SystemTime) -> String {
-    let time = DateTime::<Utc>::from(time);
-    let precision = if time.timestamp_subsec_micros() == 0 {
-        SecondsFormat::Secs
-    } else {
-        SecondsFormat::Micros
-    };
-    time.to_rfc3339_opts(precision, false)
 }
