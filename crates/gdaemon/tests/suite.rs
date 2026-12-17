@@ -358,6 +358,9 @@ mod native_ws_transport;
 #[path = "node_agents.rs"]
 mod node_agents;
 
+#[path = "node_checkouts.rs"]
+mod node_checkouts;
+
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
 
