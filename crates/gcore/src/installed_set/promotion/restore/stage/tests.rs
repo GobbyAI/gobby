@@ -99,6 +99,26 @@ fn creates_detached_stage_for_exact_members_and_sidecars_and_cleans_on_drop() {
     fixture.assert_no_staging();
 }
 
+#[test]
+fn omits_the_unverified_gobby_executable_alias() {
+    let fixture = Fixture::new();
+    let mut member = fixture.member("gclient");
+    let alias_name = native_bin_name("gobby");
+    let retained_alias = fixture.retained.join(&alias_name);
+    fs::write(&retained_alias, b"different executable bytes").unwrap();
+    member.files.push(retained_alias.clone());
+
+    let stage = fixture
+        .stage(vec![member], |_| Some(VERSION.into()))
+        .unwrap();
+    assert_eq!(stage.members()[0].files.len(), 2);
+    assert!(!stage.directory().join(alias_name).exists());
+    assert_eq!(
+        fs::read(retained_alias).unwrap(),
+        b"different executable bytes"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn preserves_retained_modes_under_private_stage_directory() {
@@ -143,6 +163,19 @@ fn rejects_same_bytes_through_retained_symlink_before_probe() {
     assert!(error.contains("regular retained file"), "{error}");
     assert_eq!(fs::read(&outside).unwrap(), b"retained gdaemon");
     fs::remove_file(outside).unwrap();
+    fixture.assert_no_staging();
+}
+
+#[test]
+fn refuses_redirected_generation_directory_before_staging() {
+    let fixture = Fixture::new();
+    let member = fixture.member("gdaemon");
+    let outside = fixture.bin.join("outside");
+    fs::rename(&fixture.retained, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &fixture.retained).unwrap();
+    let error = fixture.stage(vec![member], must_not_probe).err().unwrap();
+    assert!(error.contains("retained generation directory"), "{error}");
+    fs::remove_dir_all(outside).unwrap();
     fixture.assert_no_staging();
 }
 

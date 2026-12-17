@@ -343,6 +343,7 @@ fn admitted_restore_returns_checked_members_without_leaving_retention_probe_file
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn admitted_restore_stages_the_checked_executable_before_probing_it() {
     let repo = Repo::new();
@@ -370,6 +371,7 @@ fn admitted_restore_stages_the_checked_executable_before_probing_it() {
     assert_eq!(fs::read_dir(&fixture.retained).unwrap().count(), 9);
 }
 
+#[cfg(unix)]
 #[test]
 fn refused_restore_does_not_create_a_private_stage_or_probe() {
     let repo = Repo::new();

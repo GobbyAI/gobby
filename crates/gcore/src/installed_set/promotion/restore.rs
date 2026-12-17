@@ -74,6 +74,8 @@ pub fn preflight_admitted_restore(
 }
 
 /// Prepare a private copy of admitted retained files and probe the copy.
+/// The retained `gobby` executable alias requires separate admission before staging.
+/// The caller must supply an installed bin path with trusted parent directories.
 pub fn stage_admitted_restore(
     request: RestoreRequest<'_>,
     source: RestoreSource<'_>,
@@ -83,10 +85,14 @@ pub fn stage_admitted_restore(
 
 fn stage_admitted_with_probe(
     request: RestoreRequest<'_>,
-    _source: RestoreSource<'_>,
+    source: RestoreSource<'_>,
     probe: impl FnMut(&Path) -> Option<String>,
 ) -> Result<RestoreStage, String> {
-    stage::stage_checked_restore(request.bin_dir, request.generation_id, Vec::new(), probe)
+    let bin_dir = request.bin_dir;
+    let id = request.generation_id;
+    stage::require_bin(bin_dir)?;
+    let members = admit(request, Some(source))?;
+    stage::stage_checked_restore(bin_dir, id, members, probe)
 }
 
 fn preflight_admitted_with_probe(
@@ -108,7 +114,18 @@ fn preflight_with_probe(
 fn preflight(
     request: RestoreRequest<'_>,
     source: Option<RestoreSource<'_>>,
-    mut probe: impl FnMut(&Path) -> Option<String>,
+    probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<Vec<RetainedMember>, String> {
+    let id = request.generation_id;
+    let generation = request.bin_dir.join("generations").join(id);
+    let members = admit(request, source)?;
+    probe_versions(&generation, id, &members, probe)?;
+    Ok(members)
+}
+
+fn admit(
+    request: RestoreRequest<'_>,
+    source: Option<RestoreSource<'_>>,
 ) -> Result<Vec<RetainedMember>, String> {
     let id = request.generation_id;
     if id.is_empty()
@@ -169,9 +186,17 @@ fn preflight(
             return Err(reason);
         }
     }
-    // Check all selected files and admission before running any retained executable.
-    for member in &members {
-        let binary = generation.join(native_bin_name(member.name));
+    Ok(members)
+}
+
+fn probe_versions(
+    directory: &Path,
+    id: &str,
+    members: &[RetainedMember],
+    mut probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<(), String> {
+    for member in members {
+        let binary = directory.join(native_bin_name(member.name));
         let observed = probe(&binary);
         if observed.as_deref() != Some(member.version.as_str()) {
             return Err(format!(
@@ -182,7 +207,7 @@ fn preflight(
             ));
         }
     }
-    Ok(members)
+    Ok(())
 }
 
 fn select_members(
