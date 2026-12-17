@@ -97,7 +97,7 @@ fn escaping_files_are_refused_and_cannot_authorize_retirement() {
 }
 
 #[test]
-fn an_unavailable_checkout_differs_from_a_complete_empty_scan() {
+fn unavailable_or_unresolved_roots_differ_from_a_complete_empty_scan() {
     let checkout = Scratch::new();
     assert_eq!(
         scan_landed(&checkout.0.join("gone"), Some(PROJECT)).state(),
@@ -112,6 +112,13 @@ fn an_unavailable_checkout_differs_from_a_complete_empty_scan() {
     assert_eq!(empty.state(), ScanState::Complete);
     assert!(empty.files().is_empty());
     assert!(empty.issues().is_empty());
+
+    symlink("missing", checkout.0.join(".gobby/workflows")).unwrap();
+    let unresolved = scan_landed(&checkout.0, Some(PROJECT));
+    assert_eq!(unresolved.state(), ScanState::Incomplete);
+    assert!(unresolved.files().is_empty());
+    assert_eq!(unresolved.issues().len(), 1);
+    assert!(unresolved.issues()[0].path.ends_with("workflows"));
 }
 
 #[test]

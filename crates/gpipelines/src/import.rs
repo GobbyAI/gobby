@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use uuid::Uuid;
 
+mod scan;
+
 /// A definition kind accepted by the landed-file importer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ImportKind {
@@ -31,7 +33,7 @@ pub struct ImportFile {
     pub body: Value,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ImportIssue {
     pub path: PathBuf,
     pub message: String,
@@ -40,10 +42,10 @@ pub struct ImportIssue {
 /// Planned imports from one trusted root. Only complete project scans allow retirement.
 #[derive(Debug)]
 pub struct ImportPlan {
-    pub(crate) project_id: Option<Uuid>,
-    pub(crate) state: ScanState,
-    pub(crate) files: Vec<ImportFile>,
-    pub(crate) issues: Vec<ImportIssue>,
+    project_id: Option<Uuid>,
+    state: ScanState,
+    files: Vec<ImportFile>,
+    issues: Vec<ImportIssue>,
 }
 
 impl ImportPlan {
@@ -65,13 +67,8 @@ impl ImportPlan {
 }
 
 /// Scan a selected main checkout for a project, or a trusted configuration root for global imports.
-pub fn scan_landed(_root: &Path, project_id: Option<Uuid>) -> ImportPlan {
-    ImportPlan {
-        project_id,
-        state: ScanState::Unavailable,
-        files: Vec::new(),
-        issues: Vec::new(),
-    }
+pub fn scan_landed(root: &Path, project_id: Option<Uuid>) -> ImportPlan {
+    scan::scan(root, project_id)
 }
 
 /// Results of applying the pipeline portion of an import plan.
@@ -84,8 +81,8 @@ pub struct PipelineImportReport {
 
 /// Reconcile the pipeline files in a plan with the pipeline store.
 pub async fn apply_pipeline_plan(
-    _store: &crate::store::PipelineStore,
-    _plan: &ImportPlan,
+    store: &crate::store::PipelineStore,
+    plan: &ImportPlan,
 ) -> Result<PipelineImportReport, gobby_core::domain_error::DomainError> {
-    Ok(PipelineImportReport::default())
+    crate::store::landed_import::apply(store, plan).await
 }
