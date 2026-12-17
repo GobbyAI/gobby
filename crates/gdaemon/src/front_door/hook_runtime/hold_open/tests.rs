@@ -128,10 +128,6 @@ async fn hold_open_requires_proven_local_session_and_preserves_denials() {
             ..delivery(Hook::BeforeTool, &input)
         },
         Delivery {
-            scope: EpochScope::Remote(Uuid::from_u128(9401)),
-            ..delivery(Hook::BeforeTool, &input)
-        },
-        Delivery {
             adapter_denied: true,
             ..delivery(Hook::BeforeTool, &input)
         },
@@ -141,6 +137,20 @@ async fn hold_open_requires_proven_local_session_and_preserves_denials() {
         },
     ] {
         assert_eq!(apply(&host, event).await.unwrap(), None);
+    }
+    let remote = EpochScope::Remote(Uuid::from_u128(9401));
+    for hook in [Hook::BeforeTool, Hook::AskUser] {
+        let event = Delivery {
+            scope: remote,
+            ..delivery(hook, &input)
+        };
+        assert!(apply(&host, event).await.is_err());
+        let denied = Delivery {
+            scope: remote,
+            adapter_denied: true,
+            ..delivery(hook, &input)
+        };
+        assert_eq!(apply(&host, denied).await.unwrap(), None);
     }
     assert_eq!(host.calls(), json!([]));
     assert_eq!(
