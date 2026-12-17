@@ -159,6 +159,11 @@ impl Fixture {
             "INSERT INTO tasks(id,project_id,title,validation_criteria) VALUES ($1,$2,'Checkout status fixture','Check status rows')",
             &[&TASK, &PROJECT],
         )?;
+        // This machine's checkout of the project stands in for Python's project Git manager.
+        db.execute(
+            "INSERT INTO project_checkouts(machine_id,project_id,root_path) VALUES ($1,$2,$3)",
+            &[&MACHINE, &PROJECT, &source.to_str().context("source path")?],
+        )?;
         db.execute(
             "INSERT INTO worktrees(id,project_id,machine_id,branch_name,worktree_path,status,last_activity_at) VALUES ($1,$2,$3,'existing-worktree',$4,$5,now())",
             &[&WORKTREE, &PROJECT, &MACHINE, &worktree_path.to_str().context("worktree path")?, &status],

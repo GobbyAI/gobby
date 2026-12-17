@@ -69,8 +69,8 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
-mod ag4_checkouts_delete;
 mod ag4_checkouts_cleanup;
+mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;

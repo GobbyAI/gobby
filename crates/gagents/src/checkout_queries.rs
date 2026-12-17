@@ -1,6 +1,7 @@
 //! Shared queries for the dormant checkout read handlers.
 
 mod detail;
+pub(crate) use detail::qualified;
 
 use std::{
     path::{Path, PathBuf},
