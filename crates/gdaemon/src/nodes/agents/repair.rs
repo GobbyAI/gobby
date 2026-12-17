@@ -37,10 +37,10 @@ pub struct RepairEnv<'a> {
 }
 
 /// The droid hook template, embedded so the node and the Python oracle share one copy.
-const DROID_TEMPLATE: &str =
+pub(crate) const DROID_TEMPLATE: &str =
     include_str!("../../../../../src/gobby/install/droid/hooks-template.json");
 /// Droid hook names in the order the Python installer writes them.
-const DROID_HOOK_NAMES: [&str; 9] = [
+pub(crate) const DROID_HOOK_NAMES: [&str; 9] = [
     "PreToolUse",
     "PostToolUse",
     "UserPromptSubmit",
@@ -278,7 +278,7 @@ fn rewrite_template(template: &mut Value, prefix: &str) {
     }
 }
 
-fn rewrite_commands(node: &mut Value, prefix: &str, placeholder: &str) {
+pub(crate) fn rewrite_commands(node: &mut Value, prefix: &str, placeholder: &str) {
     match node {
         Value::Array(items) => {
             for item in items {
@@ -340,7 +340,7 @@ fn merge_droid_hooks(
 }
 
 /// Drops earlier Gobby handlers, keeps the user's handlers in place, and appends the managed groups.
-fn merge_groups(existing: Option<Value>, managed: &[Value]) -> Vec<Value> {
+pub(crate) fn merge_groups(existing: Option<Value>, managed: &[Value]) -> Vec<Value> {
     let existing = match existing {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(groups)) => groups,
@@ -372,7 +372,7 @@ fn merge_groups(existing: Option<Value>, managed: &[Value]) -> Vec<Value> {
     merged
 }
 
-fn contains_gobby_hook(node: &Value) -> bool {
+pub(crate) fn contains_gobby_hook(node: &Value) -> bool {
     match node {
         Value::String(text) => text.contains(GOBBY_OWNED),
         Value::Array(items) => items.iter().any(contains_gobby_hook),
@@ -387,7 +387,7 @@ fn contains_gobby_hook(node: &Value) -> bool {
     }
 }
 
-pub(super) fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     let safe = !value.is_empty()
         && value
             .chars()

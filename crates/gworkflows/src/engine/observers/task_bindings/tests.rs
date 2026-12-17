@@ -1,0 +1,256 @@
+use serde_json::json;
+use time::OffsetDateTime;
+
+use super::lifecycle::{CheckoutFacts, complete_in, start_in};
+use super::*;
+
+fn hook(kind: HookEventType, data: Value) -> HookEvent {
+    HookEvent {
+        event_type: kind,
+        source: SessionSource::Codex,
+        session_id: "provider-session".into(),
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        data: data.as_object().expect("tool data object").clone(),
+        machine_id: None,
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Map::new(),
+        lifecycle: Default::default(),
+    }
+}
+
+fn state(value: Value) -> Map<String, Value> {
+    value.as_object().expect("session variable object").clone()
+}
+
+#[test]
+fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
+    let before = hook(
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "Bash", "verification_execution_id": "call"
+        }),
+    );
+    let mut before = before;
+    before
+        .metadata
+        .insert("_native_shell_outer_call_id".into(), json!("outer"));
+    let mut variables = state(json!({
+        "claimed_tasks": {"leaf": {}, "owned": {}},
+        "task_selection_history": [
+            {"epoch": "1969-12-31T23:59:59+00:00", "task_id": "leaf"},
+            {"epoch": "1970-01-01T00:00:01+00:00", "task_id": "future"}
+        ],
+        "unrelated": true
+    }));
+    let checkouts = CheckoutFacts {
+        roots: state(
+            json!({"/parent": "parent", "/owned": "owned", "/outside": "other", "/unowned": null}),
+        ),
+        selected_lineage: BTreeSet::from(["leaf".into(), "parent".into()]),
+    };
+
+    assert_eq!(
+        start_in(&mut variables, &before, &checkouts),
+        (BindingStart::Accepted, true)
+    );
+    let call = &variables[BINDINGS]["codex:call"];
+    assert_eq!(
+        call,
+        &json!({
+            "started_at": 0.0, "task_id": "leaf", "tool_name": "Bash", "pending": true,
+            "background": false, "fences_switch": true, "anonymous": false, "source": "codex",
+            "checkout_tasks": {"/parent": "leaf", "/owned": "owned", "/outside": null, "/unowned": null},
+            "native_outer_call_id": "outer"
+        })
+    );
+    assert_eq!(
+        start_in(&mut variables, &before, &checkouts),
+        (BindingStart::Accepted, false)
+    );
+    assert_eq!(variables["unrelated"], true);
+}
+
+#[test]
+fn task_binding_start_refuses_pending_native_agents_that_lost_their_claim() {
+    let mut before = hook(
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "Edit", "verification_execution_id": "new"
+        }),
+    );
+    before
+        .metadata
+        .insert("_native_subagent_binding".into(), json!(true));
+    let mut variables = state(json!({
+        "claimed_tasks": {"kept": {}},
+        "task_tool_bindings": {
+            "codex:stale": {"pending": true, "tool_name": "Agent", "task_id": "lost"},
+            "codex:kept": {"pending": true, "tool_name": "Task", "task_id": "kept"},
+            "codex:finished": {"pending": false, "tool_name": "Agent", "task_id": "old"}
+        }
+    }));
+    let original = variables.clone();
+
+    assert_eq!(
+        start_in(&mut variables, &before, &CheckoutFacts::default()),
+        (
+            BindingStart::StaleNativeAgents(vec!["codex:stale".into()]),
+            false
+        )
+    );
+    assert_eq!(variables, original);
+}
+
+#[test]
+fn task_binding_continuation_retains_a_running_shell_until_terminal_receipt() {
+    let before = hook(
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "functions.write_stdin", "tool_input": {"session_id": 123},
+            "verification_execution_id": "poll"
+        }),
+    );
+    let mut variables = state(json!({"task_tool_bindings": {
+        "codex:exec": {"aliases": ["codex:session:123"], "pending": true,
+            "background": true, "fences_switch": true}
+    }}));
+
+    assert_eq!(
+        start_in(&mut variables, &before, &CheckoutFacts::default()),
+        (BindingStart::Accepted, true)
+    );
+    assert_eq!(
+        variables[BINDINGS]["codex:exec"]["aliases"],
+        json!(["codex:session:123", "codex:poll"])
+    );
+    assert_eq!(
+        start_in(&mut variables, &before, &CheckoutFacts::default()),
+        (BindingStart::Accepted, false)
+    );
+
+    let mut after = before;
+    after.event_type = HookEventType::AfterTool;
+    after.metadata.insert("is_failure".into(), json!(true));
+    assert!(complete_in(&mut variables, &after));
+    assert_eq!(variables[BINDINGS]["codex:exec"]["background"], true);
+
+    after
+        .data
+        .insert("tool_result".into(), json!({"exit_code": 0}));
+    assert!(complete_in(&mut variables, &after));
+    assert_eq!(variables[BINDINGS]["codex:exec"]["pending"], false);
+    assert_eq!(variables[BINDINGS]["codex:exec"]["background"], false);
+}
+
+#[test]
+fn task_binding_anonymous_completion_respects_selection_epoch_and_abandonment() {
+    let before = hook(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    let mut after = hook(HookEventType::AfterTool, json!({"tool_name": "Read"}));
+    let mut variables = Map::new();
+    assert_eq!(
+        start_in(&mut variables, &before, &CheckoutFacts::default()),
+        (BindingStart::Accepted, true)
+    );
+    let key = "codex:anonymous:1970-01-01T00:00:00+00:00";
+    assert_eq!(variables[BINDINGS][key]["anonymous"], true);
+    assert_eq!(variables[BINDINGS][key]["selection_count"], 0);
+    variables.insert(
+        SELECTIONS.into(),
+        json!([{"epoch": "1970-01-01T00:00:01+00:00", "task_id": null}]),
+    );
+    assert!(!complete_in(&mut variables, &after));
+    variables.remove(SELECTIONS);
+    variables.get_mut(BINDINGS).unwrap()[key]["abandoned"] = json!(true);
+    assert!(!complete_in(&mut variables, &after));
+    variables.get_mut(BINDINGS).unwrap()[key]["abandoned"] = json!(false);
+    after
+        .data
+        .insert("_verification_pending".into(), json!(true));
+    after.metadata.insert("is_failure".into(), json!(true));
+    assert!(complete_in(&mut variables, &after));
+    assert_eq!(variables[BINDINGS][key]["pending"], false);
+}
+
+#[test]
+fn task_binding_completion_captures_shell_sessions_and_code_mode_cells() {
+    let mut variables = state(json!({"task_tool_bindings": {
+        "codex:shell": {"pending": true, "fences_switch": true},
+        "codex:cell": {"pending": true, "fences_switch": false},
+        "codex:read": {"pending": true, "fences_switch": false}
+    }}));
+    let running = "Chunk ID: fixture\nWall time: 1.0 seconds\nProcess running with session ID 42\n";
+    let shell = hook(
+        HookEventType::AfterTool,
+        json!({
+            "tool_name": "Bash", "verification_execution_id": "shell", "tool_response": running
+        }),
+    );
+    let cell = hook(
+        HookEventType::AfterTool,
+        json!({
+            "tool_name": "functions.exec", "verification_execution_id": "cell",
+            "tool_output": "Script running with cell ID fixture-1"
+        }),
+    );
+    let ordinary = hook(
+        HookEventType::AfterTool,
+        json!({
+            "tool_name": "Read", "verification_execution_id": "read", "tool_response": running
+        }),
+    );
+
+    assert!(complete_in(&mut variables, &shell));
+    assert!(complete_in(&mut variables, &cell));
+    assert!(complete_in(&mut variables, &ordinary));
+    assert_eq!(
+        variables[BINDINGS]["codex:shell"]["aliases"],
+        json!(["codex:session:42"])
+    );
+    assert_eq!(
+        variables[BINDINGS]["codex:cell"]["aliases"],
+        json!(["codex:cell:fixture-1"])
+    );
+    assert_eq!(variables[BINDINGS]["codex:read"]["aliases"], json!([]));
+    assert_eq!(variables[BINDINGS]["codex:read"]["pending"], false);
+}
+
+#[test]
+fn task_binding_continuation_requires_a_unique_match_and_stops_a_claude_job() {
+    let mut stop = hook(
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "TaskStop", "verification_execution_id": "stop",
+            "tool_input": {"task_id": "fixture"}
+        }),
+    );
+    stop.source = SessionSource::Claude;
+    let mut variables = state(json!({"task_tool_bindings": {
+        "claude:one": {"aliases": ["claude:job:fixture"], "pending": true, "background": true},
+        "claude:two": {"aliases": ["claude:job:fixture"], "pending": true, "background": true}
+    }}));
+    let original = variables.clone();
+    assert_eq!(
+        start_in(&mut variables, &stop, &CheckoutFacts::default()),
+        (BindingStart::Accepted, false)
+    );
+    assert_eq!(variables, original);
+    variables
+        .get_mut(BINDINGS)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("claude:two");
+
+    assert_eq!(
+        start_in(&mut variables, &stop, &CheckoutFacts::default()),
+        (BindingStart::Accepted, true)
+    );
+    stop.event_type = HookEventType::AfterTool;
+    stop.data.insert("tool_output".into(), json!("stopped"));
+    assert!(complete_in(&mut variables, &stop));
+    assert_eq!(variables[BINDINGS]["claude:one"]["pending"], false);
+}
