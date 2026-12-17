@@ -19,6 +19,7 @@ use crate::pipeline::{
     receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
 };
 use crate::seams::HandlerError;
+use crate::sessions::verified_identity::VerifiedSession;
 
 /// Wall-clock source for the redelivery grace and transition timestamps.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -37,6 +38,15 @@ pub struct HubReceiptPreparation {
 impl HubReceiptPreparation {
     pub fn new(pool: Arc<Pool>, clock: Clock) -> Self {
         Self { pool, clock }
+    }
+
+    /// Prepare a receipt for a delivery without a bound session.
+    pub fn prepare_unbound(
+        &self,
+        _request: ReceiptRequest<'_>,
+        _identity: Option<&VerifiedSession>,
+    ) -> impl Future<Output = Result<Option<PreparedReceipt>, DispatchError>> {
+        std::future::ready(Ok(None))
     }
 
     /// `release_and_reprepare_for_session`: in its own transaction, move the session's

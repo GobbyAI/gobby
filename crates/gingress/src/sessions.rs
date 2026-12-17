@@ -7,6 +7,7 @@ pub mod managed;
 pub mod preparation;
 pub mod refs;
 pub mod terminal_context;
+pub mod verified_identity;
 
 #[cfg(test)]
 mod test_support;
