@@ -42,7 +42,7 @@ use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
 use super::mcp_injection_cache::injected;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
-use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, GATE_HEADER, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
@@ -469,11 +469,12 @@ impl NativeLifecycle {
                 .await?
             {
                 Recheck::Unchanged => {}
-                Recheck::ProxyBlocked(denial) => {
+                Recheck::ProxyBlocked(mut denial) => {
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
-                    let reason = denial.reason.as_deref().unwrap_or_default();
-                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), reason, &[]);
+                    let reason = proxy_reason(denial.reason.as_deref());
+                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
+                    denial.reason = Some(reason);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -586,6 +587,22 @@ fn refuse(
         &[],
     );
     outcome(denial.into_response(), state, Outcome::Block)
+}
+
+/// `ensure_block_reason` (blocked_tool_recovery.py:146-170) for the proxy-hook block
+/// (core.py:722-729): the reason stripped as Python's `str.strip` does, which also strips
+/// U+001C..U+001F, or the stage's fallback when nothing is left (evaluation.py:315-323).
+fn proxy_reason(reason: Option<&str>) -> String {
+    let cleaned = reason
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+    if !cleaned.is_empty() {
+        return cleaned.to_owned();
+    }
+    tracing::warn!("proxy-hook block response omitted its reason; using the stage fallback");
+    format!(
+        "{GATE_HEADER}[{PROXY_STAGE}]\nGobby blocked this event without providing a reason. This is a bug."
+    )
 }
 
 fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {
