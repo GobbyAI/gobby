@@ -165,3 +165,6 @@ pub async fn worktree_remove(
 #[cfg(test)]
 #[path = "worktree/tests.rs"]
 mod tests;
+
+#[path = "worktree/native.rs"]
+pub mod native;
