@@ -490,24 +490,52 @@ fn companion_swap_refuses_changed_signed_bytes_before_probing() {
 
 #[test]
 #[cfg(unix)]
+fn companion_swap_refuses_symlink_replacing_stage_before_probing() {
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gmcp");
+    let target = install.root.path().join("same-signed-bytes");
+    fs::write(&target, b"signed").unwrap();
+    fs::remove_file(staged.path()).unwrap();
+    std::os::unix::fs::symlink(&target, staged.path()).unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        panic!("symlink stage must not be probed")
+    });
+
+    assert_companion_refusal(&install, "gmcp", &report, "symbolic links");
+    assert_eq!(fs::read(target).unwrap(), b"signed");
+}
+
+#[test]
+#[cfg(unix)]
 fn companion_swap_rechecks_hold_and_burn_before_retention() {
     let install = Install::new();
     let (staged, _) = stage_companion(&install, "gterm");
     fs::create_dir(install.bin.join("generations")).unwrap();
-    for (state, message) in [
+    for (state, message, hold_token) in [
         (
             json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z", "first_seq": 1}}),
             "held",
+            None,
         ),
-        (json!({"burned": {"gterm": {VERSION: {}}}}), "burned"),
+        (
+            json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z", "first_seq": 1}}),
+            "held",
+            Some("wrong-secret"),
+        ),
+        (json!({"burned": {"gterm": {VERSION: {}}}}), "burned", None),
     ] {
         let bytes = serde_json::to_vec(&state).unwrap();
         fs::write(install.state_path(), &bytes).unwrap();
-        let report = swap_component_with(companion_request(&install, &staged), |_| {
+        let request = ComponentSwapRequest {
+            hold_token,
+            ..companion_request(&install, &staged)
+        };
+        let report = swap_component_with(request, |_| {
             panic!("hold and burn must refuse before probing")
         });
 
         assert_companion_refusal(&install, "gterm", &report, message);
+        assert!(!format!("{report:?}").contains("wrong-secret"));
         assert_eq!(fs::read(install.state_path()).unwrap(), bytes);
     }
 }
