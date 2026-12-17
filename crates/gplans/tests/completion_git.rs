@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::{path::Path, process::Command};
 
 use gobby_plans::completion::has_landed_task_commit;
@@ -30,6 +32,11 @@ fn one_commit_must_reach_both_heads() {
         assert!(
             prove(&shared, &validated, &[&common_commit]),
             "common commit in {object_format}"
+        );
+        let missing_commit = "1".repeat(common_commit.len());
+        assert!(
+            prove(&shared, &validated, &[&missing_commit, &common_commit]),
+            "missing recorded commit before common commit in {object_format}"
         );
         assert!(!prove(
             &shared,

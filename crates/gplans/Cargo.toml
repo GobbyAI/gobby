@@ -22,6 +22,9 @@ thiserror = "2"
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
 uuid = "1"
 
+[target.'cfg(unix)'.dependencies]
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"] }
+
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
