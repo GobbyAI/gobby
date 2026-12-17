@@ -131,14 +131,54 @@ def test_a_docker_query_that_cannot_answer_refuses(
     assert expected in refusal
 
 
-def test_a_failed_docker_query_refuses_with_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    failed = subprocess.CompletedProcess(["docker"], 1, "", "Cannot connect to the Docker daemon")
-    monkeypatch.setattr(subprocess, "run", Mock(return_value=failed))
+_DOCKER_TEXT = "synthetic-credential"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        pytest.param(
+            subprocess.CompletedProcess(["docker"], 125, "", f"error: {_DOCKER_TEXT}"),
+            "exit status 125",
+            id="failed",
+        ),
+        pytest.param(OSError(_DOCKER_TEXT), "could not run: OSError", id="not-started"),
+        pytest.param(
+            subprocess.CompletedProcess(["docker"], 0, f"{_DOCKER_TEXT}\n", ""),
+            "unreadable",
+            id="unreadable-line",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess(
+                ["docker"], 0, "".join(f"{_DOCKER_TEXT}\trunning\tUp\n" for _ in range(2)), ""
+            ),
+            "postgres (no container)",
+            id="unknown-service",
+        ),
+    ],
+)
+def test_a_docker_failure_is_classified_without_docker_text(
+    monkeypatch: pytest.MonkeyPatch, outcome: object, expected: str
+) -> None:
+    """The refusal reaches the daemon log, so Docker's own words stay out of it."""
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=[outcome]))
 
     refusal = service_preflight.managed_services_refusal()
 
     assert refusal is not None
-    assert "Cannot connect to the Docker daemon" in refusal
+    assert expected in refusal
+    assert _DOCKER_TEXT not in refusal
+
+
+def test_two_containers_of_one_service_refuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = "qdrant\trunning\tUp 2 days (healthy)\n"
+    listed = subprocess.CompletedProcess(["docker"], 0, line * 2, "")
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=listed))
+
+    refusal = service_preflight.managed_services_refusal()
+
+    assert refusal is not None
+    assert "more than one qdrant" in refusal
 
 
 def test_the_docker_query_is_bounded_and_scoped_to_the_managed_project(docker: DockerStub) -> None:
@@ -247,6 +287,51 @@ def test_plain_restart_warns_about_a_hung_service_and_proceeds(
     assert "Warning: " in result.output
     assert "falkordb (Up 2 days (unhealthy))" in result.output
     backend.assert_called_once()
+
+
+@pytest.mark.usefixtures("local_start_half")
+@pytest.mark.parametrize(
+    ("containers", "stops"), [(_HUNG_GRAPH, 0), (_HEALTHY, 1)], ids=["hung", "healthy"]
+)
+def test_a_plain_restart_that_must_replace_the_whole_daemon_needs_healthy_services(
+    docker: DockerStub,
+    monkeypatch: pytest.MonkeyPatch,
+    containers: dict[str, tuple[str, str]],
+    stops: int,
+) -> None:
+    """Without a serving backend it falls back to the full stop and start, which runs Compose."""
+    docker(containers)
+    stop = Mock(return_value=False)
+    monkeypatch.setattr(daemon_lifecycle, "_restart_backend", Mock(return_value=None))
+    monkeypatch.setattr(daemon_lifecycle, "_do_stop", stop)
+
+    result = CliRunner().invoke(cli, ["restart"])
+
+    assert result.exit_code == 1, result.output
+    assert stop.call_count == stops
+    refused = "Refusing to restart: managed services are not healthy" in result.output
+    assert refused == (stops == 0)
+
+
+@pytest.mark.usefixtures("local_start_half")
+def test_a_plain_restart_on_windows_refuses_a_hung_service(
+    docker: DockerStub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no backend-only restart, so a plain one runs the full start half."""
+    docker(_HUNG_GRAPH)
+    windows = SimpleNamespace(**{**vars(daemon_lifecycle.os), "name": "nt"})
+    monkeypatch.setattr(daemon_lifecycle, "os", windows)
+    backend = Mock(return_value=True)
+    stop = Mock(return_value=False)
+    monkeypatch.setattr(daemon_lifecycle, "_restart_backend", backend)
+    monkeypatch.setattr(daemon_lifecycle, "_do_stop", stop)
+
+    result = CliRunner().invoke(cli, ["restart"])
+
+    assert result.exit_code == 1, result.output
+    assert "Refusing to restart: managed services are not healthy" in result.output
+    backend.assert_not_called()
+    stop.assert_not_called()
 
 
 @pytest.mark.usefixtures("local_start_half")

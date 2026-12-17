@@ -663,6 +663,54 @@ async def test_service_health_marks_a_hung_graph_service_within_its_bound(
     assert [reply["ok"] for reply in finished] == [True]
 
 
+@pytest.mark.parametrize(
+    "ping", [never_answers, mock.AsyncMock(return_value=True)], ids=["hung", "answers"]
+)
+async def test_service_health_marks_by_its_bound_when_the_client_never_closes(
+    monkeypatch: pytest.MonkeyPatch, ping: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    release = asyncio.Event()
+
+    async def close(_client: FalkorClient) -> None:
+        # Like the client's own cleanup, it waits again after a cancellation.
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    with (
+        mock.patch.object(FalkorClient, "ping", ping),
+        mock.patch.object(FalkorClient, "close", close),
+    ):
+        async with scheduled(owner) as plan:
+            attempt = asyncio.create_task(plan.run_attempt(SERVICE_HEALTH, 1))
+            done, _ = await asyncio.wait({attempt}, timeout=5)
+            marked = set(owner.degraded_services)
+            release.set()
+            finished = await attempt
+
+    assert done == {attempt}, "the step ends at its bound"
+    assert marked == {"falkordb"}
+    assert [reply["ok"] for reply in finished] == [True]
+
+
+async def test_service_health_logs_a_failed_ping_without_the_client_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(side_effect=RuntimeError("AUTH synthetic-graph-password"))
+    caplog.set_level("DEBUG")
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"falkordb"}
+    assert "RuntimeError" in caplog.text
+    assert "synthetic-graph-password" not in caplog.text
+
+
 async def test_service_health_leaves_other_marks_alone() -> None:
     owner = owner_of(config=graph_config())
     owner.degraded_services.update({"falkordb", "gterm_host"})
