@@ -121,5 +121,8 @@ pub async fn materialize_session_start(
 }
 
 #[cfg(test)]
+#[path = "materialize/terminal_contract_tests.rs"]
+mod terminal_contract_tests;
+#[cfg(test)]
 #[path = "materialize/tests.rs"]
 mod tests;
