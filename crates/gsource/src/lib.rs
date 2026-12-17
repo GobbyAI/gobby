@@ -14,12 +14,14 @@ mod http {
     pub(crate) mod commits;
     pub(crate) mod diff;
     pub(crate) mod resolve;
+    pub(crate) mod status;
 }
 
 pub mod merge;
 pub use http::branches::list_branches;
 pub use http::commits::list_branch_commits;
 pub use http::diff::get_diff;
+pub use http::status::get_local_status;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
