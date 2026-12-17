@@ -21,6 +21,9 @@ use gobby_core::tool_error_text::{
 use gobby_sessions::open_tool_errors::normalize_open_tool_error_records;
 use serde_json::{Map, Value};
 
+mod persistence;
+pub use persistence::track_tool_outcome;
+
 /// tool_error_tracker.py:26, `_COMMAND_PREFIX_CHARS`.
 const COMMAND_PREFIX_CHARS: usize = 80;
 
