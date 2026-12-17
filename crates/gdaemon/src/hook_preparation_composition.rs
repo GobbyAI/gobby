@@ -159,6 +159,7 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
                 Box::pin(self.sessions.record_machine_ingress(event, scope))
             }
             PreparationEffect::BackfillTerminal
+            | PreparationEffect::RecoverCompact
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)

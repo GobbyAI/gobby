@@ -30,6 +30,8 @@ const GHOST: Uuid = Uuid::from_u128(0x4122);
 const FOREIGN: Uuid = Uuid::from_u128(0x4123);
 const UNCONFINED: Uuid = Uuid::from_u128(0x4124);
 const AWAY: Uuid = Uuid::from_u128(0x4125);
+const INTERACTION_OWNER: Uuid = Uuid::from_u128(0x4126);
+const MESSAGE_OWNER: Uuid = Uuid::from_u128(0x4127);
 const CANONICAL_EXTERNAL: &str = "compact-original";
 const OBSERVED_EXTERNAL: &str = "compact-observed";
 
@@ -158,8 +160,26 @@ fn compact_recovery_projects_the_canonical_id_and_preserves_unowned_history() ->
             Some("/unconfined/compact.jsonl"),
         )
         .await?;
+        seed_compact(pool, INTERACTION_OWNER, PROJECT, "expired", None).await?;
+        seed_compact(pool, MESSAGE_OWNER, PROJECT, "expired", None).await?;
+        let conn = pool.get().await?;
+        conn.execute(
+            "INSERT INTO pending_interactions (id, session_id, kind, provider, payload_json)
+             VALUES (gen_random_uuid(), $1, 'synthetic', 'claude', '{}'::jsonb)",
+            &[&INTERACTION_OWNER],
+        )
+        .await?;
+        conn.execute(
+            "INSERT INTO inter_session_messages (id, from_session, to_session, content, sent_at)
+             VALUES (gen_random_uuid(), $1, $2, 'synthetic message', CURRENT_TIMESTAMP)",
+            &[&CANONICAL, &MESSAGE_OWNER],
+        )
+        .await?;
+        drop(conn);
         let foreign_before = compact_state(pool, FOREIGN).await?;
         let path_before = compact_state(pool, UNCONFINED).await?;
+        let interaction_before = compact_state(pool, INTERACTION_OWNER).await?;
+        let message_before = compact_state(pool, MESSAGE_OWNER).await?;
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
         let result = prepare(&rows, pool, OBSERVED_EXTERNAL).await;
@@ -178,6 +198,11 @@ fn compact_recovery_projects_the_canonical_id_and_preserves_unowned_history() ->
         assert_eq!(compact_state(pool, GHOST).await?, None);
         assert_eq!(compact_state(pool, FOREIGN).await?, foreign_before);
         assert_eq!(compact_state(pool, UNCONFINED).await?, path_before);
+        assert_eq!(
+            compact_state(pool, INTERACTION_OWNER).await?,
+            interaction_before
+        );
+        assert_eq!(compact_state(pool, MESSAGE_OWNER).await?, message_before);
 
         let canonical = HookExternalSession {
             external_id: CANONICAL_EXTERNAL,
@@ -210,20 +235,34 @@ fn compact_recovery_refuses_a_live_foreign_project_without_mutating_either_row()
     with_compact_hub(async |pool| {
         seed_compact(pool, FOREIGN, AWAY, "active", None).await?;
         let canonical_before = compact_state(pool, CANONICAL).await?;
-        let foreign_before = compact_state(pool, FOREIGN).await?;
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
-        let result = prepare(&rows, pool, OBSERVED_EXTERNAL).await;
+        for source in ["claude", "codex"] {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET source = $1 WHERE id = $2",
+                    &[&source, &FOREIGN],
+                )
+                .await?;
+            let foreign_before = compact_state(pool, FOREIGN).await?;
+            let result = prepare(&rows, pool, OBSERVED_EXTERNAL).await;
 
-        assert_eq!(
-            result.metadata["_session_resolution_error"]["error_code"],
-            json!("compact_identity_conflict")
-        );
-        assert_eq!(result.session_id, OBSERVED_EXTERNAL);
-        assert!(!result.metadata.contains_key("_platform_session_id"));
-        assert!(!result.metadata.contains_key("_observed_external_id"));
-        assert_eq!(compact_state(pool, CANONICAL).await?, canonical_before);
-        assert_eq!(compact_state(pool, FOREIGN).await?, foreign_before);
+            assert_eq!(
+                result.metadata["_session_resolution_error"]["error_code"],
+                json!("compact_identity_conflict"),
+                "foreign source {source}"
+            );
+            assert_eq!(
+                result.metadata["_session_resolution_error"]["conflicting_session_ids"],
+                json!([])
+            );
+            assert_eq!(result.session_id, OBSERVED_EXTERNAL);
+            assert!(!result.metadata.contains_key("_platform_session_id"));
+            assert!(!result.metadata.contains_key("_observed_external_id"));
+            assert_eq!(compact_state(pool, CANONICAL).await?, canonical_before);
+            assert_eq!(compact_state(pool, FOREIGN).await?, foreign_before);
+        }
         Ok(())
     })
 }
