@@ -15,6 +15,19 @@ const TOOL: &str = "get_skill";
 const NAME: &str = "fixture-field-notes";
 const DISPATCH_CONTENT: &str = "# Field notes\n\nRecord the observation date.";
 
+fn descriptor_fixture(url: &str) -> Arc<SkillsRegistry> {
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-skills-descriptor-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a Skills fixture pool");
+    Arc::new(SkillsRegistry::new(pool, |_| {}))
+}
+
 fn registry(skills: &Arc<SkillsRegistry>) -> ToolRegistry {
     ToolRegistry::new(vec![Box::new(DeliveryFamily::new(Arc::clone(skills)))])
         .expect("the dormant delivery family composes")
@@ -58,6 +71,85 @@ fn selected(worker: &Worker) -> BackendTable {
         Some(Arc::new(Preflight::new(worker.handle()))),
     )
     .expect("the native entry requires preflight")
+}
+
+#[test]
+fn routed_get_skill_descriptor_matches_python() {
+    let skills = descriptor_fixture("postgresql://fixture@127.0.0.1:1/fixture");
+    let tools = registry(&skills);
+    let tool = tools
+        .tool(SERVER, TOOL)
+        .expect("the routed Skills descriptor");
+    let recording: Json = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/v3/catalog_skills_mcp_schema_get_skill.json"
+    ))
+    .expect("the pinned Python descriptor recording");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    assert_eq!(
+        json!({"name": tool.name(), "description": tool.description(), "inputSchema": tool.input_schema()}),
+        *expected,
+        "the routed get_skill descriptor must match the Python recording"
+    );
+}
+
+async fn selected_delivery(skills: &Arc<SkillsRegistry>, arguments: Map<String, Json>) -> Json {
+    let allowed = Worker::new([Step::Result(json!({
+        "decision": "allow", "server_name": SERVER, "tool_name": TOOL,
+        "arguments": arguments, "effective_session_id": SESSION, "project_id": PROJECT,
+        "dispatch_project_id": DISPATCH_PROJECT, "outcome_class": "allowed",
+    }))]);
+    let result = call(registry(skills), selected(&allowed), arguments).await;
+    assert_eq!(allowed.script.phases(), ["before"]);
+    result
+}
+
+#[test]
+fn routed_get_skill_continues_single_entry() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    seed_observer(&mut db);
+    let skills = descriptor_fixture(hub.run.url());
+    let initial = hub.runtime.block_on(selected_delivery(
+        &skills,
+        Map::from_iter([("name".into(), json!(LONG))]),
+    ));
+    let initial = &initial["result"];
+    assert_eq!(initial["view"], "brief");
+    assert_eq!(initial["page"]["complete"], false);
+    let content = format!("Active level: quick\n\n{}", long_observation());
+    let head = initial["skill"]["content"]
+        .as_str()
+        .expect("first page content");
+    let mut remaining = content
+        .strip_prefix(head)
+        .expect("first page matches the source");
+    let mut page = initial["page"].clone();
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+    while let Some(cursor) = page["next_cursor"].as_str() {
+        let next = hub.runtime.block_on(selected_delivery(
+            &skills,
+            Map::from_iter([("cursor".into(), json!(cursor))]),
+        ));
+        let result = &next["result"];
+        assert_eq!(
+            result["view"], "brief",
+            "expected a single-entry continuation: {next}"
+        );
+        let chunk = result["skill"]["content"]
+            .as_str()
+            .expect("continuation content");
+        assert!(!chunk.is_empty());
+        remaining = remaining
+            .strip_prefix(chunk)
+            .expect("continuation matches the source");
+        page = result["page"].clone();
+        if !remaining.is_empty() {
+            assert_eq!(completion_state(&mut db), (vec![], json!({})));
+        }
+    }
+    assert!(remaining.is_empty());
+    assert_eq!(page["complete"], true);
+    assert_eq!(completion_state(&mut db).1["loaded_skills"], json!([LONG]));
 }
 
 #[test]
