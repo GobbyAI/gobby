@@ -11,7 +11,7 @@ pub(crate) mod reads;
 pub(crate) mod writer;
 
 #[doc(hidden)]
-pub use maintenance::GraphQueue;
+pub use maintenance::{GraphQueue, MaintenanceCoordination};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
