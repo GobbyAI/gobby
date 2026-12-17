@@ -23,7 +23,8 @@ use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{
-    NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+    CheckoutFacts, CheckoutReadCode, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply,
+    NodeRequest, PathFact, PathKind,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -125,9 +126,9 @@ impl DriverStore for RowStore {
     }
 }
 
-/// A node that knows where each git worktree tops out. The directory test before `rev-parse`
-/// is the hub's own (git_utils.py:388), so the node is never asked for path facts; only the
-/// `rev-parse` goes to the node (daemon_git.py:460-519).
+/// A node that knows where each git worktree tops out. Every path it is asked about is a
+/// directory on the node, so a node delivery's directory test and its `rev-parse` both go to
+/// the node (daemon_git.py:460-519), never to the hub's disk.
 #[derive(Clone, Default)]
 struct NodeTree {
     toplevels: HashMap<String, String>,
@@ -135,14 +136,35 @@ struct NodeTree {
     slow: Vec<String>,
 }
 
+/// The node's answer that each of `paths` has `kind`.
+fn node_facts(cwd: String, paths: Vec<String>, kind: PathKind) -> NodeReply {
+    let files = paths
+        .into_iter()
+        .map(|path| PathFact {
+            resolved: path.clone(),
+            path,
+            kind,
+            checkout_root: None,
+            git_common_dir: None,
+            project_root: None,
+            project_id: None,
+            data: None,
+            truncated: false,
+        })
+        .collect();
+    NodeReply::Files(CheckoutFacts {
+        root: cwd,
+        project_id: PROJECT.to_string(),
+        home: "/synthetic/node/home".into(),
+        temp_dir: "/synthetic/node/tmp".into(),
+        files,
+    })
+}
+
 impl NodeCheckoutBackend for NodeTree {
     fn read(&mut self, _machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
         match request {
-            NodeRequest::Files { paths, .. } => {
-                panic!(
-                    "the worktree root's directory test is hub-local, not a node read: {paths:?}"
-                )
-            }
+            NodeRequest::Files { cwd, paths, .. } => Ok(node_facts(cwd, paths, PathKind::Dir)),
             NodeRequest::Git { cwd, args, .. } => {
                 let toplevel = args.iter().any(|arg| arg == "--show-toplevel");
                 let result = if toplevel && self.slow.contains(&cwd) {
@@ -214,7 +236,16 @@ struct Seen {
     asked: Vec<(EpochScope, Uuid, Option<String>)>,
 }
 
-async fn deliver(delivery: Delivery) -> Seen {
+async fn deliver(mut delivery: Delivery) -> Seen {
+    let node = delivery.node.take();
+    deliver_on(delivery, node).await
+}
+
+/// `deliver` with `node` in place of the delivery's own node.
+async fn deliver_on<N>(delivery: Delivery, node: Option<N>) -> Seen
+where
+    N: NodeCheckoutBackend + Clone + Send + Sync + 'static,
+{
     let probe = Arc::new(Probe::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let lifecycle = RecordPath {
@@ -228,7 +259,7 @@ async fn deliver(delivery: Delivery) -> Seen {
         Arc::new(lifecycle),
         RowStore(Arc::clone(&rows)),
     );
-    if let Some(node) = delivery.node {
+    if let Some(node) = node {
         driver = driver.with_node_checkout(move || Box::new(node.clone()));
     }
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
@@ -374,8 +405,8 @@ async fn checkout_free_project_reads_no_row() {
     assert!(seen.asked.is_empty());
 }
 
-/// A plain hub directory under `temp`. A node path is a worktree candidate only when it is a
-/// directory on the hub too (git_utils.py:388); its `rev-parse` then runs on the node.
+/// A plain hub directory under `temp`. A node delivery never stats it: the node answers both
+/// its directory test and its `rev-parse`.
 fn hub_dir(temp: &Path, name: &str) -> String {
     let path = temp.join(name);
     std::fs::create_dir_all(&path).expect("fixture dir");
@@ -419,11 +450,11 @@ async fn node_row_for_another_checkout_keeps_the_worktree_root() {
     assert_eq!(seen.path, resolved("/synthetic/node/repo"));
 }
 
-/// Row 6c: a node cwd that is no directory on the hub gives no worktree root, though the
-/// node would answer its `rev-parse`, so the node machine's row stands
-/// (hook_project_path.py:76-77).
+/// Row 6c: a node cwd that is a directory only on the node takes its worktree root from the
+/// node, and a row naming another checkout leaves it. This deliberately diverges from Python,
+/// whose directory test is the hub's own (git_utils.py:388) and so gives no root here.
 #[tokio::test]
-async fn node_row_stands_without_a_worktree_root() {
+async fn node_only_directory_resolves_the_node_worktree_root() {
     let node = NodeTree {
         toplevels: HashMap::from([(
             "/synthetic/node/plain".into(),
@@ -437,7 +468,7 @@ async fn node_row_stands_without_a_worktree_root() {
         .primary
         .insert(NODE.to_string(), "/synthetic/node/main".into());
     let seen = deliver(delivery).await;
-    assert_eq!(seen.path, resolved("/synthetic/node/main"));
+    assert_eq!(seen.path, resolved("/synthetic/node/plain"));
 }
 
 /// Row 6b: the node branch compares by normpath only, so a row naming a link to the
@@ -765,4 +796,130 @@ async fn failed_worktree_root_read_latches_the_delivery() {
         .await;
     assert_eq!(result.err(), Some(DriverError::InputUnavailable));
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+/// How a scripted node answers a directory test.
+#[derive(Clone)]
+enum DirAnswer {
+    Kind(PathKind),
+    Refuse,
+}
+
+/// A node that answers every directory test one way and counts the directory tests and the
+/// worktree-root reads it is asked.
+#[derive(Clone)]
+struct DirTestNode {
+    tree: NodeTree,
+    answer: DirAnswer,
+    dir_tests: Arc<AtomicUsize>,
+    toplevel_reads: Arc<AtomicUsize>,
+}
+
+impl DirTestNode {
+    fn new(answer: DirAnswer, toplevels: &[(&str, &str)]) -> Self {
+        Self {
+            tree: NodeTree {
+                toplevels: toplevels
+                    .iter()
+                    .map(|(cwd, top)| ((*cwd).to_owned(), (*top).to_owned()))
+                    .collect(),
+                slow: Vec::new(),
+            },
+            answer,
+            dir_tests: Arc::new(AtomicUsize::new(0)),
+            toplevel_reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The directory tests and the worktree-root reads asked so far.
+    fn asked(&self) -> (usize, usize) {
+        (
+            self.dir_tests.load(Ordering::SeqCst),
+            self.toplevel_reads.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl NodeCheckoutBackend for DirTestNode {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        if let NodeRequest::Files { cwd, paths, .. } = request {
+            self.dir_tests.fetch_add(1, Ordering::SeqCst);
+            return match self.answer {
+                DirAnswer::Kind(kind) => Ok(node_facts(cwd, paths, kind)),
+                DirAnswer::Refuse => Err(NodeReadError::Command(CheckoutReadCode::Other(
+                    "synthetic_refusal".into(),
+                ))),
+            };
+        }
+        if toplevel_read(&request) {
+            self.toplevel_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.tree.read(machine, request)
+    }
+}
+
+/// A node delivery tests its cwd on the node: a directory that exists only on the node is a
+/// candidate, and its worktree root comes from the node.
+#[tokio::test]
+async fn node_cwd_directory_test_is_the_nodes() {
+    let cwd = "/synthetic/node/only/sub";
+    assert!(
+        !Path::new(cwd).exists(),
+        "fixture path is absent on the hub"
+    );
+    let node = DirTestNode::new(
+        DirAnswer::Kind(PathKind::Dir),
+        &[(cwd, "/synthetic/node/only")],
+    );
+    let delivery = Delivery::remote(NodeTree::default(), cwd);
+    let seen = deliver_on(delivery, Some(node.clone())).await;
+    assert!(seen.result.is_ok());
+    assert_eq!(seen.path, resolved("/synthetic/node/only"));
+    assert_eq!(node.asked(), (1, 1));
+}
+
+/// A node cwd spelled like a hub directory is no candidate when the node says it is no
+/// directory: no `rev-parse` runs and the node machine's row stands
+/// (hook_project_path.py:76-77).
+#[tokio::test]
+async fn hub_directory_of_the_same_spelling_is_not_the_nodes() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let node = DirTestNode::new(
+        DirAnswer::Kind(PathKind::Missing),
+        &[(&cwd, "/synthetic/node/repo")],
+    );
+    let mut delivery = Delivery::remote(NodeTree::default(), &cwd);
+    delivery
+        .rows
+        .primary
+        .insert(NODE.to_string(), "/synthetic/node/main".into());
+    let seen = deliver_on(delivery, Some(node.clone())).await;
+    assert!(seen.result.is_ok());
+    assert_eq!(seen.path, resolved("/synthetic/node/main"));
+    assert_eq!(node.asked(), (1, 0));
+}
+
+/// A node that refuses the cwd's directory test latches the delivery: neither the cwd nor
+/// the metadata path, though both are hub directories the node would answer `rev-parse`
+/// for, gives a worktree root, and the hub's disk is no fallback.
+#[tokio::test]
+async fn refused_node_directory_test_gives_no_worktree_root() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let other = hub_dir(temp.path(), "other");
+    let node = DirTestNode::new(
+        DirAnswer::Refuse,
+        &[
+            (&cwd, "/synthetic/node/repo"),
+            (&other, "/synthetic/node/other"),
+        ],
+    );
+    let mut delivery = Delivery::remote(NodeTree::default(), &cwd);
+    delivery.metadata_path = Some(json!(other));
+    let seen = deliver_on(delivery, Some(node.clone())).await;
+    assert!(seen.result.is_ok());
+    // No root replaces the metadata path, which the pass carries as given.
+    assert_eq!(seen.path, resolved(&other));
+    assert_eq!(node.asked(), (1, 0));
 }
