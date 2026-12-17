@@ -36,6 +36,8 @@ macro_rules! corpus_file {
     };
 }
 
+mod target_witnesses;
+
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
 
 #[test]
@@ -721,6 +723,45 @@ async fn deliver(
     };
 
     let event_type = event.event_type;
+    let compaction_root = checkout.to_path_buf();
+    let compaction_roots = TranscriptRoots {
+        transcript_roots: std::slice::from_ref(&compaction_root),
+        archive_dir: checkout,
+    };
+    let compaction_session = if event_type == HookEventType::PreCompact {
+        let id = platform_id.context("PreCompact fixture has no bound native session")?;
+        let transcript = checkout.join("pre-compact.jsonl");
+        let path = transcript.to_str().context("temporary transcript path")?;
+        fs::write(
+            &transcript,
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"baseline\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
+        )?;
+        event.data.insert("transcript_path".into(), json!(path));
+        Some(
+            composition
+                .rows
+                .update(
+                    id,
+                    HookSessionPatch {
+                        transcript_path: Some(Some(path)),
+                        ..HookSessionPatch::default()
+                    },
+                )
+                .await?
+                .context("bound PreCompact fixture session disappeared")?,
+        )
+    } else {
+        None
+    };
+    let compaction_reader = compaction_session
+        .as_ref()
+        .map(|row| SessionTranscriptReader::new(row, HUB, &compaction_roots));
+    let replay_composition = HookDispatchComposition {
+        transcript: compaction_reader
+            .as_ref()
+            .map_or(composition.transcript, |reader| reader),
+        ..*composition
+    };
     let session = platform_id.map(|id| id.to_string());
     let previous_pulse = session.as_deref().and_then(|id| owners.pulse.last(id));
     let processor = test_processor(
@@ -728,7 +769,7 @@ async fn deliver(
         HUB,
         platform_id.into_iter().collect(),
     );
-    let response = composition
+    let response = replay_composition
         .dispatch_with_owners(
             manager,
             AdmittedDelivery {

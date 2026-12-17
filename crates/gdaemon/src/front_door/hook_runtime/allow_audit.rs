@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use gobby_core::route_family::BoxFut;
+use gobby_core::telemetry::Telemetry;
 use gobby_workflows::engine::allow_audit;
 use gobby_workflows::engine::driver::{
-    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver, RuleResult,
 };
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -270,6 +271,20 @@ impl<D: RuleDriver> RuleDriver for AuditedDriver<D> {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             let outcome = self.driver.evaluate(input).await?;
+            let telemetry = Telemetry::global();
+            for record in &outcome.audit_records {
+                let result = match record.result {
+                    RuleResult::Allow => "allow",
+                    RuleResult::Block => "block",
+                };
+                let labels = [("result", result), ("rule", record.rule_name.as_str())];
+                telemetry.inc_counter("rule_evaluations_total", &labels, 1);
+                telemetry.observe_histogram(
+                    "rule_evaluation_duration_seconds",
+                    &labels,
+                    record.latency_ms / 1000.0,
+                );
+            }
             // Python stamps each line in UTC with its offset (rule_allow_audit.py:68).
             let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
             Ok(allow_audit::complete(outcome, &timestamp, |line| {

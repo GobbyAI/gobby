@@ -1,6 +1,7 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
 mod companions;
+mod hubs;
 
 use std::sync::Arc;
 
@@ -11,16 +12,27 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
+use crate::hubs::HubReads;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
+    hubs: Option<Arc<HubReads>>,
 }
 
 impl DeliveryFamily {
     pub fn new(registry: Arc<Registry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            hubs: None,
+        }
+    }
+
+    /// Bind hub reads supplied by a trusted MCP composition.
+    pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
+        self.hubs = Some(hubs);
+        self
     }
 }
 
@@ -54,6 +66,9 @@ impl ToolFamily for DeliveryFamily {
             },
         )];
         tools.extend(companions::tools(&self.registry));
+        if let Some(hubs) = &self.hubs {
+            tools.extend(hubs::tools(hubs));
+        }
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
 }

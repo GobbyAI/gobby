@@ -158,6 +158,7 @@ struct Shared {
     native: Park,
     /// Inside the endpoint's call, before it answers.
     send: Park,
+    after: Park,
     /// Notified by each Compare native leg.
     shadowed: Notify,
     /// Notified by each call's post-dispatch hook.
@@ -191,7 +192,10 @@ impl PostDispatch for Hook {
         _call: &'a CanonicalCall,
         _result: &'a Value,
     ) -> BoxFut<'a, ()> {
-        Box::pin(async { self.0.completed.notify_one() })
+        Box::pin(async {
+            self.0.after.pass().await;
+            self.0.completed.notify_one();
+        })
     }
 }
 
@@ -326,6 +330,7 @@ async fn endpoint_call(State(shared): State<Arc<Shared>>, bytes: Bytes) -> Respo
 enum Who {
     /// The agent bearer bound to [`SESSION_A`].
     AgentA,
+    WrappedAgentA,
     /// The agent bearer bound to [`SESSION_B`].
     AgentB,
     /// An API key, which carries no bound session.
@@ -356,6 +361,11 @@ impl Who {
         };
         match self {
             Self::AgentA => agent(SESSION_A),
+            Self::WrappedAgentA => {
+                let mut headers = agent(SESSION_A);
+                headers.push(("x-gobby-mcp-wrapper-protocol-version", "1".to_owned()));
+                headers
+            }
             Self::AgentB => agent(SESSION_B),
             Self::ApiKey => vec![("authorization", bearer_key())],
         }
@@ -638,6 +648,101 @@ async fn c_b_a_cancel_during_context_resolution_refuses_it_before_the_pass() {
         );
         assert_eq!(fixture.admits(id), 0, "{column:?}");
     }
+}
+
+#[tokio::test]
+async fn wrapper_gets_a_typed_deadline_before_context_can_authorize_dispatch() {
+    let fixture = Fixture::new().await;
+    let id = "4b000000-0000-4000-8000-0000000000b1";
+    let before = fixture.shared.counts();
+    fixture.shared.context.arm();
+    let mut call = fixture.spawn_call(Who::WrappedAgentA, Column::Native, id);
+    fixture.shared.context.reached().await;
+
+    tokio::time::pause();
+    let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
+    tokio::time::resume();
+    fixture.shared.context.open();
+    let answer = reply
+        .expect("the gateway must answer before the 30-second wrapper timeout")
+        .expect("the gateway call must complete");
+
+    assert_eq!(answer["error_code"], "DEADLINE_EXCEEDED", "{answer}");
+    assert_eq!(delta(before, fixture.shared.counts()), (1, 0, 0, 0));
+    assert_eq!(fixture.admits(id), 0);
+}
+
+#[tokio::test]
+async fn wrapper_gets_a_typed_deadline_while_before_policy_is_held() {
+    let fixture = Fixture::new().await;
+    let id = "4b000000-0000-4000-8000-0000000000b3";
+    let before = fixture.shared.counts();
+    fixture.shared.op.arm();
+    let mut call = fixture.spawn_call(Who::WrappedAgentA, Column::Native, id);
+    fixture.shared.op.reached().await;
+
+    tokio::time::pause();
+    let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
+    tokio::time::resume();
+    fixture.shared.op.open();
+    let answer = reply
+        .expect("the gateway must answer before the 30-second wrapper timeout")
+        .expect("the gateway call must complete");
+
+    assert_eq!(answer["error_code"], "DEADLINE_EXCEEDED", "{answer}");
+    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 0, 0));
+    assert_eq!(fixture.admits(id), 0);
+}
+
+#[tokio::test]
+async fn wrapper_gets_dispatch_unknown_while_an_admitted_handler_finishes_once() {
+    let fixture = Fixture::new().await;
+    let id = "4b000000-0000-4000-8000-0000000000b2";
+    let before = fixture.shared.counts();
+    let handler = fixture.dispatch_park(Column::Native);
+    handler.arm();
+    let mut call = fixture.spawn_call(Who::WrappedAgentA, Column::Native, id);
+    handler.reached().await;
+
+    tokio::time::pause();
+    let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
+    tokio::time::resume();
+    handler.open();
+    let answer = reply
+        .expect("the gateway must answer before the 30-second wrapper timeout")
+        .expect("the gateway call must complete");
+
+    assert_eq!(answer["error_code"], "DISPATCH_UNKNOWN", "{answer}");
+    tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
+        .await
+        .expect("the admitted handler must finish after the reply deadline");
+    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
+    assert_eq!(fixture.admits(id), 1);
+}
+
+#[tokio::test]
+async fn wrapper_gets_the_known_handler_result_while_completion_is_held() {
+    let fixture = Fixture::new().await;
+    let id = "4b000000-0000-4000-8000-0000000000b4";
+    let before = fixture.shared.counts();
+    fixture.shared.after.arm();
+    let mut call = fixture.spawn_call(Who::WrappedAgentA, Column::Native, id);
+    fixture.shared.after.reached().await;
+
+    tokio::time::pause();
+    let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
+    tokio::time::resume();
+    fixture.shared.after.open();
+    let answer = reply
+        .expect("the gateway must answer before the 30-second wrapper timeout")
+        .expect("the gateway call must complete");
+
+    assert_eq!(answer["success"], true, "{answer}");
+    tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
+        .await
+        .expect("the held completion must finish after its release");
+    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
+    assert_eq!(fixture.admits(id), 1);
 }
 
 /// A cancel that lands during the policy pass is refused by the admit: one context request,
