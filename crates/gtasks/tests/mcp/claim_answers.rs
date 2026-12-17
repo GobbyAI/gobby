@@ -1,0 +1,645 @@
+//! `claim_task`'s answers, and the adoption of edits made before a claim (RED 4464, #26702).
+//!
+//! The answers follow `claim_task` (`mcp_proxy/tools/tasks/_lifecycle_claim.py:58-250`):
+//! another project's task is named before the session is confirmed; a closed task and another
+//! session's claim answer after it; `force`, or a live agent run of the task that links the two
+//! sessions, takes the claim over; and a claim of the task already selected says so.
+//!
+//! Adoption follows `select_task_claim` (`workflows/state_manager.py:576-600`), for `claim_task`
+//! and for `create_task` with `claim=true`. Coordinator ruling 54361844 sets where native
+//! differs, as a hand-off's recipient already does: edits the injected [`CheckoutProbe`] cannot
+//! read in the one checkout the session is bound to refuse the claim, and so does a ledger that
+//! changes while they are read. Neither saves a task or claim change.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gobby_tasks::mcp::create_candidate_fragment;
+use gobby_tasks::write::claim_transfer::{Fingerprint, FingerprintRead};
+
+use super::claim::{Activity, seed_variables, status_of, variables_of};
+use super::update::seed_recorded;
+use super::*;
+
+macro_rules! claim_case {
+    ($name:literal, $project:literal, $sql:expr) => {
+        Case {
+            name: $name,
+            project: $project,
+            json: include_str!(concat!("../../../../tests/contracts/v3/", $name, ".json")),
+            sql: $sql,
+        }
+    };
+}
+
+macro_rules! claim_seed {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../../tests/contracts/v3/seeds/",
+            $name,
+            ".sql"
+        ))
+    };
+}
+
+const PROJECT: &str = "da100000-0000-4000-8000-000000000001";
+/// Sessions of [`PROJECT`], `#1` and `#2`.
+const CALLER: &str = "da100000-0000-4000-8000-000000000011";
+const OWNER: &str = "da100000-0000-4000-8000-000000000012";
+/// Open tasks of [`PROJECT`], `#1` and `#2`.
+const TASK: &str = "da100000-0000-4000-8000-000000000021";
+const OTHER_TASK: &str = "da100000-0000-4000-8000-000000000022";
+/// The project the recorded cross-project claim names, `uuid5(<recorder namespace>, "<case>/peer")`.
+const RECORDED_PEER: &str = "4b363037-e10b-5ca4-a66f-335699d005c0";
+
+const CHECKOUT: &str = "/synthetic/checkout";
+const OTHER_CHECKOUT: &str = "/synthetic/other";
+
+/// Binds [`CALLER`] to `checkout` and reads every file there as `digest-<path>`. With `drift`
+/// it adds a pending edit to the caller's ledger while it answers; `unreadable`, the read
+/// itself answers nothing.
+struct Probe {
+    checkout: Option<&'static str>,
+    unreadable: bool,
+    drift: Option<Arc<Pool>>,
+}
+
+impl Probe {
+    fn bound(checkout: &'static str) -> Arc<dyn CheckoutProbe> {
+        Arc::new(Self {
+            checkout: Some(checkout),
+            unreadable: false,
+            drift: None,
+        })
+    }
+}
+
+impl CheckoutProbe for Probe {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        Box::pin(async { CheckoutState::Unresolved })
+    }
+
+    fn recipient_checkout<'a>(&'a self, recipient: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            self.checkout
+                .filter(|_| recipient == CALLER)
+                .map(str::to_owned)
+        })
+    }
+
+    fn recipient_fingerprints<'a>(
+        &'a self,
+        _root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, FingerprintRead> {
+        Box::pin(async move {
+            if self.unreadable {
+                return FingerprintRead::Unavailable;
+            }
+            if let Some(pool) = &self.drift {
+                let client = pool.get().await.expect("the drift connection");
+                let written = client
+                    .execute(
+                        "UPDATE session_variables SET variables = jsonb_set(variables,
+                             ARRAY['session_unclaimed_edits', $2, 'later.rs'],
+                             '{\"digest\": \"digest-later.rs\", \"edited_at\": 9.5}'::jsonb)
+                         WHERE session_id = $1::text::uuid",
+                        &[&CALLER, &CHECKOUT],
+                    )
+                    .await
+                    .expect("the drift write");
+                assert_eq!(written, 1);
+            }
+            FingerprintRead::Observed(BTreeMap::from_iter(
+                paths
+                    .iter()
+                    .map(|path| (path.clone(), Fingerprint::Present(format!("digest-{path}")))),
+            ))
+        })
+    }
+}
+
+async fn seed(client: &Client) -> Result<()> {
+    seed_machine(client).await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'claim answers')",
+            &[&PROJECT],
+        )
+        .await?;
+    for (session, seq) in [(CALLER, 1), (OWNER, 2)] {
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                                       seq_num)
+                 VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                &[&session, &MACHINE, &PROJECT, &seq],
+            )
+            .await?;
+    }
+    for (task, seq) in [(TASK, 1), (OTHER_TASK, 2)] {
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3, $3::int::text)",
+                &[&task, &PROJECT, &seq],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// [`seed`], with [`TASK`] claimed by and selected for [`OWNER`].
+async fn seed_owned(client: &Client) -> Result<()> {
+    seed(client).await?;
+    client
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+            &[&TASK, &OWNER],
+        )
+        .await?;
+    seed_variables(
+        client,
+        OWNER,
+        &json!({"claimed_tasks": {TASK: "#1"}, "task_claimed": true, "active_task_id": TASK}),
+    )
+    .await
+}
+
+/// [`CALLER`]'s ledger with pending edits, each `(root, path, digest)`, all still dirty.
+async fn seed_edits(client: &Client, edits: &[(&str, &str, &str)]) -> Result<()> {
+    let mut variables = json!({"session_unclaimed_edits": {}, "session_dirty_file_checkouts": {}});
+    for (root, path, digest) in edits {
+        variables["session_unclaimed_edits"][root][path] =
+            json!({"digest": digest, "edited_at": 7.5});
+        let dirty = &mut variables["session_dirty_file_checkouts"][root];
+        match dirty.as_array_mut() {
+            Some(paths) => paths.push(json!(path)),
+            None => *dirty = json!([path]),
+        }
+    }
+    seed_variables(client, CALLER, &variables).await
+}
+
+/// Everything a refused claim leaves unchanged. The session's own status is not part of it: its
+/// confirmation commits first.
+async fn snapshot(client: &Client) -> Result<Vec<String>> {
+    Ok(client
+        .query(
+            "SELECT 'task ' || to_jsonb(t)::text FROM tasks t
+             UNION ALL SELECT 'link ' || to_jsonb(s)::text FROM session_tasks s
+             UNION ALL SELECT 'event ' || to_jsonb(e)::text FROM task_lifecycle_events e
+             UNION ALL SELECT 'variables ' || to_jsonb(v)::text FROM session_variables v
+             ORDER BY 1",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+fn claim_registry(url: &str, probe: Option<Arc<dyn CheckoutProbe>>) -> Result<ToolRegistry> {
+    Ok(registry(gobby_tasks::mcp::claim_candidate_fragments(
+        pool(url)?,
+        MACHINE.parse()?,
+        None,
+        probe,
+        Some(Activity::new(url, true)?),
+    ))?)
+}
+
+fn create_registry(url: &str, probe: Option<Arc<dyn CheckoutProbe>>) -> Result<ToolRegistry> {
+    Ok(registry(vec![create_candidate_fragment(
+        pool(url)?,
+        MACHINE.parse()?,
+        false,
+        Some(Activity::new(url, true)?),
+        probe,
+    )])?)
+}
+
+/// Call `tool` and answer as the REST transport does; an error the registry raises answers
+/// `{"raised": <its text>}`, so an assertion reports it.
+async fn answer(
+    registry: &ToolRegistry,
+    tool: &str,
+    context: ToolContext,
+    arguments: Value,
+) -> Value {
+    match registry.call(TASKS, tool, context, arguments).await {
+        Ok(output) => rest_payload(output),
+        Err(error) => json!({"raised": error.to_string()}),
+    }
+}
+
+async fn claim(registry: &ToolRegistry, arguments: Value) -> Value {
+    answer(
+        registry,
+        "claim_task",
+        session_context(CALLER, PROJECT),
+        arguments,
+    )
+    .await
+}
+
+/// Compare an answer and its text: an agent reads JSON text, so the key order is part of it.
+fn assert_answer(answer: &Value, expected: &Value, name: &str) {
+    assert_eq!(answer, expected, "{name}");
+    assert_eq!(answer.to_string(), expected.to_string(), "{name}");
+}
+
+fn claimed(task: &str, reference: &str) -> Value {
+    json!({"success": true, "result": {
+        "task_id": task, "ref": reference, "title": "claim fixture", "review_fail_count": 0,
+    }})
+}
+
+/// Python's text for a claim `owner` holds (`_lifecycle_claim.py:163-178`).
+fn conflict(owner: &str) -> Value {
+    json!({
+        "success": false,
+        "status": "error",
+        "error": "Task already claimed by another session",
+        "error_code": "TASK_CLAIM_CONFLICT",
+        "claimed_by": owner,
+        "message": format!(
+            "Task is already claimed by session '{owner}'. Use force=True to override."
+        ),
+    })
+}
+
+/// The ledger changed while its edits were read (ruling 54361844, question 2).
+fn edits_changed() -> Value {
+    json!({
+        "success": false,
+        "status": "error",
+        "error": "The session's pending edits changed during the claim. No task or claim changes were saved.",
+        "error_code": "PENDING_EDITS_CHANGED",
+    })
+}
+
+/// [`CALLER`]'s ledger once `task` adopted `kept.rs`: `changed.rs` stays out, and nothing is
+/// pending.
+async fn assert_adopted(client: &Client, task: &str) -> Result<()> {
+    let variables = variables_of(client, CALLER).await?;
+    for (name, expected) in [
+        ("session_unclaimed_edits", Value::Null),
+        ("active_task_id", json!(task)),
+        ("task_edited_files", json!({task: ["kept.rs"]})),
+        (
+            "task_edited_file_checkouts",
+            json!({task: {CHECKOUT: ["kept.rs"]}}),
+        ),
+        (
+            "task_edited_checkout_hashes",
+            json!({task: {CHECKOUT: {"kept.rs": "digest-kept.rs"}}}),
+        ),
+        (
+            "task_live_edit_starts",
+            json!({task: {CHECKOUT: {"kept.rs": 7.5}}}),
+        ),
+    ] {
+        assert_eq!(variables[name], expected, "{name}");
+    }
+    Ok(())
+}
+
+/// Replay one recorded refusal: the whole answer, and nothing written.
+fn replay_refusal(case: &Case, peer: Option<&str>) -> Result<()> {
+    with_database_url(async |url, client| {
+        let (context, _policy) = seed_recorded(&client, case, peer).await?;
+        let recording = parsed(case.json);
+        let before = snapshot(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        let arguments = recording["invocation"]["arguments"].clone();
+        let answer = answer(&registry, "claim_task", context, arguments).await;
+        assert_answer(&answer, &recording["response"], case.name);
+        assert_eq!(snapshot(&client).await?, before, "{}", case.name);
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_task_replays_pythons_closed_answer() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_claim_task_task_closed",
+        "4be120f9-02de-580b-ad14-26a1126ac102",
+        claim_seed!("tasks_mcp_claim_task_task_closed")
+    );
+    replay_refusal(&case, None)
+}
+
+#[test]
+fn claim_task_replays_pythons_conflict_answer() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_claim_task_claim_conflict",
+        "c7187053-afe9-5d2e-ad70-f84183546140",
+        claim_seed!("tasks_mcp_claim_task_claim_conflict")
+    );
+    replay_refusal(&case, None)
+}
+
+#[test]
+fn claim_task_replays_pythons_cross_project_answer() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_claim_task_cross_project",
+        "69d72191-29bc-5f2e-843a-f8aca83d3149",
+        claim_seed!("tasks_mcp_claim_task_cross_project")
+    );
+    replay_refusal(&case, Some(RECORDED_PEER))
+}
+
+#[test]
+fn claim_task_replays_pythons_missing_task_answer() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_claim_task_task_not_found",
+        "039f8309-364e-5577-81a4-11c3609ca1d0",
+        ""
+    );
+    replay_refusal(&case, None)
+}
+
+/// Python confirms the session before it reads the task's closure or owner, so a refused claim
+/// still leaves a paused session active.
+#[test]
+fn claim_task_keeps_the_confirmed_activity_when_it_refuses() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_owned(&client).await?;
+        client
+            .execute(
+                "UPDATE sessions SET status = 'paused' WHERE id = $1::text::uuid",
+                &[&CALLER],
+            )
+            .await?;
+        let before = snapshot(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        let answer = claim(&registry, json!({"task_id": "#1", "force": false})).await;
+        assert_answer(&answer, &conflict(OWNER), "another session's claim");
+        assert_eq!(status_of(&client, CALLER).await?, "active");
+        assert_eq!(snapshot(&client).await?, before);
+        Ok(())
+    })
+}
+
+/// `force` takes the claim from any session (ruling 54361844, question 3), and the earlier
+/// owner's selection goes with it. A closed task stays closed to it.
+#[test]
+fn claim_task_with_force_takes_another_sessions_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_owned(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        let answer = claim(&registry, json!({"task_id": "#1", "force": true})).await;
+        assert_answer(&answer, &claimed(TASK, "#1"), "forced");
+        assert_eq!(task_owner(&client, TASK).await?.as_deref(), Some(CALLER));
+        let owner = variables_of(&client, OWNER).await?;
+        assert_eq!(owner["claimed_tasks"], json!({}));
+        assert_eq!(owner["active_task_id"], Value::Null);
+        let caller = variables_of(&client, CALLER).await?;
+        assert_eq!(caller["claimed_tasks"], json!({TASK: "#1"}));
+        assert_eq!(caller["active_task_id"], TASK);
+
+        client
+            .execute(
+                "UPDATE tasks SET closed_at = now(), closed_reason = 'done'
+                 WHERE id = $1::text::uuid",
+                &[&OTHER_TASK],
+            )
+            .await?;
+        let answer = claim(&registry, json!({"task_id": "#2", "force": true})).await;
+        let expected = json!({
+            "success": false,
+            "status": "error",
+            "error": format!("Cannot claim task {OTHER_TASK}: task is closed"),
+            "error_code": "TASK_CLOSED",
+        });
+        assert_answer(&answer, &expected, "forced on a closed task");
+        Ok(())
+    })
+}
+
+/// `has_delegated_agent_run` (`_authorization.py:30-80`): a pending or running agent run of
+/// this task that links the two sessions, either way round, lets the claim move without `force`.
+#[test]
+fn claim_task_moves_a_claim_along_a_live_agent_run() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_owned(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        for (name, parent, child, task, status, admitted) in [
+            ("an ended run", OWNER, CALLER, TASK, "completed", false),
+            (
+                "another task's run",
+                OWNER,
+                CALLER,
+                OTHER_TASK,
+                "running",
+                false,
+            ),
+            ("the owner's child", OWNER, CALLER, TASK, "running", true),
+            ("the owner's parent", CALLER, OWNER, TASK, "pending", true),
+        ] {
+            client
+                .batch_execute(&format!(
+                    "DELETE FROM agent_runs;
+                     UPDATE tasks SET claimed_by_session_id = '{OWNER}' WHERE id = '{TASK}';
+                     INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                             provider, status, prompt, task_id)
+                     VALUES (gen_random_uuid(), '{MACHINE}', '{parent}', '{child}', 'codex',
+                             '{status}', 'fixture', '{task}');"
+                ))
+                .await?;
+            let answer = claim(&registry, json!({"task_id": "#1"})).await;
+            // The second admitted claim finds the task still selected from the first, but under
+            // another owner, so it is not "already claimed" either.
+            let (expected, owner) = if admitted {
+                (claimed(TASK, "#1"), CALLER)
+            } else {
+                (conflict(OWNER), OWNER)
+            };
+            assert_answer(&answer, &expected, name);
+            assert_eq!(
+                task_owner(&client, TASK).await?.as_deref(),
+                Some(owner),
+                "{name}"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Only a claim of the task the session holds and has selected is `already_claimed`; claiming
+/// another owned task selects it instead.
+#[test]
+fn claim_task_says_when_the_task_is_already_selected() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        for (name, task, reference, selected) in [
+            ("first claim", TASK, "#1", false),
+            ("same task again", TASK, "#1", true),
+            ("another task", OTHER_TASK, "#2", false),
+            ("back to the first", TASK, "#1", false),
+        ] {
+            let mut expected = claimed(task, reference);
+            if selected {
+                expected["result"]["already_claimed"] = json!(true);
+                expected["result"]["message"] = json!(format!(
+                    "Task {reference} is selected. Use claim_task to select another owned task."
+                ));
+            }
+            let answer = claim(&registry, json!({"task_id": reference})).await;
+            assert_answer(&answer, &expected, name);
+            let variables = variables_of(&client, CALLER).await?;
+            assert_eq!(variables["active_task_id"], task, "{name}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_task_adopts_the_unchanged_edits_made_before_it() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        seed_edits(
+            &client,
+            &[
+                (CHECKOUT, "kept.rs", "digest-kept.rs"),
+                (CHECKOUT, "changed.rs", "an earlier digest"),
+            ],
+        )
+        .await?;
+        let registry = claim_registry(&url, Some(Probe::bound(CHECKOUT)))?;
+        let answer = claim(&registry, json!({"task_id": "#1"})).await;
+        assert_answer(&answer, &claimed(TASK, "#1"), "claimed");
+        assert_eq!(task_owner(&client, TASK).await?.as_deref(), Some(CALLER));
+        assert_adopted(&client, TASK).await
+    })
+}
+
+#[test]
+fn create_task_adopts_the_unchanged_edits_made_before_its_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        seed_edits(
+            &client,
+            &[
+                (CHECKOUT, "kept.rs", "digest-kept.rs"),
+                (CHECKOUT, "changed.rs", "an earlier digest"),
+            ],
+        )
+        .await?;
+        let registry = create_registry(&url, Some(Probe::bound(CHECKOUT)))?;
+        let arguments = json!({"title": "Adopting", "category": "code", "claim": true});
+        let context = session_context(CALLER, PROJECT);
+        let answer = answer(&registry, "create_task", context, arguments).await;
+        assert_eq!(answer["success"], true, "{answer}");
+        let task = answer["result"]["id"].as_str().expect("the new task's id");
+        assert_eq!(task_owner(&client, task).await?.as_deref(), Some(CALLER));
+        assert_adopted(&client, task).await
+    })
+}
+
+/// Edits that cannot be read where the session is bound refuse both tools, and no task or claim
+/// change is saved (ruling 54361844, question 1). These refusals hold before GREEN too, and stay.
+#[test]
+fn edits_that_cannot_be_read_refuse_the_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let here = (CHECKOUT, "kept.rs", "digest-kept.rs");
+        let there = (OTHER_CHECKOUT, "kept.rs", "digest-kept.rs");
+        let unbound: Arc<dyn CheckoutProbe> = Arc::new(Probe {
+            checkout: None,
+            unreadable: false,
+            drift: None,
+        });
+        let unreadable: Arc<dyn CheckoutProbe> = Arc::new(Probe {
+            checkout: Some(CHECKOUT),
+            unreadable: true,
+            drift: None,
+        });
+        for (name, edits, probe) in [
+            ("no probe", vec![here], None),
+            ("no bound checkout", vec![here], Some(unbound)),
+            ("an unavailable read", vec![here], Some(unreadable)),
+            (
+                "another checkout",
+                vec![there],
+                Some(Probe::bound(CHECKOUT)),
+            ),
+            (
+                "two checkouts",
+                vec![here, there],
+                Some(Probe::bound(CHECKOUT)),
+            ),
+        ] {
+            client.execute("DELETE FROM session_variables", &[]).await?;
+            seed_edits(&client, &edits).await?;
+            let before = snapshot(&client).await?;
+            let claiming = claim_registry(&url, probe.clone())?;
+            let creating = create_registry(&url, probe)?;
+            let arguments = json!({"title": "Refused", "category": "code", "claim": true});
+            let context = session_context(CALLER, PROJECT);
+            for (tool, answer) in [
+                (
+                    "claim_task",
+                    claim(&claiming, json!({"task_id": "#1"})).await,
+                ),
+                (
+                    "create_task",
+                    answer(&creating, "create_task", context, arguments).await,
+                ),
+            ] {
+                let raised = answer["raised"].as_str().unwrap_or_default();
+                assert!(
+                    raised.contains("unclaimed edits"),
+                    "{name}, {tool}: {answer}"
+                );
+            }
+            assert_eq!(snapshot(&client).await?, before, "{name}");
+        }
+        Ok(())
+    })
+}
+
+/// A pending edit recorded while the others are read refuses both tools, and only that edit is
+/// new afterwards.
+#[test]
+fn edits_that_change_while_they_are_read_refuse_the_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let probe: Arc<dyn CheckoutProbe> = Arc::new(Probe {
+            checkout: Some(CHECKOUT),
+            unreadable: false,
+            drift: Some(pool(&url)?),
+        });
+        let claiming = claim_registry(&url, Some(Arc::clone(&probe)))?;
+        let creating = create_registry(&url, Some(probe))?;
+        for tool in ["claim_task", "create_task"] {
+            client.execute("DELETE FROM session_variables", &[]).await?;
+            seed_edits(&client, &[(CHECKOUT, "kept.rs", "digest-kept.rs")]).await?;
+            let mut expected = variables_of(&client, CALLER).await?;
+            expected["session_unclaimed_edits"][CHECKOUT]["later.rs"] =
+                json!({"digest": "digest-later.rs", "edited_at": 9.5});
+            let answer = if tool == "claim_task" {
+                claim(&claiming, json!({"task_id": "#1"})).await
+            } else {
+                let arguments = json!({"title": "Refused", "category": "code", "claim": true});
+                let context = session_context(CALLER, PROJECT);
+                answer(&creating, tool, context, arguments).await
+            };
+            assert_answer(&answer, &edits_changed(), tool);
+            assert_eq!(variables_of(&client, CALLER).await?, expected, "{tool}");
+            assert_eq!(task_owner(&client, TASK).await?, None, "{tool}");
+            assert!(session_task_links(&client).await?.is_empty(), "{tool}");
+            let tasks: i64 = client
+                .query_one("SELECT count(*) FROM tasks", &[])
+                .await?
+                .get(0);
+            assert_eq!(tasks, 2, "{tool}");
+        }
+        Ok(())
+    })
+}

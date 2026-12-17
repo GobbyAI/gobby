@@ -28,6 +28,7 @@ use super::write::{CreateTask, confirm_activity, task_error};
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
 use crate::refs::{is_scoped_reference, resolve_mcp_task_reference_with};
 use crate::targets::{checkout, declared_targets, missing};
+use crate::write::claim_transfer::CheckoutProbe;
 use crate::write::claims::{AgentTaskClaimMutation, SessionActivity, record_created_claim};
 use crate::write::create::{self, Extras, NewTask, TaskSeqAllocation};
 use crate::write::dependencies::{self, DependencyType, TaskDependencyMutation};
@@ -39,6 +40,7 @@ pub(super) fn tools(
     current_machine: Uuid,
     show_result: bool,
     activity: Option<Arc<dyn SessionActivity>>,
+    _probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<ToolDefinition> {
     vec![tool::<CreateTask, _, _>(
         pool,
