@@ -1,6 +1,18 @@
-//! Byte decoding and fence masking for plan documents.
+//! Byte decoding and Markdown structure for plan documents.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use sha2::{Digest, Sha256};
+
+static CANONICAL_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:§[\s\x1c-\x1f]*)?",
+        r"(?P<section_id>(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?)(?:\.(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?))*)",
+        r"(?:[\s\x1c-\x1f).:-]|\z)",
+    ))
+    .expect("valid canonical plan heading grammar")
+});
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanSource<'a> {
@@ -18,8 +30,42 @@ pub struct PlanHeading<'a> {
 }
 
 /// Collect headings from decoded source lines outside fences.
-pub fn collect_headings<'a>(_lines: &[&'a str]) -> Vec<PlanHeading<'a>> {
-    Vec::new()
+pub fn collect_headings<'a>(lines: &[&'a str]) -> Vec<PlanHeading<'a>> {
+    let (fence_mask, _) = compute_fence_mask(lines);
+    let mut headings = Vec::new();
+    for (line_index, (&raw, fenced)) in lines.iter().zip(fence_mask).enumerate() {
+        if fenced {
+            continue;
+        }
+        let content = raw.trim_start_matches('#');
+        let level = raw.len() - content.len();
+        if !(2..=6).contains(&level) || !content.starts_with(is_plan_whitespace) {
+            continue;
+        }
+        let content = content.trim_matches(is_plan_whitespace);
+        let canonical_id = CANONICAL_HEADING
+            .captures(content)
+            .and_then(|captures| captures.name("section_id"));
+        let (section_id, title) = if let Some(id) = canonical_id {
+            // Only the ID capture is consumed, leaving any title separator in the suffix.
+            let suffix = content[id.end()..].trim_start_matches(is_plan_whitespace);
+            let title = suffix
+                .strip_prefix([')', '.', ':', '-'])
+                .unwrap_or(suffix)
+                .trim_start_matches(is_plan_whitespace);
+            (Some(id.as_str()), title)
+        } else {
+            (None, content)
+        };
+        headings.push(PlanHeading {
+            line_index,
+            raw,
+            level,
+            section_id,
+            title,
+        });
+    }
+    headings
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,10 +148,7 @@ pub fn compute_fence_mask(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
             if let Some((candidate, length, suffix)) = fence
                 && candidate == marker
                 && length >= width
-                // Python's strip() includes these four additional control characters.
-                && suffix.chars().all(|character| {
-                    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
-                })
+                && suffix.chars().all(is_plan_whitespace)
             {
                 open = None;
             }
@@ -117,6 +160,11 @@ pub fn compute_fence_mask(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
         }
     }
     (mask, open.map(|(_, _, line)| line))
+}
+
+fn is_plan_whitespace(character: char) -> bool {
+    // Python's whitespace includes these four additional control characters.
+    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
 }
 
 fn fence_prefix(line: &str) -> Option<(u8, usize, &str)> {
