@@ -4,7 +4,10 @@ use super::{PROJECT, context, database, execute, pool};
 use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
 use gobby_memory::{
     MEMORY, MemoryFamily,
-    mcp::review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+    mcp::{
+        review_files::recall_for_files_descriptor,
+        review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+    },
 };
 use serde_json::{Value, json};
 
@@ -18,6 +21,9 @@ const FAULT_SEED: &str =
     include_str!("../../../tests/contracts/v3/seeds/memory_mcp_list_check_keys_internal_error.sql");
 const RECALL_DESCRIPTOR: &str = include_str!(
     "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_by_class.json"
+);
+const FILES_DESCRIPTOR: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_for_files.json"
 );
 const RECALL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_by_class_ok.json");
@@ -185,6 +191,16 @@ fn recall_by_class_descriptor_matches_python() {
     let recording: Value = serde_json::from_str(RECALL_DESCRIPTOR).expect("recorded schema");
     let expected = &recording["response"]["result"]["structuredContent"]["tool"];
     let descriptor = recall_by_class_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
+#[test]
+fn recall_for_files_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(FILES_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_for_files_descriptor();
     assert_eq!(descriptor.name, expected["name"]);
     assert_eq!(descriptor.description, expected["description"]);
     assert_eq!(descriptor.input_schema, expected["inputSchema"]);

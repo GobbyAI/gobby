@@ -173,7 +173,10 @@ pub(crate) fn python_repr(value: &Value) -> String {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
-        Value::Number(value) => value.to_string(),
+        Value::Number(value) => match value.as_f64().filter(|_| value.is_f64()) {
+            Some(float) => python_float(float),
+            None => value.to_string(),
+        },
         Value::String(value) => python_quote(value),
         Value::Array(items) => {
             let items = items.iter().map(python_repr).collect::<Vec<_>>().join(", ");
@@ -188,6 +191,19 @@ pub(crate) fn python_repr(value: &Value) -> String {
             format!("{{{items}}}")
         }
     }
+}
+
+/// Python's float `repr`: Rust's shortest form, with Python's signed two-digit exponent.
+fn python_float(value: f64) -> String {
+    let text = format!("{value:?}");
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return text;
+    };
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exponent),
+    };
+    format!("{mantissa}e{sign}{digits:0>2}")
 }
 
 fn python_quote(value: &str) -> String {
