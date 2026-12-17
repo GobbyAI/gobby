@@ -416,6 +416,11 @@ mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+
+#[cfg(unix)]
+#[path = "projects_mcp.rs"]
+mod projects_mcp;
+
 #[cfg(unix)]
 #[path = "projects_routing.rs"]
 mod projects_routing;
