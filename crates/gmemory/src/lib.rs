@@ -40,6 +40,7 @@ use store::MemoryStore;
 pub struct MemoryFamily {
     state: OnceLock<Arc<OnceLock<MemoryStore>>>,
     dream: OnceLock<dream::service::DreamBinding>,
+    backup_fixture: Option<mcp::backup_tools::Manager>,
     records_bound: bool,
     /// Set by the record fixture's first start. Without it the family admits nothing.
     gate: OnceLock<Gate>,
@@ -49,6 +50,7 @@ pub struct MemoryFamily {
 pub static MEMORY: MemoryFamily = MemoryFamily {
     state: OnceLock::new(),
     dream: OnceLock::new(),
+    backup_fixture: None,
     records_bound: false,
     gate: OnceLock::new(),
 };
@@ -147,9 +149,28 @@ impl MemoryFamily {
         Self {
             state: OnceLock::new(),
             dream: OnceLock::new(),
+            backup_fixture: None,
             records_bound: true,
             gate: OnceLock::new(),
         }
+    }
+
+    /// Supply pre-resolved paths and a verified backup project to an isolated fixture.
+    #[doc(hidden)]
+    pub fn with_backup_tool_fixture(
+        mut self,
+        enabled: bool,
+        backup_target: std::path::PathBuf,
+        restore_source: std::path::PathBuf,
+        backup_project: uuid::Uuid,
+    ) -> Self {
+        self.backup_fixture = Some(mcp::backup_tools::Manager {
+            enabled,
+            backup_target,
+            restore_source,
+            backup_project,
+        });
+        self
     }
 
     /// Resolve a default target from explicit test-owned daemon paths.
@@ -247,6 +268,16 @@ impl MemoryFamily {
         context: &gobby_core::mcp::ToolContext,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
+        if self.records_bound
+            && let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool)
+        {
+            let state = self.state();
+            let store = state.get()?;
+            return Some(
+                tool.invoke(self.backup_fixture.as_ref(), state, store, arguments)
+                    .await,
+            );
+        }
         self.write_tool_with_policy(tool, context, arguments, MemoryWritePolicy::Compiled)
             .await
     }
