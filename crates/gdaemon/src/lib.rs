@@ -78,6 +78,8 @@ pub mod state;
 #[cfg(unix)]
 mod state_services;
 #[cfg(unix)]
+pub mod task_checkout_probe;
+#[cfg(unix)]
 mod terminal_tools;
 #[cfg(unix)]
 pub mod transcript_mirror_ops;
