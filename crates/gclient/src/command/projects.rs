@@ -1,6 +1,7 @@
 //! Dormant operator project verbs.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -69,7 +70,12 @@ const SYSTEM_NAMES: [&str; 5] = ["_orphaned", "_migrated", "_personal", "_global
 const MISSING_REFERENCE: &str = "Missing argument 'PROJECT_REF'.";
 
 /// Run the dormant projects group using arguments after `projects`.
-pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
+pub async fn run(
+    arguments: &[String],
+    _cwd: &Path,
+    _gobby_home: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
     let Some((verb, rest)) = arguments.split_first() else {
         return OperatorOutput {
             exit: 2,
