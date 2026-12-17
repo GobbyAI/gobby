@@ -23,6 +23,7 @@ pub struct BindingRow {
 pub enum BindingOrigin {
     Ordinary,
     NativeChild,
+    Compact,
 }
 
 /// A row admitted for this delivery's machine, before any terminal mutations.

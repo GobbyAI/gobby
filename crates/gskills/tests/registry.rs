@@ -9,7 +9,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_skills::delivery::{Completion, DeliveryTool};
 use gobby_skills::model::{RegistryEvent, SkillUpdate};
-use gobby_skills::registry::Registry;
+use gobby_skills::registry::{Registry, installed_trigger_metadata};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -49,15 +49,18 @@ impl Fixture {
         &self,
         publish: impl Fn(RegistryEvent) + Send + Sync + 'static,
     ) -> Result<Registry> {
-        let pool = Pool::build(
+        Ok(Registry::new(self.pool()?, publish))
+    }
+
+    fn pool(&self) -> Result<Pool> {
+        Ok(Pool::build(
             self.run.url(),
             PoolSettings {
                 max_size: 2,
                 application_name: "gobby-gdaemon-skills-tests".to_owned(),
                 acquire_timeout: Duration::from_secs(5),
             },
-        )?;
-        Ok(Registry::new(pool, publish))
+        )?)
     }
 
     async fn skill(&self, name: &str, project: Option<Uuid>) -> Result<Uuid> {
@@ -240,6 +243,69 @@ async fn project_override_precedes_global_in_lookup_and_list() -> Result<()> {
     assert_eq!(found.map(|row| row.id), Some(own));
     let found = registry.delivery_lookup(None, name).await?;
     assert_eq!(found.map(|row| row.id), Some(global));
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_trigger_metadata_respects_scope_enablement_and_order() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("hint-project").await?;
+    let other = fixture.project("hint-other-project").await?;
+    let global_override = fixture.skill("hint-a", None).await?;
+    let local_override = fixture.skill("hint-a", Some(project)).await?;
+    let local_disabled = fixture.skill("hint-b", Some(project)).await?;
+    let global_fallback = fixture.skill("hint-b", None).await?;
+    let deleted = fixture.skill("hint-c", None).await?;
+    let foreign = fixture.skill("hint-d", Some(other)).await?;
+    for (id, keyword) in [
+        (global_override, "global"),
+        (local_override, "local"),
+        (local_disabled, "disabled"),
+        (global_fallback, "fallback"),
+        (deleted, "deleted"),
+        (foreign, "foreign"),
+    ] {
+        let metadata = json!({"gobby": {"triggers": [keyword]}}).to_string();
+        fixture
+            .client
+            .execute(
+                "UPDATE skills SET metadata = $2::text::jsonb WHERE id = $1",
+                &[&id, &metadata],
+            )
+            .await?;
+    }
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET enabled = FALSE WHERE id = $1",
+            &[&local_disabled],
+        )
+        .await?;
+    fixture.retire(deleted).await?;
+
+    let pool = fixture.pool()?;
+    let expected = |winner| {
+        vec![
+            (
+                "hint-a".to_owned(),
+                Some(json!({"gobby": {"triggers": [winner]}})),
+            ),
+            (
+                "hint-b".to_owned(),
+                Some(json!({"gobby": {"triggers": ["fallback"]}})),
+            ),
+        ]
+    };
+    assert_eq!(
+        installed_trigger_metadata(&pool, Some(project)).await?,
+        expected("local")
+    );
+    assert_eq!(
+        installed_trigger_metadata(&pool, None).await?,
+        expected("global")
+    );
     Ok(())
 }
 

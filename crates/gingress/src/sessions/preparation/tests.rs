@@ -7,7 +7,7 @@ use super::*;
 use crate::sessions::{
     coordinator::{StartupKey, StartupMark},
     managed::{FinalizationFailure, ManagedRunState},
-    refs::RefResolutionError,
+    refs::{RefResolutionError, RefUsage},
     test_support::{HUB, OTHER, SESSION, event, ready, row},
 };
 
@@ -166,6 +166,7 @@ impl SessionRefResolver for Script {
         &'a self,
         reference: &'a str,
         project_id: Option<&'a str>,
+        _usage: RefUsage,
     ) -> BoxFut<'a, Result<String, RefResolutionError>> {
         self.record(Call::Ref(reference.into(), project_id.map(str::to_owned)));
         Box::pin(async { Ok(OTHER.into()) })

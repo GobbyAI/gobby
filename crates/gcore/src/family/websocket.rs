@@ -73,6 +73,16 @@ pub struct WsHandlerError;
 
 /// An unfiltered sender bound to one registration, safe to retain after the callback returns.
 pub trait WsSender: Send + Sync + 'static {
+    /// Subscribes the current socket to workspace events. Senders without a live
+    /// workspace-capable registration refuse the request.
+    fn subscribe_workspace(
+        &self,
+        _workspace_id: &str,
+        _project_id: Option<&str>,
+    ) -> Result<(), WsSendRefused> {
+        Err(WsSendRefused)
+    }
+
     /// Enqueues the frame during this call. The receipt completes after the socket write.
     ///
     /// Dropping the receipt leaves the queued send in place. A failed write, retired connection,

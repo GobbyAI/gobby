@@ -22,7 +22,7 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::activity_pulse::ActivityPulse;
-use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::hook_rows::{CompactRecovery, HookMutationScope, HookRows};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::AutomaticTerminalRepair;
@@ -363,10 +363,18 @@ impl<'a> HookPreparationOwner<'a> {
                 .metadata
                 .insert("_task_id_origin".into(), json!("explicit"));
         }
+        let PassProject::Project(project) = self.project else {
+            return;
+        };
         let result = async {
             let client = self.pool.get().await?;
-            let task =
-                get_worked_on_task(&client, &session.row().id, event.task_id.as_deref()).await?;
+            let task = get_worked_on_task(
+                &client,
+                &session.row().id,
+                project,
+                event.task_id.as_deref(),
+            )
+            .await?;
             Ok::<_, anyhow::Error>(task)
         }
         .await;
@@ -554,7 +562,11 @@ impl PreparationOwner for HookPreparationOwner<'_> {
                 {
                     return Ok(None);
                 }
-                PreparationEffect::BackfillTerminal
+                PreparationEffect::RecoverCompact if !matches!(scope, EpochScope::Local) => {
+                    return Ok(None);
+                }
+                PreparationEffect::RecoverCompact
+                | PreparationEffect::BackfillTerminal
                 | PreparationEffect::ReviveExpired
                 | PreparationEffect::RecheckTranscript => {}
                 _ => return Err(DispatchError::SeamUnavailable),
@@ -571,6 +583,10 @@ impl PreparationOwner for HookPreparationOwner<'_> {
                 machine_id: scope.machine().unwrap_or(self.hub_machine),
                 project_id: project,
             };
+            if effect == PreparationEffect::RecoverCompact {
+                self.recover_compact(event, id, mutation_scope).await?;
+                return Ok(None);
+            }
             if effect == PreparationEffect::RecheckTranscript {
                 self.recheck_transcript(event, id, mutation_scope).await?;
                 return Ok(None);
@@ -603,6 +619,62 @@ impl PreparationOwner for HookPreparationOwner<'_> {
         _event: &'a HookEvent,
     ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
         unavailable()
+    }
+}
+
+impl HookPreparationOwner<'_> {
+    async fn recover_compact(
+        &self,
+        event: &mut HookEvent,
+        id: Uuid,
+        scope: HookMutationScope,
+    ) -> Result<(), DispatchError> {
+        let Some(context) = event
+            .data
+            .get("terminal_context")
+            .and_then(Value::as_object)
+        else {
+            return Err(DispatchError::CallerScopeRefused);
+        };
+        let result = self
+            .rows
+            .recover_compact_in_scope(id, scope, event.source.as_str(), context)
+            .await
+            .map_err(|_| DispatchError::SeamUnavailable)?;
+        let (code, error, conflicting_ids) = match result {
+            CompactRecovery::Recovered(external_id) => {
+                let observed = std::mem::replace(&mut event.session_id, external_id);
+                event
+                    .metadata
+                    .insert("_observed_external_id".into(), Value::String(observed));
+                event.metadata.remove("_session_resolution_error");
+                return Ok(());
+            }
+            CompactRecovery::Conflict(ids) => (
+                "compact_identity_conflict",
+                "Compact session identity conflicts with populated or retained terminal rows.",
+                ids,
+            ),
+            CompactRecovery::Ambiguous(ids) => (
+                "compact_identity_ambiguous",
+                "Compact continuation matches multiple persisted sessions.",
+                ids,
+            ),
+            CompactRecovery::Changed => (
+                "compact_identity_conflict",
+                "Compact continuation changed before it could be recovered.",
+                Vec::new(),
+            ),
+        };
+        event.metadata.remove("_platform_session_id");
+        event.metadata.remove("_observed_external_id");
+        event.metadata.insert(
+            "_session_resolution_error".into(),
+            serde_json::json!({
+                "error": error, "error_code": code, "conflicting_session_ids": conflicting_ids,
+            }),
+        );
+        Ok(())
     }
 }
 

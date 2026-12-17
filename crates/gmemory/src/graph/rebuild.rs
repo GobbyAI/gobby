@@ -103,13 +103,20 @@ pub(super) struct GraphRun {
 /// Which memories one rebuild marks pending and extracts.
 #[derive(Clone, Copy)]
 enum Selection {
-    /// The HTTP job's selector: the project's and every global memory, newest first.
+    /// The default capped selector for other callers.
     Capped,
+    /// The HTTP rebuild uses owned rows for a project and active rows across all projects.
+    Http,
     /// Python's tool rebuild with its signed `limit` (rebuild.py:224-228).
     Tool(i64),
 }
 
 impl GraphRun {
+    pub(super) fn for_http(mut self) -> Self {
+        self.selection = Selection::Http;
+        self
+    }
+
     /// Python's tool rebuild takes its `limit` argument (tools/memory.py:643-646).
     pub(super) fn with_limit(self, limit: i64) -> Self {
         Self {
@@ -350,6 +357,12 @@ impl Maintenance {
                  ORDER BY created_at DESC, id LIMIT $2",
                 LIMIT,
             ),
+            Selection::Http => (
+                "SELECT id, is_global, updated_at FROM memories WHERE deleted_at IS NULL
+                   AND ($1::uuid IS NULL OR project_id = $1)
+                 ORDER BY is_global, updated_at DESC, id LIMIT $2",
+                LIMIT,
+            ),
             // Python lists active memories in `is_global, updated_at DESC` order
             // (memories_query.py:87); `id` settles its unordered ties. A project
             // reads only its own memories and slices `[:limit]`, so a negative
@@ -365,12 +378,21 @@ impl Maintenance {
                 limit,
             ),
         };
-        let statement = format!(
-            "WITH candidates AS ({candidates})
-             UPDATE memories m SET graph_processed = false, graph_status = 'pending', graph_attempts = 0
-             FROM candidates WHERE m.id = candidates.id AND m.deleted_at IS NULL
-             RETURNING m.id, m.project_id, coalesce(m.is_global, false), m.content, m.updated_at::text"
-        );
+        let update = "UPDATE memories m SET graph_processed = false, graph_status = 'pending', graph_attempts = 0
+                      FROM candidates WHERE m.id = candidates.id AND m.deleted_at IS NULL";
+        let returning = "RETURNING m.id, m.project_id, coalesce(m.is_global, false), m.content, m.updated_at::text";
+        let statement = if matches!(selection, Selection::Http) {
+            // Match the Python list order using the values captured before the update.
+            format!(
+                "WITH candidates AS MATERIALIZED ({candidates}), pending AS (
+                   {update} AND ($1::uuid IS NULL OR m.project_id = $1) {returning}
+                 )
+                 SELECT pending.* FROM pending JOIN candidates USING (id)
+                 ORDER BY candidates.is_global, candidates.updated_at DESC, candidates.id"
+            )
+        } else {
+            format!("WITH candidates AS ({candidates}) {update} {returning}")
+        };
         let service = Arc::clone(self);
         // Once pending writes begin, a dropped request must wait for their effects
         // before another operation may acquire this guard.

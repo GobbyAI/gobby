@@ -64,7 +64,9 @@ pub struct ProxyCall<'a> {
 impl ProxyCall<'_> {
     /// Whether the call arrived on a REST route and no policy pass decided it.
     pub(super) fn undecided(&self) -> bool {
-        matches!(self.surface, Surface::Rest { .. }) && self.context.policy_stamp.get().is_none()
+        matches!(self.surface, Surface::Rest { .. })
+            && self.context.policy_stamp.get().is_none()
+            && self.context.native_rewrite_stamp().is_none()
     }
 }
 
