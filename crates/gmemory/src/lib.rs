@@ -99,6 +99,13 @@ impl MemoryFamily {
 
     /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
+    pub fn dream_http_fixture<P: dream::DreamPlanner>(
+        _service: Option<Arc<dream::MemoryDreamService<P>>>,
+    ) -> Router {
+        Router::new()
+    }
+
+    #[doc(hidden)]
     pub fn record_fixture() -> Self {
         Self {
             state: OnceLock::new(),
