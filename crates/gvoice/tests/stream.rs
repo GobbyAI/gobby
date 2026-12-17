@@ -188,3 +188,26 @@ fn unadmitted_terminal_bind_refuses() {
     assert!(wire.audio.is_empty());
     assert!(wire.terminal.is_empty());
 }
+
+#[test]
+fn duplicate_receipt_cannot_clear_next_pair() {
+    let mut streams = ListenerStreams::default();
+    let listener = bind(&mut streams, 1, "session");
+    let mut wire = ScriptedListenerWire::default();
+    let mut reply = streams.begin_reply("session", "conversation", "reply");
+
+    streams.push(&mut reply, 24000, &[0, 1], &mut wire);
+    let first = wire.audio.pop().unwrap().0;
+    assert!(streams.is_pending(first));
+    streams.written(first);
+    assert!(!streams.is_pending(first));
+
+    streams.push(&mut reply, 24000, &[2, 3], &mut wire);
+    let second = wire.audio.pop().unwrap().0;
+    assert_ne!(first, second);
+    streams.written(first);
+    assert!(streams.is_pending(second));
+
+    streams.retire(listener);
+    assert!(!streams.is_pending(second));
+}

@@ -17,3 +17,13 @@ Transcription takes encoded audio, its media type, a transcription or translatio
 Synthesis returns an ordered stream of `Result<SpeechChunk, VoiceError>`. A chunk carries whole mono signed 16-bit little-endian PCM samples and the sample rate. End of stream marks completion. Dropping one stream cancels that engine reply and leaves other replies available.
 
 An absent or unavailable engine returns `VoiceError::Unavailable`. Other STT failures appear as `VoiceError::Transcription`. Synthesis failures and PCM stream errors appear as `VoiceError::Speech`. These errors carry fixed messages. Consumers use the typed variants when choosing how to handle failures.
+
+## Dormant listener delivery
+
+The Voice listener driver binds a verified WebSocket connection to the session resolved by the admission owner. A bind without a resolved session has no effect. Every successful bind issues a fresh generation. A reply takes its listener set at the start, so listeners that bind later receive only future replies. Stop, focus loss, and disconnect retire the affected generation.
+
+The driver offers `tts_audio` metadata followed by binary PCM as one pair. The metadata carries `conversation_id`, `sample_rate`, `format`, and `chunk_index`, plus `session_id`, `reply_id`, and `subscription_generation`. A listener can have one outstanding pair. The writer checks that the receipt still names the pending pair before writing and acknowledges it after both writes. A receipt from an earlier generation or an earlier pair cannot clear the current pair.
+
+If another pair is due before the previous pair is acknowledged, the driver retires that listener and emits one terminal outcome. The live adapter renders it as `tts_status` with the error `Speech listener fell behind`. Other listeners continue receiving audio. The driver emits at most one terminal outcome per listener for a reply. A transport write failure retires the affected listener.
+
+Live binding requires the activation owner to resolve and admit the terminal target, carry the additive subscription fields, and deliver each pair in order through the WebSocket writer. The dormant fixture exercises these contracts without opening sockets or activating a route.
