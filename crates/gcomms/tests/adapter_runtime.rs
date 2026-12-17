@@ -21,11 +21,13 @@ use gobby_comms::adapter::{
     OutboundMessage, SecretLookup,
 };
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
 use gobby_comms::redaction::TRUNCATION_MARKER;
 use gobby_comms::runtime::{
     ActivationError, AdapterFactory, ChannelRuntime, INIT_ERROR_MAX_CHARS, RetryPolicy,
 };
 use gobby_comms::store;
+use gobby_core::route_family::BoxFut;
 use hub::Fixture;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -101,6 +103,10 @@ impl ChannelAdapter for FakeAdapter {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 
+    fn acknowledge<'a>(&'a self, _stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn outbound<'a>(&'a self, _message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
@@ -149,10 +155,28 @@ impl SecretLookup for NoSecrets {
     }
 }
 
+/// Takes every poll and stores nothing.
+struct NoInbound;
+
+impl InboundSink for NoInbound {
+    fn handle_inbound<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn idle<'a>(&'a self, _channel_name: &'a str) -> BoxFut<'a, Result<(), SinkError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 struct Harness {
     db: Fixture,
     ledger: Arc<Ledger>,
     factory: Arc<FakeFactory>,
+    polling: Arc<PollingManager>,
     runtime: ChannelRuntime,
 }
 
@@ -170,16 +194,23 @@ impl Harness {
             ledger: Arc::clone(&ledger),
             asked: Mutex::default(),
         });
+        let polling = Arc::new(PollingManager::new(
+            Arc::new(NoInbound),
+            DEFAULT_POLL_INTERVAL,
+            RetryPolicy::default(),
+        ));
         let runtime = ChannelRuntime::new(
             Arc::clone(&db.pool),
             Arc::clone(&factory) as Arc<dyn AdapterFactory>,
             Arc::new(NoSecrets),
             policy,
+            Arc::clone(&polling),
         );
         Ok(Some(Self {
             db,
             ledger,
             factory,
+            polling,
             runtime,
         }))
     }
@@ -287,6 +318,33 @@ async fn an_active_channel_reports_every_runtime_key() -> Result<()> {
             "retry_attempts": 0,
             "next_retry_at": null,
         }))
+    );
+    Ok(())
+}
+
+/// An active channel's status reads the polling manager, and deactivating the channel stops
+/// its poll (`lifecycle.py:404, 585`).
+#[tokio::test]
+async fn the_status_reports_the_poll_and_deactivate_stops_it() -> Result<()> {
+    let Some(h) = Harness::open(slow(), vec![]).await? else {
+        return Ok(());
+    };
+    let channel = h.channel("alerts", FAKE, Some(true)).await?;
+    assert_eq!(h.runtime.activate(&channel).await, Ok(()));
+    let poller = Arc::new(FakeAdapter {
+        ledger: Arc::clone(&h.ledger),
+    });
+    assert!(h.polling.start_polling("alerts", poller, None));
+    assert_eq!(
+        h.runtime.channel_status("alerts").await?["is_polling"],
+        json!(true)
+    );
+
+    h.runtime.deactivate("alerts", Some(&channel)).await;
+    assert!(!h.polling.is_polling("alerts"));
+    assert_eq!(
+        h.runtime.channel_status("alerts").await?["status"],
+        json!("inactive")
     );
     Ok(())
 }
@@ -715,7 +773,8 @@ async fn an_unknown_name_is_not_found() -> Result<()> {
     Ok(())
 }
 
-/// Stop cancels every retry, disconnects every adapter and clears the runtime state.
+/// Stop cancels every retry, stops every poll, disconnects every adapter and clears the
+/// runtime state.
 #[tokio::test]
 async fn stop_disconnects_everything() -> Result<()> {
     let Some(h) = Harness::open(
@@ -741,8 +800,13 @@ async fn stop_disconnects_everything() -> Result<()> {
         json!(true)
     );
     assert_eq!(h.ledger.disconnects(), 1);
+    let poller = Arc::new(FakeAdapter {
+        ledger: Arc::clone(&h.ledger),
+    });
+    assert!(h.polling.start_polling("one", poller, None));
 
     h.runtime.stop().await;
+    assert!(!h.polling.is_polling("one"), "stop ends every poll");
 
     for name in ["one", "two", "three"] {
         assert_eq!(
