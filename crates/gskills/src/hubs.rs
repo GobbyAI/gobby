@@ -22,6 +22,42 @@ pub struct HubSearchResults<T> {
     pub errors: BTreeMap<String, HubSearchError>,
 }
 
+/// Public hub metadata and an auth-status projection without credential values.
+pub struct HubSummary {
+    pub name: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub repo: Option<String>,
+    pub auth_key_name: Option<String>,
+    pub auth_configured: bool,
+}
+
+/// Public metadata returned by a hub search provider.
+pub struct HubSkill {
+    pub slug: String,
+    pub display_name: String,
+    pub description: String,
+    pub version: Option<String>,
+    pub score: Option<f64>,
+}
+
+/// Hub reads supplied by an explicitly selected composition.
+pub struct HubReads;
+
+impl HubReads {
+    pub fn new<Search, SearchFuture>(
+        _hubs: Vec<HubSummary>,
+        _concurrency: NonZeroUsize,
+        _search: Search,
+    ) -> Self
+    where
+        Search: Fn(String, String, i64) -> SearchFuture + Send + Sync + 'static,
+        SearchFuture: Future<Output = Result<Vec<HubSkill>, DomainError>> + Send + 'static,
+    {
+        Self
+    }
+}
+
 /// Search the configured hubs through an injected provider operation.
 ///
 /// Runs at most `concurrency` searches at once and returns results in selection

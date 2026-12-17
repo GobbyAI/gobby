@@ -11,9 +11,11 @@ use gobby_core::route_family::RouteFamily;
 use uuid::Uuid;
 
 use crate::http::{HttpServices, claims, router};
+use crate::hubs::HubReads;
 use crate::registry::Registry;
 use crate::scanner::Scanner;
 
+#[derive(Default)]
 pub struct SkillsFamily {
     http: Option<HttpServices>,
 }
@@ -21,6 +23,11 @@ pub struct SkillsFamily {
 pub static SKILLS: SkillsFamily = SkillsFamily { http: None };
 
 impl SkillsFamily {
+    /// Bind hub reads supplied by a trusted HTTP composition.
+    pub fn with_hub_reads(self, _hubs: Arc<HubReads>) -> Self {
+        self
+    }
+
     /// Bind the services supplied by a trusted HTTP composition.
     pub fn with_http_services(
         registry: Arc<Registry>,

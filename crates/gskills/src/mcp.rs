@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliveryTool};
+use crate::hubs::HubReads;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
@@ -18,6 +19,11 @@ pub struct DeliveryFamily {
 impl DeliveryFamily {
     pub fn new(registry: Arc<Registry>) -> Self {
         Self { registry }
+    }
+
+    /// Bind hub reads supplied by a trusted MCP composition.
+    pub fn with_hub_reads(self, _hubs: Arc<HubReads>) -> Self {
+        self
     }
 }
 
