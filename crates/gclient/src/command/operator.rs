@@ -217,11 +217,12 @@ impl OperatorClient {
                 .as_array()
                 .ok_or_else(|| CommandError::connection("invalid project listing"))?;
             let mut matches = rows.iter().filter(|row| row["name"] == project);
+            let shown = escape_terminal_text(project);
             let row = matches
                 .next()
-                .ok_or_else(|| CommandError::usage(format!("unknown project: {project}")))?;
+                .ok_or_else(|| CommandError::usage(format!("unknown project: {shown}")))?;
             if matches.next().is_some() {
-                return Err(CommandError::usage(format!("ambiguous project: {project}")));
+                return Err(CommandError::usage(format!("ambiguous project: {shown}")));
             }
             let id = row["id"]
                 .as_str()
