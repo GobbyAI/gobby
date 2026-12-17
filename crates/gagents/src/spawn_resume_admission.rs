@@ -2,6 +2,8 @@
 
 use uuid::Uuid;
 
+use crate::spawn_provider::normalize_optional_model;
+
 /// Observations for the session resolved in the admitted project.
 pub struct ResumeTarget<'a> {
     pub session_id: &'a str,
@@ -122,14 +124,17 @@ pub struct ResumeLaunchDefaults<'a> {
 /// Select launch defaults for an already-admitted seat.
 pub fn resume_launch_defaults<'a>(
     provider: &'a str,
-    _saved_model: Option<&'a str>,
-    _saved_reasoning_effort: Option<&'a str>,
-    _requested_model: Option<&'a str>,
-    _requested_reasoning_effort: Option<&'a str>,
+    saved_model: Option<&'a str>,
+    saved_reasoning_effort: Option<&'a str>,
+    requested_model: Option<&'a str>,
+    requested_reasoning_effort: Option<&'a str>,
 ) -> ResumeLaunchDefaults<'a> {
     ResumeLaunchDefaults {
         provider,
-        model: None,
-        reasoning_effort: None,
+        model: normalize_optional_model(requested_model)
+            .or_else(|| normalize_optional_model(saved_model)),
+        reasoning_effort: requested_reasoning_effort
+            .filter(|effort| !effort.is_empty())
+            .or(saved_reasoning_effort),
     }
 }
