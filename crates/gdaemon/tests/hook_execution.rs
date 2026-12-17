@@ -3559,8 +3559,11 @@ mod agy {
             .collect())
     }
 
-    /// `(receipt, original envelope, current envelope, session, generation)` in creation order.
-    fn receipt_rows(hub: &Hub) -> Result<Vec<(String, String, String, String, i32)>> {
+    /// `(receipt, original envelope, current envelope, session, generation)`.
+    type ReceiptRow = (String, String, String, String, i32);
+
+    /// Every receipt row in creation order.
+    fn receipt_rows(hub: &Hub) -> Result<Vec<ReceiptRow>> {
         let mut admin = connect_readwrite_without_grant(hub.database.url())?;
         let rows = admin.query(
             "SELECT receipt_id::text, original_envelope_id, current_envelope_id,
@@ -3760,7 +3763,9 @@ mod agy {
         let store = hub_store(&hub, chrono::Utc::now());
         let seven = json!({"executionNum": 7});
         let unknown = "99999999-8888-4777-8666-555555555555";
-        let rows: [(&str, Option<&str>, Value, Reply, (usize, usize)); 8] = [
+        /// Name, session header, payload fields, answer, and the receipts and budgets it adds.
+        type Row<'a> = (&'a str, Option<&'a str>, Value, Reply, (usize, usize));
+        let rows: [Row<'_>; 8] = [
             ("no header", None, seven.clone(), deny, (0, 0)),
             (
                 "unknown session",
