@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use super::driver::{
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
+use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
     AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
@@ -30,7 +31,7 @@ use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::helpers::{call_argument_helper, has_argument_helper};
+use crate::condition::helpers::{call_argument_helper, has_argument_helper, paths::PathHost};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
@@ -43,8 +44,11 @@ use crate::seams::{
 use crate::templates::Templates;
 
 mod base_merge;
+mod base_merge_authority;
+mod evaluation;
 mod hub_store;
 mod ownership;
+mod path_host;
 mod project;
 mod project_path;
 mod release_bounds;
@@ -148,6 +152,32 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// Lend the delivery's fact reads and its admitted project path, None when empty, on any
+    /// event and without resolving a checkout path. None when the caller lent no reads.
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        None
+    }
+
+    /// Lend the host's inline MCP port, whose late results an allowed hook with model context
+    /// delivers. None when no port is bound.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        None
+    }
+
+    /// The fact reads and admitted project path for the after-tool ledger reconcile, lent only
+    /// when the driver loaded the session's variables (hooks.py:721). None skips it.
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        None
+    }
+
+    /// Reread the session's stored variables after a clean-ledger release.
+    fn reload_variables(
+        &mut self,
+        _session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
+    }
+
     /// Apply verified clean-ledger releases for this delivery.
     fn release_clean_ledger<'a>(
         &'a mut self,
@@ -178,14 +208,25 @@ pub trait DriverLifecycle: Send + Sync {
     fn enforces_tools(&self) -> bool {
         false
     }
+
+    /// The declared name of the skill a claimed task needing TDD adds, from the lifecycle's
+    /// observer reads; None when it declares none.
+    fn tdd_skill(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
 /// whether the event reconciles claims through the projection (state_manager.py:562-567).
+/// `tdd_skill` is the declared name the extra-skill refresh adds (task_claim_projection.py:96).
+/// `inherited_active_task_id` is a predecessor's selection (:77-83), which only a successor
+/// handoff supplies; event merges carry None.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimMerge {
     pub reconcile: bool,
     pub observed_claim_task_id: Option<String>,
+    pub tdd_skill: Option<String>,
+    pub inherited_active_task_id: Option<String>,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -197,14 +238,16 @@ pub struct BlockAuditRow<'a> {
 
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
-    /// Supply the integration and landing branches only for a capable session and a
-    /// registered task checkout in its admitted project.
-    fn base_merge_branches<'a>(
+    /// The main checkout of the task registered at `checkout_root` on the machine `origin`
+    /// admits, only for a session whose definition grants the merge. Its checked-out branch is
+    /// the one a base merge may bring in. `None` when any of this is unproven.
+    fn base_merge_checkout<'a>(
         &'a self,
         _session_id: Uuid,
         _project_id: Uuid,
         _checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        _origin: EpochScope,
+    ) -> BoxFut<'a, Option<PathBuf>> {
         Box::pin(async { None })
     }
 
@@ -266,12 +309,6 @@ pub trait DriverStore: Send + Sync {
 
 /// Opens a separate mutable definition reader for each pass.
 pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
-
-/// The branches a trusted authority permits this session to merge into its task checkout.
-pub struct BaseMergeBranches {
-    pub integration: String,
-    pub landing: String,
-}
 
 /// One project's registered checkout rows on the admitted machine (project_checkouts.py:363-423).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -353,6 +390,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         &self,
         input: DriverInput<'_>,
         stop_analysis: Option<StopAnalysisHost<'_>>,
+        path_host: Option<&PathHost>,
     ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
@@ -433,17 +471,23 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             resolved_path,
         )?;
+        let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
+        let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
         let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
         {
+            let merger = base_merge::Merger {
+                session_id,
+                project_id,
+                origin: checkout_origin,
+            };
             base_merge_write = base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
                 &prepared,
-                session_id,
-                project_id,
+                merger,
                 deadline,
             )
             .await
@@ -453,8 +497,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 &mut checkout,
                 &prepared,
                 &event.data,
-                session_id,
-                project_id,
+                merger,
                 deadline,
             )
             .await
@@ -493,9 +536,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             step_notice: None,
             ownership,
             stop_analysis,
+            path_host: paths,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
+            variables_loaded: loaded,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -572,6 +617,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
                 ),
                 observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+                tdd_skill: self.lifecycle.tdd_skill(),
+                inherited_active_task_id: None,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)
@@ -642,15 +689,36 @@ struct Runner<'d, S, T> {
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
     stop_analysis: Option<StopAnalysisHost<'d>>,
+    path_host: Option<path_host::DeliveryPaths>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
+    /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
+    variables_loaded: bool,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
+    }
+
+    fn fact_reads(&self) -> Option<(&dyn FactReads, Option<&str>)> {
+        self.ownership.as_ref().map(ownership::LentOwnership::reads)
+    }
+
+    fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
+        match self.fact_reads() {
+            Some((reads, Some(path))) if self.variables_loaded => Some((reads, path)),
+            _ => None,
+        }
+    }
+
+    fn reload_variables(
+        &mut self,
+        session_id: Uuid,
+    ) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        self.driver.store.load(session_id)
     }
 
     fn defer_step_notice(&mut self, pending: StepNoticeRead, immediate: Option<String>) {
@@ -720,90 +788,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         facts: &'a Map<String, Value>,
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
-        Box::pin(async move {
-            // The lifecycle allows an empty list before any pass (core.py:305).
-            if triggers.is_empty() {
-                return Err(DriverError::InputUnavailable);
-            }
-            let project_id = match self.project {
-                PassProject::GlobalOnly => None,
-                PassProject::Project(id) => Some(id),
-            };
-            // Keep the lifecycle's projected step for audit, including after replay.
-            if mode == PassMode::Full {
-                self.audit_step = variables.get("current_step").cloned();
-            }
-            // Resolve selection only when the lifecycle requests a pass, after its observers.
-            let driver = self.driver;
-            let definition = match variables.get("_agent_type").and_then(Value::as_str) {
-                Some(name) if !name.is_empty() => {
-                    let mut reader = (driver.definitions)();
-                    let definition_project = project_id.map(|id| id.to_string());
-                    match reader
-                        .named_definition(name, definition_project.as_deref())
-                        .await
-                    {
-                        Ok(Some(Ok(record))) if record.enabled => Some(record.rule_selection),
-                        Ok(Some(Err(_))) => return Err(DriverError::DefinitionsUnavailable),
-                        Ok(_) => None,
-                        Err(HelperError::Deadline | HelperError::Cancelled) => {
-                            return Err(DriverError::DeadlineExceeded);
-                        }
-                        Err(_) => return Err(DriverError::SeamUnavailable),
-                    }
-                }
-                _ => None,
-            };
-            let agent = definition.as_ref().map(|selection| Selection {
-                name: &selection.name,
-                explicit: selection.rules.iter().map(String::as_str).collect(),
-                include: selection.include.iter().map(String::as_str).collect(),
-                exclude: selection.exclude.iter().map(String::as_str).collect(),
-            });
-            let mut data = data.clone();
-            normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
-                .map_err(|_| DriverError::InputUnavailable)?;
-            let input = PassInput {
-                triggers,
-                event_type: self.hook_type,
-                project_id,
-                project_path: None,
-                data: &data,
-                metadata: self.metadata,
-                variables,
-                is_spawned_agent: self.is_spawned_agent,
-                agent: agent.as_ref(),
-                tool_classes: self.classes,
-                host: &RuleHelpers,
-                path_host: None,
-                can_rewrite_input: self.can_rewrite_input,
-            };
-            let outcome = driver
-                .pass
-                .evaluate_normalized(
-                    &driver.source,
-                    &input,
-                    facts,
-                    &mut self.checkout,
-                    LoopScope {
-                        mode,
-                        aggregate_blocks: self.aggregate_blocks,
-                        session_queries: self
-                            .session_queries
-                            .as_deref_mut()
-                            .map(|queries| queries as &mut (dyn HelperQueries + Send)),
-                        task_queries: None,
-                    },
-                    Some(&mut self.allow_evaluations),
-                )
-                .await
-                .map_err(pass_error)?;
-            if !outcome.gates.is_empty() {
-                self.blocked_tool = tool_identity(&data);
-                self.gates.extend(outcome.gates.iter().cloned());
-            }
-            Ok(outcome)
-        })
+        Box::pin(self.run_pass(triggers, data, variables, facts, mode))
     }
 }
 
@@ -891,14 +876,15 @@ fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<
             reason: &gate.reason,
         })
         .collect();
-    if let Some(reason) = reason
-        && let Some((name, _)) = reason
-            .strip_prefix(GATE_HEADER)
-            .and_then(|text| text.strip_prefix('['))
-            .and_then(|text| text.split_once(']'))
-        && !name.is_empty()
-        && !gates.iter().any(|gate| gate.rule_name == name)
-    {
+    let reason = reason.unwrap_or_default();
+    let name = reason
+        .strip_prefix(GATE_HEADER)
+        .and_then(|text| text.strip_prefix('['))
+        .and_then(|text| text.split_once(']'))
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("rule-engine-block");
+    if !gates.iter().any(|gate| gate.rule_name == name) {
         rows.push(BlockAuditRow {
             rule_name: name,
             condition: None,

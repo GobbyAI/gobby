@@ -25,7 +25,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -491,11 +491,35 @@ async fn families_are_scoped_and_fail_closed() {
     let (backend, mut seen) = capturing_backend().await;
     let mut state = state(backend);
     for family in families {
-        assert!(
-            family.route_claims().is_empty(),
-            "{} claim rows",
-            family.name()
-        );
+        let expected_claims: &[(Option<Method>, PathMatch)] =
+            if family.name() == "ai-embedding-switch" {
+                &[
+                    (
+                        Some(Method::GET),
+                        PathMatch::Exact("/api/embeddings/switch/status"),
+                    ),
+                    (
+                        Some(Method::POST),
+                        PathMatch::Exact("/api/embeddings/switch/start"),
+                    ),
+                    (
+                        Some(Method::POST),
+                        PathMatch::Exact("/api/embeddings/switch/resume"),
+                    ),
+                    (
+                        Some(Method::POST),
+                        PathMatch::Exact("/api/embeddings/switch/abort"),
+                    ),
+                ]
+            } else {
+                &[]
+            };
+        let claims: Vec<_> = family
+            .route_claims()
+            .iter()
+            .map(|claim| (claim.method.clone(), claim.path))
+            .collect();
+        assert_eq!(claims, expected_claims, "{} claim rows", family.name());
         for (method, path) in &ROWS {
             let (parts, _) = request(method, path, &[]).into_parts();
             assert!(

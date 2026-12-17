@@ -1,0 +1,261 @@
+//! The `sandbox` summary of a listed run, Python's `sandbox_list_record`
+//! (src/gobby/storage/agents/_sandbox_records.py:29-69).
+//!
+//! An active run counts the nonblank lines of its violation log, read only from a trusted
+//! path under the daemon home (`_trusted_path` and `trusted_live_violation_path`, :130-159);
+//! every other run lists the count frozen into its metadata. Python resumes each log's count
+//! where its last poll stopped (:237-282); this count reads the log from its start on every
+//! listing and reaches the same answer for an append-only log.
+//!
+//! A trusted log is opened beneath its held root (`gobby_core::files_home`): every component
+//! without following a symlink, and the leaf only as a regular file with one link, opened
+//! without blocking. A log that cannot be opened that way is not trusted, so the run falls
+//! back as Python's does when no trusted path exists.
+
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Take},
+    path::{Component, Path, PathBuf},
+};
+
+use gobby_core::files_home::{Admitted, ReadOnlyFilesHome, RelPath};
+use serde_json::{Map, Value};
+
+use crate::termination::SandboxViolations;
+
+/// Python's `_MAX_COUNTED_VIOLATIONS`: a log's count stops here.
+const MAX_COUNTED_VIOLATIONS: usize = 10_000;
+/// The read buffer. A long line is scanned through it and never held whole.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Log bytes one listing reads in total, so a poll's cost stays bounded however large its runs'
+/// logs grow; Python bounds a single event tail at 16 MiB, and this allows four such reads.
+pub(crate) const LISTING_READ_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The summary for one run: `raw` is its stored `resume_metadata_json -> 'sandbox'`, and
+/// `active` says its status is queued, pending or running. A log read spends `budget`; a count
+/// the budget cut short is marked truncated.
+pub(crate) fn sandbox_list_record(
+    raw: Option<&Value>,
+    active: bool,
+    gobby_home: &Path,
+    budget: &mut u64,
+) -> Value {
+    let Some(Value::Object(raw)) = raw else {
+        return Value::Null;
+    };
+    let mut record = Map::new();
+    let stored = |key: &str| raw.get(key).cloned().unwrap_or(Value::Null);
+    record.insert("backend".into(), stored("backend"));
+    record.insert(
+        "enforced".into(),
+        Value::Bool(raw.get("enforced").is_some_and(truthy)),
+    );
+    record.insert("runtime_version".into(), stored("runtime_version"));
+    record.insert("policy_hash".into(), stored("policy_hash"));
+    let log = active
+        .then(|| {
+            trusted_live_violation_log(raw.get("violation_path"), gobby_home).or_else(|| {
+                let root = gobby_home.join("logs").join("sandbox-violations");
+                trusted_log(raw.get("retained_violation_path"), &resolve(&root), |_| {
+                    true
+                })
+            })
+        })
+        .flatten();
+    let (count, truncated) = match log {
+        Some(log) => {
+            let (count, truncated) = count_violation_lines(log.get(), budget);
+            (Value::from(count), truncated)
+        }
+        None => match raw.get("violation_count").and_then(Value::as_u64) {
+            Some(count) => (
+                Value::from(count),
+                raw.get("violation_count_truncated") == Some(&Value::Bool(true)),
+            ),
+            // Historical terminal rows may predate frozen counts; unknown is honest.
+            None if active => (Value::from(0), false),
+            None => (Value::Null, false),
+        },
+    };
+    record.insert("violation_count".into(), count);
+    if truncated {
+        record.insert("violation_count_truncated".into(), Value::Bool(true));
+    }
+    Value::Object(record)
+}
+
+/// Python's `bool()` of a decoded JSON value.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// `trusted_live_violation_path`: `<run>/logs/violations.jsonl` under the managed-execution
+/// root, or under the legacy sandbox root, which also accepts `<run>/violations.jsonl`.
+fn trusted_live_violation_log(raw: Option<&Value>, gobby_home: &Path) -> Option<Admitted<File>> {
+    let roots = [
+        (gobby_home.join("runtime").join("managed-executions"), false),
+        (gobby_home.join("run").join("sandbox"), true),
+    ];
+    roots.into_iter().find_map(|(root, legacy)| {
+        trusted_log(raw, &resolve(&root), |parts| match parts {
+            [_, logs, name] => *logs == "logs" && *name == "violations.jsonl",
+            [_, name] => legacy && *name == "violations.jsonl",
+            _ => false,
+        })
+    })
+}
+
+/// `_trusted_path`: a nonempty string path that resolves to a regular file under `root`
+/// (already resolved) and is not itself a symlink, whose components below `root` satisfy
+/// `shape`. The file is then opened beneath the held root.
+fn trusted_log(
+    raw: Option<&Value>,
+    root: &Path,
+    shape: impl Fn(&[&str]) -> bool,
+) -> Option<Admitted<File>> {
+    let Some(Value::String(raw)) = raw else {
+        return None;
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let path = expand_user(raw);
+    let resolved = std::fs::canonicalize(&path).ok()?;
+    let symlink = std::fs::symlink_metadata(&path).is_ok_and(|link| link.file_type().is_symlink());
+    if symlink || !resolved.is_file() {
+        return None;
+    }
+    let parts = resolved
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !shape(&parts) {
+        return None;
+    }
+    let held = ReadOnlyFilesHome::hold_readable(root).ok()?;
+    held.open_read(&RelPath::new(&parts.join("/")).ok()?).ok()
+}
+
+/// `Path.expanduser` for `~` and `~/...`; any other path is taken as written.
+fn expand_user(raw: &str) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    match raw.strip_prefix('~') {
+        Some("") => home().unwrap_or_else(|| PathBuf::from(raw)),
+        Some(rest) if rest.starts_with('/') => match home() {
+            Some(home) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(raw),
+        },
+        _ => PathBuf::from(raw),
+    }
+}
+
+/// `Path.resolve(strict=False)`: the longest existing ancestor resolved, the rest appended.
+fn resolve(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            return rest
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `_count_violation_lines`: nonblank lines, an unterminated last line included, stopping at
+/// the cap or where `budget` runs out; truncated when any byte follows the stop. A log that
+/// cannot be read counts 0. The bytes read are taken from `budget`.
+fn count_violation_lines(file: &File, budget: &mut u64) -> (usize, bool) {
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file.take(*budget));
+    let (mut lines, mut nonblank) = (0, false);
+    let counted = loop {
+        let Ok(buffer) = reader.fill_buf() else {
+            break None;
+        };
+        if buffer.is_empty() {
+            break Some((lines + usize::from(nonblank), more_unread(&mut reader)));
+        }
+        let read = buffer.len();
+        let mut used = read;
+        for (index, byte) in buffer.iter().enumerate() {
+            if *byte == b'\n' {
+                lines += usize::from(nonblank);
+                nonblank = false;
+                if lines >= MAX_COUNTED_VIOLATIONS {
+                    used = index + 1;
+                    break;
+                }
+            } else if !blank(*byte) {
+                nonblank = true;
+            }
+        }
+        reader.consume(used);
+        if lines >= MAX_COUNTED_VIOLATIONS {
+            break Some((lines, more_unread(&mut reader)));
+        }
+    };
+    *budget = reader.get_ref().limit();
+    counted.unwrap_or((0, false))
+}
+
+/// Whether the log holds a byte past what `reader` has consumed, past the budget included.
+fn more_unread(reader: &mut BufReader<Take<&File>>) -> bool {
+    match reader.fill_buf().map(|rest| !rest.is_empty()) {
+        Ok(true) => true,
+        Ok(false) if reader.get_ref().limit() == 0 => {
+            let mut probe = [0_u8; 1];
+            reader
+                .get_mut()
+                .get_mut()
+                .read(&mut probe)
+                .is_ok_and(|read| read > 0)
+        }
+        _ => false,
+    }
+}
+
+/// The bytes Python's `bytes.strip()` removes: ASCII whitespace with the vertical tab.
+fn blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The count `record_sandbox_retention` (src/gobby/agents/sandbox_reaper.py:379-402) writes
+/// beside a reaped run's retained violation log: the log's nonblank lines under the
+/// 10,000-line cap when `retained_path` is trusted under `<gobby_home>/logs/sandbox-violations`,
+/// else zero, as Python's `sandbox_record` reports with no trusted log and no frozen count.
+pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> SandboxViolations {
+    let root = resolve(&gobby_home.join("logs").join("sandbox-violations"));
+    let raw = Value::String(retained_path.to_owned());
+    let mut budget = LISTING_READ_BUDGET_BYTES;
+    let (count, truncated) = trusted_log(Some(&raw), &root, |_| true).map_or((0, false), |log| {
+        count_violation_lines(log.get(), &mut budget)
+    });
+    SandboxViolations {
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        truncated,
+    }
+}
+
+#[cfg(test)]
+#[path = "run_sandbox_record/tests.rs"]
+mod tests;

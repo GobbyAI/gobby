@@ -156,16 +156,16 @@ async fn hand_off(
             Ok(id) => id,
             Err(error) => return Ok(json!({"error": error})),
         };
-        let mut seats = Vec::with_capacity(2);
-        for key in ["holder_session_ref", "recipient_session_ref"] {
-            let reference = args.str(key).unwrap_or_default();
-            match scope::session_id(&client, &context, reference).await? {
-                Ok(id) => seats.push(id),
-                Err(error) => return Ok(json!({"error": error})),
-            }
-        }
-        let recipient = seats.pop().unwrap_or_default();
-        let holder = seats.pop().unwrap_or_default();
+        let holder_ref = args.str("holder_session_ref").unwrap_or_default();
+        let holder = match scope::session_id(&client, &context, holder_ref).await? {
+            Ok(id) => id,
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        let recipient_ref = args.str("recipient_session_ref").unwrap_or_default();
+        let recipient = match scope::session_id(&client, &context, recipient_ref).await? {
+            Ok(id) => id,
+            Err(error) => return Ok(json!({"error": error})),
+        };
         (task, holder, recipient)
     };
     let caller_id = caller.to_string();

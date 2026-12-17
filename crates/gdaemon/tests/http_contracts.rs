@@ -23,6 +23,7 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteFamily, unimplemented_fami
 use gobby_daemon::front_door::waivers::{WaiverManifest, is_native_extension, surface_matches};
 use gobby_daemon::serve::{PublicListener, serve};
 use gobby_projects::PROJECTS;
+use gobby_skills::family::SKILLS;
 use gobby_test_support::corpus_v2::{
     CORPUS_DIR, RESPONSE_HEADER_ALLOWLIST, apply_masks, cite_http_fixtures, http_cited_citations,
     is_json, load_all_cases, load_manifest, normalized_response, read_json, redact_secrets,
@@ -1120,13 +1121,33 @@ fn mask_matches_python_vector() {
 #[test]
 fn every_native_family_has_corpus_cases() {
     let manifest = load_manifest();
-    let case_families: BTreeSet<String> = load_all_cases(&manifest)
+    let mut case_families: BTreeSet<String> = load_all_cases(&manifest)
         .iter()
         .map(|case| case["family"].as_str().expect("case family").to_owned())
         .collect();
-    let families = manifest["families"].as_object().expect("manifest families");
+    let mut families = manifest["families"]
+        .as_object()
+        .expect("manifest families")
+        .clone();
+    let v3_path = super::http_replay::v3_manifest();
+    let v3 = read_json(&v3_path);
+    case_families.extend(
+        super::http_replay::proxied_cases(&v3_path)
+            .into_iter()
+            .map(|case| case.family),
+    );
+    for (name, family) in v3["families"].as_object().expect("v3 manifest families") {
+        // A proxy recording in one corpus does not undo native coverage in the other.
+        if family["parity"] == "native" {
+            families.insert(name.clone(), family.clone());
+        } else {
+            families
+                .entry(name.clone())
+                .or_insert_with(|| family.clone());
+        }
+    }
 
-    let violations = parity_violations(families, &case_families, FAMILIES);
+    let violations = parity_violations(&families, &case_families, FAMILIES);
 
     assert!(violations.is_empty(), "parity violations: {violations:#?}");
 }
@@ -1173,29 +1194,29 @@ fn precheck_rejects_missing_or_mismatched_parity() {
         ["tasks: native parity but gdaemon registers no such family"]
     );
 
-    let no_surface: &[&dyn RouteFamily<FrontDoorState>] = &[&PROJECTS];
+    let no_surface: &[&dyn RouteFamily<FrontDoorState>] = &[&SKILLS];
 
     let proxy_without_case = parity_violations(
-        &families(json!({"projects": {"parity": "proxy", "origin": "python"}})),
+        &families(json!({"skills": {"parity": "proxy", "origin": "python"}})),
         &cases(&[]),
         no_surface,
     );
     assert_eq!(proxy_without_case, Vec::<String>::new());
 
     let native_without_case = parity_violations(
-        &families(json!({"projects": {"parity": "native", "origin": "python"}})),
+        &families(json!({"skills": {"parity": "native", "origin": "python"}})),
         &cases(&[]),
         no_surface,
     );
     assert_eq!(
         native_without_case,
-        ["projects: registered family has no corpus case"]
+        ["skills: registered family has no corpus case"]
     );
 
     let absent = parity_violations(&families(json!({})), &cases(&[]), no_surface);
     assert_eq!(
         absent,
-        ["projects: registered family has parity None, expected \"native\" or \"proxy\""]
+        ["skills: registered family has parity None, expected \"native\" or \"proxy\""]
     );
 
     // A family whose compiled default is Native and whose only surface is route claims

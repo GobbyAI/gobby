@@ -84,7 +84,8 @@ const MERGE_SANDBOX: &str = concat!(
             OR NOT (resume_metadata_json -> 'sandbox') @> $2::jsonb)"
 );
 
-/// Sandbox diagnostics that outlived the run, as paths relative to the Gobby home.
+/// Sandbox diagnostics that outlived the run, as absolute paths under the Gobby home's
+/// `logs/sandbox-violations`, as Python's `retention_metadata` writes them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxRetention {
     pub violation_path: Option<String>,

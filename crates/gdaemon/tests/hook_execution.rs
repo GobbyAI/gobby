@@ -27,7 +27,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
-    session_codex_observations,
+    receipt_store, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -1597,6 +1597,65 @@ fn a_header_carrying_the_cli_session_id_runs_without_a_session() -> Result<()> {
 }
 
 #[test]
+fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/pipeline/cases/edge.json"
+    ))?;
+    let case = corpus["cases"]
+        .as_array()
+        .context("recorded edge cases")?
+        .iter()
+        .find(|case| case["id"] == "claude-node-session-missing-row")
+        .context("recorded Claude node missing-row case")?;
+    let mut input = case["payload"].clone();
+    input["cwd"] = json!("/srv/node-app");
+    input["machine_id"] = json!(NODE);
+    let external_id = case["payload"]["session_id"]
+        .as_str()
+        .context("recorded session id")?;
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", node()?, input);
+
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::Failed {
+            message: format!(
+                "Session {external_id} belongs to machine {NODE}, not current machine {HUB}"
+            ),
+        }),
+        "a node session lookup miss refuses before producing provider output"
+    );
+    assert!(pass.seen().is_none(), "the rule pass must not run");
+    Ok(())
+}
+
+#[test]
+fn a_claude_node_tool_with_an_existing_session_reaches_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let mut input = hub_tool_call("/srv/node-app");
+    input["machine_id"] = json!(NODE);
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", node()?, input);
+    let binding = binding(&hub, Parts::with(&pass));
+
+    let unbound = run(&binding, &delivery)?;
+    assert_eq!(unbound.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+
+    let bound = run(&binding, &delivery.header(SESSION))?;
+    assert_eq!(bound.map(|outcome| outcome.evaluated), Ok(true));
+    assert_eq!(
+        pass.seen().map(|seen| seen.session_id),
+        Some(Some(uuid(SESSION)?))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
@@ -2524,6 +2583,58 @@ fn a_live_only_request_stores_its_receipt_under_the_live_id() -> Result<()> {
             "state": "prepared",
             "staged_payload": staged(),
         })]
+    );
+    Ok(())
+}
+
+/// The production receipt store is the hub's own: a bound session's delivery under an
+/// envelope id leaves one prepared receipt in `hook_receipt_effects`, carrying its staged
+/// effects.
+#[test]
+fn the_production_receipt_store_keeps_a_bound_delivery_receipt() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let execution = binding(
+        &hub,
+        Parts {
+            receipts: Some(receipt_store(Arc::clone(&hub.pool)).0),
+            ..Parts::with(&Recorder::new(staging))
+        },
+    );
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let outcome = run(&execution, &delivery)?;
+
+    let stored = connect_readwrite_without_grant(hub.database.url())?
+        .query(
+            "SELECT to_jsonb(receipt)::text FROM (
+                 SELECT original_envelope_id, current_envelope_id, session_id,
+                        delivery_generation, state, staged_payload
+                 FROM hook_receipt_effects
+             ) receipt",
+            &[],
+        )?
+        .iter()
+        .map(|row| -> Result<Value> { Ok(serde_json::from_str(row.try_get(0)?)?) })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        (outcome.map(|outcome| outcome.evaluated), stored),
+        (
+            Ok(true),
+            vec![json!({
+                "original_envelope_id": ENVELOPE,
+                "current_envelope_id": ENVELOPE,
+                "session_id": SESSION,
+                "delivery_generation": 1,
+                "state": "prepared",
+                "staged_payload": staged(),
+            })],
+        )
     );
     Ok(())
 }

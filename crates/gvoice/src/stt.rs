@@ -3,6 +3,11 @@
 pub mod artifact;
 pub mod artifact_client;
 pub mod artifact_resolver;
+pub mod lazy_whisper;
+
+#[cfg(test)]
+#[path = "stt/decoder_tests.rs"]
+mod decoder_tests;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -108,6 +113,11 @@ struct WhisperReadiness {
     search_path: OsString,
 }
 
+const PCM_SAMPLE_BYTES: usize = size_of::<i16>();
+// Bound per-request memory for compressed audio expansion while allowing up to
+// 30 minutes of the decoder's 16 kHz mono output.
+const MAX_PCM_BYTES: usize = 30 * 60 * 16_000 * PCM_SAMPLE_BYTES;
+
 impl WhisperReadiness {
     fn ffmpeg(&self) -> Option<OsString> {
         // AbsolutePathOnly ignores the cwd and skips relative and empty PATH entries.
@@ -179,22 +189,44 @@ impl SttEngine for WhisperReadiness {
             let spec = RunSpec {
                 child,
                 stdin: Some(request.audio.to_vec()),
-                // This decoder is still dormant. Drain PCM without retaining it until
-                // the inference adapter can consume it.
-                stdout: Capture::Head(0),
+                stdout: Capture::Head(MAX_PCM_BYTES),
                 stderr: Capture::Head(0),
                 leader_exit: LeaderExit::AwaitEof,
             };
             let outcome = run(spec, request.deadline, CancelSignal::new()).await;
-            Err(match outcome {
-                RunOutcome::Exited {
-                    code: 1..,
-                    cleanup: Cleanup::Confirmed,
-                    ..
-                } => SttError::InvalidAudio,
-                RunOutcome::TimedOut { .. } => SttError::Timeout,
-                _ => SttError::Unavailable,
-            })
+            let _pcm = decode_output(outcome, MAX_PCM_BYTES)?;
+            // Inference is still dormant.
+            Err(SttError::Unavailable)
         })
+    }
+}
+
+fn decode_output(outcome: RunOutcome, byte_limit: usize) -> Result<Vec<u8>, SttError> {
+    match outcome {
+        RunOutcome::Exited {
+            code: 0,
+            capture,
+            cleanup: Cleanup::Confirmed,
+        } => {
+            if capture.io.is_some() {
+                return Err(SttError::Unavailable);
+            }
+            let size = capture.stdout.len();
+            if size == 0
+                || !size.is_multiple_of(PCM_SAMPLE_BYTES)
+                || size > byte_limit
+                || capture.stdout_total != size as u64
+            {
+                return Err(SttError::InvalidAudio);
+            }
+            Ok(capture.stdout)
+        }
+        RunOutcome::Exited {
+            code: 1..,
+            cleanup: Cleanup::Confirmed,
+            ..
+        } => Err(SttError::InvalidAudio),
+        RunOutcome::TimedOut { .. } => Err(SttError::Timeout),
+        _ => Err(SttError::Unavailable),
     }
 }

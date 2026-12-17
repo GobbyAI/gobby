@@ -202,6 +202,52 @@ async fn canonical_content_matches_python_streaming() {
     check_content_fixture(&family, &pool, &attachment, "/api/hub/chat/attachments").await;
 }
 
+#[tokio::test]
+async fn attachment_content_decodes_the_identifier_once() {
+    let (_database, pool) = database().await.expect("the isolated test hub is required");
+    let fixture = Fixture::new();
+    let attachment = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let family = fixture
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let id = attachment.id;
+    let content = |segment: &str| {
+        request(
+            Method::GET,
+            &format!("/api/chat/attachments/{segment}/content"),
+            Body::empty(),
+            Caller::BreakGlass,
+        )
+    };
+
+    for segment in [
+        format!("%257B{id}%257D"),
+        format!("{id}%2Fcontent"),
+        "%FF".into(),
+    ] {
+        assert_eq!(
+            json_response(serve(&family, content(&segment)).await).await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"detail": "Invalid attachment_id"})
+            ),
+            "{segment}"
+        );
+    }
+
+    for segment in [
+        id.to_string(),
+        id.simple().to_string(),
+        id.urn().to_string(),
+        format!("%7B{id}%7D"),
+    ] {
+        let response = serve(&family, content(&segment)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{segment}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_stream(response, BYTES).await;
+    }
+}
+
 async fn assert_stream(response: Response<Body>, mut expected: &[u8]) {
     let mut stream = response.into_body().into_data_stream();
     while let Some(chunk) = stream.next().await {

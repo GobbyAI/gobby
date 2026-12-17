@@ -4,11 +4,12 @@
 //! `agent_resolver.py:127-177`, used by `closure_snapshot.py:187-209`).
 
 use gobby_core::json::{CANONICAL, Json, Style, dumps};
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::{EffectiveAgentDefinition, read_named_agent_definition_in};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::{CloseRefusal, row_error};
@@ -84,6 +85,204 @@ pub(super) async fn resolve(
         }
     }
     fallback(tx, task_project).await
+}
+
+/// `_evaluate_close`'s scope step (`_lifecycle_close.py:79-96`): only a session's own enabled
+/// installed definition declares a close scope (the operator's `default` fallback declares
+/// none), and a closed task is past it. `Some` is Python's refusal text. With `fence`, an
+/// assigned-only scope holds the caller's assignment until the transaction ends (see
+/// [`assigned_task`]); a run write already in flight refuses the close as changed, to retry.
+pub(crate) async fn close_scope_refusal(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    session_id: Option<Uuid>,
+    fence: bool,
+) -> Result<Option<String>, CloseRefusal> {
+    let session = match session_id {
+        Some(id) => Session::read(tx, id).await?,
+        None => None,
+    };
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let role = agent_type(tx, session.id).await?;
+    let Some(resolved) = session_definition(tx, &session, role.as_ref()).await? else {
+        return Ok(None);
+    };
+    let Some(task) = ScopedTask::read(tx, task_id).await? else {
+        return Ok(None);
+    };
+    if task.closed {
+        return Ok(None);
+    }
+    task.refusal(tx, session.id, &resolved.agent["task_close_scope"], fence)
+        .await
+        .map_err(|error| {
+            if lock_unavailable(&error) {
+                CloseRefusal::Stale(task_id.to_string())
+            } else {
+                error.into()
+            }
+        })
+}
+
+/// Whether a `NOWAIT` lock found its row held.
+fn lock_unavailable(error: &TransactionError) -> bool {
+    matches!(error, TransactionError::Server(error)
+        if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE))
+}
+
+/// `task_scope_refusal` (`tasks/lifecycle_access.py:41-57`) for `scope`, a normalized
+/// `AgentTaskScope`. A missing task is the caller's to refuse. An assigned-only scope holds
+/// the caller's assignment until the transaction ends (see [`assigned_task`]); a run write
+/// already in flight fails the transaction with `LOCK_NOT_AVAILABLE`, logged here.
+pub(crate) async fn task_scope_refusal(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    session_id: Uuid,
+    scope: &Value,
+) -> Result<Option<String>, TransactionError> {
+    let Some(task) = ScopedTask::read(tx, task_id).await? else {
+        return Ok(None);
+    };
+    task.refusal(tx, session_id, scope, true)
+        .await
+        .inspect_err(|error| {
+            if lock_unavailable(error) {
+                tracing::warn!(
+                    target: "gobby.tasks",
+                    sqlstate = SqlState::LOCK_NOT_AVAILABLE.code(),
+                    %task_id,
+                    %session_id,
+                    "a run write held the caller's assignment during a scoped write"
+                );
+            }
+        })
+}
+
+/// The task fields a declared task scope reads.
+struct ScopedTask {
+    id: Uuid,
+    task_type: Option<String>,
+    category: Option<String>,
+    owner: Option<Uuid>,
+    closed: bool,
+}
+
+impl ScopedTask {
+    async fn read(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Self>, TransactionError> {
+        let Some(row) = tx
+            .query_opt(
+                "SELECT task_type, category, claimed_by_session_id, closed_at IS NOT NULL
+                 FROM tasks WHERE id = $1",
+                &[&id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let column = |error| TransactionError::from(RowError::from(error));
+        Ok(Some(Self {
+            id,
+            task_type: row.try_get(0).map_err(column)?,
+            category: row.try_get(1).map_err(column)?,
+            owner: row.try_get(2).map_err(column)?,
+            closed: row.try_get(3).map_err(column)?,
+        }))
+    }
+
+    /// Read the caller's assignment only for an assigned-only scope.
+    async fn refusal(
+        &self,
+        tx: &Transaction<'_>,
+        session: Uuid,
+        scope: &Value,
+        fence: bool,
+    ) -> Result<Option<String>, TransactionError> {
+        let assigned = if scope["assigned_only"] == true {
+            assigned_task(tx, session, fence).await?
+        } else {
+            None
+        };
+        Ok(scope_refusal(self, scope, session, assigned))
+    }
+}
+
+/// `LocalAgentRunManager.get_by_session`: the task of the session's newest active run.
+///
+/// With `fence`, the answer holds until the transaction ends. Every run write that could change
+/// it either references the session row, taking its key-share lock (a repoint, an insert, or a
+/// deferred check at commit), or updates one of the session's runs. So the session row is
+/// share-locked, waiting out an in-flight heartbeat, then upgraded to `FOR UPDATE`, and the
+/// session's runs of every status are share-locked, all before the read. The upgrade and the
+/// run lock never wait: two fenced transactions of one caller would deadlock on the upgrade, so
+/// a held lock fails with `LOCK_NOT_AVAILABLE` instead.
+async fn assigned_task(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    fence: bool,
+) -> Result<Option<Uuid>, TransactionError> {
+    if fence {
+        for lock in [
+            "SELECT 1 FROM sessions WHERE id = $1 FOR SHARE",
+            "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
+            "SELECT 1 FROM agent_runs WHERE child_session_id = $1 FOR SHARE NOWAIT",
+        ] {
+            tx.query(lock, &[&session]).await?;
+        }
+    }
+    let row = tx
+        .query_opt(
+            "SELECT task_id FROM agent_runs
+             WHERE child_session_id = $1 AND status IN ('queued', 'running', 'pending')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&session],
+        )
+        .await?;
+    match row {
+        Some(row) => row.try_get(0).map_err(|error| RowError::from(error).into()),
+        None => Ok(None),
+    }
+}
+
+/// The first declared constraint that excludes `task`, in Python's order and words. Python
+/// formats an absent type or category as `None`.
+fn scope_refusal(
+    task: &ScopedTask,
+    scope: &Value,
+    session: Uuid,
+    assigned: Option<Uuid>,
+) -> Option<String> {
+    let excludes = |allowed: &Value, value: &Option<String>| {
+        allowed.as_array().is_some_and(|allowed| {
+            !allowed
+                .iter()
+                .any(|entry| value.as_deref().is_some_and(|value| entry == value))
+        })
+    };
+    let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "None".to_owned());
+    if excludes(&scope["task_types"], &task.task_type) {
+        return Some(format!(
+            "The definition's task scope excludes type {}.",
+            shown(&task.task_type)
+        ));
+    }
+    if excludes(&scope["categories"], &task.category) {
+        return Some(format!(
+            "The definition's task scope excludes category {}.",
+            shown(&task.category)
+        ));
+    }
+    if scope["own_claim_only"] == true && task.owner != Some(session) {
+        return Some("The definition's task scope requires the caller's own claim.".to_owned());
+    }
+    if scope["assigned_only"] == true && assigned != Some(task.id) {
+        return Some(
+            "The definition's task scope requires the caller's authenticated run assignment."
+                .to_owned(),
+        );
+    }
+    None
 }
 
 /// `is_operator_session`: an unspawned, unseated terminal.
@@ -243,3 +442,7 @@ async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<Value>
     }
     Ok(role)
 }
+
+#[cfg(test)]
+#[path = "definition/tests.rs"]
+mod tests;

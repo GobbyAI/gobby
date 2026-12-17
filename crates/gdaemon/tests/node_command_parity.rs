@@ -114,3 +114,54 @@ fn invalid_expectation_detects_changed_cause() {
     changed["json"] = unknown["json"].clone();
     assert!(invalid_mismatch(&changed, expect).is_some());
 }
+
+fn full_report() -> serde_json::Value {
+    let messages = corpus_list("messages");
+    serde_json::from_str(field(named(&messages, "report.full"), "json"))
+        .expect("report fixture JSON")
+}
+
+fn assert_report_fingerprint_rejected(pointer: &str) {
+    let mut report = full_report();
+    for fingerprint in [
+        "g".repeat(64),
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+    ] {
+        *report.pointer_mut(pointer).expect("fixture fingerprint") = fingerprint.into();
+        assert!(
+            round_trip_json("report", &report.to_string()).is_err(),
+            "accepted invalid report fingerprint at {pointer}"
+        );
+    }
+}
+
+#[test]
+fn report_rejects_invalid_attention_fingerprint() {
+    assert_report_fingerprint_rejected("/agents/0/pane/attention/fingerprint");
+}
+
+#[test]
+fn report_rejects_invalid_attention_payload_fingerprint() {
+    assert_report_fingerprint_rejected("/agents/0/pane/attention/payload/fingerprint");
+}
+
+#[test]
+fn report_enforces_pane_tail_character_limit() {
+    let mut report = full_report();
+    report["agents"][0]["pane"]["tail"] = "🦀".repeat(2_001).into();
+    assert!(
+        round_trip_json("report", &report.to_string()).is_err(),
+        "accepted a pane tail longer than 2,000 characters"
+    );
+}
+
+#[test]
+fn report_round_trips_valid_fingerprints_and_full_length_unicode_tail() {
+    let mut report = full_report();
+    report["agents"][0]["pane"]["tail"] = "🦀".repeat(2_000).into();
+    let encoded = round_trip_json("report", &report.to_string()).expect("valid report");
+    let decoded: serde_json::Value = serde_json::from_str(&encoded).expect("round-trip JSON");
+    assert_eq!(decoded, report);
+}

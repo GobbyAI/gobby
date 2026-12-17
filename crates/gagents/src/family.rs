@@ -1,8 +1,9 @@
-//! Native checkout DELETE and agents run list route claims, dormant unless explicitly
+//! Native checkout and agents run list route claims, dormant unless explicitly
 //! activated.
 
 use crate::{
     admission::agent_http_admission_class,
+    checkout_cleanup, checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
@@ -26,6 +27,17 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const CLAIMS: &[RouteClaim] = &[
+    read_claim(checkout_queries::WORKTREES),
+    read_claim(checkout_queries::WORKTREE_STATS),
+    read_claim(checkout_queries::CLONES),
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Exact(checkout_cleanup::HTTP_PATH),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
     RouteClaim {
         method: Some(Method::DELETE),
         path: PathMatch::Template("/api/source-control/worktrees/{}"),
@@ -42,7 +54,31 @@ const CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    sync_claim("/api/source-control/worktrees/{}/sync"),
+    sync_claim("/api/source-control/clones/{}/sync"),
 ];
+
+const fn sync_claim(path: &'static str) -> RouteClaim {
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Template(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
+
+const fn read_claim(path: &'static str) -> RouteClaim {
+    RouteClaim {
+        method: Some(Method::GET),
+        path: PathMatch::Exact(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
 
 struct State {
     context: FamilyContext,
@@ -151,19 +187,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
             if let Err(refusal) = agent_http_admission_class(&parts) {
                 return Err(refusal.into_response());
             }
-            let pool = self
+            let served = self
                 .context
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .and_then(FamilyContext::serve_pool);
-            let Some(pool) = pool else {
+                .and_then(|ctx| Some((ctx.serve_pool()?, ctx.home().to_path_buf())));
+            let Some((pool, home)) = served else {
                 return Err(response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            Err(list_runs(&pool, parts.uri.query()).await)
+            Err(list_runs(&pool, &home, parts.uri.query()).await)
         })
     }
 }
@@ -248,6 +284,42 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
         Err(refusal) => return refusal.into_response(),
     };
     let path = parts.uri.path();
+    if parts.method == Method::POST && path == checkout_cleanup::HTTP_PATH {
+        let Some(ctx) = ctx else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail":"Checkout storage not available"}),
+            );
+        };
+        return match checkout_cleanup::http(ctx, caller, parts.uri.query()).await {
+            Ok(value) => response(StatusCode::OK, value),
+            Err(error) => response(
+                gobby_core::domain_error::http::status(error.class()),
+                json!({"detail":error.detail().cloned().unwrap_or_else(|| json!(error.message()))}),
+            ),
+        };
+    }
+    if parts.method == Method::GET && checkout_queries::is_http_path(path) {
+        let Some(ctx) = ctx else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail":"Checkout storage not available"}),
+            );
+        };
+        return match checkout_queries::http(ctx, caller, path, parts.uri.query()).await {
+            Ok(value) => response(StatusCode::OK, value),
+            Err(error) => response(
+                gobby_core::domain_error::http::status(error.class()),
+                json!({"detail":error.detail().cloned().unwrap_or_else(|| json!(error.message()))}),
+            ),
+        };
+    }
+    if parts.method == Method::POST
+        && let Some((status, body)) =
+            checkout_sync::http(ctx, caller, path, parts.uri.query()).await
+    {
+        return response(status, body);
+    }
     let (kind, id) = if let Some(id) = path.strip_prefix("/api/source-control/worktrees/") {
         (CheckoutKind::Worktree, id)
     } else if let Some(id) = path.strip_prefix("/api/source-control/clones/") {

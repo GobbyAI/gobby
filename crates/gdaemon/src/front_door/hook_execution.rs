@@ -41,6 +41,7 @@ use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
 };
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
+use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -154,6 +155,15 @@ pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 
 /// The hub's delivery receipt preparation, as a context extension.
 pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
+
+/// The production receipt store: the hub's own `hook_receipt_effects` over `pool`, the armed
+/// serve pool, on the wall clock. Nothing binds it yet.
+pub fn receipt_store(pool: Arc<Pool>) -> ReceiptStore {
+    ReceiptStore(Arc::new(HubReceiptPreparation::new(
+        pool,
+        Arc::new(chrono::Utc::now),
+    )))
+}
 
 /// The node checkout transport, until the node hook transport binds it. Every node read
 /// fails closed as a closed channel.
@@ -477,6 +487,9 @@ impl HookExecution {
             .map(|row| (row.id, row.project_id))
         };
         let session_id = bound.map(|(id, _)| id);
+        if session_id.is_none() {
+            refuse_missing_claude_node_session(binding, event, project).await?;
+        }
         // Python reconciles only a session with a platform id (session_activation.py:136-142);
         // the repair writes, so it runs only for the bound row's own project.
         if let Some((session_id, _)) = bound.filter(|&(_, stored)| stored == project) {
@@ -727,6 +740,56 @@ async fn bound_session(
     let row = rows.get(id).await.ok().flatten()?;
     (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
         .then_some(row)
+}
+
+/// Claude's node pre-tool delivery cannot auto-register a missing session on the hub.
+async fn refuse_missing_claude_node_session(
+    binding: &PassBinding<'_>,
+    event: &HookEvent,
+    project: Uuid,
+) -> Result<(), AdapterExecutionError> {
+    let EpochScope::Remote(machine) = binding.scope else {
+        return Ok(());
+    };
+    if machine == binding.hub
+        || event.source != SessionSource::Claude
+        || event.event_type != HookEventType::BeforeTool
+        || event.session_id.is_empty()
+        || event
+            .data
+            .get("terminal_context")
+            .and_then(|context| context.get("gobby_acp_child"))
+            .and_then(Value::as_str)
+            == Some("1")
+    {
+        return Ok(());
+    }
+    let query = HookExternalSession {
+        external_id: &event.session_id,
+        source: event.source.as_str(),
+        project_id: Some(project),
+        session_type: Some("terminal"),
+    };
+    let lookup_error = |error| failed(format!("could not look up hook session: {error}"));
+    if binding
+        .rows
+        .find_by_external_id(query)
+        .await
+        .map_err(lookup_error)?
+        .is_some()
+        || binding
+            .rows
+            .recover_session(query)
+            .await
+            .map_err(lookup_error)?
+            .is_some()
+    {
+        return Ok(());
+    }
+    Err(failed(format!(
+        "Session {} belongs to machine {machine}, not current machine {}",
+        event.session_id, binding.hub
+    )))
 }
 
 /// The hub's row of the CLI session `external_id`, which a token minted on the hub proves.

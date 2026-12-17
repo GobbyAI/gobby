@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use gobby_agents::runs::store::HubRuns;
-use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    hook_ledger::EpochScope, mcp::ToolRegistry, postgres_pool::Pool, route_family::BoxFut,
+};
 use gobby_ingress::{
     handlers::agent::grok_pending::owner::GrokPendingOwner,
     pipeline::{
@@ -15,6 +17,7 @@ use gobby_ingress::{
             Webhooks,
         },
         project::ProjectReads,
+        rules::HookDiscovery,
     },
     seams::HookHandlers,
     sessions::{
@@ -43,6 +46,7 @@ use crate::{
     hook_preparation_composition::ComposedPreparationOwner,
     hook_resume_finalize::ManagedResumeOwner,
     lifecycle::worker_ops::WorkerOps,
+    mcp::server_inventory::ServerInventory,
 };
 
 /// Owners available to the dormant manager for a scoped delivery.
@@ -64,6 +68,7 @@ pub struct HookDispatchComposition<'a> {
     pub deferred: &'a dyn DeferredMaterialization,
     pub handlers: &'a dyn HookHandlers,
     pub rules: &'a dyn RuleDriver,
+    pub mcp_registry: Option<&'a ToolRegistry>,
     pub observers: &'a dyn ResponseObservers,
     pub webhooks: &'a dyn Webhooks,
 }
@@ -185,6 +190,10 @@ impl HookDispatchComposition<'_> {
                 Some(driver) => driver,
                 None => self.rules,
             };
+            let discovery = self.mcp_registry.map(|registry| ServerInventory {
+                pool: self.pool,
+                registry,
+            });
             let ports = DispatchPorts {
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
@@ -195,6 +204,7 @@ impl HookDispatchComposition<'_> {
                 handlers: self.handlers,
                 grok: &grok,
                 rules,
+                discovery: discovery.as_ref().map(|owner| owner as &dyn HookDiscovery),
                 observers: self.observers,
                 webhooks: self.webhooks,
             };

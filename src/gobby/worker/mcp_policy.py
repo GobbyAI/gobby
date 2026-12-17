@@ -521,20 +521,34 @@ async def run_after(ctx: PolicyContext, req: Mapping[str, object]) -> dict[str, 
 
 async def mcp_tool_policy(request: dict[str, object]) -> dict[str, object]:
     """The registered op: route ``request`` to its phase under the worker's context."""
+    reply = await run_policy(request)
+    encode_policy_reply(reply)
+    return reply
+
+
+async def run_policy(
+    request: dict[str, object], *, compact_before: bool = False
+) -> dict[str, object]:
+    """Run the policy phase under the caller's worker owner scope."""
     ctx = _context()
     if getattr(ctx.hook_manager, "_workflow_handler", None) is None:
         raise RuntimeError("mcp_tool_policy has no workflow handler")
     phase = request.get("phase")
     if phase == "before":
-        reply = await run_before(ctx, request)
-    elif phase == "after":
-        reply = await run_after(ctx, request)
-    else:
-        raise ValueError("mcp_tool_policy request has an unknown phase")
+        if compact_before:
+            request = {**request, **_identity(request, "caller")}
+        return await run_before(ctx, request)
+    if phase == "after":
+        return await run_after(ctx, request)
+    raise ValueError("mcp_tool_policy request has an unknown phase")
+
+
+def encode_policy_reply(reply: dict[str, object]) -> bytes:
+    """Encode the reply once and enforce the policy operation's reply bound."""
     encoded = json.dumps(reply, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(encoded) > OP_REPLY_MAX_BYTES:
         raise RuntimeError("mcp_tool_policy reply exceeds the op reply bound")
-    return reply
+    return encoded
 
 
 def _context() -> PolicyContext:

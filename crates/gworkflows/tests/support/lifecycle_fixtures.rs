@@ -156,6 +156,7 @@ impl PassRunner for ScriptedPass {
                         acknowledge_variable: None,
                         delivery: Delivery::Eager,
                         recovery_when: None,
+                        retry_limit: false,
                     })
                     .collect(),
             })

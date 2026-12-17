@@ -5,14 +5,17 @@
 //!
 //! Each entry point runs in one fenced `Pool::transaction`: a refusal or a failed
 //! statement commits nothing, and a write under a revoked lease refuses before
-//! any statement runs. Caller checks (claim authority, the S1 caller wait) stay
-//! with the tool layer.
+//! any statement runs. The `*_claimed` entry points check the caller's claim
+//! authority first inside that same transaction, so a claim committed while the
+//! write waits on the task row refuses it.
 
 use gobby_core::admission::{is_py_space, py_strip};
-use gobby_core::postgres_pool::{LockTarget, Pool, RowError, Transaction};
+use gobby_core::postgres_pool::{LockTarget, Pool, RowError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use tokio_postgres::types::ToSql;
+use uuid::Uuid;
 
+use super::claims::{ClaimAuthorityRefusal, ClaimedTransition, require_claim_authority_locked};
 use super::{WriteError, column};
 use crate::files::{
     ARTIFACT_BOOL_FIELD, ARTIFACT_INT_FIELDS, ARTIFACT_TEXT_FIELDS, ARTIFACTS_SELECT,
@@ -65,28 +68,8 @@ pub async fn set_artifacts_atomic(
     task_id: &str,
     fields: &Map<String, Value>,
 ) -> Result<Map<String, Value>, WriteError> {
-    let fields = coerce(fields)?;
-    pool.transaction(None, async |tx| {
-        require_task(tx, task_id).await?;
-        tx.execute(
-            "INSERT INTO task_artifacts (task_id) VALUES ($1::text::uuid)
-             ON CONFLICT (task_id) DO NOTHING",
-            &[&task_id],
-        )
-        .await?;
-        let current = read_artifacts(tx, task_id, true).await?;
-        let mut next = current.clone();
-        next.extend(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
-        validate_constraints(&next)?;
-        enforce_isolation_base(&current, &fields, &next)?;
-        write_artifacts(tx, task_id, &next).await?;
-        read_artifacts(tx, task_id, false).await
-    })
-    .await
+    pool.transaction(None, async |tx| set_artifacts_in(tx, task_id, fields).await)
+        .await
 }
 
 /// Clear one isolation family with its base commit, keeping every other field.
@@ -95,15 +78,175 @@ pub async fn clear_isolation_pair(
     task_id: &str,
     family: IsolationFamily,
 ) -> Result<Map<String, Value>, WriteError> {
+    set_artifacts_atomic(pool, task_id, &isolation_fields(family)).await
+}
+
+/// A write by `caller` to `task_id` in `project_id`, admitted by Python's
+/// `require_claim_authority` rule. `caller` is none for a verified call without a session.
+pub(crate) struct ClaimedWrite {
+    pub project_id: Uuid,
+    pub task_id: Uuid,
+    pub caller: Option<Uuid>,
+    pub current_machine: Uuid,
+}
+
+/// Why a claimed write wrote nothing: the claim refused the caller, or the write failed.
+#[derive(Debug)]
+pub(crate) enum ClaimedWriteError {
+    Refused(ClaimAuthorityRefusal),
+    Write(WriteError),
+}
+
+impl From<WriteError> for ClaimedWriteError {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl From<TransactionError> for ClaimedWriteError {
+    fn from(error: TransactionError) -> Self {
+        Self::Write(error.into())
+    }
+}
+
+/// The source of a `set_affected_files` batch (Python's `AnnotationSource` minus `hypothesis`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredSource {
+    Manual,
+    Expansion,
+    Observed,
+}
+
+/// [`set_artifacts_atomic`] under the caller's claim authority.
+pub(crate) async fn set_artifacts_claimed(
+    pool: &Pool,
+    write: &ClaimedWrite,
+    fields: &Map<String, Value>,
+) -> Result<Map<String, Value>, ClaimedWriteError> {
+    claimed(pool, write, async |tx, task_id| {
+        set_artifacts_in(tx, task_id, fields).await
+    })
+    .await
+}
+
+/// [`clear_isolation_pair`] under the caller's claim authority.
+pub(crate) async fn clear_isolation_claimed(
+    pool: &Pool,
+    write: &ClaimedWrite,
+    family: IsolationFamily,
+) -> Result<Map<String, Value>, ClaimedWriteError> {
+    set_artifacts_claimed(pool, write, &isolation_fields(family)).await
+}
+
+/// [`append_description_section`] under the caller's claim authority, which is checked
+/// before the heading, as Python orders them. It takes the append's locks before the task row,
+/// in the order [`append_description_section`] takes them.
+pub(crate) async fn append_section_claimed(
+    pool: &Pool,
+    write: &ClaimedWrite,
+    heading: &str,
+    body: &str,
+) -> Result<bool, ClaimedWriteError> {
+    let task_id = write.task_id.to_string();
+    pool.transaction(None, async |tx| {
+        lock_append(tx, &task_id).await?;
+        authorize(tx, write).await?;
+        Ok(append_in(tx, &task_id, heading, body).await?)
+    })
+    .await
+}
+
+/// `set_affected_files` under the caller's claim authority: `manual` replaces the declared
+/// scope as [`replace_declared_files`] does; `expansion` and `observed` replace only their own
+/// rows, and a path another source already holds is kept there and left out of the answer
+/// (Python's `set_files`, `storage/task_affected_files.py:57-88`).
+pub(crate) async fn set_affected_files_claimed(
+    pool: &Pool,
+    write: &ClaimedWrite,
+    files: &[String],
+    source: DeclaredSource,
+) -> Result<Vec<String>, ClaimedWriteError> {
+    claimed(pool, write, async |tx, task_id| match source {
+        DeclaredSource::Manual => replace_declared_in(tx, task_id, files).await,
+        DeclaredSource::Expansion => set_source_files_in(tx, task_id, files, "expansion").await,
+        DeclaredSource::Observed => set_source_files_in(tx, task_id, files, "observed").await,
+    })
+    .await
+}
+
+/// Run `body` in one transaction after the claim authority check, its first lock. A refusal
+/// is an `Err`, so the transaction rolls back.
+async fn claimed<T>(
+    pool: &Pool,
+    write: &ClaimedWrite,
+    body: impl AsyncFnOnce(&Transaction<'_>, &str) -> Result<T, WriteError>,
+) -> Result<T, ClaimedWriteError> {
+    let task_id = write.task_id.to_string();
+    pool.transaction(None, async |tx| {
+        authorize(tx, write).await?;
+        Ok(body(tx, &task_id).await?)
+    })
+    .await
+}
+
+/// Check the caller's claim authority under the task row lock, taking [`ClaimedTransition`]
+/// unless it is already held.
+async fn authorize(tx: &Transaction<'_>, write: &ClaimedWrite) -> Result<(), ClaimedWriteError> {
+    require_claim_authority_locked(
+        tx,
+        write.project_id,
+        write.task_id,
+        write.caller,
+        write.current_machine,
+    )
+    .await?
+    .map_err(ClaimedWriteError::Refused)
+}
+
+/// The locks both append entry points take before the task row, in one order:
+/// [`ClaimedTransition`], which the claim authority check takes first, then the task's
+/// lifecycle lock. Either path taking the row before the lifecycle lock would deadlock the
+/// other.
+async fn lock_append(tx: &Transaction<'_>, task_id: &str) -> Result<(), TransactionError> {
+    tx.acquire_lock(&ClaimedTransition).await?;
+    tx.acquire_lock(&TaskLifecycleMutation(task_id)).await
+}
+
+fn isolation_fields(family: IsolationFamily) -> Map<String, Value> {
     let (path, id) = match family {
         IsolationFamily::Worktree => ("worktree_path", "worktree_id"),
         IsolationFamily::Clone => ("clone_path", "clone_id"),
     };
-    let fields = [path, id, "base_commit_sha"]
+    [path, id, "base_commit_sha"]
         .into_iter()
         .map(|key| (key.to_owned(), Value::Null))
-        .collect();
-    set_artifacts_atomic(pool, task_id, &fields).await
+        .collect()
+}
+
+async fn set_artifacts_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    fields: &Map<String, Value>,
+) -> Result<Map<String, Value>, WriteError> {
+    let fields = coerce(fields)?;
+    require_task(tx, task_id).await?;
+    tx.execute(
+        "INSERT INTO task_artifacts (task_id) VALUES ($1::text::uuid)
+         ON CONFLICT (task_id) DO NOTHING",
+        &[&task_id],
+    )
+    .await?;
+    let current = read_artifacts(tx, task_id, true).await?;
+    let mut next = current.clone();
+    next.extend(
+        fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    validate_constraints(&next)?;
+    enforce_isolation_base(&current, &fields, &next)?;
+    write_artifacts(tx, task_id, &next).await?;
+    read_artifacts(tx, task_id, false).await
 }
 
 /// Append `## {heading}` with `body` to the task description unless a section
@@ -118,41 +261,51 @@ pub async fn append_description_section(
     heading: &str,
     body: &str,
 ) -> Result<bool, WriteError> {
+    pool.transaction(None, async |tx| {
+        lock_append(tx, task_id).await?;
+        append_in(tx, task_id, heading, body).await
+    })
+    .await
+}
+
+/// The append, run after [`lock_append`]; the only lock it takes is the task row.
+async fn append_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    heading: &str,
+    body: &str,
+) -> Result<bool, WriteError> {
     let heading = py_strip(heading);
     if heading.is_empty() {
         return Err(WriteError::Invalid("heading must not be blank".into()));
     }
     let section = format!("## {heading}\n{}\n", body.trim_end_matches('\n'));
-    let lock = TaskLifecycleMutation(task_id);
-    pool.transaction(Some(&lock), async |tx| {
-        let Some(row) = tx
-            .query_opt(
-                "SELECT description FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
-                &[&task_id],
-            )
-            .await?
-        else {
-            return Err(WriteError::NotFound(task_id.to_owned()));
-        };
-        let current: Option<String> = column(&row, 0)?;
-        let current = current.unwrap_or_default();
-        if has_heading(&current, heading) {
-            return Ok(false);
-        }
-        let prefix = current.trim_end_matches(is_py_space);
-        let next = if prefix.is_empty() {
-            section.clone()
-        } else {
-            format!("{prefix}\n\n{section}")
-        };
-        tx.execute(
-            "UPDATE tasks SET description = $2, updated_at = now() WHERE id = $1::text::uuid",
-            &[&task_id, &next],
+    let Some(row) = tx
+        .query_opt(
+            "SELECT description FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&task_id],
         )
-        .await?;
-        Ok(true)
-    })
-    .await
+        .await?
+    else {
+        return Err(WriteError::NotFound(task_id.to_owned()));
+    };
+    let current: Option<String> = column(&row, 0)?;
+    let current = current.unwrap_or_default();
+    if has_heading(&current, heading) {
+        return Ok(false);
+    }
+    let prefix = current.trim_end_matches(is_py_space);
+    let next = if prefix.is_empty() {
+        section
+    } else {
+        format!("{prefix}\n\n{section}")
+    };
+    tx.execute(
+        "UPDATE tasks SET description = $2, updated_at = now() WHERE id = $1::text::uuid",
+        &[&task_id, &next],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Replace the task's prospective scope (`manual`, `expansion` and `hypothesis`
@@ -166,40 +319,80 @@ pub async fn replace_declared_files(
     task_id: &str,
     files: &[String],
 ) -> Result<Vec<String>, WriteError> {
-    let mut seen = std::collections::HashSet::new();
-    let files: Vec<&String> = files.iter().filter(|path| seen.insert(*path)).collect();
     pool.transaction(None, async |tx| {
-        // The row lock serializes concurrent replacements: without it two batches can
-        // both delete, then both insert, and the declared set becomes their union.
-        tx.query_opt(
-            "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
-            &[&task_id],
-        )
-        .await?
-        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
-        tx.execute(
-            "DELETE FROM task_affected_files WHERE task_id = $1::text::uuid
-               AND annotation_source IN ('manual', 'expansion', 'hypothesis')",
-            &[&task_id],
-        )
-        .await?;
-        let mut stored = Vec::with_capacity(files.len());
-        for path in &files {
-            let row = tx
-                .query_one(
-                    "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
-                     VALUES ($1::text::uuid, $2, 'manual')
-                     ON CONFLICT (task_id, file_path) DO UPDATE
-                     SET annotation_source = EXCLUDED.annotation_source
-                     RETURNING file_path",
-                    &[&task_id, path],
-                )
-                .await?;
-            stored.push(column(&row, 0)?);
-        }
-        Ok(stored)
+        replace_declared_in(tx, task_id, files).await
     })
     .await
+}
+
+pub(crate) async fn replace_declared_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    files: &[String],
+) -> Result<Vec<String>, WriteError> {
+    let mut seen = std::collections::HashSet::new();
+    let files: Vec<&String> = files.iter().filter(|path| seen.insert(*path)).collect();
+    // The row lock serializes concurrent replacements: without it two batches can
+    // both delete, then both insert, and the declared set becomes their union.
+    tx.query_opt(
+        "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+        &[&task_id],
+    )
+    .await?
+    .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    tx.execute(
+        "DELETE FROM task_affected_files WHERE task_id = $1::text::uuid
+           AND annotation_source IN ('manual', 'expansion', 'hypothesis')",
+        &[&task_id],
+    )
+    .await?;
+    let mut stored = Vec::with_capacity(files.len());
+    for path in &files {
+        let row = tx
+            .query_one(
+                "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                 VALUES ($1::text::uuid, $2, 'manual')
+                 ON CONFLICT (task_id, file_path) DO UPDATE
+                 SET annotation_source = EXCLUDED.annotation_source
+                 RETURNING file_path",
+                &[&task_id, path],
+            )
+            .await?;
+        stored.push(column(&row, 0)?);
+    }
+    Ok(stored)
+}
+
+/// Python's `set_files`: replace `source`'s rows with `files`, keeping a path another source
+/// holds (or a repeat in `files`) as it is and out of the answer.
+async fn set_source_files_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    files: &[String],
+    source: &str,
+) -> Result<Vec<String>, WriteError> {
+    tx.execute(
+        "DELETE FROM task_affected_files
+         WHERE task_id = $1::text::uuid AND annotation_source = $2",
+        &[&task_id, &source],
+    )
+    .await?;
+    let mut stored = Vec::with_capacity(files.len());
+    for path in files {
+        let row = tx
+            .query_opt(
+                "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                 VALUES ($1::text::uuid, $2, $3)
+                 ON CONFLICT (task_id, file_path) DO NOTHING
+                 RETURNING file_path",
+                &[&task_id, path, &source],
+            )
+            .await?;
+        if let Some(row) = row {
+            stored.push(column(&row, 0)?);
+        }
+    }
+    Ok(stored)
 }
 
 async fn require_task(tx: &Transaction<'_>, task_id: &str) -> Result<(), WriteError> {

@@ -6,7 +6,7 @@ use crate::engine::observers::Read;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 #[cfg_attr(test, derive(serde::Deserialize))]
-pub(super) struct StopWaitFacts {
+pub(in crate::engine) struct StopWaitFacts {
     #[cfg_attr(test, serde(rename = "_has_active_agent_wait"))]
     pub(super) has_active_agent_wait: bool,
     #[cfg_attr(test, serde(rename = "_has_active_coordination_wait"))]
@@ -14,10 +14,32 @@ pub(super) struct StopWaitFacts {
     #[cfg_attr(test, serde(rename = "_active_coordination_wait_count"))]
     pub(super) active_coordination_wait_count: Option<u64>,
     #[cfg_attr(test, serde(rename = "_has_durable_stop_wait"))]
-    pub(super) has_durable_stop_wait: bool,
+    pub(in crate::engine) has_durable_stop_wait: bool,
 }
 
-pub(super) async fn stop_wait_facts(
+impl StopWaitFacts {
+    pub(in crate::engine) fn write_facts(&self, facts: &mut Map<String, Value>) {
+        facts.insert(
+            "_has_active_agent_wait".into(),
+            self.has_active_agent_wait.into(),
+        );
+        facts.insert(
+            "_has_active_coordination_wait".into(),
+            self.has_active_coordination_wait.into(),
+        );
+        facts.insert(
+            "_active_coordination_wait_count".into(),
+            self.active_coordination_wait_count
+                .map_or(Value::Null, Value::from),
+        );
+        facts.insert(
+            "_has_durable_stop_wait".into(),
+            self.has_durable_stop_wait.into(),
+        );
+    }
+}
+
+pub(in crate::engine) async fn stop_wait_facts(
     reads: &dyn FactReads,
     is_turn_end: bool,
     session_id: &str,

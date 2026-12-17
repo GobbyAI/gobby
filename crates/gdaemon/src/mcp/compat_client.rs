@@ -19,6 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
 use super::authority::DaemonOwnedAuthority;
+use super::call_tool::compatibility_reply_budget;
 use crate::front_door::internal_call::InternalCaller;
 
 /// The path prefix of Python's loopback compatibility endpoint.
@@ -205,6 +206,7 @@ pub struct CompatClient {
     caller: InternalCaller,
     slack: Duration,
     route_deadline: Duration,
+    reply_budget_override: Option<Duration>,
     call_reply_max: usize,
     large_reply_bytes: usize,
     large: Arc<Semaphore>,
@@ -219,6 +221,7 @@ impl CompatClient {
             caller: caller.with_connect_timeout(CONNECT_TIMEOUT),
             slack: Duration::from_secs(5),
             route_deadline: Duration::from_secs(30),
+            reply_budget_override: None,
             call_reply_max,
             large_reply_bytes: LARGE_REPLY_BYTES,
             large: Arc::new(Semaphore::new(large_reply_permits)),
@@ -231,11 +234,18 @@ impl CompatClient {
         self
     }
 
-    /// The same client with `slack` over each call's tool timeout, and `route_deadline`
-    /// for every other route.
+    /// The same client with `slack` over the external tool timeout and a separate
+    /// `route_deadline` for metadata requests and reading a reply body.
     pub fn with_deadlines(mut self, slack: Duration, route_deadline: Duration) -> Self {
         self.slack = slack;
         self.route_deadline = route_deadline;
+        self
+    }
+
+    /// Override how long a tool call can wait for response headers, for test fixtures.
+    #[doc(hidden)]
+    pub fn with_reply_budget(mut self, budget: Duration) -> Self {
+        self.reply_budget_override = Some(budget);
         self
     }
 
@@ -263,7 +273,7 @@ impl CompatClient {
     /// One tool call for the inbound caller. It is sent at most once: once it may have been
     /// sent, a lost reply or an elapsed deadline is [`CompatError::DispatchUnknown`].
     pub async fn call(&self, inbound: &Parts, req: CallReq) -> Result<CallReply, CompatError> {
-        let deadline = self.call_deadline(req.timeout);
+        let deadline = self.reply_deadline(&req);
         let outbound = outbound(inbound, inbound.uri.query(), COMPAT_CALL_PATH, &req)?;
         self.exchange(
             Effect::Call,
@@ -280,7 +290,7 @@ impl CompatClient {
         authority: &DaemonOwnedAuthority,
         req: CallReq,
     ) -> Result<CallReply, CompatError> {
-        let deadline = self.call_deadline(req.timeout);
+        let deadline = self.reply_deadline(&req);
         let req = CallReq {
             surface: "daemon".to_owned(),
             decided: None,
@@ -321,12 +331,25 @@ impl CompatClient {
         Ok(reply.reply)
     }
 
-    /// A call's deadline: its tool timeout, or the route deadline, plus the slack.
+    /// The budget for an independent Compare observation.
     pub(super) fn call_deadline(&self, timeout: Option<f64>) -> Instant {
-        let budget = timeout
+        Instant::now() + self.observation_budget(timeout)
+    }
+
+    fn observation_budget(&self, timeout: Option<f64>) -> Duration {
+        timeout
             .and_then(|seconds| Duration::try_from_secs_f64(seconds.max(0.0)).ok())
-            .unwrap_or(self.route_deadline);
-        Instant::now() + budget.saturating_add(self.slack)
+            .unwrap_or(self.route_deadline)
+            .saturating_add(self.slack)
+    }
+
+    fn reply_deadline(&self, request: &CallReq) -> Instant {
+        // Python resolves the target and uses request.timeout only for external execution.
+        // The transport also has to allow a built-in tool to finish and return its reply.
+        let reply_budget = self
+            .reply_budget_override
+            .unwrap_or_else(|| compatibility_reply_budget(&request.tool_name, &request.arguments));
+        Instant::now() + reply_budget.max(self.observation_budget(request.timeout))
     }
 
     /// Sends one request through `send` and reads its reply by `deadline`.
@@ -348,6 +371,7 @@ impl CompatClient {
             .await
             .map_err(elapsed)?
             .map_err(|error| effect.unsent_or_lost(error))?;
+        let body_deadline = deadline.min(Instant::now() + self.route_deadline);
         let bound = match effect {
             Effect::Call => self.call_reply_max,
             Effect::None => LARGE_REPLY_BYTES,
@@ -360,7 +384,7 @@ impl CompatClient {
             .filter(|length| *length <= bound)
             .ok_or(CompatError::TooLarge)?;
         let permit = if matches!(effect, Effect::Call) && length > self.large_reply_bytes {
-            let permit = timeout_at(deadline, Arc::clone(&self.large).acquire_owned())
+            let permit = timeout_at(body_deadline, Arc::clone(&self.large).acquire_owned())
                 .await
                 .map_err(elapsed)?
                 .map_err(|_| effect.elapsed())?;
@@ -369,10 +393,13 @@ impl CompatClient {
             None
         };
         let status = response.status();
-        let bytes = timeout_at(deadline, axum::body::to_bytes(response.into_body(), length))
-            .await
-            .map_err(elapsed)?
-            .map_err(|_| CompatError::Decode)?;
+        let bytes = timeout_at(
+            body_deadline,
+            axum::body::to_bytes(response.into_body(), length),
+        )
+        .await
+        .map_err(elapsed)?
+        .map_err(|_| CompatError::Decode)?;
         if bytes.len() != length {
             return Err(CompatError::Decode);
         }

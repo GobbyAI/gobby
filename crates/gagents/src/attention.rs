@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -14,8 +15,10 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 mod roster;
+mod subject;
 
 pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
+pub(crate) use subject::AttentionSubject;
 
 /// Read the stored turn start for the exact session, including legacy UTC timestamps.
 pub async fn turn_started_at(
@@ -155,7 +158,10 @@ pub enum AttentionEpisodeResult {
 
 enum EpisodeMutation {
     Seen,
-    Clear { fingerprint: String },
+    Clear {
+        fingerprint: String,
+        expected: Option<Box<AttentionState>>,
+    },
 }
 
 #[derive(Debug)]
@@ -260,6 +266,23 @@ struct StoreInner {
 }
 
 impl AttentionStore {
+    /// Build attention storage for a runtime that supplies a frame publisher.
+    pub fn with_frame_publisher(
+        pool: Pool,
+        clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        Self::new(pool, clock, move |event| {
+            let publisher = Arc::clone(&publisher);
+            Box::pin(async move {
+                let frame = event.to_string();
+                if publisher.publish_frames(&event, vec![frame]).is_err() {
+                    tracing::warn!("attention frame publication refused");
+                }
+            })
+        })
+    }
+
     /// `publish` receives complete agent-event frames in cursor order.
     pub fn new(
         pool: Pool,
@@ -318,7 +341,7 @@ impl AttentionStore {
         entry_id: &str,
         attention_id: &str,
     ) -> Result<AttentionEpisodeResult, DomainError> {
-        self.mutate_episode(entry_id, attention_id, EpisodeMutation::Seen)
+        self.mutate_episode(entry_id, attention_id, EpisodeMutation::Seen, None)
             .await
     }
 
@@ -334,7 +357,9 @@ impl AttentionStore {
             attention_id,
             EpisodeMutation::Clear {
                 fingerprint: fingerprint.to_owned(),
+                expected: None,
             },
+            None,
         )
         .await
     }
@@ -344,6 +369,7 @@ impl AttentionStore {
         entry_id: &str,
         attention_id: &str,
         action: EpisodeMutation,
+        subject: Option<AttentionSubject>,
     ) -> Result<AttentionEpisodeResult, DomainError> {
         validate_entry_id(entry_id)?;
         let cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
@@ -353,7 +379,7 @@ impl AttentionStore {
         // The admitted task owns the cursor through commit and publication.
         tokio::spawn(async move {
             store
-                .apply_episode(cursor, &entry_id, &attention_id, action)
+                .apply_episode(cursor, &entry_id, &attention_id, action, subject)
                 .await
         })
         .await
@@ -484,6 +510,7 @@ impl StoreInner {
         entry_id: &str,
         attention_id: &str,
         action: EpisodeMutation,
+        subject: Option<AttentionSubject>,
     ) -> Result<AttentionEpisodeResult, DomainError> {
         let (result, updated) = self
             .pool
@@ -491,10 +518,16 @@ impl StoreInner {
                 let Some(current) = lock_attention_row(tx, entry_id).await? else {
                     return Ok((AttentionEpisodeResult::Missing, None));
                 };
+                if let Some(subject) = subject
+                    && !subject.lock(tx, &current).await?
+                {
+                    return Ok((AttentionEpisodeResult::Missing, None));
+                }
                 let stale = current.state.as_deref() != Some("blocked")
                     || current.attention_id != attention_id
-                    || matches!(&action, EpisodeMutation::Clear { fingerprint }
-                    if current.fingerprint.as_deref() != Some(fingerprint.as_str()));
+                    || matches!(&action, EpisodeMutation::Clear { fingerprint, expected }
+                    if current.fingerprint.as_deref() != Some(fingerprint.as_str())
+                       || expected.as_deref().is_some_and(|expected| !current.same_response(expected)));
                 if stale {
                     return Ok((stale_episode(current), None));
                 }

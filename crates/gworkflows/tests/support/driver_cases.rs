@@ -18,7 +18,7 @@ use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
 };
 use gobby_workflows::engine::eval_context::ProjectRecord;
-use gobby_workflows::engine::native_driver::{BaseMergeBranches, NativeRuleDriver};
+use gobby_workflows::engine::native_driver::NativeRuleDriver;
 pub use gobby_workflows::engine::native_driver::{
     BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
@@ -42,7 +42,8 @@ type CommitAnswers = HashMap<(Uuid, Uuid), Result<bool, DriverError>>;
 
 #[derive(Default)]
 pub struct Probe {
-    pub base_merge_branches: Mutex<HashMap<(Uuid, Uuid, PathBuf), BaseMergeBranches>>,
+    /// The main checkout each (session, project, task checkout) may merge from, read once.
+    pub base_merge_checkouts: Mutex<HashMap<(Uuid, Uuid, PathBuf), PathBuf>>,
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
     /// The trigger list of every rule load, in order.
@@ -249,19 +250,20 @@ impl CompiledRuleSource for Source {
 pub struct ProbeStore(pub Arc<Probe>);
 
 impl DriverStore for ProbeStore {
-    fn base_merge_branches<'a>(
+    fn base_merge_checkout<'a>(
         &'a self,
         session_id: Uuid,
         project_id: Uuid,
         checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
-        let branches = self
+        _origin: EpochScope,
+    ) -> BoxFut<'a, Option<PathBuf>> {
+        let main = self
             .0
-            .base_merge_branches
+            .base_merge_checkouts
             .lock()
             .expect("fixture merge authority")
             .remove(&(session_id, project_id, checkout_root.to_owned()));
-        Box::pin(ready(branches))
+        Box::pin(ready(main))
     }
 
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {

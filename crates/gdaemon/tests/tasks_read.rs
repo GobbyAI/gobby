@@ -1466,7 +1466,7 @@ const OWNED_GETS: &[&str] = &[
 ];
 
 /// Each owned GET answers its recording through Proxy, then through the native `tasks` route
-/// without reaching Python.
+/// without reaching Python; a recorded 422 answers natively with the same body and 400.
 #[test]
 fn tasks_native_replays_owned_gets() {
     let mut failures = Vec::new();
@@ -1483,13 +1483,20 @@ fn tasks_native_replays_owned_gets() {
                 .await;
             proxy_leg(&harness, &proxy, &exchange, &operator).await;
 
+            // A recorded 422 is answered natively with the same body and the `Validation`
+            // class's 400 (docs/contracts/domain-errors.md:121-124), under the waivers in
+            // crates/gtasks/tests/fixtures/tasks_validation_waivers.json.
+            let mut native_exchange = exchange.clone();
+            if native_exchange.status == 422 {
+                native_exchange.status = 400;
+            }
             let native = harness
                 .door(Some(RouteBackend::Native), GatewayMount::Proxy)
                 .await;
             check(
                 &mut failures,
                 case,
-                native_leg(&harness, &native, &exchange, &operator)
+                native_leg(&harness, &native, &native_exchange, &operator)
                     .await
                     .map(drop),
             );
@@ -1498,7 +1505,8 @@ fn tasks_native_replays_owned_gets() {
     }
     report(
         &failures,
-        "every owned task GET is served by the native tasks route as Python recorded it",
+        "every owned task GET is served by the native tasks route as Python recorded it, \
+         a refused query with the Validation class's 400",
     );
 }
 

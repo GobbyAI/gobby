@@ -72,6 +72,30 @@ pub(super) async fn session_dirty_file_set_for_checkout(
     ))
 }
 
+/// ledger_reconcile.py:102-123: the session's ledger paths `project_path` can verify that one
+/// exact-path status reports clean, a directory entry staying while it covers a dirty child.
+/// None when the status is unavailable.
+pub(super) async fn clean_ledger_paths(
+    reads: &dyn FactReads,
+    variables: &Map<String, Value>,
+    project_path: &str,
+) -> Option<BTreeSet<String>> {
+    let root = super::observers::normalize_task_checkout_root(project_path);
+    let mut candidates = session_dirty_file_set_for_resolved_checkout(variables, root.as_deref());
+    if candidates.is_empty() {
+        return Some(candidates);
+    }
+    let dirty = ownership_evidence::dirty_paths(reads, project_path, &candidates)
+        .await
+        .ok()?;
+    candidates.retain(|path| {
+        !dirty
+            .iter()
+            .any(|dirty| ownership_evidence::covers(path, dirty))
+    });
+    Some(candidates)
+}
+
 fn session_dirty_file_set_for_resolved_checkout(
     variables: &Map<String, Value>,
     root: Option<&str>,
@@ -311,7 +335,7 @@ pub(super) async fn ownership_facts(
 
 #[cfg(test)]
 mod checkout_landing_tests;
-mod commit_review;
+pub(super) mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
@@ -324,8 +348,8 @@ pub(super) mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;
 pub(super) use stop_validation_config::resolve_rule_validation_config;
-mod stop_wait;
-mod unclaimed_found_work;
+pub(super) mod stop_wait;
+pub(super) mod unclaimed_found_work;
 mod validation_cover;
 mod validation_evidence;
 mod validation_failures;

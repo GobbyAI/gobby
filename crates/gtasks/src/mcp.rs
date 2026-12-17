@@ -10,14 +10,19 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod claim_transfer;
+mod closure;
+mod delete;
 mod descriptors;
 mod evidence;
 mod isoformat;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_reindex;
+mod ops_write;
 mod scope;
 mod tools;
+mod update;
 mod write;
 
 pub(crate) use write::notify_parent;
@@ -36,9 +41,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 
+pub use closure::CloseCandidateServices;
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
@@ -69,7 +76,9 @@ pub enum Slot {
     TasksCommits,
     TasksAttestations,
     OpsExpansion,
+    OpsAffectedFilesWrite,
     OpsAffectedFiles,
+    OpsArtifactsWrite,
     OpsArtifacts,
     OpsReindex,
     OpsDoctor,
@@ -243,6 +252,81 @@ impl ToolFamily for ClaimCandidate {
     }
 }
 
+/// The dormant delete candidate, separate from the production registry until activation,
+/// where its `delete_task` replaces the waiting one of [`write_fragments`]. `evaluator`
+/// closes the parent a delete vacates.
+pub fn delete_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksLifecycle,
+        family: Box::new(DeleteCandidate {
+            pool,
+            current_machine,
+            evaluator,
+        }),
+    }
+}
+
+struct DeleteCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+}
+
+impl ToolFamily for DeleteCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            delete::tools(
+                &self.pool,
+                self.current_machine,
+                Arc::clone(&self.evaluator),
+            ),
+        )
+    }
+}
+
+/// The dormant update candidate, separate from the production registry until activation,
+/// which lists no `update_task` yet. `evaluator` closes the parent an update moves a task out of.
+pub fn update_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksCrud,
+        family: Box::new(UpdateCandidate {
+            pool,
+            current_machine,
+            evaluator,
+        }),
+    }
+}
+
+struct UpdateCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    evaluator: Arc<dyn ClosureEvaluator>,
+}
+
+impl ToolFamily for UpdateCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            update::tools(
+                &self.pool,
+                self.current_machine,
+                Arc::clone(&self.evaluator),
+            ),
+        )
+    }
+}
+
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
 /// production listing composes them; each admits only the operator.
 pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
@@ -270,6 +354,50 @@ pub fn observed_files_candidate_fragments(
     current_machine: String,
 ) -> Vec<Fragment> {
     vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
+    ops_write::fragments(pool, current_machine)
+}
+
+/// The dormant `reindex_tasks` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::OpsReindex,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool,
+            build: ops_reindex::tools,
+        }),
+    }]
+}
+
+/// Dormant close and evidence writes for explicit candidate composition.
+pub fn close_candidate_fragments(
+    pool: Arc<Pool>,
+    services: CloseCandidateServices,
+) -> Vec<Fragment> {
+    let services = Arc::new(services);
+    vec![
+        Fragment {
+            slot: Slot::TasksLifecycle,
+            family: Box::new(closure::Lifecycle {
+                pool: Arc::clone(&pool),
+                services: Arc::clone(&services),
+            }),
+        },
+        Fragment {
+            slot: Slot::TasksAttestations,
+            family: Box::new(closure::Attestations {
+                pool,
+                policy: Arc::clone(&services.admission),
+            }),
+        },
+    ]
 }
 
 /// Dormant task evidence reads for explicit composition.

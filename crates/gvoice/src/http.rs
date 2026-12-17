@@ -106,23 +106,23 @@ pub(crate) async fn status(
     if let Some(detail) = request.uri().query().and_then(invalid_status_query) {
         return json_reply(StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": detail}));
     }
-    let Some(snapshot) = context.extension::<VoiceStatusSnapshot>() else {
-        return Refusal::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("voice_status_unavailable"),
-        )
-        .into_response();
-    };
     let epoch = context.config_epoch();
     let values = &epoch.active_values;
+    let snapshot = context.extension::<VoiceStatusSnapshot>();
     let body = if values.contains_key("voice.enabled") {
-        configured_status(&snapshot, values)
-    } else {
+        configured_status(snapshot.as_deref(), values)
+    } else if let Some(snapshot) = snapshot {
         json!({
             "enabled": snapshot.enabled,
             "stt_enabled": snapshot.stt_enabled,
             "tts_enabled": snapshot.tts_enabled,
         })
+    } else {
+        return Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("voice_status_unavailable"),
+        )
+        .into_response();
     };
     json_reply(StatusCode::OK, body)
 }
@@ -160,12 +160,12 @@ fn invalid_status_query(query: &str) -> Option<Vec<Value>> {
     (!detail.is_empty()).then_some(detail)
 }
 
-fn configured_status(snapshot: &VoiceStatusSnapshot, values: &Map<String, Value>) -> Value {
+fn configured_status(snapshot: Option<&VoiceStatusSnapshot>, values: &Map<String, Value>) -> Value {
     let switch = |key, fallback| values.get(key).and_then(Value::as_bool).unwrap_or(fallback);
     let label = |key, fallback| values.get(key).and_then(Value::as_str).unwrap_or(fallback);
-    let enabled = switch("voice.enabled", snapshot.enabled);
-    let stt_enabled = switch("voice.stt_enabled", snapshot.stt_enabled);
-    let tts_enabled = switch("voice.tts_enabled", snapshot.tts_enabled);
+    let enabled = switch("voice.enabled", snapshot.is_some_and(|s| s.enabled));
+    let stt_enabled = switch("voice.stt_enabled", snapshot.is_none_or(|s| s.stt_enabled));
+    let tts_enabled = switch("voice.tts_enabled", snapshot.is_none_or(|s| s.tts_enabled));
     let stt_reason = engine_reason(enabled, stt_enabled, "STT");
     let tts_reason = engine_reason(enabled, tts_enabled, "TTS");
     json!({

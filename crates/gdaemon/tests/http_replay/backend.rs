@@ -80,6 +80,10 @@ impl Backends {
     /// follow the compiled runner default, so they are native unless the map names them. A case
     /// of another family may still request one of their paths.
     pub fn all_proxied(family: &str) -> Self {
+        let family = match family {
+            "terminal_gap" => "terminal_ws",
+            family => family,
+        };
         Self::new(
             [family, "admin_lifecycle", "startup_progress"].map(|name| (name, RouteBackend::Proxy)),
         )

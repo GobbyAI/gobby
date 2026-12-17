@@ -4,6 +4,7 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
 pub mod agent_workspace_maintenance;
@@ -21,6 +22,7 @@ pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
 pub mod hook_activation_reconcile;
+pub mod hook_deferred_activation;
 pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_fact_reads;
@@ -37,6 +39,8 @@ pub mod hook_session_end;
 mod hook_spool;
 pub mod hook_startup_registration;
 pub mod hook_summary;
+pub mod hook_webhooks;
+pub mod hub_launch;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
@@ -48,6 +52,8 @@ pub mod pane_detection;
 pub mod periodic;
 mod retention;
 pub mod serve;
+#[cfg(unix)]
+pub mod session_terminals;
 pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod sessions_windows;
@@ -58,6 +64,8 @@ pub mod state;
 mod state_services;
 #[cfg(unix)]
 mod terminal_tools;
+#[cfg(unix)]
+pub mod transcript_mirror_ops;
 pub mod tree_adoption;
 pub mod ui_serving;
 pub mod voice_audio;

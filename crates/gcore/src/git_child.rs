@@ -260,6 +260,10 @@ fn is_git_variable(name: &OsStr, ignore_ascii_case: bool) -> bool {
     }
 }
 
+#[cfg(unix)]
+mod held;
 #[cfg(test)]
 #[path = "git_child/tests.rs"]
 mod tests;
+#[cfg(unix)]
+pub use held::run_git_in_held_directory;
