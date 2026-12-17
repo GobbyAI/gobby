@@ -587,6 +587,7 @@ async fn graph_rebuild_matches_python() {
     let gate = Arc::new(GenerationGate::default());
     let cancelled = Fixture::new([json!({"entities": []})], Some(Arc::clone(&gate)), None).await;
     cancelled.seed(&cases, false).await;
+    let (peer, _) = maintenance_queue_fixture(&cancelled.context).expect("second router");
     let uri = format!("{REBUILD}?project_id={PROJECT}");
     {
         let mut attempt = std::pin::pin!(request(&cancelled, Method::POST, &uri));
@@ -601,7 +602,7 @@ async fn graph_rebuild_matches_python() {
         !cancelled.processed(LIVE).await,
         "abandoned extraction stays pending"
     );
-    let (status, result) = request(&cancelled, Method::POST, &uri).await;
+    let (status, result) = graph_request(&peer, Method::POST, &uri).await;
     assert_eq!(
         status,
         StatusCode::OK,
