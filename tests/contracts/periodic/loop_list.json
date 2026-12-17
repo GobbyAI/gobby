@@ -502,6 +502,20 @@
           {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:88-98", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
         ]}
       ]
+    },
+    {
+      "group": "service-health",
+      "module": "families",
+      "starter": "src/gobby/worker/periodic/families.py:318",
+      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 60000, "config_key": null, "cite": "src/gobby/worker/periodic/families.py:318"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": false},
+      "seams": {"clocks": [], "effects": ["degraded_services", "FalkorDB ping edge"], "state": []},
+      "segments": [
+        {"segment": 0, "kind": "python", "steps": [
+          {"step": "graph-ping", "owner": "OBS", "cut": "CP-WAVE1-CUT", "kind": "op", "cite": "src/gobby/worker/periodic/families.py:318", "census": null, "reason": {"code": "not-censused", "cite": "src/gobby/worker/periodic/families.py:318"}, "skip_rest_on_error": false, "error_scope": "pass", "note": "Worker only: no Python-hosted loop existed. /api/health reads the mark and does no I/O (#26715)."}
+        ]}
+      ]
     }
   ],
   "rows": [

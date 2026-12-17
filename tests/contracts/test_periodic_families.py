@@ -33,6 +33,7 @@ from gobby.config.app import DaemonConfig
 from gobby.llm import model_registry
 from gobby.llm.model_registry import ModelInfo
 from gobby.mcp_proxy import oauth_keepalive
+from gobby.memory.falkor_client import FalkorClient
 from gobby.providers.capabilities.collectors.base import SourceSpec
 from gobby.providers.capabilities.models import ProviderSnapshot
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
@@ -53,8 +54,9 @@ MODEL_METADATA = "model-metadata-refresh"
 CAPABILITY_REFRESH = "provider-capability-refresh"
 OAUTH_KEEPALIVE = "mcp-oauth-keepalive"
 CODE_INDEX = "code-index-maintenance"
-HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, CODE_INDEX)
-FAMILY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, OAUTH_KEEPALIVE, CODE_INDEX)
+SERVICE_HEALTH = "service-health"
+HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, CODE_INDEX, SERVICE_HEALTH)
+FAMILY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, OAUTH_KEEPALIVE, CODE_INDEX, SERVICE_HEALTH)
 
 GENERATION = 1
 FINISH_BOUND_SECONDS = 60.0
@@ -609,6 +611,82 @@ async def test_oauth_keepalive_pass_failure_is_caught_and_the_next_iteration_run
 
     assert manager.mcp_db_manager.listings == 2
     assert [reply["ok"] for reply in (*failed, *after)] == [True, True]
+
+
+# Service health.
+
+
+def graph_config(password: str | None = "synthetic-graph-password") -> DaemonConfig:
+    config = DaemonConfig()
+    config.databases.falkordb.password = password
+    return config
+
+
+async def never_answers(_client: FalkorClient) -> bool:
+    """A hung graph service: the connection is up and no reply ever comes."""
+    await asyncio.Event().wait()
+    return True
+
+
+async def test_service_health_marks_an_unanswered_ping_and_clears_it_on_recovery() -> None:
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(side_effect=[False, True])
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            failed = await plan.run_attempt(SERVICE_HEALTH, 1)
+            after_failure = set(owner.degraded_services)
+            recovered = await plan.run_attempt(SERVICE_HEALTH, 2)
+
+    assert after_failure == {"falkordb"}
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*failed, *recovered)] == [True, True]
+    cadence = loop_list_group(SERVICE_HEALTH)["cadence"]["next_ms"]
+    assert [failed[-1]["next_delay_ms"], recovered[-1]["next_delay_ms"]] == [cadence, cadence]
+
+
+async def test_service_health_marks_a_hung_graph_service_within_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound = getattr(families, "GRAPH_PING_TIMEOUT_SECONDS", None)
+    assert bound is not None, "the graph ping has a bound"
+    assert 0 < bound <= 5
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+
+    with mock.patch.object(FalkorClient, "ping", never_answers):
+        async with scheduled(owner) as plan:
+            finished = await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"falkordb"}
+    assert [reply["ok"] for reply in finished] == [True]
+
+
+async def test_service_health_leaves_other_marks_alone() -> None:
+    owner = owner_of(config=graph_config())
+    owner.degraded_services.update({"falkordb", "gterm_host"})
+
+    with mock.patch.object(FalkorClient, "ping", mock.AsyncMock(return_value=True)):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"gterm_host"}
+
+
+async def test_service_health_does_not_ping_an_unconfigured_graph_service() -> None:
+    owner = owner_of(config=graph_config(password=None))
+    ping = mock.AsyncMock(return_value=False)
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            finished = await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    ping.assert_not_awaited()
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in finished] == [True]
 
 
 # Code-index maintenance.
