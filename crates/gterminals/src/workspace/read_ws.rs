@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use futures_util::future::{Either, FutureExt, Shared, join_all, select};
 use gobby_core::admission::Caller;
@@ -10,12 +11,16 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::ws::{WorkspaceOpError, decode_read};
 
 pub(crate) const ATTACH_MESSAGE: &str = "workspace_attach";
 pub(crate) const SNAPSHOT_MESSAGE: &str = "workspace_snapshot";
+
+/// How long one label read may hold the fence, which every workspace read waits on.
+const LABEL_READ_BOUND: Duration = Duration::from_secs(5);
 
 pub(crate) fn schedule(_: &Value) -> WsSchedule {
     // Use the workspace operation chain without classifying a read as a mutation.
@@ -156,8 +161,24 @@ impl WorkspaceRead {
         self.0.ports.publish(workspace_id, scope, event);
     }
 
-    /// Publish `pane.renamed` with the current row of a pane whose label was cleared.
-    pub async fn publish_pane_label(&self, _pane: Uuid) {}
+    /// Publish `pane.renamed` with the current row of a pane whose label was cleared
+    /// (workspace_ops.py:656–670). The fence covers the read and the publish, so a stale
+    /// label is never the last one sent. A missing pane or a failed read sends nothing.
+    pub async fn publish_pane_label(&self, pane: Uuid) {
+        let _fence = self.0.fence.write().await;
+        let read = timeout(LABEL_READ_BOUND, self.0.ports.pane(pane)).await;
+        let Ok(Ok(Some((workspace, row)))) = read else {
+            return;
+        };
+        let event = json!({
+            "type": "workspace_event", "kind": "pane.renamed", "workspace_id": workspace,
+            "workspace": null, "tabs": [], "panes": [row], "project_id": null,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        });
+        self.0
+            .ports
+            .publish(&workspace, WorkspaceEventScope::Ambiguous, event);
+    }
 
     pub async fn handle(
         &self,

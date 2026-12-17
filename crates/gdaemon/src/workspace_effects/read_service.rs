@@ -166,6 +166,10 @@ impl<O: SpawnOwners + Send + Sync + 'static> WorkspaceReadPorts for ReadService<
     ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
         Box::pin(self.snapshot(selection, confined))
     }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        Box::pin(self.store.pane(pane))
+    }
 }
 
 impl<O: SpawnOwners + Send + Sync + 'static> WorkspaceOpService for ReadService<O> {

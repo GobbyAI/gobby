@@ -13,6 +13,7 @@
 //! or the terminal, settles the fenced row
 //! `exited`; any other outcome leaves the fence for the host health reconciliation.
 //! Each state expiry commits is announced to subscribed clients as a `terminal_event`.
+//! A pane label a rebind clears is announced as the workspace event `pane.renamed`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -321,6 +322,7 @@ pub struct SessionTerminals {
     pool: Arc<Pool>,
     host: Option<Arc<dyn ExpiryHost>>,
     events: Option<(Arc<TerminalHandle>, Arc<dyn FramePublisher>)>,
+    workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 impl SessionTerminals {
@@ -330,6 +332,7 @@ impl SessionTerminals {
             pool,
             host: None,
             events: None,
+            workspaces: None,
         }
     }
 
@@ -370,12 +373,19 @@ impl SessionTerminals {
     }
 
     /// Announce the pane labels a rebind clears through `workspaces`.
-    pub fn announcing_labels(self, _workspaces: Arc<WorkspaceRead>) -> Self {
+    pub fn announcing_labels(mut self, workspaces: Arc<WorkspaceRead>) -> Self {
+        self.workspaces = Some(workspaces);
         self
     }
 
-    /// Broadcast the current row of `pane`, whose label a committed rebind cleared.
-    pub(crate) fn announce_label(&self, _pane: Uuid) {}
+    /// Broadcast the current row of `pane`, whose label a committed rebind cleared. It runs
+    /// detached, as Python's does: registration awaits the bind, and a workspace sweep can
+    /// hold the fence this waits for.
+    pub(crate) fn announce_label(&self, pane: Uuid) {
+        if let Some(workspaces) = self.workspaces.clone() {
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+        }
+    }
 
     /// Broadcast the `terminal_event` of a terminal whose row committed `state`. Without a
     /// current lease nothing is sent.

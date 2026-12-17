@@ -594,6 +594,13 @@ fn session_terminals_label_announcement_reads_the_row_behind_the_fence() -> anyh
             reader.publish_pane_label(absent).await;
         }
         assert!(events.try_recv().is_err(), "no pane, no event");
+        let elsewhere = WorkspaceReadStore::new(Arc::clone(&pool), Uuid::from_u128(1))
+            .pane(id)
+            .await;
+        assert!(
+            matches!(elsewhere, Ok(None)),
+            "another machine's store does not read the pane"
+        );
     });
 
     drop(reader);
