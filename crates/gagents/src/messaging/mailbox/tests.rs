@@ -1382,3 +1382,185 @@ async fn coordination_completion_concurrent_writers_share_one_row() -> Result<()
     assert_eq!(pending[0].id, id);
     Ok(())
 }
+
+struct CommittedCoordinationWake {
+    pool: Arc<gobby_core::postgres_pool::Pool>,
+    recorded: Arc<RecordingWake>,
+}
+
+impl super::WakeDispatcher for CommittedCoordinationWake {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<Vec<super::WakeOutcome>, gobby_core::domain_error::DomainError>,
+    > {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| {
+                    for message in messages {
+                        let committed = get_in(tx, message.id).await?;
+                        assert_eq!(
+                            committed.as_ref(),
+                            Some(message),
+                            "wake requires the committed notice"
+                        );
+                    }
+                    Ok::<_, TransactionError>(())
+                })
+                .await
+                .map_err(gobby_core::domain_error::DomainError::internal)?;
+            <RecordingWake as super::WakeDispatcher>::dispatch(&self.recorded, messages).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn coordination_callback_dispatches_only_the_committed_notice() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    let pool = Arc::new(fixture.pool);
+    let waits = CoordinationWaits(&pool);
+    // Keep the resolving reply pending to verify dispatch selects only the coordination notice.
+    pool.transaction(None, async |tx| insert_in(tx, &reply).await)
+        .await?;
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(
+        pool.clone(),
+        Arc::new(CommittedCoordinationWake {
+            pool: pool.clone(),
+            recorded: wake.clone(),
+        }),
+    );
+
+    assert!(
+        mailbox
+            .deliver_coordination_completion(&wait_id, waiter, machine)
+            .await?,
+        "committed completion did not satisfy delivery"
+    );
+    let pending = mailbox.pending(waiter).await?;
+    let notice = pending
+        .iter()
+        .find(|message| message.message_type == "completion_notification")
+        .ok_or_else(|| anyhow::anyhow!("missing committed coordination notice"))?;
+    assert_eq!(notice.to_session, waiter);
+    assert_eq!(notice.from_session, waiter);
+    assert_eq!(*wake.seen.lock().unwrap(), vec![notice.id]);
+    assert!(waits.pending_ids(machine).await?.contains(&wait_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_callback_counts_durable_notice_after_dispatch_failure() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    let pool = Arc::new(fixture.pool);
+    CoordinationWaits(&pool).cancel(&wait_id, waiter).await?;
+    let wake = RecordingWake::new(pool.clone(), vec![], true);
+    let mailbox = Mailbox::new(pool, wake.clone());
+
+    assert!(
+        mailbox
+            .deliver_coordination_completion(&wait_id, waiter, machine)
+            .await?,
+        "wake failure discarded durable delivery"
+    );
+    let pending = mailbox.pending(waiter).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(*wake.seen.lock().unwrap(), vec![pending[0].id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_callback_skips_wakes_for_read_and_ineligible_waits() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    let pool = Arc::new(fixture.pool);
+    let waits = CoordinationWaits(&pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool.clone(), wake.clone());
+    assert!(
+        !mailbox
+            .deliver_coordination_completion(&wait_id, waiter, machine)
+            .await?
+    );
+    waits.cancel(&wait_id, waiter).await?;
+    for (recipient, local_machine) in [(reply.from_session, machine), (waiter, Uuid::new_v4())] {
+        assert!(
+            !mailbox
+                .deliver_coordination_completion(&wait_id, recipient, local_machine)
+                .await?
+        );
+    }
+    assert!(
+        !mailbox
+            .deliver_coordination_completion("unknown-wait", waiter, machine)
+            .await?
+    );
+    assert_eq!(mailbox.pending_count(waiter).await?, 0);
+    assert_eq!(mailbox.pending_count(reply.from_session).await?, 0);
+    assert!(wake.seen.lock().unwrap().is_empty());
+
+    let id = mailbox
+        .write_coordination_completion(&wait_id, waiter, machine)
+        .await?
+        .unwrap();
+    assert!(
+        pool.transaction(None, async |tx| super::close_delivery_in(tx, id).await)
+            .await?
+    );
+    assert!(
+        mailbox
+            .deliver_coordination_completion(&wait_id, waiter, machine)
+            .await?,
+        "read notice did not satisfy durable delivery"
+    );
+    assert_eq!(mailbox.pending_count(waiter).await?, 0);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_callback_propagates_failed_mailbox_persistence() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    fixture.client.execute(
+        "ALTER TABLE inter_session_messages ADD CHECK (message_type <> 'completion_notification') NOT VALID",
+        &[],
+    ).await?;
+    let pool = Arc::new(fixture.pool);
+    let waits = CoordinationWaits(&pool);
+    waits.cancel(&wait_id, waiter).await?;
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool.clone(), wake.clone());
+
+    assert!(
+        mailbox
+            .deliver_coordination_completion(&wait_id, waiter, machine)
+            .await
+            .is_err(),
+        "mailbox persistence error did not reach the caller"
+    );
+    assert_eq!(mailbox.pending_count(waiter).await?, 0);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    assert!(waits.pending_ids(machine).await?.contains(&wait_id));
+    Ok(())
+}
