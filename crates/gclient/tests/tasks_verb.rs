@@ -30,7 +30,7 @@ fn recorded_list_rows() -> Value {
     serde_json::from_str(&golden.response.stdout).expect("recorded full task rows")
 }
 
-async fn replay_list(case: &str, rows: Value) {
+async fn replay_list(case: &str, rows: Value) -> usize {
     let golden = CliGolden::load(case).expect("recorded task list case");
     assert_eq!(golden.invocation.cwd.as_deref(), Some("project"));
     let daemon = MockDaemon::start("operator").await;
@@ -45,21 +45,38 @@ async fn replay_list(case: &str, rows: Value) {
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
     let cwd = project_dir();
-    let output = tasks::run(&golden.invocation.argv[1..], cwd.path(), &client).await;
+    let output = tasks::run_recorded(&golden.invocation.argv[1..], cwd.path(), &client).await;
     golden.assert_output(output.exit, &output.stdout, &output.stderr);
 
     let requests = daemon.requests();
-    assert_eq!(requests.len(), usize::from(makes_request));
     if let Some(request) = requests.first() {
         assert_eq!(request.method, "POST");
         assert_eq!(request.target, LIST_PATH);
         assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+        let body = request.body.as_ref().expect("operator list request body");
+        assert_eq!(body["all_projects"], false);
+        assert_eq!(
+            body["closed"],
+            if case == "cli_v2_tasks_list_closed" {
+                json!(true)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            body["include_ancestors"],
+            case == "cli_v2_tasks_list_closed"
+        );
     }
+    requests.len()
 }
 
 #[tokio::test]
 async fn list_replays_seeded_tasks() {
-    replay_list("cli_v2_tasks_list_seeded", recorded_list_rows()).await;
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_seeded", recorded_list_rows()).await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -72,17 +89,26 @@ async fn list_replays_closed_tasks() {
         .filter(|row| row["state"]["is_closed"] == true)
         .cloned()
         .collect::<Vec<_>>();
-    replay_list("cli_v2_tasks_list_closed", json!(closed)).await;
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_closed", json!(closed)).await,
+        1
+    );
 }
 
 #[tokio::test]
 async fn list_replays_full_row_json() {
-    replay_list("cli_v2_tasks_list_json", recorded_list_rows()).await;
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_json", recorded_list_rows()).await,
+        1
+    );
 }
 
 #[tokio::test]
 async fn list_replays_invalid_state_without_request() {
-    replay_list("cli_v2_tasks_list_bad_state", Value::Null).await;
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_bad_state", Value::Null).await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -108,7 +134,14 @@ async fn list_keeps_filtered_ancestors_out_of_the_task_count() {
     assert!(output.stdout.contains("└── Synthetic child task"));
     assert_eq!(output.exit, 0);
     assert!(output.stderr.is_empty());
-    assert_eq!(daemon.requests().len(), 1);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0]
+        .body
+        .as_ref()
+        .expect("operator list request body");
+    assert_eq!(body["state"], "blocked");
+    assert_eq!(body["include_ancestors"], true);
 }
 
 #[tokio::test]
@@ -209,7 +242,7 @@ async fn show_reports_abbreviated_id_ambiguity() {
     assert_eq!(daemon.requests().len(), 1);
 }
 
-async fn replay_show(case_name: &str, response: Value) {
+async fn replay_show(case_name: &str, response: Value) -> usize {
     let golden = CliGolden::load(case_name).expect("recorded task show case");
     assert_eq!(golden.invocation.cwd.as_deref(), Some("project"));
     assert!(golden.invocation.stdin.is_none());
@@ -233,25 +266,27 @@ async fn replay_show(case_name: &str, response: Value) {
         &output.stderr,
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].target, TOOL_PATH);
+    let request = requests.first().expect("task show request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, TOOL_PATH);
+    assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
     assert_eq!(
-        requests[0].authorization.as_deref(),
-        Some("Bearer operator")
-    );
-    assert_eq!(
-        requests[0].body,
+        request.body,
         Some(json!({"task_id": arguments[1], "brief": true}))
     );
     let missing_argument = tasks::run(&["show".into()], cwd.path(), &client).await;
     assert_eq!(missing_argument.exit, 2);
-    assert_eq!(daemon.requests().len(), 1, "usage error sent no request");
+    assert_eq!(
+        daemon.requests().len(),
+        requests.len(),
+        "usage error sent no request"
+    );
+    requests.len()
 }
 
 #[tokio::test]
 async fn show_child_matches_recorded_cli() {
-    replay_show(
+    let requests = replay_show(
         "cli_v2_tasks_show_child",
         json!({
             "success": true,
@@ -272,15 +307,17 @@ async fn show_child_matches_recorded_cli() {
         }),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn show_missing_matches_recorded_cli() {
-    replay_show(
+    let requests = replay_show(
         "cli_v2_tasks_show_unknown_task",
         json!({"success": false, "found": false, "error": "Task #99 not found in project"}),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]

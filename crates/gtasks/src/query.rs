@@ -200,6 +200,22 @@ pub async fn list_tasks_snapshot(
         .read_only(true)
         .start()
         .await?;
+    let page = list_page(&transaction, filters, PageLimit::Count(limit), offset).await?;
+    transaction.commit().await?;
+    Ok(page)
+}
+
+pub(crate) enum PageLimit {
+    Count(usize),
+    OmitTail(usize),
+}
+
+pub(crate) async fn list_page(
+    client: &impl GenericClient,
+    filters: &ListFilters<'_>,
+    limit: PageLimit,
+    offset: usize,
+) -> Result<TaskPage, Error> {
     let conditions = conditions();
     let types = filters.task_types.map(<[&str]>::to_vec);
     let labels = filters.labels.map(<[&str]>::to_vec);
@@ -219,13 +235,19 @@ pub async fn list_tasks_snapshot(
         &filters.state,
         &filters.candidate,
     ];
-    let total = transaction
+    let total: i64 = client
         .query_one(
             &format!("SELECT count(*) FROM tasks t WHERE {conditions}"),
             params,
         )
         .await?
         .try_get(0)?;
+    let limit = match limit {
+        PageLimit::Count(count) => count,
+        PageLimit::OmitTail(tail) => usize::try_from(total)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(tail),
+    };
     let ids = match page_order(filters.sort, filters.closed, filters.descending) {
         Some((field, direction)) => {
             let sql = format!(
@@ -240,7 +262,7 @@ pub async fn list_tasks_snapshot(
                 &limit as &(dyn tokio_postgres::types::ToSql + Sync),
                 &offset,
             ]);
-            transaction
+            client
                 .query(&sql, &params)
                 .await?
                 .iter()
@@ -252,11 +274,10 @@ pub async fn list_tasks_snapshot(
                 "SELECT t.id, t.parent_task_id, t.priority, t.created_at
                 FROM tasks t WHERE {conditions}"
             );
-            hierarchy_page(&transaction, "", &matching, params, limit, offset).await?
+            hierarchy_page(client, "", &matching, params, limit, offset).await?
         }
     };
-    let rows = hydrate(&transaction, &ids).await?;
-    transaction.commit().await?;
+    let rows = hydrate(client, &ids).await?;
     Ok(TaskPage { rows, total })
 }
 
@@ -364,7 +385,19 @@ pub async fn queue_page(
         .read_only(true)
         .start()
         .await?;
-    let ordered = queue_order(&transaction, queue, filters).await?;
+    let page = queue_on_snapshot(&transaction, queue, filters, limit, offset).await?;
+    transaction.commit().await?;
+    Ok(page)
+}
+
+pub(crate) async fn queue_on_snapshot(
+    client: &impl GenericClient,
+    queue: TaskQueue,
+    filters: &QueueFilters<'_>,
+    limit: i64,
+    offset: usize,
+) -> Result<TaskPage, Error> {
+    let ordered = queue_order(client, queue, filters).await?;
     let size = usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX);
     let end = match limit {
         0 => ordered.len(),
@@ -374,8 +407,7 @@ pub async fn queue_page(
         _ => offset - size,
     };
     let page = ordered.get(offset..end).unwrap_or_default();
-    let rows = hydrate(&transaction, page).await?;
-    transaction.commit().await?;
+    let rows = hydrate(client, page).await?;
     Ok(TaskPage {
         rows,
         total: i64::try_from(ordered.len()).unwrap_or(i64::MAX),

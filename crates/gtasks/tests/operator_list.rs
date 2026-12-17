@@ -1,5 +1,5 @@
 use anyhow::Result;
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_tasks::operator_list::{authorize, list, resolve_prefix};
 use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
 
@@ -18,6 +18,25 @@ fn operator_reads_require_operator_admission() {
         user_id: "test-user".into(),
     };
     assert!(authorize(&Admission::Admitted(browser)).is_err());
+    let confined = Caller::BrowserConfined(Confinement {
+        user_id: "test-user".into(),
+        project_id: PROJECT.into(),
+        session_id: None,
+        run_id: None,
+        expires_at: 1_700_003_600,
+    });
+    assert!(authorize(&Admission::Admitted(confined)).is_err());
+    let agent = Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: "test-session".into(),
+        project_id: PROJECT.into(),
+        machine_id: "test-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 1_700_003_600,
+    });
+    assert!(authorize(&Admission::Admitted(agent)).is_err());
     assert!(authorize(&Admission::Unauthenticated).is_err());
 }
 
@@ -36,6 +55,12 @@ fn operator_snapshot_uses_full_rows_and_separate_ancestors() -> Result<()> {
             .map(|(full, _)| full)
             .collect::<Vec<_>>();
         assert_eq!(want[0]["id"], CHILD);
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&FOREIGN, &ROOT],
+            )
+            .await?;
         let snapshot = list(&mut client, &filters, 50, true).await?;
         assert_eq!(
             snapshot.rows, want,
