@@ -256,16 +256,18 @@ fn safe_href(value: &[char]) -> Result<Option<String>, FormattingError> {
     if href.is_empty() || href.chars().any(|ch| py_isspace(ch) || u32::from(ch) < 32) {
         return Ok(None);
     }
-    let scheme = urlsplit_scheme(&href)?;
+    let (scheme, _) = urlsplit(&href)?;
     Ok(SAFE_LINK_SCHEMES.contains(&scheme.as_str()).then_some(href))
 }
 
-/// The lowercased scheme `urllib.parse.urlsplit` finds, and its `ValueError` cases.
+/// The lowercased scheme and the netloc `urllib.parse.urlsplit` finds, and its `ValueError`
+/// cases.
 ///
-/// The caller has already refused whitespace and C0 controls, so Python's leading
-/// strip and tab/newline removal change nothing here.
-fn urlsplit_scheme(url: &str) -> Result<String, FormattingError> {
+/// The caller has already refused or removed whitespace and C0 controls, so Python's leading
+/// strip and tab/newline removal are not done here.
+pub(crate) fn urlsplit(url: &str) -> Result<(String, &str), FormattingError> {
     let mut scheme = String::new();
+    let mut netloc = "";
     let mut rest = url;
     if let Some(colon) = url.find(':')
         && colon > 0
@@ -278,7 +280,7 @@ fn urlsplit_scheme(url: &str) -> Result<String, FormattingError> {
         rest = &url[colon + 1..];
     }
     if let Some(after) = rest.strip_prefix("//") {
-        let netloc = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+        netloc = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
         let (opens, closes) = (netloc.contains('['), netloc.contains(']'));
         if opens != closes {
             return Err(FormattingError::InvalidLinkUrl);
@@ -288,7 +290,7 @@ fn urlsplit_scheme(url: &str) -> Result<String, FormattingError> {
         }
         check_netloc_normalization(netloc)?;
     }
-    Ok(scheme)
+    Ok((scheme, netloc))
 }
 
 fn check_bracketed_netloc(netloc: &str) -> Result<(), FormattingError> {

@@ -6159,6 +6159,8 @@ The exception covers the deletions and the rewrites they required, with no other
 - Census limits. The cache section lists every assigned name ending in `_cache`, so about ten rows hold a path or a loaded value and no cache. It misses targets reached through a call or a subscript (`make().x_cache = ...`), identifiers with non-ASCII letters, and dotted names split by spaces or a line continuation; the tree has none. The invalidation column does not count a call inside an f-string field, and it counts `NOTIFY` in a comment.
 - **Cut 0193.** Coordinator `380c8081` confirmed the cut live at `7037031b51a6066410cc74851fbcab9c882bd0e8`. #26708 landed the binary pins at `f5e08092e8`, and #26714 adds the gterm bump at the post-cut tip. Installed versions are gcode 1.9.141, gdaemon 0.4.193, ghook 0.9.104, gclient 0.1.164, gmcp 0.1.68 and gterm 0.1.49. RULE-1B activation still requires its own switch.
 
+- **Record batch 24.** Coordinator `76c55166` pinned landings 1050–1072 at `cc4f4d1e03b5c082b15c95853e902233f7ae347b`. Batch 23's reviewed record landed at 1055 (`e22c98e007`) with blob `93360c94124b91a254df5a72bef3a627913bb7e7`. Batch 25 starts at 1073.
+
 <!-- gport:end found:P0-RECORD -->
 
 ### P0-HARNESS
@@ -6776,6 +6778,10 @@ The exception covers the deletions and the rewrites they required, with no other
 - Process facts: every family was recorded whole at one head and replayed serially; no case was dropped for time. Three recorder runs were sent in one tool batch (22c runs 2 and 3, 33b chunks 3 and 4); their goldens replay green.
 - Found and fixed in this chunk, golden: cli_v2_tasks_restore_backup restored the backup file an earlier case writes, so recorded alone it found no file and its golden pinned `Restored 0 tasks`, a no-op. The case now seeds its own backup file and pins `Restored 1 tasks` with task #6 added (red 1ae45ebac0, green f8d9f738bf, which also re-records the three V1A goldens the 0.9.0 merge moved). The same commit pair adds cli_v5a_rules_import_invalid_when, a rules import of one valid and one invalid rule that exits 1 and still writes the valid rule.
 - **Shared operator terminal escaping (#26689).** Implementation `232ada2d33059427a8e734422f469416609c1232` reached 0.9.0 at `cbccf461985b5ba5f469080da4dbd9d2e8f97a88`. The shared output path escapes control and format characters for operator text.
+
+- **Dormant operator tasks ready (#26711, landing 1061).** Candidate `15ef131d25` landed at `4cea0d1329`. Orders 4530/4531 use the operator ready queue and shared terminal escaping. Activation stays with the coordinator's cutover.
+
+- **Project arguments in operator errors (#26726 and #26731, landings 1069–1070).** `92e4e03f0b` landed at `374af9d12f` and escapes unknown and ambiguous project arguments in the operator resolver. `7bf52ea829` landed at `e751252469` and escapes unknown project arguments in the workspace resolver. Workspace resolution still compares the raw argument. Orders 4574/4575 and 4578/4579 respectively.
 
 <!-- gport:end found:REC-CLI -->
 
@@ -7978,7 +7984,7 @@ The exception covers the deletions and the rewrites they required, with no other
 
 - **Dormant native claim and create-with-claim (#26666).** Candidate `11a7a683aa` landed at `7e19b9e0db`.
 
-- **Pending preclaim edit adoption ruling (#26702, coordinator `54361844`).** Native adopts unchanged preclaim edits only with a bound checkout probe and all dirty paths in that checkout. Otherwise native refuses with UnadoptedEdits and writes neither a claim nor a new task. Python can fingerprint and adopt across checkouts.
+- **Dormant claim answers and preclaim edit adoption (#26702, landing 1063, coordinator `54361844`).** Candidate `6f951b788a` landed at `f2b7d8ffcc`. Claim answers cover closed, conflict, force, delegated, already claimed and cross-project cases. Claim and create-with-claim adopt unchanged preclaim edits only with a bound checkout probe and all dirty paths in that checkout. Otherwise native refuses with UnadoptedEdits before writing. Python can fingerprint and adopt across checkouts. The hook observer remains the sole writer of the claim's skill variables.
 
 <!-- gport:end found:B0-WRITE -->
 
@@ -8161,6 +8167,9 @@ Cron comparison waivers approved in coordinator rulings `97b380fb-b6a9-471d-8b19
 | `cron.write-job.framework-body-limit` | A valid POST with a 2,097,279-byte JSON body returns 200 and reaches the insert in the recording fixture. | The existing Axum 2 MiB framework limit applies to create and patch. A body over that limit returns 413 `{"detail":"Invalid cron request body"}`. The job table is unchanged. |
 
 Native errors keep the top-level `detail` key. The web create and update handlers check `response.ok`, parse JSON on success and return null on error. They do not read the validation detail list (`web/src/hooks/useCronJobs.ts:183-229`, excerpt `3279c22a0b4f8e21ce819d508220fb2b88ae86d1fdb1d8c5ccc8102644617a94`).
+
+- **Dormant gclient cron list (#26727, landing 1071).** Candidate `170960d41565949271b9e5af623fb06970d2d5c1` landed at `4c32157a0e5047413d17d3aa55c5b305cd7f6209`. JSON uses the native route's computed display_name, while Python prints the stored column (`5224ec5f`). The shared resolver accepts a well-formed project UUID without lookup. An unknown UUID yields an empty list, while Python prints `Project not found: <ref>` and exits 1. Unknown names retain Python's error (`fc2cd000`). Activation is joint with the native cron family.
+
 <!-- gport:end found:CRON -->
 
 ### AI-1A
@@ -8302,6 +8311,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Plan task commit proof across both checkouts (#26695).** Candidate `62b5d1366d` landed at `3aed800079`.
 
+- **Recorded plan task commit prefixes (#26720, landing 1065).** Candidate `678fbffcf6` landed at `56917672c1`. Dormant orders 4544/4545 normalize recorded hexadecimal object prefixes against both pinned checkouts and prove that the same exact commit reaches both heads. Callers supplying full IDs retain the exact-only helper.
+
 <!-- gport:end found:PLANS -->
 
 ### AI-2
@@ -8398,6 +8409,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant operator projects rename and delete (#26664, landing 1003).** Candidate `507b72458a` landed at `343b099e300fe101872896505ea08c6a3d822eb3`. The gclient mutation verbs and focused tests landed.
 
 - **Dormant operator project purge and rebind (#26686).** Candidate `3b85a7d6ad` landed at `843464202b`. GET /api/projects has an opt-in include_deleted path for these verbs. The ordinary request keeps existing visibility. Purge refuses a name held by several project rows and requests the UUID, an accepted stricter result (coordinator `e3121dfe`).
+
+- **Dormant operator projects text escaping (#26691, landing 1050).** Candidate `cde472e0ef` landed at `924385aa65` (receipt `b9689c80`). A purge timeout exits 3 with outcome unknown. The security display condition `f29eb01a` for escaped control characters in projects text output clears once the verb is in the enabled client. Coordinator `b9e9eb31` confirmed both conditions.
 
 <!-- gport:end found:PROJ-2 -->
 
@@ -8565,6 +8578,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Attention roster blocked reasons (#26675).** Candidate `516d7e4033` landed at `1fb78ae285`. API-key callers receive blocked_reasons_by_session from blocked session-linked rows in the same read transaction. The filter, default, sort and dedup follow Python. The comparison excludes only the additive key (coordinator `af1c4f8f`).
 
+- **Workspace statement deadlines (#26712, landing 1062).** RED `f2ab26838a6570758fdc00f09eac04018ad99240` and GREEN `fe42ee81f3d9253d26a951ebea49fb6b7bd7053b` landed at `152da608511ad00706ccaece4dcfb5c2d565d9de`. Workspace snapshot reads, the dead-pane sweep and the pane-label read set PostgreSQL's local statement timeout to five seconds per statement. Python has no equivalent limit. A single lock can stall a statement for about five seconds. The author estimates that successive statements could hold the fence for about 77 seconds plus layout statements for changed tabs. The snapshot and sweep have no client-side limit if the database hangs with its connection open. Cancelling the sweep during COMMIT could remove panes without publishing pane.removed. Any later client limit is for the coordinator to decide. The label read retains a client-side limit, raised from five to fifteen seconds and untested. RED 4542 (`578a1184`) had one pass and five intended failures. GREEN 4543 (`10965505`) passed 100/101. The write-fence scan was an accepted base failure (`c1991361`) repaired by #26738. Static `46116d24`, `7e86b404` and security `af1e18c1`, `347388e1` reviewed it. Activation is at the next cutover.
+
 <!-- gport:end found:SES-3B -->
 
 ### AG-4
@@ -8708,6 +8723,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Dormant spawned resume admission (#26698).** Candidate `3282d07ddb` landed at `152b5ae871`.
 
+- **Dormant resumed-seat launch defaults (#26716, landing 1057).** Candidate `b308e9d5d00acb007ad887004e3ab7d6c7bd0cda` landed at `f7ade1b8378f54dfdfcd8a00e95754e0aaa7ae05` (receipt `5351662c`). The existing U+001C–U+001F trim difference extends to resumed model defaults. An explicit model consisting of these controls prevents the native saved-model fallback. Python trims it and uses the saved model. Disposition `801cff11` and update `c8a715e1`.
+
 <!-- gport:end found:AG-1 -->
 
 ### AG-2
@@ -8722,6 +8739,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant agent failure categorization (#26630, landing 981).** Candidate `46ea2a84f8` landed at `4a915c7f4be7325f2d4ccc218747a07ac8b49836`. The failure classification owner and focused tests landed.
 
 - **Dormant agent termination authority and messaging admission (#26665).** Candidate `0c7a0badac` landed at `e9d72fd8e1`.
+
+- **Dormant stop_agent and kill_agent request checks (#26704, landing 1064).** Candidate `331700a060` landed at `9a424c3b1c`. The checks resolve the target, validate authority and choose the effective decision before cancellation or signalling. Session lookup prefers the newest eligible active run and falls back to the newest in any status. At activation the request boundary must refuse wrappers without a session and callers whose identity it cannot establish.
 
 <!-- gport:end found:AG-2 -->
 
@@ -9240,6 +9259,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 | `checkout.hub-link-loop` | Reports loops and unreadable components as unavailable. Mutation scope stays unknown and dependent commands or probes refuse or stay unproved. Ordinary missing-path behavior retains parity. |
 
 
+- **Named rule detail (#26707, landing 1053).** Candidate `fc4c251ad3cbf447cb0c007c131ab83886c0ab99` landed at `055ac5ab553c446a3904c7f01c62840fb50e7819`. Native-only GET /api/rules/{name}/detail reads rules named groups or tags under the existing admission, preference and 404 contract. The route and gclient rules show activate with the native rules family. Add the route to docs/guides/http-endpoints.md at that activation (coordinator `6d1b49dd`).
+
 <!-- gport:end found:RULE-1B -->
 
 ### RULE-2
@@ -9626,6 +9647,18 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Pending native claim retry ruling (#26693, coordinator `eda01fcb`).** Source review found four Python paths taking locks in the opposite order from claim writers. PostgreSQL may report 40P01. No deadlock was observed. Native will retry its whole claim-merge transaction once on that error. Python keeps its existing behavior until removal.
 
+- **Durable coordination completion callback (#26719, landing 1054).** Candidate `5f4d905c8a` landed at `3351e8c126`. The dispatcher rechecks the concrete binding at wake admission. Production supplies AttentionHost and WebChatWake at composition and shares one per-session serializer across callers including #26581 (coordinator `b9e9eb31`).
+
+- **Dormant mirror eligibility (#26710, landing 1066).** Candidate `ecad3b4df90af6f44db6e957a34b2e869159f6b2` landed at `970044205637cd65fb901514561117bf7f5a9f2b`. RED 4556 (`2eef1a9a`) matched four intended failures. GREEN 4557 (`bc338da0`) passed 4/4. MirrorTargets has no production caller. #26029 activation requires the session ID from verified admission of a completed eligible turn, a bounded COMMS worker call and separate authorization of the destination.
+
+- **Dormant skill metadata, session exclusions and capability catalog input (#26709 pair 1, landing 1068).** Candidate `c7e6349f50639cd618d84be64d9b9d2879d26c81` landed at `22ca6ba9c8661a14a23b978ae6f89826bcdf9cd2`. RED 4554 matched ten failures and two passes. GREEN 4555 passed all twelve before integration, five in the first run and seven after the one-line fixture fix (`cda89b4e`). The task remains open for pair 2 (4558/4559). #26029 activation requires a verified session, an admitted project and the fail-closed error path.
+
+- **Write-fence scan repair (#26738, landing 1072, orders 4596/4597).** Candidate `c2e69ce0bc6830b310f96dc6110c1a03a2a8a9bd` landed at `cc4f4d1e03b5c082b15c95853e902233f7ae347b`. The scan had failed on 0.9.0 since `70f509a885` brought in the #26324 recorded corpus. RED `6edc669ccfc56c4857c41bc3473d9cef24ee52cb` excludes the corpus file and directory by whole path component and pins the module to cfg(test). It passed two tests and failed the scan as intended on nine production writes from #26501, #26029, #26536 and #26600. GREEN routes five codex_thread_hosts writes through one private fenced helper, wraps take_over and pin_startup (with its read-back), record_mark, and SessionStart observe_model in Pool::transaction, and propagates refusal. A never-armed pool still writes. A failed model checkout now reports `record SessionStart model` in place of `open SessionStart model store`. Security accepted transaction refusal propagation as coverage without per-writer revoked-pool tests. GREEN passed 78/78 with strict Clippy and exact static and security PASS.
+
+  ```sh
+  cargo nextest run -p gobby-daemon --lib --test suite -E 'test(/^codex_thread_hosts::/) | test(/^codex_thread_credential::/) | test(/^hook_cli_claim_store::/) | test(/^hook_startup_registration::/) | test(/^hook_handlers::session_start::response::/) | test(/^hook_dispatch_composition::recorded_corpus::/) | test(/^write_fence_scan::/)'
+  ```
+
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
@@ -9664,6 +9697,10 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - **Recorded Python pipeline wait cases (#26521).** Candidate `e29b880e03` landed at `56a4baabe9`.
 
 - **Dormant pipeline wait step (#26685).** Candidate `a1031959df` landed at `81da2fca3a`. A noncanonical completion UUID fails with fixed Completion event not registered before host lookup. A canonical UUID retains the Python missing-event text. NaN selects the 600-second native default. Python accepts NaN, and an isolated event-loop probe failed (coordinator `752367ba`).
+
+- **Recorded Python pipeline MCP cases (#26521 pair 6, landing 1052).** Candidate `3ca684950e` landed at `557adf59f2`.
+
+- **Dormant pipeline MCP step (#26706 pair 6, landing 1059).** Candidate `b5a9d5cce5a51412e567d36fc6ff01a78317fe7d` landed at `f69c753bef47ae28c6c81eada608710b6f6fc19b`. Pair 7 supplies the host and caller check. The native handler maps the host's decision to Python's text, while Python checks the caller in the handler. An unknown native outcome stores fixed adapter text and never retries. Python can resend an external call after a dead connection. Native omits Python's unused schema prefetch, which source review found fails in production. A native step whose MCP block the model refuses fails with the model's text before calling the host. Python's typed model refuses the definition at load. Ruling `6c0a70c8`.
 
 <!-- gport:end found:PIPE-2 -->
 
@@ -9704,6 +9741,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant remote run termination (#26655, landing 1004).** Candidate `8ec4b5c7c1` landed at `d7f4cdbbfaab94ab3e95ca0e42b8fb87c2561a25`. Remote terminate-run composition and the related verdict changes landed with focused witnesses.
 
+- **Dormant report reconciliation and unlaunched-exit decisions (#26690 and #26725, landings 1051 and 1067).** `93b4d45dee` landed at `6807cf2b99` and selects pending spawn identity and repeated absence using machine-local history after explicit exits settle. Accepted and recovery-protected rows are excluded from absence. `98a691e501` landed at `1937f906f2` and selects explicit unlaunched-exit decisions ahead of absence selection. Fenced effects and production wiring remain separate. Activation stays with CP-WAVE5-CUT.
+
 <!-- gport:end found:NODEHUB -->
 
 ### CP-WAVE4-REVIEW
@@ -9740,9 +9779,9 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - **Dormant stdio client library (#26462).** Reviewed merge `d9f75605bdf728c8f3b840c6122a89ccf280d1ed` landed at `4e036f869db5ee1e5004f839d2b16d8afaaea731` with all ten owned path blobs unchanged. Runner MATCH `0cf3b1b5` on GREEN tree `f519c422` passed client integration 8/8 and library 2/2. Merge static `a50ffc90` and security `0ca0d198` passed. The daemon has no runtime caller for the library yet. Later MUX-1 pairs and cutover own activation, and orders 4153/4154 cover the request and connect deadline overflow cap.
 - **Stdio MCP process supervision (#26606, landing 987).** Candidate `4b31d6d28f` landed at `33ba9f16b5ea35309e5c98e2d255b809a75dcbdc`. The external stdio client supervision and stderr reporting path landed with process fixtures.
 
-- **Pending external MCP proxy ruling (#26676, coordinator `b99f2440`).** Native streamable HTTP and legacy SSE clients read proxy settings from environment variables. Python also falls back to operating-system proxy settings. A server reachable only through an OS-level proxy needs the equivalent daemon environment setting for native transport. GREEN 4467 owns the contract note.
+- **External MCP HTTP and SSE transports (#26676, landing 1056, coordinator `b99f2440`).** Candidate `5856dfa13e` landed at `a059d0b458`. Native proxy settings come from the environment. Python also falls back to operating-system proxy settings. A server reachable only through an OS-level proxy needs equivalent daemon environment settings for native transport.
 
-- **Pending external MCP TLS trust roots (#26676, coordinator `0f00c6bd`).** Both runtimes select SSL_CERT_FILE, then SSL_CERT_DIR. Native defaults to built-in Mozilla roots. Python defaults to the OS trust store. An OS-only CA needs a daemon environment trust setting. GREEN 4467 owns the contract note.
+- **External MCP transport differences (#26676, GREEN 4467, coordinator `0f00c6bd`).** Both runtimes select SSL_CERT_FILE, then SSL_CERT_DIR. Native defaults to built-in Mozilla roots. Python defaults to the OS trust store. An OS-only CA needs a daemon environment trust setting. Native uses parsed URLs for the same-origin check and retains no server cookies (`2bd6316c`). A session 404 is an ordinary error only if its JSON-RPC error matches the call ID. Otherwise native closes the connection and reconnects on the next call (`68370abb`, intake `ed926483`).
 
 <!-- gport:end found:MUX-1 -->
 
@@ -9780,6 +9819,10 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant Teams webhook token check (#26692).** Candidate `6c0d913d18` landed at `4ef99c94f1`. Orders 4502/4503 cover six accepted differences. Native requires exp (`d4d0256e`, `38d46754` overrides the brief), refuses text or boolean timestamp claims, keys below 2048 bits and the critical b64 header form. It refuses multiple Authorization headers (`0803f031`). For an unknown key it applies the 30-second cooldown after a failed fetch too (`4ef378a9`). A newly published key can therefore be refused up to 30 seconds longer. Test and fixture commit `a05746ad4de024593ab4dd76fe426a4f67ff7252`. Live wiring is separate.
 
+- **Native Telegram inbound access (#26703 pair 4e, landing 1060).** RED `c9c935de5fa39c30dad94f64e50614450cbc5fd5` and GREEN `fdf998f85cd5097d7554bbbf248c27728043d524` landed at `c9e0b094cb81b7287075547daf387e21cebbda6c`. Native does not fall back to the stored conversation ID. The Python fallback is null in the fixture. Native ignores platform numeric IDs outside the supported range and refuses a sender who does not match the allowlist. `numbers_beyond_64_bits_name_nobody` pins the oversized ID row (`1df2a8f1`, `f858e258`).
+
+- **Transcript attachment read while native hooks are dormant (#26040, ruling `6b0ce00c`).** The unbound read is treated as attached, so every completed turn flushes. Python skips the flush for sessions without an attachment. Direct-chat and topic attachments live in Telegram channel config. Whole-group attachments exist only in Python memory. Go-live requires background flush in Stop and AfterAgent and a bound attachment read through a Python worker op or native COMMS-2 attachment state. Orders 4598/4599 remain reserved for the binding. This ruling carried no code change.
+
 <!-- gport:end found:COMMS-2 -->
 
 ### MCP-FLIP
@@ -9813,6 +9856,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - **Dormant retained restore staging (#26681).** Candidate `31f28d99a6` landed at `0db9123aac`.
 
 - **Dormant retained restore release preflight (#26694).** Candidate `f04dca8abe` landed at `7f195946af`. Native refuses a selected retained member without recorded trusted source identity, and refuses a present installed member with an unverifiable version. Python can fall back to checkout identity and move a member aside. Activation must decide whether a separate move-aside adapter is needed (coordinator `c6cb5943`).
+
+- **Dormant private companion staging (#26705, landing 1058).** Candidate `e02bdeb428` landed at `c1e1f80ace`. It stages one admitted local gclient, gmcp or gterm artifact in private sibling storage, using a detached copy and signing and binding the admitted unsigned digest and version to the staged copy. Installed writes, acquisition, CLI wiring and activation remain separate. The swap adapter owns locked release re-admission, signed-byte binding and sidecar and alias settlement.
 
 <!-- gport:end found:V1A -->
 

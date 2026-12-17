@@ -889,7 +889,10 @@ impl SecretSource for NoSecrets {
 }
 
 /// Family state over `active_values`, the catalog host and an optional local store.
-fn catalog_state(active_values: serde_json::Value, store: Option<LocalStore>) -> Arc<AiState> {
+pub(super) fn catalog_state(
+    active_values: serde_json::Value,
+    store: Option<LocalStore>,
+) -> Arc<AiState> {
     let snapshot = AiConfigSnapshot::from_active(
         ActiveState {
             revision: 41,

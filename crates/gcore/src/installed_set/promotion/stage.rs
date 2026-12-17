@@ -15,6 +15,10 @@ use crate::installed_set::{
     OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
 };
 
+#[cfg(not(unix))]
+use super::release::file_digest as signed_stage_digest;
+#[cfg(unix)]
+use super::release::staged_file_digest as signed_stage_digest;
 use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
 
 #[cfg(test)]
@@ -45,9 +49,31 @@ pub struct StagedCandidate {
     pub(super) member: &'static str,
     pub(super) version: String,
     pub(super) artifact_sha256: String,
+    component: Option<ComponentEvidence>,
 }
 
+struct ComponentEvidence {
+    source_identity: String,
+    signed_sha256: String,
+}
+
+pub(super) const COMPANION_MEMBERS: [&str; 3] = ["gclient", "gmcp", "gterm"];
+
 impl StagedCandidate {
+    pub(super) fn component_release(&self) -> io::Result<ReleaseIdentity> {
+        let evidence = self.component.as_ref().ok_or_else(missing_component)?;
+        Ok(ReleaseIdentity {
+            source_identity: evidence.source_identity.clone(),
+            version: self.version.clone(),
+            artifact_sha256: self.artifact_sha256.clone(),
+        })
+    }
+
+    pub(super) fn verify_component_bytes(&self, path: &Path) -> io::Result<()> {
+        let evidence = self.component.as_ref().ok_or_else(missing_component)?;
+        verify_signed_digest(path, &evidence.signed_sha256)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -55,6 +81,20 @@ impl StagedCandidate {
     pub fn runtime_stamp(&self) -> Option<&[u8]> {
         self.runtime_stamp.as_deref()
     }
+}
+
+fn missing_component() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "provide a staged companion")
+}
+
+fn verify_signed_digest(path: &Path, expected: &str) -> io::Result<()> {
+    if signed_stage_digest(path)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "signed executable differs from its staged sha256",
+        ));
+    }
+    Ok(())
 }
 
 impl fmt::Debug for StagedCandidate {
@@ -117,24 +157,29 @@ pub fn stage_component_candidate(
     stage_component_with(request, ad_hoc_sign, probe_native_version)
 }
 
-fn stage_component_with(
+pub(super) fn stage_component_with(
     request: ComponentStageRequest<'_>,
     sign: impl FnOnce(&Path) -> Result<(), String>,
     probe_version: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<StagedCandidate, String> {
-    let member = ["gclient", "gmcp", "gterm"]
+    let member = COMPANION_MEMBERS
         .into_iter()
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown companion component: {}", request.member))?;
     let identity = request.identity;
-    let staged = copy_candidate(member, request.source, request.bin_dir, &identity.version)?;
+    let mut staged = copy_candidate(member, request.source, request.bin_dir, &identity.version)?;
     if staged.artifact_sha256 != identity.artifact_sha256 {
         return Err(format!(
             "{member}: staged executable differs from its admitted sha256"
         ));
     }
 
+    if identity.source_identity.trim().is_empty() {
+        return Err(format!("{member}: missing trusted source identity"));
+    }
     sign(staged.path())?;
+    let signed_sha256 = signed_stage_digest(staged.path())
+        .map_err(|error| format!("{member}: cannot hash signed executable: {error}"))?;
     let observed = probe_version(staged.path());
     if observed.as_deref() != Some(identity.version.as_str()) {
         return Err(format!(
@@ -143,6 +188,12 @@ fn stage_component_with(
             identity.version,
         ));
     }
+    verify_signed_digest(staged.path(), &signed_sha256)
+        .map_err(|error| format!("{member}: {error}"))?;
+    staged.component = Some(ComponentEvidence {
+        source_identity: identity.source_identity.clone(),
+        signed_sha256,
+    });
     Ok(staged)
 }
 
@@ -194,6 +245,7 @@ fn copy_candidate(
         member,
         version: version.to_owned(),
         artifact_sha256,
+        component: None,
     })
 }
 

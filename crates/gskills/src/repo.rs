@@ -59,6 +59,27 @@ pub(crate) async fn list_trigger_metadata(
         .collect())
 }
 
+/// One visible skill's name, description, source type and metadata text.
+pub(crate) type MetadataRow = (String, String, Option<String>, Option<String>);
+
+/// Skill columns without the body, with the same project precedence as the registry list.
+pub(crate) async fn list_metadata(
+    tx: &Transaction<'_>,
+    project: Option<Uuid>,
+    enabled_only: bool,
+) -> Result<Vec<MetadataRow>, TransactionError> {
+    let sql = format!(
+        "SELECT DISTINCT ON (name) name, description, source_type, metadata::text FROM skills
+           WHERE {VISIBLE} AND (NOT $2 OR enabled = TRUE)
+           ORDER BY name ASC, (project_id IS NOT NULL) DESC"
+    );
+    let rows = tx.query(&sql, &[&project, &enabled_only]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect())
+}
+
 /// Python `count_skills`: distinct names with a project, every row without one.
 /// Without a project, global names are unique among live rows (migration 499), so the
 /// distinct count equals Python's `COUNT(*)`.
