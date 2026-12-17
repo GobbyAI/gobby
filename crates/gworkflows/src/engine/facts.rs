@@ -344,6 +344,7 @@ mod foreign_staged_commit;
 #[cfg(test)]
 mod ledger_release_tests;
 mod ownership_evidence;
+pub use ownership_evidence::read_status_paths;
 pub(super) mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;

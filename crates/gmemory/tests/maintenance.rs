@@ -26,10 +26,12 @@ use gobby_core::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         PublishRefused, config_channel,
     },
+    mcp::{ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
 };
+use gobby_memory::mcp::mem2_tools::Mem2Tools;
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
@@ -138,8 +140,14 @@ async fn fixture_with_graph(
             "ai.embeddings.model": "fixture-model",
             "ai.embeddings.dim": 3,
         });
-        if vectors.state.lock().expect("mock state").redirect_scroll {
-            settings["databases.qdrant.api_key"] = json!(SCROLL_FIXTURE_KEY);
+        {
+            let state = vectors.state.lock().expect("mock state");
+            if state.redirect_scroll {
+                settings["databases.qdrant.api_key"] = json!(SCROLL_FIXTURE_KEY);
+            }
+            if state.crossref_match.is_some() {
+                settings["memory.auto_crossref"] = json!(true);
+            }
         }
         epoch = ConfigEpoch {
             revision: snapshot.revision,
@@ -256,6 +264,13 @@ struct VectorState {
     reject_upserts: bool,
     during_embedding: Option<&'static str>,
     gate: Option<Arc<EmbeddingGate>>,
+    crossref_match: Option<CrossrefMatch>,
+}
+
+#[derive(Clone, Copy)]
+struct CrossrefMatch {
+    source: &'static str,
+    target: &'static str,
 }
 
 struct EmbeddingGate {
@@ -336,14 +351,17 @@ impl Vectors {
                     Json(json!({"result": {"points": [], "next_page_offset": null}}))
                 }),
             )
-            .route("/collections/{collection}/points", put(vector_upsert))
+            .route(
+                "/collections/{collection}/points",
+                put(vector_upsert).post(vector_retrieve),
+            )
             .route(
                 "/collections/{collection}/points/delete",
                 route_post(vector_delete),
             )
             .route(
                 "/collections/{collection}/points/search",
-                route_post(|| async { Json(json!({"result": [], "status": "ok"})) }),
+                route_post(vector_search),
             )
             .with_state(Arc::clone(&state));
         let server = tokio::spawn(async move {
@@ -389,6 +407,41 @@ async fn vector_scroll(
         .collect::<Vec<_>>();
     Json(json!({"result": {"points": points, "next_page_offset": ids.next()}, "status": "ok"}))
         .into_response()
+}
+
+async fn vector_search(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let matched = state.lock().expect("mock state").crossref_match;
+    let result = match matched {
+        Some(pair) if payload["vector"] == json!([1.0, 0.0, 0.0]) => {
+            json!([{"id": pair.target, "score": 0.5}])
+        }
+        Some(pair) if payload["vector"] == json!([0.0, 1.0, 0.0]) => {
+            json!([{"id": pair.source, "score": 0.75}])
+        }
+        _ => json!([]),
+    };
+    Json(json!({"result": result, "status": "ok"}))
+}
+
+async fn vector_retrieve(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let state = state.lock().expect("mock state");
+    let result = match state.crossref_match {
+        Some(pair)
+            if state.points.contains(pair.target)
+                && payload["ids"] == json!([pair.target])
+                && payload["with_vector"] == true =>
+        {
+            json!([{"id": pair.target, "vector": [0.0, 1.0, 0.0]}])
+        }
+        _ => json!([]),
+    };
+    Json(json!({"result": result, "status": "ok"}))
 }
 
 async fn vector_upsert(
@@ -589,6 +642,119 @@ async fn reconcile_and_reindex_match_python() {
     let skipped = successful_report(&configured, REINDEX_PATH).await;
     assert_eq!(skipped["skipped"], true);
     assert_eq!(skipped["skip_reason"], "source_snapshot_unchanged");
+}
+
+#[tokio::test]
+async fn native_mcp_reindex_writes_live_memory() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (_, family) = fixture(&db, Some(&vectors)).await;
+    let memory = Mem2Tools::new(family);
+    let caller = ToolContext {
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "fixture-user".into(),
+        }),
+        ..ToolContext::default()
+    };
+    let recording: Value = serde_json::from_str(MCP_REINDEX).expect("Python MCP reindex recording");
+    let tool = recording["invocation"]["tool"].as_str().expect("tool name");
+    let arguments = &recording["invocation"]["arguments"];
+    let mut expected = recording["response"]["result"].clone();
+    expected["success"] = recording["response"]["success"].clone();
+
+    let empty = timeout(BUDGET, memory.invoke(tool, &caller, arguments.clone()))
+        .await
+        .expect("empty MCP reindex deadline")
+        .expect("empty MCP reindex");
+    assert_eq!(empty, expected);
+    assert!(vectors.state.lock().expect("mock state").points.is_empty());
+
+    execute(&db, SEED).await;
+    let indexed = timeout(BUDGET, memory.invoke(tool, &caller, arguments.clone()))
+        .await
+        .expect("seeded MCP reindex deadline")
+        .expect("seeded MCP reindex");
+    expected["total_memories"] = json!(1);
+    expected["embeddings_generated"] = json!(1);
+    assert_eq!(indexed, expected);
+
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.embedding_calls, 1);
+    assert_eq!(state.points, BTreeSet::from([LIVE.to_owned()]));
+}
+
+#[tokio::test]
+async fn native_mcp_crossrefs_rebuild_persists_edge() {
+    const SOURCE: &str = "cbffff03-5930-5b75-b5cf-de39db32468e";
+    const TARGET: &str = "fe38cedf-b2b1-46ca-b4a7-f35be1247bbb";
+    const EDGES: &str = "SELECT source_id::text, target_id::text, similarity FROM memory_crossrefs";
+
+    let recording: Value =
+        serde_json::from_str(MCP_CROSSREFS).expect("Python MCP crossrefs recording");
+    let tool = recording["invocation"]["tool"].as_str().expect("tool name");
+    let mut arguments = recording["invocation"]["arguments"].clone();
+    let project = arguments["project_id"]
+        .as_str()
+        .expect("recorded project")
+        .to_owned();
+    arguments["limit"] = json!(1);
+
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[SOURCE, TARGET]).await;
+    vectors.state.lock().expect("mock state").crossref_match = Some(CrossrefMatch {
+        source: SOURCE,
+        target: TARGET,
+    });
+    let (_, family) = fixture(&db, Some(&vectors)).await;
+    let pool = family.serve_pool().expect("fixture pool");
+    let conn = pool.get().await.expect("fixture database connection");
+    conn.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'Cross-reference fixture')",
+        &[&project],
+    )
+    .await
+    .expect("seed recorded project");
+    execute(&db, MCP_CROSSREFS_SEED).await;
+    conn.execute(
+        "INSERT INTO memories (id, project_id, content, updated_at, vector_needs_reindex)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic stored match', '2025-01-01', false)",
+        &[&TARGET, &project],
+    )
+    .await
+    .expect("seed older eligible target");
+    assert!(
+        conn.query(EDGES, &[])
+            .await
+            .expect("initial crossrefs")
+            .is_empty()
+    );
+
+    let caller = ToolContext {
+        project_id: Some(project),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "fixture-user".into(),
+        }),
+        ..ToolContext::default()
+    };
+    let memory = Mem2Tools::new(family);
+    let result = timeout(BUDGET, memory.invoke(tool, &caller, arguments))
+        .await
+        .expect("MCP crossrefs deadline")
+        .expect("native MCP crossrefs");
+    let mut expected = recording["response"]["result"].clone();
+    expected["success"] = recording["response"]["success"].clone();
+    expected["crossrefs_created"] = json!(1);
+    expected["crossrefs_failed"] = json!(0);
+    assert_eq!(result, expected);
+
+    let edge = conn
+        .query_one(EDGES, &[])
+        .await
+        .expect("one persisted edge");
+    assert_eq!(edge.get::<_, &str>(0), SOURCE);
+    assert_eq!(edge.get::<_, &str>(1), TARGET);
+    assert_eq!(edge.get::<_, f32>(2), 0.75);
 }
 
 async fn successful_report(router: &Router, path: &str) -> Value {

@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod delegate;
 mod delete;
 mod descriptors;
 mod evidence;

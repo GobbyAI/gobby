@@ -1,21 +1,144 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
-use gobby_core::postgres_pool::Pool;
+use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
 use uuid::Uuid;
 
 use super::{
-    Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore, DreamStoreError,
-    DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode, DreamSweepOptions,
-    DreamSweepResult, RunEnding, aggregate, report,
+    ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore,
+    DreamStoreError, DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode,
+    DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
 };
+
+pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
+
+pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamService>>>;
+
+pub(crate) trait DreamService: Send + Sync {
+    fn trigger(
+        self: Arc<Self>,
+        request: DreamRunRequest,
+    ) -> BoxFut<'static, Result<Admission, DreamServiceError>>;
+    fn status(&self, id: Uuid) -> BoxFut<'_, Result<Option<DreamRun>, DreamStoreError>>;
+    fn decisions(
+        &self,
+        id: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> BoxFut<'_, Result<Value, DreamStoreError>>;
+    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>>;
+}
+
+impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
+    fn trigger(
+        self: Arc<Self>,
+        request: DreamRunRequest,
+    ) -> BoxFut<'static, Result<Admission, DreamServiceError>> {
+        Box::pin(async move {
+            if request.project_id.is_some() {
+                self.start(&request).await
+            } else {
+                self.start_all_due_projects(&request).await
+            }
+        })
+    }
+
+    fn status(&self, id: Uuid) -> BoxFut<'_, Result<Option<DreamRun>, DreamStoreError>> {
+        Box::pin(MemoryDreamService::status(self, id))
+    }
+
+    fn decisions(
+        &self,
+        id: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> BoxFut<'_, Result<Value, DreamStoreError>> {
+        Box::pin(self.store.decision_page(id, offset, limit))
+    }
+
+    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>> {
+        Box::pin(MemoryDreamService::revert(self, id))
+    }
+}
+
+pub(crate) fn trigger_payload(result: Result<Admission, DreamServiceError>) -> Value {
+    match result {
+        Ok(Admission::Admitted(run_id) | Admission::Resumed(run_id)) => {
+            json!({"success": true, "run_id": run_id, "status": "running", "coalesced": false})
+        }
+        Ok(Admission::Coalesced(active)) => json!({
+            "success": true, "run_id": active.run_id, "status": "running", "coalesced": true,
+            "active": active_payload(active),
+        }),
+        Ok(Admission::Conflict(active)) => json!({
+            "success": false, "error": "a memory dream run is already active with incompatible options",
+            "error_code": "dream_run_conflict", "conflict": active_payload(active),
+        }),
+        Err(
+            error @ (DreamServiceError::Disabled
+            | DreamServiceError::ConflictingScope
+            | DreamServiceError::InvalidAggregateScope),
+        ) => {
+            json!({"success": false, "error": error.to_string()})
+        }
+        Err(_) => {
+            json!({"success": false, "status": "failed", "error": "Failed to launch memory dream run"})
+        }
+    }
+}
+
+fn active_payload(active: ActiveRun) -> Value {
+    json!({
+        "run_id": active.run_id,
+        "scope": active.scope,
+        "options": active.options,
+        "phase": active.phase,
+        "checkpoint": active.checkpoint,
+    })
+}
+
+pub(crate) fn status_payload(run: DreamRun) -> Value {
+    let error = match (run.status.as_str(), run.error) {
+        ("failed", Some(error)) if error == "invalid dream prompt" => {
+            Some(format!("{error}: {}", DreamSweepConfig::DEFAULT_PROMPT_KEY))
+        }
+        (_, error) => error,
+    };
+    json!({"success": true, "run": {
+        "id": run.id,
+        "project_id": run.project_id,
+        "status": run.status,
+        "dry_run": run.dry_run,
+        "options": run.options,
+        "plan": run.plan,
+        "summary": run.summary,
+        "checkpoint": run.checkpoint,
+        "error": error,
+        "started_at": run.started_at.map(timestamp),
+        "completed_at": run.completed_at.map(timestamp),
+        "reverted_at": run.reverted_at.map(timestamp),
+        "created_at": timestamp(run.created_at),
+        "updated_at": timestamp(run.updated_at),
+    }})
+}
+
+fn timestamp(time: SystemTime) -> String {
+    let time = DateTime::<Utc>::from(time);
+    let precision = if time.timestamp_subsec_micros() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    time.to_rfc3339_opts(precision, false)
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
