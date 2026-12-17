@@ -655,6 +655,16 @@ fn deferral_diagnostics_preserve_fence_lines_and_original_id_validation() {
         "```yaml",
         "deferral: [",
         "```",
+        "## D6 Non-mapping wrapper value",
+        "kind: deferred",
+        "```yaml",
+        "deferral: [team]",
+        "```",
+        "## D7 Non-list original items",
+        "kind: deferred",
+        "```yaml",
+        "deferral: {task_ref: '#12', reason: Later, owner: team, original_acceptance_items: A7.3}",
+        "```",
     ];
     let details = collect_section_details(&lines, PlanKind::Implementation);
     let diagnostics: Vec<_> = details
@@ -670,6 +680,60 @@ fn deferral_diagnostics_preserve_fence_lines_and_original_id_validation() {
             (10, "D3", Error::MissingDeferralFields),
             (15, "D4", Error::InvalidOriginalAcceptanceItems),
             (20, "D5", Error::InvalidDeferralYaml),
+            (25, "D6", Error::InvalidDeferralWrapper),
+            (30, "D7", Error::InvalidOriginalAcceptanceItems),
         ]
+    );
+}
+
+#[test]
+fn deferral_rejects_a_structured_owner() {
+    let lines = [
+        "## D1 Deferred",
+        "kind: deferred",
+        "```yaml",
+        "deferral:",
+        "  task_ref: '#1234'",
+        "  reason: Move the remaining work",
+        "  owner: [team]",
+        "  original_acceptance_items: [A7.3]",
+        "```",
+    ];
+    let details = collect_section_details(&lines, PlanKind::Implementation);
+    assert_eq!(details.sections.len(), 1);
+    assert!(details.sections[0].deferral.is_none());
+    assert_eq!(
+        details.errors,
+        [gobby_plans::document::PlanSectionDetailError {
+            line: 3,
+            section_id: "D1",
+            kind: PlanSectionDetailErrorKind::InvalidDeferralField,
+        }]
+    );
+}
+
+#[test]
+fn deferral_skips_unused_anchored_subtrees() {
+    let lines = [
+        "## D1 Deferred",
+        "kind: deferred",
+        "```yaml",
+        "deferral:",
+        "  task_ref: '#1234'",
+        "  reason: Move the remaining work",
+        "  owner: team",
+        "  original_acceptance_items: [A7.3]",
+        "  unused: &unused {loop: *unused}",
+        "  also_unused: [*unused, *unused]",
+        "```",
+    ];
+    let details = collect_section_details(&lines, PlanKind::Implementation);
+    assert!(details.errors.is_empty());
+    assert_eq!(
+        details.sections[0]
+            .deferral
+            .as_ref()
+            .map(|deferral| deferral.owner.as_str()),
+        Some("team")
     );
 }
