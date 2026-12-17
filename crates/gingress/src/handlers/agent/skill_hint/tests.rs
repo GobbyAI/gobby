@@ -155,3 +155,17 @@ async fn render_failure_uses_the_skill_fetch_fallback() {
     );
     assert_eq!(response.decision, HookDecision::Allow);
 }
+
+#[test]
+fn includes_scores_at_the_threshold() {
+    let skills = [InstalledSkillTriggers {
+        name: "synthetic-threshold".into(),
+        triggers: vec!["one two three four five six seven eight nine ten".into()],
+        metadata: None,
+    }];
+    assert_eq!(
+        best_match(&skills, "one two three four five six seven"),
+        Some("synthetic-threshold")
+    );
+    assert_eq!(best_match(&skills, "one two three four five six"), None);
+}
