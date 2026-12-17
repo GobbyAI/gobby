@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::http::{HttpServices, claims, hubs as hub_http, router};
 use crate::hubs::HubReads;
+use crate::install::InstallFixture;
 use crate::registry::Registry;
 use crate::scanner::Scanner;
 
@@ -27,6 +28,11 @@ pub static SKILLS: SkillsFamily = SkillsFamily {
 };
 
 impl SkillsFamily {
+    /// Select the fixture install and import composition.
+    pub fn with_install_fixture(self, _install: Arc<InstallFixture>) -> Self {
+        self
+    }
+
     /// Bind hub reads supplied by a trusted HTTP composition.
     pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
         self.hubs = Some(hubs);

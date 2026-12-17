@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
 use crate::hubs::HubReads;
+use crate::install::InstallFixture;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
@@ -22,6 +23,11 @@ pub struct DeliveryFamily {
 }
 
 impl DeliveryFamily {
+    /// Select the fixture install composition.
+    pub fn with_install_fixture(self, _install: Arc<InstallFixture>) -> Self {
+        self
+    }
+
     pub fn new(registry: Arc<Registry>) -> Self {
         Self {
             registry,
