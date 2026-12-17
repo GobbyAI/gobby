@@ -74,6 +74,8 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -283,6 +285,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_dream;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -519,6 +522,7 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_cutover;
 mod voice_registration;
 
 #[cfg(unix)]

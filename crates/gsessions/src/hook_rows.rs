@@ -1,9 +1,11 @@
 //! Storage boundary for the hook session manager.
 
+mod compact_recovery;
 mod preparation_reads;
 mod registration;
 mod transcript;
 
+pub use compact_recovery::CompactRecovery;
 pub use preparation_reads::CompactSelection;
 
 use std::collections::HashMap;

@@ -70,6 +70,7 @@ pub enum SelectedSession {
 pub enum PreparationEffect {
     /// Reads the owning task context and enriches the event only.
     EnrichTaskContext,
+    RecoverCompact,
     BackfillTerminal,
     ReviveExpired,
     RepairCodexSeat,
@@ -221,11 +222,16 @@ impl CoordinatedPreparation<'_> {
         scope: EpochScope,
         selection: Selection<'_>,
     ) -> Result<Option<Resolution>, DispatchError> {
+        let origin = if matches!(selection, Selection::Compact) {
+            BindingOrigin::Compact
+        } else {
+            BindingOrigin::Ordinary
+        };
         Ok(self
             .owner
             .select(event, scope, selection)
             .await?
-            .at_origin(BindingOrigin::Ordinary))
+            .at_origin(origin))
     }
 
     async fn resolve_non_start(
@@ -367,6 +373,17 @@ impl CoordinatedPreparation<'_> {
                     return Ok(Some(HookResponse::default()));
                 }
                 ManagedDisposition::ContinueUnmanaged | ManagedDisposition::ContinueManaged => {}
+            }
+        }
+
+        if binding.origin() == BindingOrigin::Compact && matches!(scope, EpochScope::Local) {
+            let response = self
+                .owner
+                .effect(event, scope, session, RecoverCompact)
+                .await?;
+            if response.is_some() || !event.metadata.contains_key("_platform_session_id") {
+                enrich_admitted_context(event, scope).await;
+                return Ok(response);
             }
         }
 

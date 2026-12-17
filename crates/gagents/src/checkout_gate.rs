@@ -39,6 +39,19 @@ pub(crate) fn machine_mismatch(kind: &str, id: Uuid, owner: Uuid, local: Uuid) -
     })
 }
 
+/// Whom checkout admission judges: a route's caller, or a verified MCP caller mapped onto
+/// the route arm Python's caller scope gives it. Only the MCP mapper builds `Owner` and
+/// `Unbound`; no route caller converts into them.
+#[derive(Clone)]
+pub(crate) enum Principal {
+    Route(Caller),
+    /// A caller acting as this user, admitted as an API key for that user is.
+    Owner(Uuid),
+    /// Daemon-owned work with no bound caller scope, which skips the ownership check as
+    /// break-glass does (`compat.py:485-489`).
+    Unbound,
+}
+
 /// Who is calling and from where: the caller's user, whether a confined browser limits the
 /// call to its project, and this machine.
 #[derive(Clone, Copy)]
@@ -53,8 +66,13 @@ pub(crate) struct Gate {
 pub(crate) fn admit(
     context: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    principal: &Principal,
 ) -> Result<(Arc<Pool>, Gate), Result<Value, DomainError>> {
+    let caller = match principal {
+        Principal::Route(caller) => caller,
+        Principal::Owner(user) => return gate(context, project, Some(*user), false),
+        Principal::Unbound => return gate(context, project, None, false),
+    };
     let (owner, confined) = match caller {
         Caller::BreakGlass => (None, false),
         Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => {
@@ -71,6 +89,15 @@ pub(crate) fn admit(
         }
         _ => return Err(Ok(route_refusal("machine_not_owned"))),
     };
+    gate(context, project, owner, confined)
+}
+
+fn gate(
+    context: &FamilyContext,
+    project: Uuid,
+    owner: Option<Uuid>,
+    confined: bool,
+) -> Result<(Arc<Pool>, Gate), Result<Value, DomainError>> {
     let Some(pool) = context.serve_pool() else {
         return Err(Err(DomainError::new(
             DomainErrorClass::Unavailable,

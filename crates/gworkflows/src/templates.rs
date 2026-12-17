@@ -1,10 +1,11 @@
 //! Rule and prompt template rendering in one immutable sandbox.
 //!
-//! Python keeps two Jinja2 environments: the workflow renderer
+//! Python keeps three Jinja2 environments: the workflow renderer
 //! (`src/gobby/workflows/templates.py:76-90`, lenient undefined, trimmed blocks and
-//! the three workflow filters) and the prompt renderer
+//! the three workflow filters), the same renderer with strict undefined that
+//! `TemplateEngine()` builds by default (`templates.py:93-124`), and the prompt renderer
 //! (`src/gobby/prompts/loader.py:116-130`, strict undefined and the `untrusted`
-//! filter). [`Templates`] builds both once and never mutates them afterwards.
+//! filter). [`Templates`] builds all three once and never mutates them afterwards.
 
 mod ast;
 mod filters;
@@ -22,25 +23,28 @@ use crate::matching::patterns;
 
 pub use filters::{InvisibleCounts, UntrustedKeyError, clean_untrusted_value};
 
-/// Which of Python's two environments a template renders in.
+/// Which of Python's three environments a template renders in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateMode {
     /// The workflow renderer used for rule effects and agent prompts.
     Rule,
     /// The prompt renderer behind gtpl's `PromptTemplate::render`.
     Prompt,
+    /// `TemplateEngine()`'s default environment: the workflow renderer's trimmed blocks and
+    /// filters with strict undefined, failing instead of falling back to the source.
+    StrictWorkflow,
 }
 
 /// A render failure that the caller must see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
-    /// A strict-undefined lookup failed (prompt mode).
+    /// A strict-undefined lookup failed (prompt and strict workflow modes).
     Undefined(String),
-    /// The sandbox refused a mutation or an unsafe attribute (both modes).
+    /// The sandbox refused a mutation or an unsafe attribute (every mode).
     Security(String),
     /// A helper hit its database deadline or was cancelled (rule mode).
     DeadlineExceeded,
-    /// Any other parse or render failure (prompt mode).
+    /// Any other parse or render failure (prompt and strict workflow modes).
     Template(String),
 }
 
@@ -160,10 +164,11 @@ pub enum HelperError {
 /// An allowlisted callable exposed to a rule-mode render.
 pub type TemplateHelper = Arc<dyn Fn(&[Value]) -> Result<Value, HelperError> + Send + Sync>;
 
-/// The two immutable template environments.
+/// The three immutable template environments.
 pub struct Templates {
     rule: Environment<'static>,
     prompt: Environment<'static>,
+    strict_workflow: Environment<'static>,
 }
 
 impl Default for Templates {
@@ -177,6 +182,7 @@ impl Templates {
         Self {
             rule: sandbox::environment(TemplateMode::Rule),
             prompt: sandbox::environment(TemplateMode::Prompt),
+            strict_workflow: sandbox::environment(TemplateMode::StrictWorkflow),
         }
     }
 
@@ -221,9 +227,19 @@ impl Templates {
     ) -> Result<String, RenderError> {
         match mode {
             TemplateMode::Rule => self.render_rule(source, || sandbox::context(context, helpers)),
-            TemplateMode::Prompt => self
-                .render_raw(&self.prompt, source, || sandbox::context(context, helpers))
-                .map_err(|error| self.classify(&self.prompt, source, context, error)),
+            TemplateMode::Prompt | TemplateMode::StrictWorkflow => {
+                let env = self.environment(mode);
+                self.render_raw(env, source, || sandbox::context(context, helpers))
+                    .map_err(|error| self.classify(env, source, context, error))
+            }
+        }
+    }
+
+    fn environment(&self, mode: TemplateMode) -> &Environment<'static> {
+        match mode {
+            TemplateMode::Rule => &self.rule,
+            TemplateMode::Prompt => &self.prompt,
+            TemplateMode::StrictWorkflow => &self.strict_workflow,
         }
     }
 
@@ -312,15 +328,12 @@ impl Templates {
     /// names only registered filters and tests, as Jinja2 checks at compile time,
     /// and every literal regex pattern compiles through the shared matcher.
     pub fn compile(&self, mode: TemplateMode, source: &str) -> Result<(), CompileError> {
-        let env = match mode {
-            TemplateMode::Rule => &self.rule,
-            TemplateMode::Prompt => &self.prompt,
-        };
-        env.template_from_str(source)
+        self.environment(mode)
+            .template_from_str(source)
             .map_err(|error| CompileError::Syntax(error.to_string()))?;
         ast::check_names(source, mode)?;
         ast::check_source_literals(source)?;
-        if mode == TemplateMode::Rule {
+        if mode != TemplateMode::Prompt {
             for literal in Self::literal_patterns(source)? {
                 patterns::compile(&literal.pattern).map_err(|error| CompileError::Pattern {
                     literal_span: literal.literal_span.clone(),
@@ -336,6 +349,10 @@ impl Templates {
         ast::literal_patterns(source)
     }
 }
+
+#[cfg(test)]
+#[path = "templates/strict_workflow_tests.rs"]
+mod strict_workflow_tests;
 
 #[cfg(test)]
 mod tests {
