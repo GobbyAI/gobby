@@ -1077,7 +1077,7 @@ mod internal_errors_are_safe_and_waived {
     }
 
     #[tokio::test]
-    async fn entity_graph_retains_authorized_results_when_backing_lookup_fails() {
+    async fn entity_graph_returns_fixed_error_when_backing_lookup_fails() {
         const SENTINEL: &str = "MEM2_GRAPH_BACKING_READ_FAILED";
         let db = database().await;
         let graph = GraphFixture::seed(&db);
@@ -1090,19 +1090,8 @@ mod internal_errors_are_safe_and_waived {
 
         let (status, payload) = get(&router, &path, confined_browser()).await;
 
-        assert_eq!(status, StatusCode::OK, "{payload}");
-        assert!(!payload.to_string().contains(SENTINEL));
-        let keys: Vec<_> = payload["entities"]
-            .as_array()
-            .expect("entity graph")
-            .iter()
-            .map(|entity| entity["entity_key"].as_str().expect("entity key"))
-            .collect();
-        assert_eq!(keys, ["own", "shared"]);
-        let edges = payload["relationships"].as_array().expect("graph edges");
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0]["source_key"], "own");
-        assert_eq!(edges[0]["target_key"], "shared");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{payload}");
+        assert_eq!(payload, json!({"detail": "Entity graph lookup failed"}));
     }
 
     #[tokio::test]
