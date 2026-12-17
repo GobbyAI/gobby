@@ -64,7 +64,7 @@ async fn resolve_with_scope(
     local_only: bool,
 ) -> Result<Target, Error> {
     let text = reference.trim();
-    pool.transaction(None, async |tx| {
+    pool.transaction_with_local(Some(super::STATEMENT_LIMIT), None, async |tx| {
         if let Ok(id) = text.parse::<Uuid>() {
             if local_only {
                 let row = tx
@@ -812,7 +812,7 @@ pub(crate) async fn sweep(
     workspace: Uuid,
     dead: &[Uuid],
 ) -> Result<LayoutChange, Error> {
-    pool.transaction(None, async |tx| {
+    pool.transaction_with_local(Some(super::STATEMENT_LIMIT), None, async |tx| {
         lock_workspaces(tx, &[workspace]).await?;
         let tabs = tx
             .query(

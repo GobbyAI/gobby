@@ -7,6 +7,8 @@ use gobby_core::session_variables::SessionVariableTransfer;
 use uuid::Uuid;
 
 use super::super::WriteError;
+use super::super::claim_transfer::edit_adoption::Observed;
+use super::session_claim::adopt_observed;
 use super::{record_successful_claim, refuse_unadopted_edits};
 
 /// Confirms that a session is active before it claims a task. The sessions crate owns that write
@@ -40,17 +42,20 @@ pub(super) async fn require_active_claimant(
 }
 
 /// The claimant's records of a task `tx` inserted already owned by it, under the checks
-/// [`super::claim_locked`] makes. It takes the session-variable lock, so it comes after `tx`'s
-/// other locks and task rows, as that lock does in a claim.
+/// [`super::claim_locked`] makes, once the task adopted the pre-claim edits in `observed`. It
+/// takes the session-variable lock, so it comes after `tx`'s other locks and task rows, as that
+/// lock does in a claim.
 pub(crate) async fn record_created_claim(
     tx: &Transaction<'_>,
     task_id: &str,
     claimant: Uuid,
     project_id: Uuid,
+    observed: &Observed,
 ) -> Result<(), WriteError> {
     tx.acquire_lock(&SessionVariableTransfer::new([claimant]))
         .await?;
     require_active_claimant(tx, claimant, project_id).await?;
+    adopt_observed(tx, claimant, task_id, observed).await?;
     refuse_unadopted_edits(tx, claimant, &claimant.to_string()).await?;
     record_successful_claim(tx, task_id, claimant, None, false).await
 }

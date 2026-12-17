@@ -219,7 +219,7 @@ pub async fn checkout(
 }
 
 /// `os.path.realpath`, which keeps the normalized spelling of a path that does not resolve.
-fn realpath(path: &str) -> PathBuf {
+pub(crate) fn realpath(path: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normal(Path::new(path)))
 }
 

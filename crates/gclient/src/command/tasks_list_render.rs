@@ -15,8 +15,51 @@ struct Row<'a> {
     session: Cow<'a, str>,
 }
 
-pub(super) fn rows(listing: &Listing, group_by_project: bool, terminal: Terminal) -> String {
-    let rendered = ordered_rows(listing);
+impl<'a> Row<'a> {
+    fn new(task: &'a Value, listing: &'a Listing, prefix: String, ancestor: bool) -> Self {
+        let state = &task["state"];
+        let owner = state["owner_session_id"].as_str().unwrap_or_default();
+        let session = listing.sessions.get(owner).map_or(owner, String::as_str);
+        let id = task["id"].as_str().unwrap_or_default();
+        let reference = task["seq_num"]
+            .as_i64()
+            .filter(|&sequence| sequence != 0)
+            .map_or_else(
+                || {
+                    let short_id: String = id.chars().take(8).collect();
+                    escape_terminal_text(&short_id).into_owned()
+                },
+                |sequence| format!("#{sequence}"),
+            );
+        Self {
+            task,
+            prefix,
+            muted: ancestor || state["is_closed"] == true,
+            reference,
+            session: escape_terminal_text(session),
+        }
+    }
+}
+
+pub(super) enum Layout {
+    Tree,
+    Flat,
+}
+
+pub(super) fn rows(
+    listing: &Listing,
+    group_by_project: bool,
+    layout: Layout,
+    terminal: Terminal,
+) -> String {
+    let rendered = match layout {
+        Layout::Tree => ordered_rows(listing),
+        Layout::Flat => listing
+            .rows
+            .iter()
+            .map(|task| Row::new(task, listing, String::new(), false))
+            .collect(),
+    };
     let id_width = rendered
         .iter()
         .map(|row| visual_width(&row.reference))
@@ -88,28 +131,12 @@ fn ordered_rows(listing: &Listing) -> Vec<Row<'_>> {
             if std::mem::replace(&mut visited[position], true) {
                 continue;
             }
-            let task = tasks[position];
-            let state = &task["state"];
-            let owner = state["owner_session_id"].as_str().unwrap_or_default();
-            let session = listing.sessions.get(owner).map_or(owner, String::as_str);
-            let id = task["id"].as_str().unwrap_or_default();
-            let reference = task["seq_num"]
-                .as_i64()
-                .filter(|&sequence| sequence != 0)
-                .map_or_else(
-                    || {
-                        let short_id: String = id.chars().take(8).collect();
-                        escape_terminal_text(&short_id).into_owned()
-                    },
-                    |sequence| format!("#{sequence}"),
-                );
-            ordered.push(Row {
-                task,
+            ordered.push(Row::new(
+                tasks[position],
+                listing,
                 prefix,
-                muted: position >= listing.rows.len() || state["is_closed"] == true,
-                reference,
-                session: escape_terminal_text(session),
-            });
+                position >= listing.rows.len(),
+            ));
             let siblings = &children[position];
             for (index, child) in siblings.iter().copied().enumerate().rev() {
                 let last = index + 1 == siblings.len();

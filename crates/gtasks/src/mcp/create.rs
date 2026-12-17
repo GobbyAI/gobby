@@ -10,8 +10,9 @@
 //! `claim=true` in the caller's own project first marks the session active, which commits before
 //! that transaction and stays when the create is refused, as in Python. The label rule and the
 //! parent are checked before it as well as in the transaction. The claim is part of the
-//! transaction; the claimed-task skill variables are the hook observer's to write (ruling
-//! 32194f9f).
+//! transaction, and so is the adoption of the edits the session made before it, which are read
+//! first (coordinator ruling 54361844); the claimed-task skill variables are the hook observer's
+//! to write (ruling 32194f9f).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,10 +25,12 @@ use uuid::Uuid;
 
 use super::descriptors::{CREATE_TASK_BRIEF, CREATE_TASK_DESCRIPTION};
 use super::update::caller;
-use super::write::{CreateTask, confirm_activity, task_error};
+use super::write::{CreateTask, confirm_activity, pending_edits_changed, task_error};
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
 use crate::refs::{is_scoped_reference, resolve_mcp_task_reference_with};
 use crate::targets::{checkout, declared_targets, missing};
+use crate::write::claim_transfer::CheckoutProbe;
+use crate::write::claim_transfer::edit_adoption::{Observed, observe};
 use crate::write::claims::{AgentTaskClaimMutation, SessionActivity, record_created_claim};
 use crate::write::create::{self, Extras, NewTask, TaskSeqAllocation};
 use crate::write::dependencies::{self, DependencyType, TaskDependencyMutation};
@@ -39,6 +42,7 @@ pub(super) fn tools(
     current_machine: Uuid,
     show_result: bool,
     activity: Option<Arc<dyn SessionActivity>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<ToolDefinition> {
     vec![tool::<CreateTask, _, _>(
         pool,
@@ -47,11 +51,13 @@ pub(super) fn tools(
         CREATE_TASK_BRIEF,
         move |pool, context, arguments| {
             let activity = activity.clone();
+            let probe = probe.clone();
             create_task(
                 pool,
                 current_machine,
                 show_result,
                 activity,
+                probe,
                 context,
                 arguments,
             )
@@ -88,6 +94,7 @@ impl From<WriteError> for Stop {
                 ));
                 Self::Answer(answer)
             }
+            WriteError::PendingEditsChanged => Self::Answer(pending_edits_changed()),
             error => Self::Raise(write_failure(error)),
         }
     }
@@ -103,8 +110,9 @@ struct Request {
     session: Uuid,
     current_machine: Uuid,
     show_result: bool,
-    /// The project to claim the task in, its own, once the session is confirmed active there.
-    claim: Option<Uuid>,
+    /// The project to claim the task in, its own, once the session is confirmed active there,
+    /// and the edits the session made before it.
+    claim: Option<(Uuid, Observed)>,
     /// Why `claim=true` was dropped.
     claim_warning: Option<&'static str>,
     /// `parent_task_id` as given; [`Self::task`] carries none until it resolves.
@@ -122,6 +130,7 @@ async fn create_task(
     current_machine: Uuid,
     show_result: bool,
     activity: Option<Arc<dyn SessionActivity>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
     context: ToolContext,
     arguments: Arguments<CreateTask>,
 ) -> Result<Value, ToolError> {
@@ -180,14 +189,17 @@ async fn create_task(
     let claim = arguments.bool("claim").unwrap_or(false);
     let created = async {
         if claim && own_project {
-            confirm_claim(&pool, activity.as_deref(), &mut request).await?;
+            confirm_claim(&pool, activity.as_deref(), probe.as_deref(), &mut request).await?;
         } else if claim {
             request.claim_warning =
                 Some("claim=true ignored: cannot claim a task in a different project");
         }
         let claimant = session.to_string();
         let agent_lock = AgentTaskClaimMutation(&claimant);
-        let lock = request.claim.map(|_| &agent_lock as &dyn LockTarget);
+        let lock = request
+            .claim
+            .as_ref()
+            .map(|_| &agent_lock as &dyn LockTarget);
         pool.transaction_with_savepoints(lock, async |tx| create(tx, &mut request).await)
             .await
     }
@@ -203,6 +215,7 @@ async fn create_task(
 async fn confirm_claim(
     pool: &Pool,
     activity: Option<&dyn SessionActivity>,
+    probe: Option<&dyn CheckoutProbe>,
     request: &mut Request,
 ) -> Result<(), Stop> {
     pool.transaction(None, async |tx| admit(tx, request).await)
@@ -210,7 +223,9 @@ async fn confirm_claim(
     let project =
         Uuid::parse_str(&request.task.project_id).map_err(|error| Stop::Raise(raised(error)))?;
     if confirm_activity(activity, request.session, project).await {
-        request.claim = Some(project);
+        // No ledger names a task that does not exist yet, so every live hold counts.
+        let observed = observe(pool, Some(request.session), "", probe).await?;
+        request.claim = Some((project, observed));
         request.extras.claimed_by_session_id = Some(request.session.to_string());
     } else {
         request.claim_warning =
@@ -337,8 +352,8 @@ async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value
     };
     let dependency_errors = write_dependencies(tx, request, &created.id).await?;
 
-    if let Some(project) = request.claim {
-        record_created_claim(tx, &created.id, request.session, project).await?;
+    if let Some((project, observed)) = &request.claim {
+        record_created_claim(tx, &created.id, request.session, *project, observed).await?;
     }
 
     let mut warning = request.claim_warning;

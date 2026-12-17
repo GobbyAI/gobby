@@ -161,16 +161,13 @@ impl SessionStartResponsePorts for NativeSessionStartResponse<'_> {
             };
             let row = &row.identity;
             let provider = row.source.as_str();
-            let client = self
-                .pool
-                .get()
-                .await
-                .map_err(|error| unavailable("open SessionStart model store", &error))?;
-            client.execute(
-                "UPDATE sessions SET model = $6, updated_at = now()
-                 WHERE id = $1 AND machine_id = $2 AND project_id = $3 AND external_id = $4 AND source = $5",
-                &[&row.id, &row.machine_id, &row.project_id, &row.external_id, &provider, &model],
-            ).await.map_err(|error| unavailable("record SessionStart model", &error))?;
+            self.pool.transaction(None, async |txn| {
+                txn.execute(
+                    "UPDATE sessions SET model = $6, updated_at = now()
+                     WHERE id = $1 AND machine_id = $2 AND project_id = $3 AND external_id = $4 AND source = $5",
+                    &[&row.id, &row.machine_id, &row.project_id, &row.external_id, &provider, &model],
+                ).await
+            }).await.map_err(|error| unavailable("record SessionStart model", &error))?;
             Ok(())
         })
     }
