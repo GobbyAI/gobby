@@ -520,3 +520,6 @@ mod ws_golden_proxy;
 
 #[path = "write_fence_scan.rs"]
 mod write_fence_scan;
+
+#[path = "ag4_checkouts_descriptors.rs"]
+mod ag4_checkouts_descriptors;
