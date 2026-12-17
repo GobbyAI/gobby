@@ -229,6 +229,14 @@ pub struct MemoryDreamService<P> {
 }
 
 impl<P: DreamPlanner> MemoryDreamService<P> {
+    pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
+        Ok(Value::Null)
+    }
+
+    pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
+        Ok(String::new())
+    }
+
     pub fn new(pool: Arc<Pool>, planner: P, mut config: DreamServiceConfig) -> Self {
         config.sweep.dry_run_max_candidates.get_or_insert(1000);
         Self {

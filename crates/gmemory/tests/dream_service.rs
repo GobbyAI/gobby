@@ -113,6 +113,158 @@ impl DreamPlanner for Planner {
 }
 
 #[tokio::test]
+async fn nightly_config_uses_the_protected_runtime_budget() {
+    let (_db, pool) = setup().await;
+    let config = DreamServiceConfig {
+        sweep: DreamSweepConfig {
+            max_runtime: Some(Duration::from_secs(123)),
+            work_unit_timeout: Duration::from_secs(17),
+            ..DreamSweepConfig::default()
+        },
+        ..DreamServiceConfig::default()
+    };
+    let service = MemoryDreamService::new(Arc::clone(&pool), Planner::default(), config);
+    assert_eq!(
+        service.nightly_action_config().unwrap(),
+        json!({
+            "handler": "memory.dream", "restart_protected": true, "timeout_seconds": 440.0,
+        })
+    );
+    let defaults = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    assert_eq!(
+        defaults.nightly_action_config().unwrap()["timeout_seconds"],
+        16_200.0
+    );
+}
+
+#[tokio::test]
+async fn nightly_runs_inline_and_reports_durable_scope_results() {
+    let (_db, pool) = setup().await;
+    let planner = Planner::default();
+    let config = DreamServiceConfig {
+        sweep: DreamSweepConfig {
+            prompt_path: "fixture/dream-service".into(),
+            related_evidence_enabled: false,
+            reconcile_after_apply: false,
+            ..DreamSweepConfig::default()
+        },
+        ..DreamServiceConfig::default()
+    };
+    let service = MemoryDreamService::new(Arc::clone(&pool), planner.clone(), config);
+    let output = service
+        .run_nightly()
+        .await
+        .expect("complete the nightly aggregate inline");
+    assert!(
+        output.starts_with("memory dream: 2 target(s), "),
+        "{output}"
+    );
+    assert!(output.contains(&format!("\n{PROJECT} (completed): fixture narrative")));
+    assert!(output.contains(&format!(
+        "\n{FOREIGN_PROJECT} (completed): fixture narrative"
+    )));
+    assert_eq!(planner.0.lock().unwrap().len(), 4);
+    let db = pool.get().await.expect("connect to the fixture database");
+    let (count, status, preview): (i64, Option<String>, Option<bool>) = {
+        let row = db.query_one(
+            "SELECT count(*), max(status), bool_or(dry_run) FROM memory_dream_runs WHERE options->>'aggregate' = 'true'",
+            &[],
+        ).await.expect("read durable aggregate runs");
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(
+        (count, status.as_deref(), preview),
+        (1, Some("completed"), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn nightly_coalesces_or_skips_an_active_run() {
+    let (_db, pool) = setup().await;
+    let store = DreamStore::new(Arc::clone(&pool));
+    let service = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    let admitted = service
+        .admit_all_due_projects(&DreamRunRequest::default())
+        .await
+        .unwrap();
+    let Admission::Admitted(run_id) = admitted else {
+        panic!("isolated fixture must admit the first aggregate");
+    };
+    assert_eq!(
+        service.run_nightly().await.unwrap(),
+        format!("memory dream coalesced onto active run {run_id}")
+    );
+    assert_eq!(
+        service.status(run_id).await.unwrap().unwrap().status,
+        "running"
+    );
+    store
+        .finish_run(run_id, RunEnding::Completed, &json!({}), None)
+        .await
+        .expect("release first admission");
+    let admitted = service
+        .admit(&DreamRunRequest {
+            project_id: Some(PROJECT),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        })
+        .await
+        .unwrap();
+    let Admission::Admitted(run_id) = admitted else {
+        panic!("isolated fixture must admit the incompatible run");
+    };
+    assert_eq!(
+        service.run_nightly().await.unwrap(),
+        format!("memory dream skipped: active run {run_id}")
+    );
+    assert_eq!(
+        service.status(run_id).await.unwrap().unwrap().status,
+        "running"
+    );
+}
+
+#[tokio::test]
+async fn nightly_reports_partial_windows_and_failed_sweeps() {
+    let (_db, pool) = setup().await;
+    let partial = MemoryDreamService::new(
+        Arc::clone(&pool),
+        Planner::default(),
+        DreamServiceConfig {
+            sweep: DreamSweepConfig {
+                max_runtime: Some(Duration::ZERO),
+                ..DreamSweepConfig::default()
+            },
+            ..DreamServiceConfig::default()
+        },
+    );
+    assert_eq!(
+        partial.run_nightly().await.unwrap(),
+        "memory dream: 0 target(s), 0 mutation(s) total, stopped: window_exhausted; 0 noops, 0 skipped, 0 errors"
+    );
+    let failed = MemoryDreamService::new(
+        pool,
+        Planner::default(),
+        DreamServiceConfig {
+            sweep: DreamSweepConfig {
+                prompt_path: "fixture/missing-nightly-prompt".into(),
+                related_evidence_enabled: false,
+                ..DreamSweepConfig::default()
+            },
+            ..DreamServiceConfig::default()
+        },
+    );
+    let error = failed
+        .run_nightly()
+        .await
+        .expect_err("all scope errors fail the nightly job");
+    assert!(error.to_string().contains("2 failed"), "{error}");
+    assert!(
+        error.to_string().contains("Error: dream planner failed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn service_admits_the_effective_scope() {
     let (_db, pool) = setup().await;
     let service = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
