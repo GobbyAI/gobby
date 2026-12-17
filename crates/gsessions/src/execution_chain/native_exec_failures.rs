@@ -66,10 +66,20 @@ impl NativeFailureReceipts {
         reader: &mut (impl Read + Seek),
         candidates: &BTreeSet<String>,
     ) -> BTreeSet<String> {
+        self.try_failed_native_outer_calls(reader, candidates)
+            .unwrap_or_default()
+    }
+
+    /// Scan for proven failures, returning None when the transcript cannot prove a result.
+    pub fn try_failed_native_outer_calls(
+        &mut self,
+        reader: &mut (impl Read + Seek),
+        candidates: &BTreeSet<String>,
+    ) -> Option<BTreeSet<String>> {
         if candidates.is_empty() {
-            return BTreeSet::new();
+            return Some(BTreeSet::new());
         }
-        self.scan(reader, candidates).unwrap_or_default()
+        self.scan(reader, candidates)
     }
 
     fn scan(

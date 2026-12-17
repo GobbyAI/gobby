@@ -15,6 +15,8 @@ use crate::installed_set::{
     OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
 };
 
+use super::release::file_digest;
+
 #[cfg(test)]
 mod tests;
 
@@ -29,9 +31,12 @@ pub struct StageRequest<'a> {
 
 /// Owns a private staging directory until the caller swaps or drops the copy.
 pub struct StagedCandidate {
-    directory: PathBuf,
+    _directory: StagingDirectory,
     path: PathBuf,
     runtime_stamp: Option<Vec<u8>>,
+    pub(super) member: &'static str,
+    pub(super) version: String,
+    pub(super) artifact_sha256: String,
 }
 
 impl StagedCandidate {
@@ -53,14 +58,34 @@ impl fmt::Debug for StagedCandidate {
     }
 }
 
-impl Drop for StagedCandidate {
+pub(super) struct StagingDirectory(PathBuf);
+
+impl StagingDirectory {
+    pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let directory = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        let mut create = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            create.mode(0o700);
+        }
+        create.create(&directory)?;
+        Ok(Self(directory))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDirectory {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.directory)
+        if let Err(error) = fs::remove_dir_all(&self.0)
             && error.kind() != io::ErrorKind::NotFound
         {
             log::warn!(
                 "could not clean up binary staging directory {}: {error}",
-                self.directory.display()
+                self.0.display()
             );
         }
     }
@@ -77,35 +102,34 @@ pub fn stage_candidate(
     stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
 }
 
-fn stage_with(
+pub(super) fn stage_with(
     request: StageRequest<'_>,
     sign: impl FnOnce(&Path) -> Result<(), String>,
     probe_stamp: impl FnOnce(&Path) -> Result<(i32, Vec<u8>), String>,
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
-    let member = request.member;
-    if !SET_MEMBERS.contains(&member) {
-        return Err(format!("unknown workspace binary set member: {member}"));
-    }
+    let member = SET_MEMBERS
+        .into_iter()
+        .find(|member| *member == request.member)
+        .ok_or_else(|| format!("unknown workspace binary set member: {}", request.member))?;
     let staged_io = |error| format!("{member} binary staging failed: {error}");
     let bin_dir = std::path::absolute(request.bin_dir).map_err(staged_io)?;
     fs::create_dir_all(&bin_dir).map_err(staged_io)?;
     let name = native_bin_name(member);
-    let directory = bin_dir.join(format!(".{name}-staging-{}", uuid::Uuid::new_v4().simple()));
-    let mut create = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        create.mode(0o700);
-    }
-    create.create(&directory).map_err(staged_io)?;
+    let directory =
+        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
+    let path = directory.path().join(name);
+    copy_executable(request.source, &path).map_err(staged_io)?;
+    let artifact_sha256 = file_digest(&path).map_err(staged_io)?;
 
     let mut staged = StagedCandidate {
-        path: directory.join(name),
-        directory,
+        path,
+        _directory: directory,
         runtime_stamp: None,
+        member,
+        version: request.version.to_owned(),
+        artifact_sha256,
     };
-    copy_executable(request.source, staged.path()).map_err(staged_io)?;
     sign(staged.path())?;
     if member == "ghook" {
         let (code, payload) = probe_stamp(staged.path())?;

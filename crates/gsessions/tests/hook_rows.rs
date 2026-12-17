@@ -14,8 +14,9 @@ use gobby_core::session_lineage::current_run_session_id;
 use gobby_sessions::clear_lineage::{ClearSuccessorClaims, bind_native_clear_successor};
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::hook_rows::{
-    ContestedExpiryCause, HookContextUsage, HookExternalSession, HookList, HookMutationScope,
-    HookRegistration, HookRows, HookSessionPatch, HookUsage, RegistrationParent,
+    ContestedExpiryCause, HookContextUsage, HookExternalSession, HookLaunchBinding,
+    HookLaunchRotation, HookLaunchRowKind, HookList, HookMutationScope, HookRegistration, HookRows,
+    HookSessionPatch, HookUsage, RegistrationParent,
 };
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::TerminalBinding;
@@ -31,6 +32,471 @@ fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
         Arc::new(move |effect| effects.lock().expect("hook effects").push(effect))
     };
     (sink, effects)
+}
+
+fn launch_request(expected_external_id: &str) -> HookLaunchBinding<'_> {
+    HookLaunchBinding {
+        session_id: SESSION,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+        source: "codex",
+        kind: HookLaunchRowKind::Terminal,
+        expected_external_id,
+        observed_external_id: "observed-launch",
+    }
+}
+
+fn launch_lookup<'a>(external_id: &'a str, session_type: &'a str) -> HookExternalSession<'a> {
+    HookExternalSession {
+        external_id,
+        source: "codex",
+        project_id: Some(PROJECT),
+        session_type: Some(session_type),
+    }
+}
+
+#[test]
+fn launch_bind_replaces_unbound_terminal_and_web_chat_mappings() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let unbound = SESSION.to_string();
+        for (session_type, kind) in [
+            ("terminal", HookLaunchRowKind::Terminal),
+            ("web_chat", HookLaunchRowKind::WebChat),
+        ] {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET external_id = $2, session_type = $3 WHERE id = $1",
+                    &[&SESSION, &unbound, &session_type],
+                )
+                .await?;
+            let request = HookLaunchBinding {
+                kind,
+                ..launch_request(&unbound)
+            };
+            let old = launch_lookup(&unbound, session_type);
+            let new = launch_lookup(request.observed_external_id, session_type);
+            assert_eq!(rows.lookup_session_id(old).await?, Some(SESSION));
+            assert_eq!(rows.get_session_id(new).await?, None);
+            assert!(
+                rows.bind_launch(request).await?,
+                "bind unbound {session_type}"
+            );
+            assert_eq!(
+                rows.get(SESSION).await?.expect("launch row").external_id,
+                request.observed_external_id
+            );
+            assert_eq!(rows.get_session_id(old).await?, None);
+            assert_eq!(rows.get_session_id(new).await?, Some(SESSION));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_bind_accepts_an_idempotent_current_binding() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let request = HookLaunchBinding {
+            observed_external_id: "fixture-session",
+            ..launch_request("fixture-session")
+        };
+        let current = launch_lookup("fixture-session", "terminal");
+        let before = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(rows.get_session_id(current).await?, None);
+        assert!(rows.bind_launch(request).await?, "accept current binding");
+        let after = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(after.external_id, before.external_id);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_bind_rejects_missing_wrong_scope_or_changed_binding() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let unbound = SESSION.to_string();
+        let request = launch_request(&unbound);
+        let foreign = Uuid::new_v4();
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET external_id = $2 WHERE id = $1",
+                &[&SESSION, &unbound],
+            )
+            .await?;
+        let old = launch_lookup(&unbound, "terminal");
+        let new = launch_lookup(request.observed_external_id, "terminal");
+        let before = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(rows.lookup_session_id(old).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(new).await?, None);
+        for (case, refusal) in [
+            (
+                "missing row",
+                HookLaunchBinding {
+                    session_id: foreign,
+                    ..request
+                },
+            ),
+            (
+                "wrong project",
+                HookLaunchBinding {
+                    scope: HookMutationScope {
+                        project_id: foreign,
+                        ..request.scope
+                    },
+                    ..request
+                },
+            ),
+            (
+                "wrong machine",
+                HookLaunchBinding {
+                    scope: HookMutationScope {
+                        machine_id: foreign,
+                        ..request.scope
+                    },
+                    ..request
+                },
+            ),
+            (
+                "wrong source",
+                HookLaunchBinding {
+                    source: "claude",
+                    ..request
+                },
+            ),
+            (
+                "wrong kind",
+                HookLaunchBinding {
+                    kind: HookLaunchRowKind::WebChat,
+                    ..request
+                },
+            ),
+            (
+                "stale expected",
+                HookLaunchBinding {
+                    expected_external_id: request.observed_external_id,
+                    ..request
+                },
+            ),
+        ] {
+            assert!(!rows.bind_launch(refusal).await?, "{case}");
+            let after = rows.get(SESSION).await?.expect("launch row");
+            assert_eq!(after.external_id, before.external_id, "{case}");
+            assert_eq!(after.updated_at, before.updated_at, "{case}");
+            assert_eq!(rows.get_session_id(old).await?, Some(SESSION), "{case}");
+            assert_eq!(rows.get_session_id(new).await?, None, "{case}");
+        }
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET external_id = 'another-launch' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let occupied = launch_lookup("another-launch", "terminal");
+        assert_eq!(rows.lookup_session_id(occupied).await?, Some(SESSION));
+        for prior in [unbound.as_str(), "another-launch"] {
+            assert!(
+                !rows.bind_launch(launch_request(prior)).await?,
+                "occupied binding with expectation {prior}"
+            );
+            assert_eq!(
+                rows.get(SESSION).await?.expect("launch row").external_id,
+                "another-launch"
+            );
+            assert_eq!(rows.get_session_id(occupied).await?, Some(SESSION));
+            assert_eq!(rows.get_session_id(new).await?, None);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_bind_rejects_expired_and_deleted_rows() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let unbound = SESSION.to_string();
+        let request = launch_request(&unbound);
+        let old = launch_lookup(&unbound, "terminal");
+        let new = launch_lookup(request.observed_external_id, "terminal");
+        for status in ["expired", "deleted"] {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET external_id = $2, status = $3 WHERE id = $1",
+                    &[&SESSION, &unbound, &status],
+                )
+                .await?;
+            assert_eq!(rows.get_session_id(old).await?, None);
+            assert_eq!(rows.get_session_id(new).await?, None);
+            assert!(!rows.bind_launch(request).await?, "{status}");
+            let row = rows.get(SESSION).await?.expect("launch row");
+            assert_eq!(row.external_id, unbound);
+            assert_eq!(row.status.as_deref(), Some(status));
+            assert_eq!(rows.get_session_id(old).await?, None);
+            assert_eq!(rows.get_session_id(new).await?, None);
+        }
+        Ok(())
+    })
+}
+
+async fn droid_launch_rotation(
+    pool: &Pool,
+    stored_external_id: &str,
+) -> Result<HookLaunchRotation<'static>> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET source = 'droid', external_id = $2 WHERE id = $1",
+            &[&SESSION, &stored_external_id],
+        )
+        .await?;
+    Ok(HookLaunchRotation {
+        session_id: SESSION,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+        source: "droid",
+        kind: HookLaunchRowKind::Terminal,
+        previous_external_id: "previous-droid",
+        observed_external_id: "replacement-droid",
+    })
+}
+
+fn droid_launch_lookup(external_id: &str) -> HookExternalSession<'_> {
+    HookExternalSession {
+        source: "droid",
+        ..launch_lookup(external_id, "terminal")
+    }
+}
+
+#[test]
+fn launch_rotate_replaces_the_verified_previous_binding() -> Result<()> {
+    with_session("active", async |pool| {
+        let request = droid_launch_rotation(&pool, "previous-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let old = droid_launch_lookup(request.previous_external_id);
+        let new = droid_launch_lookup(request.observed_external_id);
+        assert_eq!(rows.lookup_session_id(old).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(new).await?, None);
+
+        assert!(
+            rows.rotate_launch(request).await?,
+            "rotate verified previous binding"
+        );
+
+        assert_eq!(
+            rows.get(SESSION).await?.expect("launch row").external_id,
+            request.observed_external_id
+        );
+        assert_eq!(rows.get_session_id(old).await?, None);
+        assert_eq!(rows.get_session_id(new).await?, Some(SESSION));
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_rotate_accepts_retry_after_the_replacement_committed() -> Result<()> {
+    with_session("active", async |pool| {
+        let request = droid_launch_rotation(&pool, "replacement-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let current = droid_launch_lookup(request.observed_external_id);
+        let before = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(rows.get_session_id(current).await?, None);
+
+        assert!(
+            rows.rotate_launch(request).await?,
+            "accept retry after replacement committed"
+        );
+
+        let after = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(after.external_id, before.external_id);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_rotate_refuses_ineligible_scope_and_unverified_previous_binding() -> Result<()> {
+    with_session("active", async |pool| {
+        let request = droid_launch_rotation(&pool, "previous-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let foreign = Uuid::new_v4();
+        let old = droid_launch_lookup(request.previous_external_id);
+        let new = droid_launch_lookup(request.observed_external_id);
+        let before = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(rows.lookup_session_id(old).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(new).await?, None);
+        for (case, refusal) in [
+            (
+                "missing row",
+                HookLaunchRotation {
+                    session_id: foreign,
+                    ..request
+                },
+            ),
+            (
+                "wrong project",
+                HookLaunchRotation {
+                    scope: HookMutationScope {
+                        project_id: foreign,
+                        ..request.scope
+                    },
+                    ..request
+                },
+            ),
+            (
+                "wrong machine",
+                HookLaunchRotation {
+                    scope: HookMutationScope {
+                        machine_id: foreign,
+                        ..request.scope
+                    },
+                    ..request
+                },
+            ),
+            (
+                "wrong source",
+                HookLaunchRotation {
+                    source: "codex",
+                    ..request
+                },
+            ),
+            (
+                "wrong kind",
+                HookLaunchRotation {
+                    kind: HookLaunchRowKind::WebChat,
+                    ..request
+                },
+            ),
+            (
+                "wrong previous ID",
+                HookLaunchRotation {
+                    previous_external_id: "another-droid",
+                    ..request
+                },
+            ),
+        ] {
+            assert!(!rows.rotate_launch(refusal).await?, "{case}");
+            let after = rows.get(SESSION).await?.expect("launch row");
+            assert_eq!(after.external_id, before.external_id, "{case}");
+            assert_eq!(after.updated_at, before.updated_at, "{case}");
+            assert_eq!(rows.get_session_id(old).await?, Some(SESSION), "{case}");
+            assert_eq!(rows.get_session_id(new).await?, None, "{case}");
+        }
+
+        for status in ["expired", "deleted"] {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET status = $2 WHERE id = $1",
+                    &[&SESSION, &status],
+                )
+                .await?;
+            assert_eq!(rows.get_session_id(old).await?, None, "{status}");
+            assert_eq!(rows.get_session_id(new).await?, None, "{status}");
+            assert!(!rows.rotate_launch(request).await?, "{status}");
+            let after = rows.get(SESSION).await?.expect("launch row");
+            assert_eq!(after.external_id, before.external_id, "{status}");
+            assert_eq!(after.status.as_deref(), Some(status));
+            assert_eq!(rows.get_session_id(old).await?, None, "{status}");
+            assert_eq!(rows.get_session_id(new).await?, None, "{status}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_rotate_rollback_preserves_the_previous_row_and_cache() -> Result<()> {
+    with_session("active", async |pool| {
+        let request = droid_launch_rotation(&pool, "previous-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let old = droid_launch_lookup(request.previous_external_id);
+        let new = droid_launch_lookup(request.observed_external_id);
+        let before = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(rows.lookup_session_id(old).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(new).await?, None);
+
+        let result = pool
+            .transaction(None, async |tx| -> Result<()> {
+                let _refresh = rows
+                    .rotate_launch_in(tx, request)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("rotation in caller transaction was refused"))?;
+                let staged: String = tx
+                    .query_one(
+                        "SELECT external_id FROM sessions WHERE id = $1",
+                        &[&SESSION],
+                    )
+                    .await?
+                    .try_get(0)?;
+                assert_eq!(staged, request.observed_external_id);
+                anyhow::bail!("rollback caller transaction");
+            })
+            .await;
+
+        let after = rows.get(SESSION).await?.expect("launch row");
+        assert_eq!(after.external_id, before.external_id);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(rows.get_session_id(old).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(new).await?, None);
+        assert_eq!(
+            result.expect_err("transaction must roll back").to_string(),
+            "rollback caller transaction"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_rotate_stale_refresh_preserves_the_newer_committed_mapping() -> Result<()> {
+    with_session("active", async |pool| {
+        let first = droid_launch_rotation(&pool, "previous-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let refresh = pool
+            .transaction(None, async |tx| -> Result<_> {
+                Ok(rows.rotate_launch_in(tx, first).await?)
+            })
+            .await?
+            .expect("first rotation returns cache refresh");
+        let second = HookLaunchRotation {
+            previous_external_id: first.observed_external_id,
+            observed_external_id: "newer-droid",
+            ..first
+        };
+        assert!(rows.rotate_launch(second).await?, "commit newer binding");
+        let current = droid_launch_lookup(second.observed_external_id);
+        let stale = droid_launch_lookup(first.observed_external_id);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(stale).await?, None);
+
+        rows.apply_cache_refresh(refresh).await;
+
+        assert_eq!(rows.get_session_id(stale).await?, None);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        assert_eq!(
+            rows.get(SESSION).await?.expect("launch row").external_id,
+            second.observed_external_id
+        );
+        Ok(())
+    })
 }
 
 fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid, project_id: Uuid) {
