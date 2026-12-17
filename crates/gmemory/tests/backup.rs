@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::route_family::RouteFamily;
+use gobby_core::{
+    mcp::{ToolCaller, ToolContext},
+    route_family::RouteFamily,
+};
 use gobby_memory::{BackupFixtureError, MemoryFamily};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
@@ -50,6 +53,154 @@ async fn seed_project(db: &RunDatabase) {
         format!("INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'backup test')"),
     )
     .await;
+}
+
+fn backup_tool_caller() -> ToolContext {
+    ToolContext {
+        project_id: Some(PROJECT.to_owned()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "backup-fixture-user".to_owned(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+#[tokio::test]
+async fn backup_tool_binding_requires_trusted_manager() {
+    let db = database(false).await;
+    let family = family(&db).await;
+    let caller = backup_tool_caller();
+    let mut mismatches = Vec::new();
+    for tool in ["backup_memories", "restore_memories"] {
+        let actual = family.write_tool_fixture(tool, &caller, json!({})).await;
+        let expected = json!({
+            "success": false,
+            "error": "Memory backup manager not available"
+        });
+        if actual.as_ref() != Some(&expected) {
+            mismatches.push((tool, actual));
+        }
+        assert_eq!(
+            gobby_memory::MEMORY
+                .write_tool_fixture(tool, &caller, json!({}))
+                .await,
+            None,
+            "the production family has no active fixture dispatch for {tool}"
+        );
+    }
+    assert!(
+        mismatches.is_empty(),
+        "unbound backup tools: {mismatches:?}"
+    );
+}
+
+#[tokio::test]
+async fn backup_tools_use_only_the_trusted_scope_and_paths() {
+    let db = database(true).await;
+    let other_project = "00000000-0000-0000-0000-000000000e3e";
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{other_project}', 'other backup project');
+             INSERT INTO memories (id, project_id, memory_type, content)
+             VALUES ('11111111-0000-4000-8000-000000000001', '{other_project}', 'fact', 'Other project')"
+        ),
+    )
+    .await;
+    let target = BackupFile::new();
+    let source = BackupFile::new();
+    let caller_file = BackupFile::new();
+    let family = family(&db).await.with_backup_tool_fixture(
+        true,
+        target.path(),
+        source.path(),
+        PROJECT.parse().unwrap(),
+    );
+    let caller = backup_tool_caller();
+    for tool in ["backup_memories", "restore_memories"] {
+        assert_eq!(
+            family
+                .write_tool_fixture(
+                    tool,
+                    &caller,
+                    json!({"path": caller_file.path(), "project_id": other_project}),
+                )
+                .await,
+            Some(json!({"success": false, "error": "Memory backup tools take no arguments"})),
+        );
+        assert!(!caller_file.path().exists());
+        assert!(!target.path().exists());
+    }
+
+    assert_eq!(
+        family
+            .write_tool_fixture("backup_memories", &caller, json!({}))
+            .await,
+        Some(json!({"success": true, "backed_up": 1})),
+    );
+    let content = fs::read_to_string(target.path()).unwrap();
+    assert_eq!(content.lines().count(), 1);
+    let mut restored: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(restored["id"], MEMORY);
+    assert_eq!(restored["project_id"], PROJECT);
+    restored["content"] = json!("Restored from the configured source");
+    restored["updated_at"] = json!("2026-02-01T00:00:00+00:00");
+    fs::write(source.path(), format!("{restored}\n")).unwrap();
+
+    // Restore uses its configured source even without a current project.
+    let caller = ToolContext {
+        project_id: None,
+        ..caller
+    };
+    assert_eq!(
+        family
+            .write_tool_fixture("restore_memories", &caller, json!({}))
+            .await,
+        Some(json!({"success": true, "restored": 1})),
+    );
+    let (status, stored) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(stored["content"], restored["content"]);
+    assert_eq!(fs::read_to_string(target.path()).unwrap(), content);
+}
+
+#[tokio::test]
+async fn backup_tools_preserve_zero_counts_and_bound_file_errors() {
+    let db = database(false).await;
+    let target = BackupFile::new();
+    let source = BackupFile::new();
+    let caller = backup_tool_caller();
+    let project = PROJECT.parse().unwrap();
+    let family =
+        family(&db)
+            .await
+            .with_backup_tool_fixture(false, target.path(), source.path(), project);
+    fs::write(source.path(), "invalid backup fixture").unwrap();
+    for (tool, expected) in [
+        ("backup_memories", json!({"success": true, "backed_up": 0})),
+        ("restore_memories", json!({"success": true, "restored": 0})),
+    ] {
+        assert_eq!(
+            family.write_tool_fixture(tool, &caller, json!({})).await,
+            Some(expected),
+        );
+    }
+    assert!(!target.path().exists());
+
+    let family = family.with_backup_tool_fixture(true, target.path(), source.path(), project);
+    assert_eq!(
+        family
+            .write_tool_fixture("restore_memories", &caller, json!({}))
+            .await,
+        Some(json!({"success": false, "error": "Memory backup operation failed"})),
+    );
+    fs::remove_file(source.path()).unwrap();
+    assert_eq!(
+        family
+            .write_tool_fixture("restore_memories", &caller, json!({}))
+            .await,
+        Some(json!({"success": true, "restored": 0})),
+    );
 }
 
 fn python_update(url: &str) {
