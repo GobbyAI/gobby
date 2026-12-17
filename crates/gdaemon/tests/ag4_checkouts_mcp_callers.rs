@@ -64,7 +64,6 @@ const MISSING: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7aff";
 
 /// The recorded tools Python serves that have no native handler yet.
 const UNHANDLED: &[&str] = &[
-    "create_worktree",
     "merge_worktree",
     "push_branch",
     "create_clone",
@@ -272,7 +271,9 @@ impl Fixture {
         let mut tools = Vec::new();
         for server in ["gobby-worktrees", "gobby-clones"] {
             for tool in self.registry.tools(server) {
-                if !UNHANDLED.contains(&tool.name()) {
+                // create_worktree needs `CreateEffects` and has no no-project answer here;
+                // its callers are pinned by `ag4_checkouts_create`.
+                if !UNHANDLED.contains(&tool.name()) && tool.name() != "create_worktree" {
                     tools.push((
                         server.to_owned(),
                         tool.name().to_owned(),

@@ -1,5 +1,5 @@
 //! The terminal owner the daemon binds reaches registration's revival, over HTTP and MCP
-//! alike, and leaves expiry's refusal of a tracked terminal in place.
+//! alike, and stops a tracked terminal for the HTTP expiry.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -25,8 +25,9 @@ use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{
     DefinitionCapabilities, ProjectScope, SessionTerminalsPort, TaskRead, TerminalBinding,
 };
+use gobby_sessions::terminal_kill::ExpiryTerminal;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 mod support;
@@ -60,6 +61,34 @@ impl TerminalBinding for RecordingTerminals {
     ) -> BoxFut<'a, ()> {
         self.record(format!("bind {terminal_id} {session_id} {project_id}"));
         Box::pin(async {})
+    }
+}
+
+impl ExpiryTerminal for RecordingTerminals {
+    fn find_tracked(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
+        self.record(format!("find tracked {session_id}"));
+        Box::pin(async { Ok(Some(TRACKED)) })
+    }
+
+    fn terminate_tracked(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
+        self.record(format!("terminate tracked {session_id} {terminal_id}"));
+        Box::pin(async { Ok(true) })
+    }
+
+    fn verify_and_terminate_untracked<'a>(
+        &'a self,
+        _context: &'a Map<String, Value>,
+    ) -> BoxFut<'a, bool> {
+        self.record("terminate untracked".to_owned());
+        Box::pin(async { false })
+    }
+
+    fn clear_trackers(&self, session_id: Uuid) {
+        self.record(format!("clear trackers {session_id}"));
     }
 }
 
@@ -159,20 +188,11 @@ fn bind_call() -> Vec<String> {
     vec![format!("bind {TERMINAL} {SESSION} {PROJECT}")]
 }
 
-/// No owner can stop a tracked terminal yet, so a bound owner leaves expiry's refusal in
-/// place: the session keeps running rather than reading expired over a live CLI.
+/// Expiry stops the session's tracked terminal through the bound owner, never through the
+/// unbound default, and the owner's proven kill expires the session.
 #[test]
-fn http_expiry_keeps_refusing_a_tracked_terminal_with_an_owner_bound() -> Result<()> {
+fn http_expiry_stops_a_tracked_terminal_through_the_bound_owner() -> Result<()> {
     with_session("active", async |pool| {
-        pool.get()
-            .await?
-            .execute(
-                "INSERT INTO terminals (id, backend, ownership, state, machine_id, project_id,
-                     spawn_key, session_id)
-                 VALUES ($1, 'native', 'gobby', 'pending', $2, $3, 'fixture', $4)",
-                &[&TRACKED, &MACHINE, &PROJECT, &SESSION],
-            )
-            .await?;
         let home = tempfile::tempdir()?;
         let (terminals, port) = bound();
         let request = Request::post(format!("/api/sessions/{SESSION}/expire"))
@@ -182,10 +202,20 @@ fn http_expiry_keeps_refusing_a_tracked_terminal_with_an_owner_bound() -> Result
         let answer = invoke(router(&pool, home.path(), port), request).await?;
         assert_eq!(
             answer,
-            (503, json!({"detail": "Terminal runtime not available"}))
+            (
+                200,
+                json!({"status": "expired", "session_id": SESSION, "terminal_killed": true})
+            )
         );
-        assert_eq!(status(&pool).await?, "active");
-        assert!(terminals.calls().is_empty());
+        assert_eq!(status(&pool).await?, "expired");
+        assert_eq!(
+            terminals.calls(),
+            [
+                format!("find tracked {SESSION}"),
+                format!("terminate tracked {SESSION} {TRACKED}"),
+                format!("clear trackers {SESSION}"),
+            ]
+        );
         Ok(())
     })
 }

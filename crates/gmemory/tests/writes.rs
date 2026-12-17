@@ -564,12 +564,17 @@ fn newer_backup_record(id: &str, content: &str) -> Value {
 async fn restore_fixture_cannot_use_the_production_family() {
     let records = [newer_backup_record(MEMORY, "isolated record")];
     let production: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
-    let (parts, _) = Request::post("/api/memories")
+    let (parts, body) = Request::post("/api/memories")
         .body(Body::empty())
         .unwrap()
         .into_parts();
     assert!(!production.claims(&parts));
-    assert!(!production.router().has_routes());
+    let response = production
+        .router()
+        .oneshot(Request::from_parts(parts, body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         gobby_memory::MEMORY.restore_upsert_fixture(&records).await,
         Err(RestoreFixtureError::Unavailable)

@@ -24,6 +24,7 @@ const MACHINE: Uuid = Uuid::from_u128(401);
 const PROJECT: Uuid = Uuid::from_u128(402);
 const SESSION: Uuid = Uuid::from_u128(403);
 const USER: Uuid = Uuid::from_u128(404);
+const TASK: Uuid = Uuid::from_u128(407);
 
 #[derive(Debug, Eq, PartialEq)]
 enum Call {
@@ -39,6 +40,7 @@ enum Call {
 #[derive(Default)]
 struct Ports {
     calls: Mutex<Vec<Call>>,
+    broadcast_event: Mutex<Option<HookEvent>>,
     reference: Option<String>,
     claim: bool,
     failure: Option<Failure>,
@@ -88,6 +90,7 @@ impl SessionStartResponsePorts for Ports {
             };
             Ok(StartupContext {
                 session_ref: self.reference.clone(),
+                task_id: None,
                 mode,
                 parts: Vec::new(),
             })
@@ -150,10 +153,11 @@ impl SessionStartResponsePorts for Ports {
 
     fn broadcast<'a>(
         &'a self,
-        _event: &'a HookEvent,
+        event: &'a HookEvent,
         response: &'a HookResponse,
     ) -> StartEffect<'a> {
         Box::pin(async move {
+            *self.broadcast_event.lock().unwrap() = Some(event.clone());
             self.record(Call::Broadcast(response.system_message.clone()));
             Ok(())
         })
@@ -166,6 +170,7 @@ fn scope() -> LifecycleScope {
         project: PROJECT,
         verified_resume: None,
         verified_compact: None,
+        verified_precreated: None,
     }
 }
 
@@ -316,6 +321,11 @@ async fn refused_terminal_identity_is_absent_even_if_the_payload_reports_it() {
         "terminal_context".into(),
         json!({"gobby_terminal_id": "unbound"}),
     );
+    event
+        .data
+        .insert("external_id".into(), json!("reported-foreign"));
+    event.data.insert("task_id".into(), json!("reported-task"));
+    event.task_id = Some("reported-task".into());
     let start = ready(&event, StartMode::Resume, true);
     let ports = Ports::default();
 
@@ -329,6 +339,57 @@ async fn refused_terminal_identity_is_absent_even_if_the_payload_reports_it() {
     assert_eq!(response.metadata["is_pre_created"], true);
     assert_eq!(response.metadata["terminal_cwd"], "/fixture/work");
     assert!(!response.metadata.contains_key("terminal_gobby_terminal_id"));
+    assert_eq!(response.metadata["task_id"], Value::Null);
+    let broadcast = ports.broadcast_event.into_inner().unwrap().unwrap();
+    assert!(!broadcast.data.contains_key("external_id"));
+    assert!(!broadcast.data.contains_key("task_id"));
+    assert_eq!(broadcast.task_id, None);
+    assert_eq!(
+        broadcast.data["terminal_context"],
+        json!({"cwd": "/fixture/work"})
+    );
+}
+
+#[tokio::test]
+async fn cross_project_response_requires_verified_precreated_owner() {
+    let owner_project = Uuid::from_u128(410);
+    let owner_project_text = owner_project.to_string();
+    for (proof, pre_created, allowed) in [
+        (None, true, false),
+        (Some(Uuid::from_u128(411)), true, false),
+        (Some(SESSION), false, false),
+        (Some(SESSION), true, true),
+    ] {
+        let mut event = event(HookEventType::SessionStart);
+        event.project_id = Some(owner_project_text.clone());
+        let mut start = ready(&event, StartMode::Startup, pre_created);
+        let MaterializedStart::Ready { row, .. } = &mut start else {
+            unreachable!()
+        };
+        row.identity.project_id = owner_project;
+        let mut scope = scope();
+        scope.verified_precreated = proof;
+        let ports = Ports::default();
+
+        let response = session_start(&mut event, &scope, start, &ports).await;
+
+        if allowed {
+            let response = response.expect("verified precreated owner must receive a response");
+            assert_eq!(response.metadata["project_id"], owner_project_text);
+            assert_eq!(response.metadata["is_pre_created"], true);
+            let observed = ports.broadcast_event.into_inner().unwrap().unwrap();
+            assert_eq!(
+                observed.project_id.as_deref(),
+                Some(owner_project_text.as_str())
+            );
+        } else {
+            assert!(matches!(
+                response,
+                Err(HandlerError::SeamUnavailable { .. })
+            ));
+            assert!(ports.calls.into_inner().unwrap().is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -498,9 +559,7 @@ async fn explicit_context_loss_forces_full_even_if_a_claim_is_unavailable() {
         };
 
         let unowned =
-            startup_claim::decide_context(&mode, &evidence, async || Ok(ContextMode::Live))
-                .await
-                .unwrap();
+            startup_claim::decide_context(&mode, &evidence, async || Ok(ContextMode::Live)).await;
         assert_eq!(unowned, ContextMode::Full { commit: None });
 
         let owned = startup_claim::decide_context(&mode, &evidence, async || {
@@ -511,8 +570,7 @@ async fn explicit_context_loss_forces_full_even_if_a_claim_is_unavailable() {
                 }),
             })
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             owned,
             ContextMode::Full {
@@ -526,6 +584,28 @@ async fn explicit_context_loss_forces_full_even_if_a_claim_is_unavailable() {
 }
 
 #[tokio::test]
+async fn unavailable_claim_storage_keeps_full_context_without_commit() {
+    let evidence = startup_claim::ContextEvidence {
+        pending_context_reset: false,
+        agent_context_injected: false,
+        startup_claim_committed: false,
+        help_deferred_activation: false,
+        message_count: 0,
+        turn_count: 0,
+    };
+    for mode in [StartMode::Startup, StartMode::Compact] {
+        let context = startup_claim::decide_context(&mode, &evidence, async || {
+            Err(HandlerError::SeamUnavailable {
+                message: "fixture claim storage unavailable".into(),
+            })
+        })
+        .await;
+
+        assert_eq!(context, ContextMode::Full { commit: None });
+    }
+}
+
+#[tokio::test]
 async fn prior_context_is_live_without_attempting_allocation() {
     let mut attempted = false;
     let mode =
@@ -533,8 +613,7 @@ async fn prior_context_is_live_without_attempting_allocation() {
             attempted = true;
             Ok(ContextMode::Full { commit: None })
         })
-        .await
-        .unwrap();
+        .await;
 
     assert_eq!(mode, ContextMode::Live);
     assert!(!attempted);
@@ -552,8 +631,7 @@ async fn help_only_activity_defers_to_the_durable_claim() {
     let result = startup_claim::decide_context(&StartMode::Startup, &evidence, async || {
         Ok(ContextMode::Full { commit: None })
     })
-    .await
-    .unwrap();
+    .await;
 
     assert_eq!(result, ContextMode::Full { commit: None });
 }
@@ -859,6 +937,284 @@ fn resetting_agent_context_and_persisting_task_text_preserve_unrelated_variables
                 "unrelated": true,
             })
         );
+        Ok(())
+    })
+}
+
+struct Runtime;
+impl native::SessionStartRuntime for Runtime {
+    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
+        Box::pin(async { panic!("ordinary startup must not schedule compact continuation") })
+    }
+
+    fn resolve_model<'a>(
+        &'a self,
+        source: SessionSource,
+        model: &'a str,
+    ) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            assert_eq!(source, SessionSource::Claude);
+            assert_eq!(model, "fixture-alias");
+            Some("fixture-canonical".into())
+        })
+    }
+}
+
+struct LocalProfile;
+impl context_variables::UserProfileReader for LocalProfile {
+    fn read(&self) -> StartEffect<'_, String> {
+        Box::pin(async { Ok("Fixture profile".into()) })
+    }
+}
+
+#[test]
+fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::Result<()> {
+    use gobby_core::hook_ledger::{EpochScope, Ledger};
+    use native::NativeSessionStartResponse;
+    use startup_claim::ClaimOwner;
+
+    with_database(async |pool, row| {
+        let clock = OffsetDateTime::parse("2026-12-17T15:20:00Z", &Rfc3339)?;
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::new(dir.path().join("inbox"));
+        let client = pool.get().await?;
+        client
+            .execute("UPDATE sessions SET seq_num = 17 WHERE id = $1", &[&row.id])
+            .await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES ($1, $2, 'Owned task', 18, $3)",
+                &[&TASK, &row.project_id, &row.id],
+            )
+            .await?;
+        let ports = NativeSessionStartResponse {
+            pool,
+            profile: &LocalProfile,
+            runtime: &Runtime,
+            ledger: &ledger,
+            epoch_scope: EpochScope::Local,
+            received_at: clock,
+            claim_owner: ClaimOwner::New("trusted-delivery-owner"),
+            active_task: Some(TASK),
+            observers: None,
+        };
+        let mut event = event(HookEventType::SessionStart);
+        event.source = SessionSource::Claude;
+        event.session_id = "reported-other-session".into();
+        event.data.extend([
+            ("model".into(), json!(" fixture-alias ")),
+            ("gobby_terminal_id".into(), json!("refused-terminal")),
+            ("task_id".into(), json!("foreign-task")),
+        ]);
+        let settled = MaterializedStart::Ready {
+            row: Box::new(LifecycleRow {
+                identity: row.clone(),
+                parent_id: None,
+                agent_run_id: None,
+                transcript_path: None,
+                terminal_context: None,
+            }),
+            mode: StartMode::Startup,
+            pre_created: false,
+        };
+
+        let response = handle_session_start(&mut event, &scope(), settled, &ports)
+            .await
+            .unwrap();
+
+        assert_eq!(response.metadata["session_ref"], "fixture#17");
+        assert_eq!(response.metadata["task_id"], json!(TASK));
+        assert_eq!(event.session_id, "fixture-external");
+        assert_eq!(event.data["task_id"], json!(TASK));
+        assert!(!event.data.contains_key("gobby_terminal_id"));
+        let persisted = client
+            .query_one(
+                "SELECT s.startup_claim_state, s.model, v.variables FROM sessions s
+             JOIN session_variables v ON v.session_id = s.id WHERE s.id = $1",
+                &[&row.id],
+            )
+            .await?;
+        assert_eq!(persisted.get::<_, &str>(0), "committed");
+        assert_eq!(persisted.get::<_, &str>(1), "fixture-canonical");
+        let variables: Value = persisted.get(2);
+        assert_eq!(variables["user_profile_content"], "Fixture profile");
+        assert_eq!(variables["_agent_context_rehydrate_pending"], true);
+        assert_eq!(
+            variables["task_context"],
+            format!("You are working on task: Owned task ({TASK})")
+        );
+        assert_eq!(ledger.read_stop_epoch().await?, Some(clock));
+        Ok(())
+    })
+}
+
+#[test]
+fn precreated_active_task_is_returned_without_rendering_or_writing_context() -> anyhow::Result<()> {
+    use gobby_core::hook_ledger::{EpochScope, Ledger};
+    use native::NativeSessionStartResponse;
+    use startup_claim::ClaimOwner;
+
+    with_database(async |pool, row| {
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES ($1, $2, 'Owned task', 18, $3)",
+                &[&TASK, &row.project_id, &row.id],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                &[&row.id, &json!({"task_context": "Prior task context"})],
+            )
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::new(dir.path().join("inbox"));
+        let ports = NativeSessionStartResponse {
+            pool,
+            profile: &LocalProfile,
+            runtime: &Runtime,
+            ledger: &ledger,
+            epoch_scope: EpochScope::Local,
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            claim_owner: ClaimOwner::Unproven,
+            active_task: Some(TASK),
+            observers: None,
+        };
+        let event = event(HookEventType::SessionStart);
+        let settled = LifecycleRow {
+            identity: row.clone(),
+            parent_id: None,
+            agent_run_id: None,
+            transcript_path: None,
+            terminal_context: None,
+        };
+
+        let context = ports
+            .context(&event, &settled, &StartMode::Startup, true)
+            .await
+            .unwrap();
+
+        assert_eq!(context.task_id, Some(TASK.to_string()));
+        assert!(context.parts.is_empty());
+        let stored: Value = client
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1",
+                &[&row.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored["task_context"], "Prior task context");
+        Ok(())
+    })
+}
+
+#[test]
+fn native_adapter_renders_owned_claims_without_rewriting_cache() -> anyhow::Result<()> {
+    use gobby_core::hook_ledger::{EpochScope, Ledger};
+    use native::NativeSessionStartResponse;
+    use startup_claim::ClaimOwner;
+
+    with_database(async |pool, row| {
+        let second = Uuid::from_u128(408);
+        let foreign = Uuid::from_u128(409);
+        let foreign_project = Uuid::from_u128(410);
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'other fixture')",
+                &[&foreign_project],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES ($1, $2, 'First task', 18, $3), ($4, $2, 'Second task', 19, $3),
+                    ($5, $6, 'Other project task', 20, $3)",
+                &[
+                    &TASK,
+                    &row.project_id,
+                    &row.id,
+                    &second,
+                    &foreign,
+                    &foreign_project,
+                ],
+            )
+            .await?;
+        let matching = json!({(TASK.to_string()): "#18"});
+        let stale = json!({(TASK.to_string()): "#2", (foreign.to_string()): "#20"});
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::new(dir.path().join("inbox"));
+        let ports = NativeSessionStartResponse {
+            pool,
+            profile: &LocalProfile,
+            runtime: &Runtime,
+            ledger: &ledger,
+            epoch_scope: EpochScope::Local,
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            claim_owner: ClaimOwner::New("trusted-delivery-owner"),
+            active_task: None,
+            observers: None,
+        };
+        let event = event(HookEventType::SessionStart);
+        let settled = LifecycleRow {
+            identity: row.clone(),
+            parent_id: None,
+            agent_run_id: None,
+            transcript_path: None,
+            terminal_context: None,
+        };
+        for (label, cached, renders_second) in [
+            ("missing", Value::Null, true),
+            ("stale", stale, false),
+            ("matching", matching, false),
+        ] {
+            let mut variables = json!({"_agent_context_injected": true, "fixture": 42});
+            if !cached.is_null() {
+                variables["task_claimed"] = true.into();
+                variables["claimed_tasks"] = cached;
+            }
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)
+                 ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                    &[&row.id, &variables],
+                )
+                .await?;
+
+            let context = ports
+                .context(&event, &settled, &StartMode::Resume, false)
+                .await
+                .unwrap();
+
+            assert_eq!(context.parts.len(), 1, "{label}");
+            let (kind, content) = &context.parts[0];
+            assert_eq!(kind, "claimed_tasks", "{label}");
+            assert!(content.contains("#18 [ready]"), "{label}");
+            assert_eq!(content.contains("#19 [ready]"), renders_second, "{label}");
+            assert!(!content.contains("#20"), "{label}");
+            let stored: Value = client
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1",
+                    &[&row.id],
+                )
+                .await?
+                .get(0);
+            assert_eq!(
+                stored.get("claimed_tasks"),
+                variables.get("claimed_tasks"),
+                "{label}"
+            );
+            assert_eq!(
+                stored.get("task_claimed"),
+                variables.get("task_claimed"),
+                "{label}"
+            );
+            assert_eq!(stored["fixture"], 42, "{label}");
+            assert!(stored.get("active_task_id").is_none(), "{label}");
+        }
         Ok(())
     })
 }

@@ -2,16 +2,21 @@
 
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::admission::{StartDisposition, StartMode, StartRow};
+use super::admission::{
+    StartDisposition, StartMode, StartRow, StartRowKind, strip_inherited_launch,
+};
+
+pub mod native;
 
 /// The admitted target and owner proofs established by the request composer.
 pub struct LifecycleScope {
     pub machine: Uuid,
     pub project: Uuid,
+    pub verified_precreated: Option<Uuid>,
     pub verified_resume: Option<Uuid>,
     pub verified_compact: Option<CompactWitness>,
 }
@@ -61,6 +66,7 @@ pub enum SessionStartWrite<'a> {
 pub enum TerminalBinding {
     Settled,
     RetryAfterExpiry,
+    NoCandidate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +107,15 @@ pub trait StartLifecyclePorts: Sync {
         retry: bool,
     ) -> BoxFut<'a, Result<TerminalBinding, HandlerError>>;
 
+    fn expire_terminal<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        row: &'a LifecycleRow,
+        _initial: TerminalBinding,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.effect(event, row, LifecycleEffect::ExpireStaleTerminal)
+    }
+
     fn effect<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -110,16 +125,314 @@ pub trait StartLifecyclePorts: Sync {
 }
 
 pub async fn materialize_session_start(
-    _event: &mut HookEvent,
-    _scope: &LifecycleScope,
-    _start: StartDisposition,
-    _ports: &impl StartLifecyclePorts,
+    event: &mut HookEvent,
+    scope: &LifecycleScope,
+    start: StartDisposition,
+    ports: &impl StartLifecyclePorts,
 ) -> Result<MaterializedStart, HandlerError> {
-    Err(HandlerError::SeamUnavailable {
-        message: "native SessionStart lifecycle unavailable".into(),
+    let (mode, selected, predecessor, pre_created) = match start {
+        StartDisposition::Skip => return Ok(MaterializedStart::Skip),
+        StartDisposition::Refuse(reason) => return Ok(MaterializedStart::Refuse(reason)),
+        StartDisposition::Defer => return Ok(MaterializedStart::Defer),
+        StartDisposition::PreCreated(row) => {
+            let reported = event
+                .data
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("startup");
+            (StartMode::from_reported(reported), Some(row), None, true)
+        }
+        StartDisposition::Materialize {
+            mode,
+            row,
+            clear_owner,
+        } => (mode, row, clear_owner, false),
+    };
+    let project = selected
+        .as_ref()
+        .filter(|row| pre_created && scope.verified_precreated == Some(row.id))
+        .map_or(scope.project, |row| row.project_id);
+    let fresh_resume = !pre_created && mode == StartMode::Resume && selected.is_none();
+    if fresh_resume {
+        strip_inherited_launch(event);
+    }
+    let observed = event.session_id.trim();
+    if observed.is_empty()
+        || selected.as_ref().is_some_and(|row| {
+            let row_project = if scope.verified_resume == Some(row.id) && mode == StartMode::Resume
+            {
+                row.project_id
+            } else {
+                project
+            };
+            !owns_row(row, scope.machine, row_project, event.source)
+                || (!pre_created && row.kind != StartRowKind::Terminal)
+        })
+        || predecessor.as_ref().is_some_and(|row| {
+            !owns_row(row, scope.machine, scope.project, event.source)
+                || row.kind != StartRowKind::Terminal
+        })
+    {
+        return Ok(refuse("SessionStart lifecycle scope changed"));
+    }
+
+    let Some((write, external, transcript_row)) = select_write(
+        event.source,
+        observed,
+        scope,
+        &mode,
+        selected.as_ref(),
+        predecessor.as_ref(),
+        pre_created,
+    ) else {
+        return Ok(refuse("SessionStart identity is unverified"));
+    };
+    let external = external.to_owned();
+    let target = match &write {
+        SessionStartWrite::Refresh(row)
+        | SessionStartWrite::Resume(row)
+        | SessionStartWrite::Compact { row, .. } => Some(row.id),
+        SessionStartWrite::Register { .. } => None,
+    };
+    let transcript = ports
+        .derive_transcript(event, transcript_row, &external)
+        .await?;
+    let Some(id) = ports
+        .write(event, scope, write, transcript.as_deref())
+        .await?
+    else {
+        return Ok(if target.is_some() {
+            refuse("SessionStart verified row is unavailable")
+        } else {
+            MaterializedStart::WithoutRow
+        });
+    };
+    if target.is_some_and(|target| target != id)
+        || predecessor.as_ref().is_some_and(|row| row.id == id)
+    {
+        return Ok(refuse("SessionStart lifecycle target changed"));
+    }
+    let Some(mut row) = ports.read(id).await? else {
+        return Ok(refuse("SessionStart materialized row is unavailable"));
+    };
+    if !owns_row(&row.identity, scope.machine, project, event.source)
+        || row.identity.id != id
+        || row.identity.external_id != external
+        || row.identity.kind
+            != selected
+                .as_ref()
+                .map_or(StartRowKind::Terminal, |row| row.kind)
+        || row.identity.status.as_deref() != Some("active")
+    {
+        return Ok(refuse("SessionStart materialized row changed"));
+    }
+
+    if row.transcript_path != transcript {
+        row.transcript_path = None;
+    }
+    if mode == StartMode::Compact && observed != external {
+        event.metadata.insert(
+            "_observed_external_id".into(),
+            Value::String(observed.to_owned()),
+        );
+    }
+    event.session_id = external;
+    event.project_id = Some(project.to_string());
+    let fresh = matches!(mode, StartMode::New | StartMode::Clear)
+        || fresh_resume
+        || (mode == StartMode::Startup && selected.is_none());
+    if pre_created {
+        activate_precreated(event, &mut row, ports).await?;
+    } else {
+        if fresh && row.agent_run_id.is_none() {
+            strip_inherited_launch(event);
+        }
+        activate_materialized(event, &mut row, &mode, fresh, ports).await?;
+    }
+    Ok(MaterializedStart::Ready {
+        row: Box::new(row),
+        mode,
+        pre_created,
     })
 }
 
+fn owns_row(row: &StartRow, machine: Uuid, project: Uuid, source: SessionSource) -> bool {
+    row.machine_id == machine && row.project_id == project && row.source == source
+}
+
+fn refuse(reason: &'static str) -> MaterializedStart {
+    MaterializedStart::Refuse(reason.into())
+}
+
+fn select_write<'a>(
+    source: SessionSource,
+    observed: &'a str,
+    scope: &'a LifecycleScope,
+    mode: &StartMode,
+    selected: Option<&'a StartRow>,
+    predecessor: Option<&'a StartRow>,
+    pre_created: bool,
+) -> Option<(SessionStartWrite<'a>, &'a str, Option<&'a StartRow>)> {
+    if pre_created {
+        let row = selected?;
+        return (row.external_id == observed
+            || Uuid::parse_str(&row.external_id).ok() == Some(row.id))
+        .then_some((SessionStartWrite::Refresh(row), observed, Some(row)));
+    }
+    match mode {
+        StartMode::Resume if selected.is_some() => {
+            let row = selected.filter(|row| {
+                scope.verified_resume == Some(row.id) && row.external_id == observed
+            })?;
+            Some((SessionStartWrite::Resume(row), observed, Some(row)))
+        }
+        StartMode::Compact => {
+            let witness = scope.verified_compact.as_ref()?;
+            let row = selected.filter(|row| {
+                witness.session_id == row.id
+                    && witness.previous_external_id == row.external_id
+                    && !row.external_id.is_empty()
+            })?;
+            let rotated = witness.rotated_external_id.as_deref();
+            match rotated {
+                Some(external)
+                    if source == SessionSource::Droid
+                        && external == observed
+                        && external != row.external_id =>
+                {
+                    Some((
+                        SessionStartWrite::Compact {
+                            row,
+                            rotated_external_id: Some(external),
+                        },
+                        external,
+                        None,
+                    ))
+                }
+                Some(_) => None,
+                None => Some((
+                    SessionStartWrite::Compact {
+                        row,
+                        rotated_external_id: None,
+                    },
+                    &row.external_id,
+                    Some(row),
+                )),
+            }
+        }
+        _ if selected.is_some_and(|row| row.external_id != observed) => None,
+        _ => Some((
+            SessionStartWrite::Register {
+                prior: selected,
+                predecessor,
+            },
+            observed,
+            None,
+        )),
+    }
+}
+
+async fn activate_precreated(
+    event: &HookEvent,
+    row: &mut LifecycleRow,
+    ports: &impl StartLifecyclePorts,
+) -> Result<(), HandlerError> {
+    use LifecycleEffect::*;
+    let binding = ports.bind_terminal(event, row, false).await?;
+    expire_and_retry(event, row, binding, ports).await?;
+    register_transcript(event, row, ports).await;
+    best_effort(event, row, PrepareIndex, ports).await;
+    for effect in [BindWorkspace, RestoreFoundWorkGate, SeedParentTurn] {
+        best_effort(event, row, effect, ports).await;
+    }
+    Ok(())
+}
+
+async fn activate_materialized(
+    event: &HookEvent,
+    row: &mut LifecycleRow,
+    mode: &StartMode,
+    fresh: bool,
+    ports: &impl StartLifecyclePorts,
+) -> Result<(), HandlerError> {
+    use LifecycleEffect::*;
+    if fresh && row.agent_run_id.is_none() {
+        ports.effect(event, row, ResetFreshIdentity).await?;
+    }
+    let binding = ports.bind_terminal(event, row, false).await?;
+    best_effort(event, row, PrepareIndex, ports).await;
+    best_effort(event, row, SeedParentTurn, ports).await;
+    if fresh {
+        best_effort(event, row, RetireClearPredecessor, ports).await;
+    }
+    for effect in [BindWorkspace, RestoreFoundWorkGate] {
+        best_effort(event, row, effect, ports).await;
+    }
+    expire_and_retry(event, row, binding, ports).await?;
+    if *mode == StartMode::Clear {
+        ports.effect(event, row, RecordClearSubmit).await?;
+    }
+    register_transcript(event, row, ports).await;
+    Ok(())
+}
+
+async fn expire_and_retry(
+    event: &HookEvent,
+    row: &mut LifecycleRow,
+    binding: TerminalBinding,
+    ports: &impl StartLifecyclePorts,
+) -> Result<(), HandlerError> {
+    ports.expire_terminal(event, row, binding).await?;
+    let final_binding = if binding == TerminalBinding::RetryAfterExpiry {
+        ports.bind_terminal(event, row, true).await?
+    } else {
+        binding
+    };
+    if final_binding == TerminalBinding::NoCandidate
+        && current_terminal_context(event)
+            .is_some_and(|context| context.contains_key("gobby_terminal_id"))
+        && let Some(context) = row.terminal_context.as_mut()
+    {
+        context.remove("gobby_terminal_id");
+    }
+    Ok(())
+}
+
+fn current_terminal_context(event: &HookEvent) -> Option<&Map<String, Value>> {
+    event
+        .data
+        .get("terminal_context")
+        .and_then(Value::as_object)
+}
+
+async fn register_transcript(
+    event: &HookEvent,
+    row: &LifecycleRow,
+    ports: &impl StartLifecyclePorts,
+) {
+    if row
+        .transcript_path
+        .as_deref()
+        .is_some_and(|path| !path.is_empty())
+    {
+        best_effort(event, row, LifecycleEffect::RegisterTranscript, ports).await;
+    }
+}
+
+async fn best_effort(
+    event: &HookEvent,
+    row: &LifecycleRow,
+    effect: LifecycleEffect,
+    ports: &impl StartLifecyclePorts,
+) {
+    if ports.effect(event, row, effect).await.is_err() {
+        tracing::warn!(?effect, "SessionStart lifecycle effect failed");
+    }
+}
+
+#[cfg(test)]
+#[path = "materialize/terminal_contract_tests.rs"]
+mod terminal_contract_tests;
 #[cfg(test)]
 #[path = "materialize/tests.rs"]
 mod tests;

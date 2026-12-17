@@ -3,26 +3,33 @@
 //!
 //! Dormant: the Sessions family keeps its unbound ports until activation.
 //!
-//! Tracked termination shares bind's exclusion boundary, the terminals row lock. Under
-//! it expiry checks the holder and the host's identity of the slot on one control
-//! connection, then commits an `orphaned` fence that every bind refuses. Only after that
+//! Tracked termination shares bind's exclusion boundary, the terminals row lock. Before
+//! taking it, expiry refuses another machine's row and opens one control connection to
+//! the host. Under it expiry rechecks the row's machine and holder, reads the host's
+//! identity of the slot on that connection, then commits an `orphaned` fence that every
+//! bind refuses. Only after that
 //! commit is the kill sent, on the same connection. A kill the host proves, by its
 //! `killed` field and a fresh, well-formed inventory in which no entry claims the slot
 //! or the terminal, settles the fenced row
 //! `exited`; any other outcome leaves the fence for the host health reconciliation.
-//! Python's `terminal_event` broadcast does not follow this settle (an activation item).
+//! Each state expiry commits is announced to subscribed clients as a `terminal_event`.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FramePublisher;
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
+use gobby_terminals::host::{HostOptions, open_control};
 use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
@@ -39,6 +46,8 @@ const KILL_DEADLINE: Duration = Duration::from_secs(10);
 /// The gterm host as expiry reaches it: each tracked kill opens one authenticated
 /// control connection, so the identity read and the kill reach the same host epoch.
 pub trait ExpiryHost: Send + Sync {
+    /// The machine this host runs on: expiry refuses another machine's row unopened.
+    fn machine(&self) -> Uuid;
     fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>>;
 }
 
@@ -73,7 +82,38 @@ where
     }
 }
 
+/// The production host: the gterm host `home`'s stored configuration names, dialed and
+/// authenticated for each tracked kill and never spawned.
+struct HostExpiry {
+    pool: Arc<Pool>,
+    home: PathBuf,
+    machine: Uuid,
+}
+
+impl ExpiryHost for HostExpiry {
+    fn machine(&self) -> Uuid {
+        self.machine
+    }
+
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>> {
+        // A refusal names its kind only, never a configured value or path.
+        let refused = |kind: &'static str| ControlError::Io(std::io::Error::other(kind));
+        Box::pin(async move {
+            let Ok(Some(options)) =
+                HostOptions::from_pool(&self.pool, &self.home, self.machine.to_string()).await
+            else {
+                return Err(refused("terminal host is not configured"));
+            };
+            let (client, _host) = open_control(&options)
+                .await
+                .map_err(|_| refused("terminal host connection failed"))?;
+            Ok(Box::new(client) as Box<dyn ExpiryControl>)
+        })
+    }
+}
+
 /// The process a live row records, as the host must still list it.
+#[derive(PartialEq)]
 struct SlotIdentity {
     epoch: String,
     slot: String,
@@ -197,23 +237,39 @@ fn birth_second(value: &Value) -> Option<i64> {
 
 /// Fence, kill and settle one tracked terminal; see the module documentation.
 async fn terminate_fenced(
-    pool: &Pool,
+    owner: &SessionTerminals,
     host: &dyn ExpiryHost,
     session_id: Uuid,
     terminal_id: Uuid,
 ) -> Result<bool, DomainError> {
-    let mut connection = None;
+    let pool = &owner.pool;
+    // Another machine's row, or a slot the session does not hold, is refused unopened.
+    let seen = pool
+        .transaction(None, async |tx| -> Result<_, RepositoryError> {
+            repository::get(tx, terminal_id).await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(identity) = seen
+        .filter(|row| row.machine_id == host.machine())
+        .and_then(|row| SlotIdentity::of(&row, session_id))
+    else {
+        return Ok(false);
+    };
+    // The host opens before the row lock, so its handshake never holds a bind waiting.
+    let Ok(Ok(mut control)) = timeout(HOST_REPLY_DEADLINE, host.open()).await else {
+        return Ok(false);
+    };
     let fenced = pool
         .transaction(None, async |tx| -> Result<_, RepositoryError> {
             let Some(row) = repository::get_for_update(tx, terminal_id).await? else {
                 return Ok(None);
             };
-            let Some(identity) = SlotIdentity::of(&row, session_id) else {
+            if row.machine_id != host.machine()
+                || SlotIdentity::of(&row, session_id).as_ref() != Some(&identity)
+            {
                 return Ok(None);
-            };
-            let Ok(Ok(mut control)) = timeout(HOST_REPLY_DEADLINE, host.open()).await else {
-                return Ok(None);
-            };
+            }
             let Ok(Ok(inventory)) = timeout(HOST_REPLY_DEADLINE, control.list()).await else {
                 return Ok(None);
             };
@@ -222,15 +278,15 @@ async fn terminate_fenced(
             {
                 return Ok(None);
             }
-            connection = Some(control);
-            Ok(Some((row, identity)))
+            Ok(Some(row))
         })
         .await
         .map_err(DomainError::internal)?;
     // No kill byte is sent unless the fence committed.
-    let (Some((row, identity)), Some(mut control)) = (fenced, connection) else {
+    let Some(row) = fenced else {
         return Ok(false);
     };
+    owner.announce(terminal_id, State::Orphaned);
     let killed = timeout(
         KILL_DEADLINE,
         control.kill_reporting(&identity.slot, KILL_GRACE_MS),
@@ -247,11 +303,14 @@ async fn terminate_fenced(
     }
     // The kill is proven whatever this settle finds: Python's exit settlement may have
     // settled the row first, and a failed settle leaves the fence to the reconciliation.
-    let _settled: Result<bool, RepositoryError> = pool
+    let settled: Result<bool, RepositoryError> = pool
         .transaction(None, async |tx| {
             session_binding::settle_fenced_expiry(tx, &row).await
         })
         .await;
+    if matches!(settled, Ok(true)) {
+        owner.announce(terminal_id, State::Exited);
+    }
     Ok(true)
 }
 
@@ -259,19 +318,62 @@ async fn terminate_fenced(
 pub struct SessionTerminals {
     pool: Arc<Pool>,
     host: Option<Arc<dyn ExpiryHost>>,
+    events: Option<(Arc<TerminalHandle>, Arc<dyn FramePublisher>)>,
 }
 
 impl SessionTerminals {
     /// No host: tracked termination is unavailable.
     pub fn new(pool: Arc<Pool>) -> Self {
-        Self { pool, host: None }
+        Self {
+            pool,
+            host: None,
+            events: None,
+        }
     }
 
     /// Tracked termination through `host`.
     pub fn with_host(pool: Arc<Pool>, host: Arc<dyn ExpiryHost>) -> Self {
         Self {
-            pool,
             host: Some(host),
+            ..Self::new(pool)
+        }
+    }
+
+    /// Tracked termination through the gterm host `home` configures, on the machine its
+    /// `machine_id` names. A missing or non-UUID machine id binds no host.
+    pub fn for_home(pool: Arc<Pool>, home: &Path) -> Self {
+        let machine = read_machine_id_from_home(home)
+            .ok()
+            .and_then(|machine| Uuid::parse_str(&machine).ok());
+        let Some(machine) = machine else {
+            return Self::new(pool);
+        };
+        let host = HostExpiry {
+            pool: Arc::clone(&pool),
+            home: home.to_owned(),
+            machine,
+        };
+        Self::with_host(pool, Arc::new(host))
+    }
+
+    /// Announce expiry's committed terminal states through `publisher`, numbered by the
+    /// lease `handle` holds when each one commits.
+    pub fn announcing(
+        mut self,
+        handle: Arc<TerminalHandle>,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        self.events = Some((handle, publisher));
+        self
+    }
+
+    /// Broadcast the `terminal_event` of a terminal whose row committed `state`. Without a
+    /// current lease nothing is sent.
+    pub(crate) fn announce(&self, terminal_id: Uuid, state: State) {
+        if let Some((handle, publisher)) = &self.events
+            && let Some(lease) = handle.current()
+        {
+            lease.publish_event(publisher.as_ref(), state.as_str(), terminal_id, None);
         }
     }
 }
@@ -305,7 +407,7 @@ impl ExpiryTerminal for SessionTerminals {
             let Some(host) = host else {
                 return Err(DomainError::new(DomainErrorClass::Unavailable, UNAVAILABLE));
             };
-            terminate_fenced(&self.pool, host.as_ref(), session_id, terminal_id).await
+            terminate_fenced(self, host.as_ref(), session_id, terminal_id).await
         })
     }
 

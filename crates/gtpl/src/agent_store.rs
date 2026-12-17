@@ -41,6 +41,8 @@ pub(crate) enum StoreError {
     RetiredTerminalBackend,
 }
 
+impl std::error::Error for StoreError {}
+
 impl From<TransactionError> for StoreError {
     fn from(error: TransactionError) -> Self {
         Self::Database(error)
@@ -186,7 +188,8 @@ async fn lock_global(
 }
 
 /// Match Python's transaction guard across global and project definitions.
-pub(crate) async fn lock_agent_definition_names<'a>(
+/// Lock registry definition names in deterministic order for the current transaction.
+pub async fn lock_agent_definition_names<'a>(
     txn: &Transaction<'_>,
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), TransactionError> {

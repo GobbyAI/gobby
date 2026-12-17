@@ -20,9 +20,9 @@ use gobby_pipelines::executions::{
     StepUpdate,
 };
 use gobby_pipelines::executor::{
-    ApprovalGate, ApprovalRequired, BoxFuture, CommandRunner, CompletionDelivery, ExecError,
-    ExecOutcome, ExecRequest, Executor, PipelineEvents, PipelineLoader, PipelineSessions,
-    ProjectContext, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
+    ApprovalGate, ApprovalManager, ApprovalRequired, BoxFuture, CommandRunner, CompletionDelivery,
+    ExecError, ExecOutcome, ExecRequest, Executor, PipelineEvents, PipelineLoader,
+    PipelineSessions, ProjectContext, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
 };
 use gobby_pipelines::model;
 use gobby_pipelines::render::StepRenderer;
@@ -83,6 +83,14 @@ pub fn outcome(result: &Result<PipelineExecution, ExecError>) -> String {
             format!("err:{kind}:{error}")
         }
     }
+}
+
+/// The refusal of an unknown or used approval token, as [`outcome_without`] shows it.
+pub const TOKEN_REFUSED: &str = "err:Invalid:Invalid or already used approval token: <token>";
+
+/// [`outcome`] with every occurrence of `token` masked, so a failing assertion never prints it.
+pub fn outcome_without(result: &Result<PipelineExecution, ExecError>, token: &str) -> String {
+    outcome(result).replace(token, "<token>")
 }
 
 /// `(step_id, status, error)` of each step row, in row order.
@@ -172,7 +180,25 @@ impl Fixture {
     }
 
     pub fn store(&self) -> ExecutionStore {
-        ExecutionStore::new(Arc::clone(&self.pool), Some(PROJECT))
+        self.store_for(Some(PROJECT))
+    }
+
+    pub fn store_for(&self, project: Option<Uuid>) -> ExecutionStore {
+        ExecutionStore::new(Arc::clone(&self.pool), project)
+    }
+
+    /// The store-backed approval gate with no events and no webhook delivery.
+    pub fn manager(&self) -> ApprovalManager {
+        ApprovalManager::new(self.store())
+    }
+
+    /// Run raw SQL statements for states no store method writes.
+    pub fn sql(&self, statements: &str) {
+        self.client
+            .lock()
+            .unwrap()
+            .batch_execute(statements)
+            .expect("run fixture SQL");
     }
 
     pub fn pool(&self) -> Arc<Pool> {
@@ -184,7 +210,7 @@ impl Fixture {
     }
 
     /// An executor with a strict template engine, an empty environment and a fixed day.
-    pub fn executor(&self, runner: Arc<Runner>, gate: Arc<Gate>) -> Executor {
+    pub fn executor(&self, runner: Arc<Runner>, gate: Arc<dyn ApprovalGate>) -> Executor {
         Executor::new(self.store(), renderer(), gate, runner, SYSTEM)
     }
 
@@ -275,6 +301,58 @@ impl Fixture {
         ))
         .expect("seed step status");
         step.id
+    }
+
+    /// Seed a pending execution of `name` in `project`, launched under [`CHILD`] with
+    /// `definition` as its snapshot, through the real store.
+    pub fn seed_run(
+        &self,
+        project: Uuid,
+        name: &str,
+        definition: Option<&Value>,
+        inputs: &Value,
+    ) -> Uuid {
+        let store = self.store_for(Some(project));
+        self.run(store.create_execution(CreateExecution {
+            pipeline_name: name.to_owned(),
+            inputs_json: Some(inputs.to_string()),
+            session_id: Some(CHILD),
+            definition_json: definition.map(Value::to_string),
+            project_id: Some(project),
+            ..CreateExecution::default()
+        }))
+        .expect("seed run")
+        .id
+    }
+
+    /// Seed the running step `step_id` and [`Self::hold`] the run at it.
+    pub fn wait_at(&self, execution_id: Uuid, step_id: &str, token: &str) -> i32 {
+        let step = self.seed_step(execution_id, step_id, StepStatus::Running, None, None);
+        self.hold(execution_id, step, token);
+        step
+    }
+
+    /// Leave a started step and its run waiting under `token`, as the gate's two writes do.
+    pub fn hold(&self, execution_id: Uuid, step: i32, token: &str) {
+        let store = self.store_for(None);
+        self.run(store.update_step_execution(
+            step,
+            StepUpdate {
+                status: Some(StepStatus::WaitingApproval),
+                approval_token: Some(token),
+                ..StepUpdate::default()
+            },
+        ))
+        .expect("hold step")
+        .expect("held step row");
+        self.run(store.update_execution_status(
+            execution_id,
+            ExecutionStatus::WaitingApproval,
+            Some(token),
+            None,
+        ))
+        .expect("hold run")
+        .expect("held run row");
     }
 }
 
@@ -606,10 +684,25 @@ impl PipelineLoader for Loader {
     }
 }
 
+/// The run's child session while it is live.
+pub const LIVE_CHILD: SessionRecord = SessionRecord {
+    id: CHILD,
+    parent_session_id: Some(CALLER),
+};
+
+/// The live-session lookup that closing `execution_id`'s child session makes.
+pub fn child_lookup(execution_id: Uuid) -> (String, String) {
+    (format!("pipeline-{execution_id}"), "pipeline".to_owned())
+}
+
 /// A [`PipelineSessions`] that registers [`CHILD`] and records every call.
 #[derive(Default)]
 pub struct Sessions {
     pub found: Option<SessionRecord>,
+    /// The live session `find_active_by_external_id` returns.
+    pub active: Option<SessionRecord>,
+    pub fail_find_active: bool,
+    pub active_lookups: Mutex<Vec<(String, String)>>,
     pub fail_register: bool,
     pub fail_close: bool,
     pub lookups: Mutex<Vec<(String, Uuid, String)>>,
@@ -622,6 +715,18 @@ pub struct Sessions {
 impl Sessions {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// A session manager whose live child session is [`CHILD`].
+    pub fn with_live_child() -> Arc<Self> {
+        Arc::new(Self {
+            active: Some(LIVE_CHILD),
+            ..Self::default()
+        })
+    }
+
+    pub fn active_lookups(&self) -> Vec<(String, String)> {
+        self.active_lookups.lock().unwrap().clone()
     }
 
     pub fn registered(&self) -> Vec<RegisterSession> {
@@ -654,6 +759,23 @@ impl PipelineSessions for Sessions {
             .push((external_id.to_owned(), project_id, source.to_owned()));
         let found = self.found;
         Box::pin(async move { Ok(found) })
+    }
+
+    fn find_active_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+        source: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>, String>> {
+        self.active_lookups
+            .lock()
+            .unwrap()
+            .push((external_id.to_owned(), source.to_owned()));
+        let result = if self.fail_find_active {
+            Err("synthetic lookup failure".to_owned())
+        } else {
+            Ok(self.active)
+        };
+        Box::pin(async move { result })
     }
 
     fn register(&self, request: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>> {
@@ -767,6 +889,19 @@ pub struct Delivery {
 }
 
 impl CompletionDelivery for Delivery {
+    fn webhook_approval_pending<'a>(
+        &'a self,
+        _execution: &'a PipelineExecution,
+        _pipeline: &'a Value,
+        step_id: &'a str,
+        _token: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        self.log
+            .push(format!("webhook_approval_pending:{step_id}:{message}"));
+        Box::pin(async {})
+    }
+
     fn webhook_completed<'a>(
         &'a self,
         _execution: &'a PipelineExecution,

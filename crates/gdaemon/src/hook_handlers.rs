@@ -10,6 +10,7 @@ pub mod droid_compact_start;
 pub mod observation;
 pub mod session_end;
 pub mod session_start;
+pub mod shell_receipts;
 pub mod stop;
 pub mod tool;
 pub mod worktree;

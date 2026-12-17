@@ -214,6 +214,7 @@ fn scope() -> LifecycleScope {
     LifecycleScope {
         machine: MACHINE,
         project: PROJECT,
+        verified_precreated: None,
         verified_resume: None,
         verified_compact: None,
     }
@@ -551,6 +552,40 @@ async fn fresh_start_and_expired_startup_use_registration_with_distinct_context(
 }
 
 #[tokio::test]
+async fn resume_without_registered_row_starts_with_fresh_identity() {
+    let source = SessionSource::Claude;
+    let mut event = start(source, EXTERNAL, "resume");
+    event.data.insert("agent_depth".into(), Value::from(3));
+    event.task_id = Some("inherited-task".into());
+    let mut calls = vec![
+        derive(EXTERNAL, None),
+        Call::Register {
+            prior: None,
+            predecessor: None,
+        },
+        Call::Read(SESSION),
+    ];
+    calls.extend(common_effects(true, false, false));
+    let script = Script::new(calls, materialized(EXTERNAL, source));
+
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Resume, None, None),
+        &script,
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        Ok(ready(EXTERNAL, source, StartMode::Resume, false))
+    );
+    assert_eq!(event.data.get("agent_depth"), None);
+    assert_eq!(event.task_id, None);
+    script.assert_exhausted();
+}
+
+#[tokio::test]
 async fn verified_droid_rotation_uses_previous_id_and_fresh_transcript_derivation() {
     let source = SessionSource::Droid;
     let observed = "11c3da58-f686-413e-85ff-3e866783b344";
@@ -680,6 +715,58 @@ async fn foreign_selected_row_cannot_reach_transcript_or_write() {
     )
     .await;
     assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    script.assert_exhausted();
+}
+
+#[tokio::test]
+async fn precreated_placeholder_in_another_project_requires_verified_owner() {
+    let source = SessionSource::Claude;
+    let mut row = materialized(EXTERNAL, source);
+    let owner_project = Uuid::from_u128(398);
+    row.identity.project_id = owner_project;
+    let mut selected = row.identity.clone();
+    selected.external_id = SESSION.to_string();
+    let mut event = start(source, EXTERNAL, "startup");
+    let script = Script::new(Vec::new(), materialized(EXTERNAL, source));
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        StartDisposition::PreCreated(selected.clone()),
+        &script,
+    )
+    .await;
+    assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    script.assert_exhausted();
+
+    use LifecycleEffect::*;
+    let script = Script::new(
+        vec![
+            derive(EXTERNAL, Some(SESSION)),
+            Call::Refresh(SESSION),
+            Call::Read(SESSION),
+            Call::Bind { retry: false },
+            Call::Effect(ExpireStaleTerminal),
+            Call::Effect(RegisterTranscript),
+            Call::Effect(PrepareIndex),
+            Call::Effect(BindWorkspace),
+            Call::Effect(RestoreFoundWorkGate),
+            Call::Effect(SeedParentTurn),
+        ],
+        row,
+    );
+    let mut scope = scope();
+    scope.verified_precreated = Some(SESSION);
+    let result = materialize_session_start(
+        &mut event,
+        &scope,
+        StartDisposition::PreCreated(selected),
+        &script,
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(MaterializedStart::Ready { row, pre_created: true, .. }) if row.identity.project_id == owner_project)
+    );
+    assert_eq!(event.project_id, Some(owner_project.to_string()));
     script.assert_exhausted();
 }
 

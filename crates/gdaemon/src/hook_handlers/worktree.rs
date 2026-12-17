@@ -409,3 +409,6 @@ async fn remove_checkout(
 #[cfg(test)]
 #[path = "worktree/tests.rs"]
 mod tests;
+
+#[path = "worktree/native.rs"]
+pub mod native;

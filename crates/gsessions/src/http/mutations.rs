@@ -31,7 +31,7 @@ use crate::refs::{SessionReference, python_uuid, resolve_session_ref};
 use crate::register::{
     MissingTranscript, RegisterError, Registration, register_in, revive_registered,
 };
-use crate::terminal_kill;
+use crate::terminal_kill::{self, ExpiryTerminal};
 
 pub(super) const PREFIX: &str = "/api/sessions/";
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -243,13 +243,16 @@ async fn expire<S: SessionsHost>(State(host): State<S>, request: Request) -> Res
     else {
         return detail(StatusCode::NOT_FOUND, "Session not found");
     };
-    // The bound owner cannot stop a tracked terminal yet, so expiry keeps refusing one.
-    let terminals = UnboundTerminals::new(services.pool());
+    let (bound, unbound) = (services.terminals(), UnboundTerminals::new(services.pool()));
+    let terminals: &dyn ExpiryTerminal = match &bound {
+        Some(port) => &*port.0,
+        None => &unbound,
+    };
     let expired = terminal_kill::expire_session(
         Some(services.pool()),
         caller,
         id,
-        &terminals,
+        terminals,
         services.sink(),
     )
     .await;

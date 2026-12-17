@@ -163,11 +163,15 @@ impl ExpiryTerminal for UnboundTerminals<'_> {
     fn clear_trackers(&self, _session_id: Uuid) {}
 }
 
-/// The terminal owner's binding, which registration's revival shares across the Sessions
-/// routes and tools. Without one they use `UnboundTerminals`. Expiry takes no owner from
-/// here: none can stop a tracked terminal yet, so expiry keeps refusing one.
+/// The terminal owner: it binds a session to its terminal and stops a tracked one.
+pub trait SessionTerminalOwner: TerminalBinding + ExpiryTerminal {}
+
+impl<T: TerminalBinding + ExpiryTerminal + ?Sized> SessionTerminalOwner for T {}
+
+/// The terminal owner that registration's revival and expiry share across the Sessions
+/// routes and tools. Without one they use `UnboundTerminals`.
 #[derive(Clone)]
-pub struct SessionTerminalsPort(pub std::sync::Arc<dyn TerminalBinding>);
+pub struct SessionTerminalsPort(pub std::sync::Arc<dyn SessionTerminalOwner>);
 
 /// Terminate a session's recorded CLI process, only while its birth identity still
 /// matches the terminal context. Returns whether the request was delivered.
